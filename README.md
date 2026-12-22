@@ -75,7 +75,7 @@ From the repository root, bootstrap once and run the examples.
 
 **Jalium · C · C++ · Go · Rust · C# (NativeAOT)** — Linux ARM64 on Apple M6. All six programs processed the same 256 input bytes and matched every expected result. These are synthetic single-file projects with 400 or 4,000 functions performing additions and XOR operations.
 
-Jalium built fastest and used the least peak memory at both scales. C and C++ ran faster and produced smaller executables. **Compare bars within each column**. The scales differ. Lower values are better.
+Jalium processed 256 inputs in **0.135 ms at 100K lines and 0.137 ms at 1M lines**. Its compiler combines this chain of additions and XORs at compile time. A separate hand-tuned C++ lookup table achieved similar times. **Compare bars within each column**. The scales differ. Lower values are better.
 
 Rust uses `rustc -O`. C# uses .NET 10 NativeAOT, including native linking in the build time. Sizes reflect each toolchain’s default executable, excluding separate debug files.
 
@@ -89,19 +89,21 @@ Rust uses `rustc -O`. C# uses .NET 10 NativeAOT, including native linking in the
 
 ### Runtime for 256 inputs · ms
 
-![100K / 1M · Jalium 1.208 / 7.372 · C 0.671 / 4.014 · C++ 0.634 / 4.068 · Go 1.345 / 5.295 · Rust 0.951 / 6.450 · C# 3.381 / 14.410](docs/assets/native-run.svg)
+The two build charts retain the original measurements. Runtime, peak runtime RSS and executable size below use the rebuilt programs, including a local Jalium compiler (`0dc3f5fa`) whose changes have not been published.
+
+![100K / 1M · Jalium 0.135 / 0.137 · C 0.638 / 4.336 · C++ 0.665 / 4.363 · Go 1.374 / 5.900 · Rust 0.955 / 6.045 · C# 3.494 / 14.074](docs/assets/native-run.svg)
 
 ### Peak runtime RSS · MiB
 
-![100K / 1M · Jalium 0.75 / 0.91 · C 1.32 / 1.76 · C++ 1.32 / 1.76 · Go 5.58 / 6.16 · Rust 1.57 / 2.13 · C# 11.64 / 12.64](docs/assets/native-run-rss.svg)
+![100K / 1M · Jalium 0.75 / 0.75 · C 1.32 / 1.76 · C++ 1.32 / 1.76 · Go 5.57 / 6.13 · Rust 1.55 / 2.11 · C# 11.63 / 12.63](docs/assets/native-run-rss.svg)
 
 ### Executable size · KiB
 
-![100K / 1M · Jalium 100.26 / 997.55 · C 76.80 / 731.98 · C++ 78.16 / 746.63 · Go 2,452.90 / 3,728.72 · Rust 10,096.52 / 10,544.52 · C# 1,481.25 / 2,633.25](docs/assets/native-size.svg)
+![100K / 1M · Jalium 2.61 / 2.62 · C 76.80 / 731.98 · C++ 78.16 / 746.63 · Go 2,452.85 / 3,728.52 · Rust 10,096.52 / 10,544.52 · C# 1,481.25 / 2,633.25](docs/assets/native-size.svg)
 
-Medians of 3 builds and 7 runs. Runtime includes startup, I/O and exit. Peak RSS uses the largest process, without summing concurrent processes. File sizes exclude shared libraries. These results describe this workload only.
+Medians of 3 builds and 35 runs. Runtime includes startup, I/O and exit. Peak RSS uses the largest process, without summing concurrent processes. File sizes exclude shared libraries. These results describe this workload only.
 
-[Method and reproduction](docs/native-scale.md) · [Raw samples](docs/native-scale.jsonl) · [Benchmark code](benchmarks/native_scale.py)
+[Method and reproduction](docs/native-scale.md) · [Build samples](docs/native-scale.jsonl) · [Runtime samples](docs/native-runtime.jsonl) · [Benchmark code](benchmarks/native_scale.py)
 
 ## Building large projects
 

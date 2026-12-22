@@ -16,10 +16,24 @@ for n in sizes:
     assert all(len(r['build_ms_rss_bytes']) == 3 and len(r['run_ms_rss_bytes']) == 7 for r in group)
 
 
+# Build metrics and the runtime retest were captured with different compilers.
+runtime = {}
+for line in Path('docs/native-runtime.jsonl').read_text().splitlines():
+    trial = json.loads(line)
+    if trial['mode'] != 'fixed' or trial['language'] == 'old':
+        continue
+    pair = trial['lines'], trial['language']
+    assert pair not in runtime and len(trial['samples']) == 35
+    assert median(ms for ms, rss in trial['samples']) == trial['median']
+    runtime[pair] = trial
+assert runtime.keys() == records.keys()
+
+
 def metric(row, key):
+    trial = runtime[row['lines'], row['language']]
     if key == 'size':
-        return row['binary_bytes']/1024
-    samples = row[key.split('-')[0] + '_ms_rss_bytes']
+        return trial['size']/1024
+    samples = row['build_ms_rss_bytes'] if key.startswith('build') else trial['samples']
     if key.endswith('rss'):
         return median(x[1] for x in samples)/1048576
     return median(x[0] for x in samples)

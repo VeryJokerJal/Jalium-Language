@@ -4,13 +4,14 @@ from pathlib import Path
 from statistics import median
 
 rows = [json.loads(line) for line in Path('docs/native-scale.jsonl').read_text().splitlines()]
-languages = ['Jalium', 'C', 'C++', 'Go']
+languages = ['Jalium', 'C', 'C++', 'Go', 'Rust', 'C#']
 sizes = [100000, 1000000]
 records = {(r['lines'], r['language']): r for r in rows}
-assert len(records) == len(rows) == 8
+assert len(records) == len(rows) == len(sizes)*len(languages)
 for n in sizes:
     group = [records[n, lang] for lang in languages]
     assert len({r['output_sha256'] for r in group}) == 1
+    assert all(bytes.fromhex(r['input_hex']) and sorted(bytes.fromhex(r['input_hex'])) == list(range(256)) for r in group)
     assert len({r['input_hex'] for r in group}) == 1
     assert all(len(r['build_ms_rss_bytes']) == 3 and len(r['run_ms_rss_bytes']) == 7 for r in group)
 
@@ -25,9 +26,10 @@ def metric(row, key):
 
 
 def render(key, unit, precision):
-    svg = ['<svg xmlns="http://www.w3.org/2000/svg" width="720" height="304" viewBox="0 0 720 304">',
+    height = 68 + 59*len(languages)
+    svg = [f'<svg xmlns="http://www.w3.org/2000/svg" width="720" height="{height}" viewBox="0 0 720 {height}">',
            f'  <title>{key} · {unit}</title>',
-           '  <rect width="720" height="304" rx="16" fill="#10272a"/>',
+           f'  <rect width="720" height="{height}" rx="16" fill="#10272a"/>',
            '  <g font-family="Arial, sans-serif" font-size="23" fill="#f5fffa">',
            f'    <text x="20" y="39" fill="#bbd6cf">{unit}</text>']
     for i, lang in enumerate(languages):

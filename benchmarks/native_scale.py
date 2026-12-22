@@ -6,6 +6,8 @@ from pathlib import Path
 import random
 import subprocess
 import tempfile
+import argparse
+import sys
 
 ROOT = Path.cwd()
 COMMANDS = {
@@ -13,6 +15,9 @@ COMMANDS = {
     'C': 'gcc -O2 input.c -o app',
     'C++': 'g++ -O2 input.cpp -o app',
     'Go': 'go build -o app input.go',
+    'Rust': 'rustc -O input.rs -o app',
+    'C#': ('dotnet publish input.cs -c Release -r linux-arm64 -p:PublishAot=true '
+           '-p:CppCompilerAndLinker=gcc -p:NuGetAudit=false --disable-build-servers -o out'),
 }
 
 
@@ -24,6 +29,21 @@ def generate(lang, n):
         main = 'main [v = read] = { v == seed => 0; y := v;'
         call = 'when true {{ z = f{}(y); y -> z; }}'
         finish = 'print y; next read; }'
+    elif lang == 'Rust':
+        lines = ['use std::io::{self, Read};']
+        start = 'fn f{}(mut x: u32) -> u32 {{'
+        end = 'x }'
+        main = 'fn main(){ for b in io::stdin().lock().bytes() { let mut y = b.unwrap() as u32;'
+        call = 'y=f{}(y);'
+        finish = 'println!("{}", y); } }'
+    elif lang == 'C#':
+        lines = ['using System; class Program {']
+        start = 'static uint f{}(uint x){{'
+        end = 'return x;}'
+        main = ('static void Main(){ var stdin=Console.OpenStandardInput(); int v; '
+                'while((v=stdin.ReadByte())!=-1){ uint y=(uint)v;')
+        call = 'y=f{}(y);'
+        finish = 'Console.WriteLine(y); } } }'
     elif lang == 'Go':
         lines = ['package main; import ("os"; "fmt")']
         start = 'func f{}(x uint32) uint32 {{'
@@ -90,20 +110,24 @@ def run(n, lang, directory, repeats):
     source = generate(lang,n)
     name = next(arg for arg in cmd if arg.startswith('input.'))
 
-    exe = Path('app')
+    exe = Path('out/input' if lang == 'C#' else 'app')
     builds = []
     for attempt in range(repeats):
         folder = Path(directory)/str(attempt)
         folder.mkdir()
         os.chdir(folder)
         Path(name).write_bytes(source)
-        builds.append(measure(cmd)[0])
+        try:
+            builds.append(measure(cmd)[0])
+        except subprocess.CalledProcessError as exc:
+            print(exc.output.decode(errors='replace'), file=sys.stderr)
+            raise
     # Use a reproducible permutation of all byte values after compilation.
     data = bytes(random.Random(7919).sample(range(256),256))
     expected = oracle(n,data)
     runs = []
     for i in range(8):
-        result, actual = measure(['./app'],data)
+        result, actual = measure([str(exe.resolve())],data)
         if actual != expected:
             raise ValueError((lang,actual[:60],expected[:60]))
         if i:
@@ -116,8 +140,12 @@ def run(n, lang, directory, repeats):
 
 
 def main():
-    for n in (100000,1000000):
-        for lang in COMMANDS:
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--languages', nargs='+', choices=COMMANDS, default=list(COMMANDS))
+    parser.add_argument('--lines', nargs='+', type=int, choices=[100000,1000000], default=[100000,1000000])
+    args = parser.parse_args()
+    for n in args.lines:
+        for lang in args.languages:
             with tempfile.TemporaryDirectory() as tmp:
                 try:
                     print(json.dumps(run(n,lang,tmp,3)),flush=True)

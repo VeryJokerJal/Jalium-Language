@@ -1,0 +1,132 @@
+"""Linux ARM64 native scale benchmark. Run after ./bootstrap/self from repo root."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import subprocess
+import tempfile
+
+ROOT = Path.cwd()
+COMMANDS = {
+    'Jalium': './jal build input.jal --release -o app',
+    'C': 'gcc -O2 input.c -o app',
+    'C++': 'g++ -O2 input.cpp -o app',
+    'Go': 'go build -o app input.go',
+}
+
+
+def generate(lang, n):
+    if lang == 'Jalium':
+        lines = ['seed = 256;']
+        start = 'f{}(a) = {{ x := a;'
+        end = 'x; }'
+        main = 'main [v = read] = { v == seed => 0; y := v;'
+        call = 'when true {{ z = f{}(y); y -> z; }}'
+        finish = 'print y; next read; }'
+    elif lang == 'Go':
+        lines = ['package main; import ("os"; "fmt")']
+        start = 'func f{}(x uint32) uint32 {{'
+        end = 'return x }'
+        main = 'func main(){ var b [1]byte; for { if n,_ := os.Stdin.Read(b[:]); n==0 {return}; y := uint32(b[0])'
+        call = 'y=f{}(y)'
+        finish = 'fmt.Println(y) } }'
+    else:
+        lines = ['#include <stdio.h>']
+        start = 'static unsigned f{}(unsigned x){{'
+        end = 'return x;}'
+        main = 'int main(void){ int v; while((v=getchar())!=EOF){ unsigned y=v;'
+        call = 'y=f{}(y);'
+        finish = 'printf("%u\\n",y);}return 0;}'
+    groups = n // 250
+    q, r = divmod(n - 3*groups - 3, groups)
+    k = 0
+    for i in range(groups):
+        lines.append(start.format(i))
+        for _ in range(q + (i < r)):
+            k += 1
+            op = '^' if k % 32 == 0 else '+'
+            val = k*7919 % 997 + 1
+            lines.append(f'x -> x {op} {val};' if lang == 'Jalium' else f'x {op}= {val};')
+        lines.append(end)
+    lines.append(main)
+    lines.extend(call.format(i) for i in range(groups))
+    lines.append(finish)
+    assert len(lines) == n
+    return ('\n'.join(lines)+'\n').encode()
+
+
+def oracle(n, inputs):
+    # Combine only consecutive additions. Values stay below 2^31.
+    vals = list(inputs)
+    acc = 0
+    for k in range(1, n-3*(n//250)-2):
+        v = k*7919 % 997 + 1
+        if k % 32:
+            acc += v
+        else:
+            vals = [(x+acc)^v for x in vals]
+            acc = 0
+    return ''.join(f'{x+acc}\n' for x in vals).encode()
+
+
+def measure(args, data=b''):
+    with tempfile.TemporaryFile() as record:
+        fd = record.fileno()
+        output = subprocess.check_output([METER, str(fd), *args], input=data, pass_fds=(fd,))
+        record.seek(0)
+        ms, rss = record.read().split()
+        return [float(ms), int(rss)], output
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def run(n, lang, directory, repeats):
+    cmd = COMMANDS[lang].split()
+    if lang == 'Jalium':
+        cmd[0] = str(ROOT/'jal')
+    source = generate(lang,n)
+    name = next(arg for arg in cmd if arg.startswith('input.'))
+
+    exe = Path('app')
+    builds = []
+    for attempt in range(repeats):
+        folder = Path(directory)/str(attempt)
+        folder.mkdir()
+        os.chdir(folder)
+        Path(name).write_bytes(source)
+        builds.append(measure(cmd)[0])
+    # Use a reproducible permutation of all byte values after compilation.
+    data = bytes(random.Random(7919).sample(range(256),256))
+    expected = oracle(n,data)
+    runs = []
+    for i in range(8):
+        result, actual = measure(['./app'],data)
+        if actual != expected:
+            raise ValueError((lang,actual[:60],expected[:60]))
+        if i:
+            runs.append(result)
+    return dict(language=lang,lines=n,command=COMMANDS[lang],source_bytes=len(source),
+                source_sha256=digest(source),binary_bytes=exe.stat().st_size,
+                binary_sha256=digest(exe.read_bytes()),input_hex=data.hex(),
+                output_sha256=digest(expected),build_ms_rss_bytes=builds,
+                run_ms_rss_bytes=runs)
+
+
+def main():
+    for n in (100000,1000000):
+        for lang in COMMANDS:
+            with tempfile.TemporaryDirectory() as tmp:
+                try:
+                    print(json.dumps(run(n,lang,tmp,3)),flush=True)
+                finally:
+                    os.chdir(ROOT)
+
+
+if __name__ == '__main__':
+    with tempfile.TemporaryDirectory() as meter_dir:
+        METER = Path(meter_dir)/'meter'
+        subprocess.run(['gcc','-O2','benchmarks/native_scale_meter.c','-o',METER],check=True)
+        main()

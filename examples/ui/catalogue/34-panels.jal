@@ -1,0 +1,134 @@
+panelAction(id,flags)? noalloc = {
+    when id>=200 and id<=208 {model[id-200] -> model[id-200]^1;}
+    when id==210 {model[0] -> 1;model[1] -> 0;}
+    when id==211 {model[0] -> 0;model[1] -> model[1]^1;}
+    when id==212 {model[2] -> 0;}
+    when id==213 {model[0] -> 0;model[2] -> 1;}
+    when id>=220 and id<226 {model[8] -> id-220;}
+    when id==230 {model[9] -> E.step(model[9],12,72,2,true)?;}
+    when id==231 {model[9] -> E.step(model[9],12,72,2,false)?;}
+    when id==232 {do Anim.start(edit clock,1800,1,false,Theme.reduced(flags))?;}
+    0;
+}
+weightedPanel(b:L.Box,s:W.Style)? noalloc = {
+    column=isType("ColumnDefinition");row=isType("RowDefinition");
+    flex=isType("FlexPanel");
+    n=pick(flex,4,3);
+    scratch[0] -> max(12,options[2]);scratch[1] -> 34;scratch[2] -> 26;scratch[3] -> 48;
+    axis=row or flex and b.width<320;
+    area={column or row=>L.Box(b.x,b.y,b.width,b.height-38);b;};
+    each i<n {
+        slot=Z.track(area,scratch[0..n],i,6,axis)?;
+        hot=model[8]==i;
+        do pill(slot,pick(flex,14,6),pick(hot,s.accent,s.track))?;
+        len=Convert.formatInto(edit digits,scratch[i])?;
+        do node(220+i,A.button,A.centered|A.selectable|pick(hot,A.selected,0),slot,14,pick(hot,s.onAccent,s.text),digits[0..len],"权重")?;
+    }
+    when column or row {
+        bar=L.Box(b.x,b.y+b.height-34,b.width,34);
+        when column {do label(246,L.row(bar,2,0,6)?,14,s.secondary,"列宽")?;}
+        when row {do label(246,L.row(bar,2,0,6)?,14,s.secondary,"行高")?;}
+        selected=Z.track(area,scratch[0..n],model[8]%n,6,axis)?;
+        do num(247,L.row(bar,2,1,6)?,15,s.text,pick(axis,selected.height,selected.width))?;
+    }
+    0;
+}
+panelContent(b:L.Box,s:W.Style)? noalloc = {
+    n=options[2];
+    active=model[0]!=0;
+    box=center(b,146+n,100+n/3);
+    inside=L.inset(box,12)?;
+    isType("Border") => {
+        do X.border(edit frame,box,1+n/12,4+n/4,s.accent,s.base)?;
+        button(200,center(inside,118,36),s,active,"边框内容")?;
+    }
+    isType("Viewbox") => {
+        scale=Z.fit(center(b,b.width*(50+n/2)/100,b.height),16,9,active)?;
+        do pill(scale,7,s.track)?;
+        do dot(scale.x+scale.width/2,scale.y+scale.height/2,max(2,min(scale.width,scale.height)/3),s.accent)?;
+        node(200,A.button,A.centered,center(scale,100,32),14,s.onAccent,"16 ∶ 9","切换填充")?;
+    }
+    isType("GroupBox") or isType("HeaderedContentControl") => {
+        group=isType("GroupBox");
+        do X.border(edit frame,box,1,10,s.border,s.control)?;
+        band=L.Box(box.x+10,box.y,box.width-20,32);
+        when group {do Z.divider(edit tree,edit frame,243,1,band,s,"自动保存")?;}
+        when !group {do node(243,A.heading,A.bold,band,16,s.text,"文档设置","")?;}
+        F.choice(edit tree,edit frame,200,1,0,L.Box(inside.x,inside.y+30,inside.width,38),s,pick(group,F.radioButton,F.toggleSwitch),active,"启用")?;
+    }
+    isType("BulletDecorator") or isType("InlineUIContainer") or isType("BlockUIContainer") => {
+        bullet=isType("BulletDecorator");
+        inline=isType("InlineUIContainer");
+        row=center(b,340,94);
+        when bullet {
+            do dot(row.x+10,row.y+24,6,pick(active,s.accent,s.border))?;
+            do item(200,L.Box(row.x+30,row.y,row.width-30,48),s,active,"标记为已读")?;
+        }
+        bullet=>0;
+        when inline {
+            do label(241,L.Box(row.x,row.y,row.width-90,42),16,s.text,"自动保存")?;
+            do button(200,L.Box(row.x+row.width-82,row.y,82,42),s,active,"启用")?;
+        }
+        inline=>0;
+        do label(241,L.Box(row.x,row.y,row.width,30),15,s.text,"保存当前文档")?;
+        button(200,L.Box(row.x,row.y+38,row.width,42),s,active,"保存")?;
+    }
+    isType("AdornerLayer") or isType("AdornerDecorator") or isType("AdornedElementPlaceholder") => {
+        empty=isType("AdornedElementPlaceholder");
+        when empty {do X.border(edit frame,box,2,6,s.border,s.base)?;}
+        when !empty {do pill(box,9,s.track)?;}
+        when !active {do Z.adorn(edit frame,box,s.accent,s.control,pick(empty,8,14))?;}
+        when isType("AdornerLayer") and !active {do rect(box.x,box.y+4,box.width,2,s.accent)?;}
+        button(200,center(inside,116,36),s,active,"选择图层")?;
+    }
+    isType("UserControl") => {
+        do pill(box,10,s.base)?;
+        do field(205,L.Box(inside.x,inside.y,inside.width,36),s,"姓名")?;
+        button(200,L.Box(inside.x,inside.y+44,inside.width,34),s,active,"确认姓名")?;
+    }
+    isType("UIElement") or isType("FrameworkElement") or isType("FrameworkContentElement") => {
+        inner=Z.fit(box,3,2,false)?;
+        when isType("UIElement") {do dot(b.x+b.width/2,b.y+b.height/2,20+n/3,pick(active,s.border,s.accent))?;}
+        when isType("FrameworkElement") {do X.border(edit frame,inner,2,8,s.accent,s.track)?;}
+        when isType("FrameworkContentElement") {do field(206,center(inner,inner.width,36),s,"继承内容")?;}
+        num(248,L.Box(b.x,b.y+b.height-28,b.width,28),14,s.text,inner.width)?;
+    }
+    when isType("Decorator") {do pill(L.Box(box.x+3,box.y+4,box.width,box.height),10,s.border)?;}
+    do pill(box,10,s.base)?;
+    isType("ContentPresenter")=>field(206,center(inside,208,38),s,"内容")?;
+    isType("RetainedContentPresenter")=> {
+        when !active {do caption(248,center(inside,inside.width,38),18,s.text,"保留的内容")?;}
+        button(200,L.Box(inside.x,inside.y+inside.height-30,inside.width,30),s,active,"切换可见性")?;
+    }
+    isType("Control")=>F.choice(edit tree,edit frame,200,1,0,center(inside,180,38),s,F.checkBox,active,"可用")?;
+    when isType("ContentControl") and active {do caption(242,L.Box(inside.x,inside.y,inside.width,22),15,s.accent,"已替换")?;}
+    button(200,center(inside,140,36),s,active,"替换内容")?;
+}
+windowPart(b:L.Box,s:W.Style)? noalloc = {
+    model[2]==0 or model[0]==1=>button(213,center(b,140,36),s,true,"恢复窗口")?;
+    box={model[1]==1=>b;center(b,320,140);};
+    chrome=L.Box(box.x,box.y,box.width,36);
+    when !isType("TitleBar") {do X.border(edit frame,box,1,8,s.border,s.base)?;}
+    do Z.titleBar(edit tree,edit frame,209,1,chrome,s,"文档",model[1]!=0)?;
+    isType("TitleBar") => 0;
+    body=L.Box(box.x+12,box.y+44,box.width-24,box.height-54);
+    isType("FontDialogWindow") => {
+        do caption(240,L.Box(body.x,body.y,body.width,body.height-40),min(38,model[9]),s.text,"中文 Abc")?;
+        line=L.Box(body.x,body.y+body.height-34,body.width,34);
+        do button(230,L.row(line,3,0,4)?,s,false,"A−")?;
+        do num(232,L.row(line,3,1,4)?,14,s.text,model[9])?;
+        button(231,L.row(line,3,2,4)?,s,false,"A+")?;
+    }
+    isType("TitleBarButton")=>caption(233,body,14,s.secondary,"最小化 · 最大化 · 关闭")?;
+    field(205,center(body,280,38),s,"窗口内容")?;
+}
+splash(b:L.Box,s:W.Style)? noalloc = {
+    p=Anim.progress(clock,Anim.smooth)?;
+    when p<1000 {do Anim.request(edit frame)?;}
+    centerY=b.y+b.height/2;
+    do node(244,A.heading,A.bold|A.centered,L.Box(b.x,centerY-58,b.width,32),24,s.text,"Jalium","")?;
+    bar=center(b,228,8);
+    do pill(bar,4,s.track)?;
+    when p>0 {do pill(L.Box(bar.x,bar.y,max(1,p*bar.width/1000),8),4,s.accent)?;}
+    button(232,L.Box(b.x+b.width/2-52,centerY+20,104,36),s,false,"重新播放")?;
+}

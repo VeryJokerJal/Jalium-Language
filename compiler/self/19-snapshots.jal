@@ -1,0 +1,125 @@
+// A snapshot is a list that accepts only whole-value replacement.
+// Fixed and growing snapshots use the ordinary list layout.
+snapshotStart(id) = {
+    name = mem[id:le32];
+    mem[name:le32] == le"snap" and mem[name + 4:le32] == le"shot"
+        and !isWord(mem[name + 8]) and isLetter(mem[gap(cursor(), false)]);
+}
+
+// Check the new length before touching either the data or the header.
+// A fixed buffer must be replaced exactly. Only lists can change length.
+replacementRoom(dst, count) = {
+    do emit(103, count);
+    do emit(105, bufferSize(dst));
+    !isList(dst) => simple(1);
+    do simple(3);
+    !isWasm() or !automatic(dst) => 0;
+    fits = simple(81);
+    do emit(103, count);
+    nonempty = simple(81);
+    do emit(103, count);
+    do scaleOffset(stride(dst));
+    do emit(88, dst);
+    empty = simple(74);
+    do patch(nonempty);
+    do emit(105, 1);
+    do patch(empty);
+    do simple(69);
+    full = simple(74);
+    do patch(fits);
+    do emit(105, 0);
+    do patch(full);
+    simple(69);
+}
+
+// Bit 6 of the copy destination identifies a transfer with known byte
+// count and disjoint owners (or the very same full range). No range
+// arguments are pushed. One of the two sides always has a fixed length.
+fixedCopyBytes(pair) = {
+    src = pair >> 8;
+    owner = { isList(src) => pair & 31; src; };
+    bufferSize(owner) * stride(owner);
+}
+fixedReplacement(source, dst) = {
+    src = bufferOwner(source);
+    viewSlot(source) != 0 or automatic(dst) or token() != ';' and token() != '}' => false;
+    isList(src) => !isList(dst) and bufferSize(src) >= bufferSize(dst);
+    isList(dst) => bufferSize(src) <= bufferSize(dst);
+    bufferSize(src) == bufferSize(dst);
+}
+replaceFixed(source, dst) = {
+    src = bufferOwner(source);
+    do checkView(source);
+    when isList(src) {
+        do listLength(src);
+        do emit(105, bufferSize(dst));
+        do simple(2);
+        do simple(72);
+    }
+    do emit(67, src * 256 + 64 + dst);
+    when isList(dst) {
+        do listHeader(dst);
+        do emit(105, bufferSize(src));
+        do emit(112, 32);
+    }
+    do endStatement();
+    replaceOwner(dst);
+}
+
+replaceLine(ctx, depth) = {
+    dst = bufferOwner(takeName());
+    do need(7);
+    !word4(token(), le"copy") => failReplace();
+    do advance();
+    source = sequenceSource();
+    kind(source) != 4 and kind(source) != 5 => failRangeBuffer();
+    src = bufferOwner(source);
+    elementType(src) != elementType(dst) => failType();
+    fixedReplacement(source, dst) => replaceFixed(source, dst);
+    when token() != '[' { do emit(105, 0); do viewSize(source); }
+    when token() == '[' { do rangeLimits(); }
+    do checkedRange(source);
+    do checkView(source);
+
+    first = localCount() + 1;
+    count = first + 2;
+    do remember(count);
+    do emit(115, first + 1);
+    do emit(115, first);
+    do emit(103, first + 1);
+    do emit(103, first);
+    do simple(45);
+    // A borrowed function argument delivers byte endpoints.
+    when src >= 32 and stride(dst) > 1 {
+        do emit(105, stride(dst));
+        do simple(47);
+    }
+    do emit(115, count);
+    do replacementRoom(dst, count);
+    branch = simple(90);
+    do emit(103, first);
+    do emit(103, first + 1);
+    do emit(105, 0);
+    pair = { src >= 32 => 32 * 256 + 128 + dst; src * 256 + dst; };
+    do emit(67, pair);
+    when isList(dst) {
+        when automatic(dst) { do emit(86, 262144 + dst); }
+        when !automatic(dst) { do listHeader(dst); }
+        do emit(103, count);
+        do emit(112, 32);
+    }
+    jump = simple(74);
+    do patch(branch);
+    token() != 'E' => {
+        do emit(105, 1);
+        do simple(72);
+        do endStatement();
+        do closeArm(jump);
+        do replaceOwner(dst);
+        0;
+    }
+    do parseTail(ctx, depth + 1);
+    do closeArm(jump);
+    do replaceOwner(dst);
+    0;
+}

@@ -1,0 +1,67 @@
+module Convert {
+    use Memory;
+    appendDigit(value:u32, c:u32)? noalloc = {
+        c < '0' or c > '9' => fail 65;
+        digit = c - '0';
+        value > (4294967295 - digit) / 10 => fail 75;
+        value * 10 + digit;
+    }
+    // Reject empty, signed and whitespace-padded input. Error 75 is range.
+    parseU32(src:[u8])? noalloc = {
+        src.size == 0 => fail 65;
+        value := 0;
+        each c in src {
+            digit = c -% '0';
+            digit > 9 => fail 65;
+            // Checked operations propagate error 75 on the first digit
+            // outside the range, before inspecting any following byte.
+            value -> value * 10 + digit;
+        }
+        value;
+    }
+
+    digits(value:u32) noalloc = {
+        value < 10000 => {
+            value < 100 => { value < 10 => 1; 2; }
+            value < 1000 => 3;
+            4;
+        }
+        value < 10000000 => {
+            value < 100000 => 5;
+            value < 1000000 => 6;
+            7;
+        }
+        value < 100000000 => 8;
+        value < 1000000000 => 9;
+        10;
+    }
+
+    formatInto(edit dst:[u8], value:u32)? noalloc = {
+        length = digits(value);
+        length > dst.size => fail 75;
+        n := value;
+        each i < length {
+            // The quotient times ten never exceeds n. Reuse it for
+            // the remainder and walk only the preflighted prefix.
+            q = n / 10;
+            dst[length -% i -% 1] -> '0' +% (n -% q *% 10);
+            n -> q;
+        }
+        length;
+    }
+
+    // Arbitrary precision
+    parseBigInt(src:[u8])? = Memory.BigInt(Memory._parse(src,false,0,false)?);
+    formatBigIntInto(edit dst:[u8],x:Memory.BigInt)? noalloc = Memory._formatInto(edit dst,x.key)?;
+    formatBigInt(x:Memory.BigInt)? = Memory._format(x.key)?;
+    u32ToBigInt(n:u32)? = Memory.BigInt(Memory._small(n)?);
+    parseDecimal(src:[u8])? = Memory.Decimal(Memory._parse(src,true,0,false)?);
+    formatDecimalInto(edit dst:[u8],x:Memory.Decimal)? noalloc = Memory._formatInto(edit dst,x.key)?;
+    formatDecimal(x:Memory.Decimal)? = Memory._format(x.key)?;
+    u32ToDecimal(n:u32)? = Memory.Decimal(Memory._small(n)?);
+    bigIntToDecimal(x:Memory.BigInt) noalloc = Memory.Decimal(Memory._inc(x.key));
+    decimalToBigInt(x:Memory.Decimal)? noalloc = {
+        Memory._scale(Memory._digits(x.key))!=0 => fail 76;
+        Memory.BigInt(Memory._inc(x.key));
+    }
+}

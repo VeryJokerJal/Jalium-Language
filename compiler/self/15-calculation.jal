@@ -1,0 +1,323 @@
+// The type descriptor's spelling word holds the numeric shape. A synthetic
+// module tag keeps it separate from source identifiers and qualified names.
+nmType(s) = {
+    s == 32 => 1;
+    id = moduleMember(0,65536 + 16 * s);
+    mem[id:le32] -> s;
+    mem[id + 4:le32] -> 13;
+    mem[id + 8:le32] -> 8608;
+    mem[id + 12:le32] -> ((s & 255) + 31) / 32;
+    each i < 4 { mem[8608 + 8 * i:le32] -> 0; mem[8612 + 8 * i:le32] -> 1; }
+    do nmUncache();
+    id;
+}
+nmShape(t) = {
+    t == 1 => 32;
+    t < 65536 or t >= 327680 or mem[t + 8:le32] != 8608 => failType();
+    mem[t:le32];
+}
+nmWords(s) = ((s & 255) + 31) / 32;
+nmJoin(x,y,op) = {
+    op == 5 or op == 6 => { x >= 512 or y >= 512 => failType(); x; }
+    large = { x > y => x; y; };
+    small = x + y - large;
+    large >= 512 => {
+        op != 43 and op != 45 and op != 42 and op != 47 and !nComparison(op) => failType();
+        small >= 512 or (small & 255) <= nFraction(large) + 1 + nFlag(small >= 256) => large;
+        failType();
+    }
+    large < 256 or small >= 256 or (large & 255) > small => large;
+    small == 128 => failType();
+    256 + 2 * small;
+}
+nmFitsLiteral(x:NumQuad,s) = {
+    s >= 512 => {
+        len = nLength(x);
+        p = nFraction(s) + 1;
+        len > nBias(s) + 1 => false;
+        len <= p or nEqual(nLeft(nRight(x,len - p),len - p),x);
+    }
+    nLength(x) <= (s & 255) - nFlag(s >= 256);
+}
+nmInfer(x:NumQuad,negative:bool) = {
+    v = { negative and !nZero(x) => nSub(x,nSmall(1)); x; };
+    len = nLength(v);
+    len < 32 => 288;
+    len < 64 => 320;
+    len < 128 => 384;
+    failNumericRange();
+}
+nmConst(v,s) = {
+    s == 32 => nSmall(v);
+    a = mem[v:le32];
+    b = { nmWords(s) > 1 => mem[v + 4:le32]; 0; };
+    nmWords(s) == 4 => NumQuad(a,b,mem[v + 8:le32],mem[v + 12:le32]);
+    NumQuad(a,b,0,0);
+}
+nmSave(v:NumQuad,s) = {
+    s == 32 => v.a;
+    at = mem[8232:le32];
+    do appendPair(v.a,v.b);
+    when nmWords(s) == 4 { do appendPair(v.c,v.d); }
+    at;
+}
+nmLoad(start,s) = {
+    a = operand(start);
+    b = { nmWords(s) > 1 => operand(start + 5); 0; };
+    nmWords(s) == 4 => NumQuad(a,b,operand(start + 10),operand(start + 15));
+    NumQuad(a,b,0,0);
+}
+nmLiteral(start,end,s) = {
+    end != start + nmWords(s) * 5 => false;
+    each i < nmWords(s) { opcode(start + 5 * i) != 105 => false; }
+    true;
+}
+nmPush(v:NumQuad,s) = {
+    do emit(105,v.a);
+    when nmWords(s) > 1 { do emit(105,v.b); }
+    when nmWords(s) == 4 { do emit(105,v.c); do emit(105,v.d); }
+    0;
+}
+nmCheck(r:NumResult,line) = {
+    r.status == 0 => 0;
+    do nmLocation(line);
+    r.status == 76 => failConstantDivisor();
+    checkInteger(43,0xffff_ffff,1,line);
+}
+// The right operand is evaluated before padding either operand. Spill
+// only when padding must go under it. Never repeat an expression.
+nmRuntime(x,y,dst,op,words) = {
+    left = nmWords(x);
+    right = { op == 0 => 0; nmWords(y); };
+    tmp = localCount() + 1;
+    when left != 4 and right != 0 {
+        do remember(tmp + right - 1);
+        each i < right { do emit(115,tmp + right - 1 - i); }
+    }
+    each i in left..4 { do emit(105,0); }
+    when left != 4 { each i < right { do emit(103,tmp + i); } }
+    each i in right..4 { do emit(105,0); }
+    do emit(105,x); do emit(105,y); do emit(105,dst); do emit(105,op);
+    mem[8672:le32] -> emit(99,mem[8672:le32]);
+    do nmStatus(tmp);
+    each i in words..4 { do simple(100); }
+    0;
+}
+nmOperation(start,rhs,lt,rt,op,line,cast) = {
+    x = nmShape(lt);
+    y = nmShape(rt);
+    dst = { cast != 0 => cast; nmJoin(x,y,op); };
+    compare = op != 0 and nComparison(op);
+    out = { compare => 32; dst; };
+    t = { compare => 2; nmType(out); };
+    nmLiteral(start,rhs,x) and (op == 0 or nmLiteral(rhs,here(),y)) => {
+        a = nmLoad(start,x);
+        b = { op == 0 => nSmall(0); nmLoad(rhs,y); };
+        r = nCalculate(a,b,x,y,dst,op);
+        do nmCheck(r,line);
+        do nmRewind(start);
+        do nmPush(nValue(r),out);
+        t;
+    }
+    // An ordinary binary float has no integer failure result. Preserve
+    // the public low-word-first representation across the operation.
+    when dst == 544 or dst == 576 {
+        wide = { dst == 576 => 256; 0; };
+        op != 0 and op != 14 and x == dst and y == dst => {
+            do emit(149,wide + op);
+            t;
+        }
+        op == 0 and (x == 32 or x == 288) => {
+            do emit(149,wide + 8 + (x >> 8));
+            t;
+        }
+    }
+    do nmRuntime(x,y,dst,op,nmWords(out));
+    t;
+}
+// Numeric constants occupy the existing declaration arena. A pending
+// literal hint belongs to the immediately following atom, never a callee.
+nmConstant(v:NumQuad,s) = {
+    mem[8684:le32] -> nmType(s);
+    nmSave(v,s);
+}
+nmEvaluate(a,lt,b,rt,op,line,cast) = {
+    x = nmShape(lt);
+    y = nmShape(rt);
+    dst = { cast != 0 => cast; nmJoin(x,y,op); };
+    r = nCalculate(nmConst(a,x),nmConst(b,y),x,y,dst,op);
+    when mem[8244:le32] == 0 { do nmCheck(r,line); }
+    op != 0 and nComparison(op) => { mem[8684:le32] -> 2; r.a; }
+    nmConstant(nValue(r),dst);
+}
+nmHint(t) = {
+    t >= 65536 and t < 327680 and mem[t + 8:le32] == 8608 => mem[t:le32];
+    0;
+}
+nmMagnitude() = NumQuad(mem[8640:le32] | (mem[8644:le32] << 16),
+    mem[8648:le32] | (mem[8652:le32] << 16),mem[8656:le32] | (mem[8660:le32] << 16),
+    mem[8664:le32] | (mem[8668:le32] << 16));
+nmReadInt(s,negative:bool,wide:bool,value,constant:bool) = {
+    x = { wide => nmMagnitude(); nSmall(value); };
+    dst = { s <= 1 => nmInfer(x,negative); s & 1023; };
+    dst >= 512 and s < 1024 and !nmFitsLiteral(x,dst) => failNumericRange();
+    neg = negative and !nZero(x);
+    mag = { neg => nSub(x,nSmall(1)); x; };
+    dst < 512 and (negative and dst < 256 or !nmFitsLiteral(mag,dst)) => failNumericRange();
+    v = {
+        dst >= 512 => nValue(nPack(nNormalize(x,4156,nFlag(negative)),dst));
+        nTrim(nAbs(x,negative),dst & 255);
+    };
+    constant => nmConstant(v,dst);
+    do nmPush(v,dst);
+    nmType(dst);
+}
+nmCoerce(start,expected,actual,line) = {
+    expected == actual => actual;
+    dst = nmShape(expected);
+    src = nmShape(actual);
+    nmJoin(src,dst,43) != dst => failType();
+    nmOperation(start,here(),actual,1,0,line,dst);
+}
+
+// Decimal input. Leave '..' for ranges. Decimal exponents can be long,
+// but no representable source can cancel a shift larger than 2^26.
+nmDigit(c) = c -% 48 < 10;
+nmDigits(start) [i=start] = {
+    !nmDigit(mem[i]) => failNumericRange();
+    mem[i + 1] == 95 => next i + 2;
+    nmDigit(mem[i + 1]) => next i + 1;
+    i + 1;
+}
+nmDecimalEnd(start) = {
+    mem[start] == 48 and ((mem[start + 1] | 32) == 120 or (mem[start + 1] | 32) == 98) => 0;
+    mid = nmDigits(start);
+    point = mem[mid] == 46 and nmDigit(mem[mid + 1]);
+    end = { point => nmDigits(mid + 1); mid; };
+    (mem[end] | 32) != 101 => { point => end; 0; }
+    first = { mem[end + 1] == 45 or mem[end + 1] == 43 => end + 2; end + 1; };
+    nmDigits(first);
+}
+nmDecExponent(start,end) = {
+    start == end => 67108864;
+    negative = mem[start] == 45;
+    i = { negative or mem[start] == 43 => start + 1; start; };
+    n := 0;
+    each j in i..end {
+        when mem[j] != 95 and n < 67108864 { n -> n * 10 + mem[j] - 48; }
+    }
+    negative => { n >= 67108864 => 0; 67108864 - n; }
+    67108864 + n;
+}
+// At most 1075 fractional decimal places are needed for any binary64
+// midpoint. Keep extra digits and a sticky tail for longer source tokens.
+nmDecimal(start,end) = {
+    pos := 33600;
+    adjust := 33554432;
+    fraction := false;
+    sticky := 0;
+    exponent [i=start] = {
+        i == end => 67108864;
+        ch = mem[i];
+        (ch | 32) == 101 => nmDecExponent(i + 1,end);
+        ch == 46 => { fraction -> true; next i + 1; }
+        ch == 95 => next i + 1;
+        when !fraction { adjust -> adjust + 1; }
+        pos == 33600 and ch == 48 => { adjust -> adjust - 1; next i + 1; }
+        when pos >= 34752 and ch != 48 { sticky -> 1; }
+        when pos < 34752 { mem[pos] -> ch - 48; pos -> pos + 1; }
+        next i + 1;
+    };
+    scale = exponent + adjust;
+    pos == 33600 or scale < 100663296 - 324 => nSpecial(0,0);
+    scale >= 100663296 + 310 => nSpecial(8192,0);
+    dot = 33600 + scale - 100663296;
+    when dot < 33600 { each j in dot..33600 { mem[j] -> 0; } }
+    when dot > pos { each j in pos..dot { mem[j] -> 0; } }
+    // Drain the integer part low bit first, retaining its highest 61.
+    sig := nSmall(0);
+    count := 0;
+    drain [lo=33600] = {
+        lo >= dot => 0;
+        carry := 0;
+        each j in lo..dot {
+            x = carry * 10 + mem[j];
+            mem[j] -> x / 2;
+            carry -> x & 1;
+        }
+        sticky -> sticky | (sig.a & 1);
+        v = nAdd(nRight(sig,1),nLeft(nSmall(carry),60));
+        sig -> v;
+        count -> count + 1;
+        mem[lo] == 0 => next lo + 1;
+        next lo;
+    };
+    exp := 4095 + count;
+    rest = { dot >= pos => dot; pos; };
+    when count < 61 {
+        shifted = nRight(sig,61 - count);
+        sig -> shifted;
+    }
+    extend [hi=rest] = {
+        hi > dot and mem[hi - 1] == 0 => next hi - 1;
+        count == 61 or hi == dot => hi;
+        carry := 0;
+        each j < hi - dot {
+            p = hi - j - 1;
+            v = mem[p] * 2 + carry;
+            mem[p] -> v % 10;
+            carry -> v / 10;
+        }
+        when count == 0 { exp -> exp - 1; }
+        count == 0 and carry == 0 => next hi;
+        v = nAdd(nLeft(sig,1),nSmall(carry));
+        sig -> v;
+        count -> count + 1;
+        next hi;
+    };
+    // With no integer part the first fractional bit has exponent -1.
+    exp0 = { dot <= 33600 => exp + 1; exp; };
+    pad = { count < 61 => 61 - count; 0; };
+    body = nLeft(sig,pad);
+    tail = sticky | nFlag(extend > dot);
+    nResult(NumQuad(body.a | tail,body.b,0,0),exp0 * 2);
+}
+nmRealLiteral(start,end,hint,neg:bool,constant:bool) = {
+    s = { hint >= 512 => hint & 1023; 576; };
+    r = nmDecimal(start,end);
+    v = nValue(nPack(nResult(nValue(r),r.status | nFlag(neg)),s));
+    constant => nmConstant(v,s);
+    do nmPush(v,s);
+    nmType(s);
+}
+
+// A literal-only immutable initializer has no machine-word destination.
+// Keep a nonnegative i32 result polymorphic, just like the original token.
+// A typed call or a mutable load ends this inference immediately.
+nmCandidate(t) = {
+    t == 78 => true;
+    t < 65536 or mem[t + 4:le32] != 1 => false;
+    pos = mem[t + 8:le32];
+    pos <= 127 and mem[17408 + pos * 4:le32] != 0;
+}
+nmDeferred(at) = {
+    opcode(at) == 105 => at;
+    opcode(at) != 103 or operand(at) > 127 => 0;
+    mem[17408 + 4 * operand(at):le32];
+}
+nmDefault(start,rhs,op,line) = {
+    start != mem[8692:le32] or rhs != start + 5 or here() != rhs + 5 => 0;
+    op != 43 and op != 45 and op != 42 and op != 47 and op != 37 => 0;
+    left = nmDeferred(start);
+    right = nmDeferred(rhs);
+    left == 0 or right == 0 => 0;
+    a = nSmall(operand(left));
+    b = nSmall(operand(right));
+    dst = nmJoin(nmInfer(a,false),nmInfer(b,false),op);
+    r = nInteger(a,b,dst,op);
+    do nmCheck(r,line);
+    do nmRewind(start);
+    do nmPush(nValue(r),dst);
+    dst == 288 and r.a < 0x80000000 => 1;
+    nmType(dst);
+}

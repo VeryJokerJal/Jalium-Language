@@ -1,0 +1,1043 @@
+# Jalium definitions. Explicit blocks have no layout or newline tokens.
+# One result context: 1024 binding or 0 for function, 1028 state table
+# index, 1032 arity, 1036 native loop head, 1040 forward exit list,
+# 1044 structured branch depth, 1048 result type.
+# Save the outer context on the J0 data stack while parsing a local result.
+:save_answer
+'1024@ '1028@ '1032@ '1036@ '1040@ '1044@ '1048@ '1200@ ')
+:restore_answer
+'1200:
+'1048: '1044: '1040: '1036: '1032: '1028: '1024: ')
+:reset_answer
+'8232@ '1200:
+'1024: '0 '1028: '0 '1032: '0 '1040: '0 '1044: '0 '1048: ')
+:end_statement
+'t125= '[ ') ']
+'t256= '[ &close_brace ']
+:terminator
+'t59=0= '[ &semi '] &next ')
+# Skip comments and spaces exactly as the scanner does, preserving position.
+:look
+'p 'l &skip_gap 'pX 'L 'P 'x)
+# A fallible function returns its regular payload and a trailing status.
+:fallible
+'12+@268435456&0> ')
+:return_shape
+'0 '1172:
+'t63=0= '[ ') ']
+'1060@384= '[ &main_mark ']
+'1084@255=0= '[ &forward_mark ']
+&next '268435456| ')
+# Each active defer keeps a 24-byte entry in the declaration arena.
+# Store all values at the point of registration, retaining view borrows.
+:register_cleanup
+&pure_region '[ &object_effect ']
+&next &reference_name '?4+@Q
+'q3= 'q9= '| 'q4095> 'q65536< '&|0= '[ &cleanup ']
+'? &fallible '[ &cleanup ']
+'?4+@4095> '[ '?4+@16* &owning '[ &cleanup '] ']
+'1184@ '\ '1188@ '\ '1116@ '\ '1176@ '\
+'? &argument_shape &arguments 'X '?12+@255& 'x=0= '[ &badArgs ']
+'t63= &catch_word '| '[ &cleanup ']
+'u 'd-1+N
+'x '[ '{ '0 &frame_slot ', 'x1-X 'n 'x+ '115 &emit 'x '} ']
+'n &pair &pair &pair &end_statement ')
+:emit_cleanups
+'J '8232@K '2056@ '[ '2064@K ']
+:next_cleanup
+'j 'k= '[ ') ']
+'k24-K 'k@B 'b12+@255&N
+'n '[ '0I '{ 'k4+@ 'i+ '103 &emit 'i1+I 'i 'n< '} ']
+'b8+@ '99 &emit
+'1X 'b4+@4095> '[ 'b4+@16*12+@X ']
+'{ '100 &simple 'x1-X 'x '}
+>next_cleanup
+:close_cleanups
+'J '8232@K
+:close_cleanup
+'j 'k= '[ 'j '8232: ') ']
+'k24-K 'k@ &callee
+'k8+@ 'k12+@ 'k16+@ 'k20+@ &finish_args
+>close_cleanup
+
+:error_return
+'1196@ &emit_cleanups
+'1060@384= '[ '103 &emit '0 '82 &emit ') ']
+'1172@ 'r '1172: '89 &emit '103 &emit '82 &simple ')
+:finish_errors
+'X '1172@Q 'q0= '[ ') ']
+'{ 'q4194305+@ 'x 'q4194305+: 'd 'x256*+ 'q4194315+: 'Q 'q '} ')
+:is_fail
+'t65536< '[ '0) ']
+'t4+@0= 't@@1818845542= '& 't@4+. &word '0=& ')
+:store_failure
+'x '115 &emit
+'Q 'q10+ 'r= 'q4194304+.105= '&
+'? '[ 'q4194305+@0= '[ &zero_code '] ']
+'0= '[ 'x '103 &emit '0 '105 &emit '1 &simple '72 &simple ']
+')
+:return_failure
+'?5+ 'r= '[ '?4194304+.105= '[
+'?4194305+@ '?0= '[ &zero_code '] '\R '1196@ &emit_cleanups
+'1172@ 'r '1172: '89 &emit '105 &emit '82 &simple ') '] ']
+'u 'd-1+X 'x &view_temp &store_failure 'x &error_return ')
+:failure_answer
+'1060@ &fallible '0= '[ &fail_site ']
+&next 'r &expression &require_int
+&return_failure
+'1048@0= '[ '3 '1048: '] &end_statement ')
+:catch_word
+'t65536< '[ '0) ']
+'t@@1668571491= 't@4+.104= '& 't@5+. &word '0=& ')
+# Input type and symbol. A catch binds the status in its own expression.
+:checked_call
+'\ '? &big_type '23044@0= '& '[
+'QA 'r 'q 'a '? &fallible '\ &call
+&catch_word '[ &ownership_error '] &check_status >big_finish ']
+'\
+'\ '? &owning '[ 'r '23032@=0= '[ &ownership_error '] '] '\
+'? &fallible '\ &call
+'\ '? &owning '[
+&catch_word '[ &ownership_error ']
+'\ &check_status
+:fresh_result
+'t59= 't125= '|0= '[ &ownership_error ']
+'? '23036: ') ']
+'\
+:check_status
+'0= '[ 't63= &catch_word '| '[ &plain_call '] ') ']
+'t63= '8232@ '1196@= '& '[
+'1060@384=0= '1060@ &fallible '0= '& '[ &propagate ']
+&next '416@98= '[ 'u 'd-1+ '? &view_temp '126 &emit ') '] '126 &simple ') ']
+'u 'd-1+ '? &view_temp '115 &emit
+'t63= '[
+'1060@384=0= '1060@ &fallible '0= '& '[ &propagate ']
+&next 'u 'd-1+ '103 &emit 'r '90 &simple
+'u 'd-1+ &error_return &patch '416@98= '[ '69 &simple '] ') ']
+&catch_word '0= '[ &unhandled_call ']
+&next &id &next '8 &need
+'1 '0 'u 'd-1+ &bind
+'? &word_count 'u 'd-+ &view_temp
+'? 'u 'd-1+\ &store_words
+'u 'd- '103 &emit
+'? 'r '90 &simple '23092@1+ '23092: &expression '23092@1- '23092: 'Q '\q=0= '[ &type ']
+'\ '? 'u 'd-1+\ &store_words '\ &patch '416@98= '[ '69 &simple ']
+'u1- &pop_scope
+'? &word_count 'B '0X '{ 'u 'd-2+ 'x+ '103 &emit 'x1+X 'x 'b< '} ')
+
+:is_stop
+'t65536< '[ '0) ']
+'t4+@0= 't@@1886352499= '& 't@4+. &word '0=& ')
+:stop_answer
+&next &expression &require_int '120 &simple
+'1048@0= '[ '3 '1048: '] &end_statement ')
+:is_next
+'t65536< '[ '0) ']
+'t4+@0= 't@@1954047342= '& 't@4+. &word '0=& ')
+
+# Resolve earlier calls in place. A call made before result inference
+# establishes the integer return type, as for direct recursion.
+:begin_function
+'?4+@11= '[
+'1080@1- '1080: '?12+@255& '1084:
+'?8+@ '? '[ '{ '?4194305+@ '\ &patch '? '} '] ',
+'? '3\4+: ')
+']
+'?4+@ '[ &duplicate '] '255 '1084: '? '10\4+: ')
+
+# A top-level definition shares the bootstrap compiler's calling convention.
+:reset_call_state
+'0 '2272:
+'0 '1176: '0 '1180: '0 '1184: '0 '1188: '0 '1192:
+'0 '1116: '0 '1120: '0 '504: ')
+:answer_function
+&place_lists
+'t77= '[ '384 'rY '] 't77=0= '[ &declaration_name ']
+:parse_function
+'0 '41216;
+&storage_member
+'0 '2288: &begin_function &reset_call_state
+'? &read_slot '0 '1-\: '? &effect_slot '0 '1-\:
+'? '1060: '? 'r\8+:
+&next '0D '0M &bind_receiver
+'t40= '[
+&next 't41=0= '[ '{
+&edit_marker &id &next &bind_parameter 'uD 't44= '? '[ &next '] '} ']
+'41 &need ']
+
+'?384= 'd0> '& '[ &badArgs ']
+'1084@255=0= 'd '1084@=0= '& '[ &badArgs ']
+&signature &return_shape '\12+: &method_contract &allocation_contract '8232@ '1196: '0M 'r '70 &simple
+'0 &reset_answer 'd '1032:
+'2048@ '[ '2048@12+@ '1028: 'd '1028@- '1032: ']
+'t7= '[ &transition_body ') ']
+'t91= '[ &seeds ']
+'61 &need 't256= '[ &no_answer ']
+'t123= '[ &answer_body &finish_function ') ']
+&root_expression &managed_return &function_value &terminator &finish_function ')
+:finish_function
+'1060@ &pure_function '[ '? &pure_body ']
+'1120@ '504@& '[ &borrow_error ']
+'504@ '1060@ &effect_slot ': '1180@ '1060@ &read_slot ':
+'1048@ &word_count '1060@ &fallible '[ '? &finish_errors '1+ '] '1-65536* 'm+ 'd256*+ '\4194305+:
+'492@ '2288@| '[ &compact_locals '] '492@ '[ 'm '[ &fold_locals '] ']
+'492@ 'd1=& '[ '1060@8+@ '416@98= &ec_treeSum ', ']
+'41216. '492@0= '& '416@98=0= '& '[ '1060@8+@ &ec_developmentGuards ', '] '0 &pop_scope ')
+
+# [i = 1, total = 0] supplies the loop inputs once. A later seed may read
+# an earlier one. With no brackets the function inputs themselves are used.
+:seeds
+'u '1028: &next
+'{
+&id &next '61 &need &expression
+'? &managed_type '[ &ownership_error ']
+'?2> 'Q '?65536< 'q& '[ &type ']
+'0 'u 'd-1+ &bind_words
+'512 'u1-4*+@ '?8+@ '\4+@ &store_words
+'t44= '? '[ &next '] '}
+'93 &need 'u '1028@- '1032: ')
+
+# Local results have an exit label. Functions return directly. A native forward
+# exit reuses its future target field to link the unpatched jump list.
+:answer_body
+'1032@ '[ &loop_enter ']
+'r '1036: '416@98= '[
+'1024@ '[ '76 &simple ']
+'1024@0= '1032@0> '& '[ '78 &simple '] ']
+&answer_suite
+'1032@ '[ &loop_leave ']
+'1048@0= '[ &no_answer ']
+# A definition ending only in stop has no value path. Keep a valid ABI.
+'1048@3= '[ '1 '1048: '1024@0= '[ '3 '1060@4+: '] ']
+'416@98= '[
+'1024@ '[ '69 &simple '69 &simple ']
+# Every function path either returned or jumped back. Mark the unreachable
+# fallthrough after the Wasm loop instead of synthesizing a default value.
+'1024@0= '1032@0> '& '[ '69 &simple '85 &simple '] ']
+'1040@ '? '[ '{ '?4194305+@ '\ &patch '? '} '] ',)
+# Simple statements end at ';' or at the end of a block. A nested block
+# is self-delimiting, with an optional semicolon after its closing brace.
+:brace_open
+'0 '1100:
+&enter 't123=0= '[ &open_brace '] 'u '8232@ &next ')
+:brace_close
+'0 '1100:
+'t256= '[ &close_brace '] 't125=0= '[ &unreachable ']
+&close_cleanups &pop_scope &leave &next 't59= '[ &next '] ')
+:answer_suite
+&brace_open
+'{
+'t256= '[ &close_brace '] 't125= '[ &no_answer ']
+'t59= '[ &empty_stmt ']
+&answer_line '0= '}
+&brace_close ')
+
+# Function type is inferred from the first answer. Subsequent paths must
+# agree. The main entry point always returns a status integer.
+:function_value
+'?5= '[ &answer_type ']
+'1060@384= '[ '? &num_nmHint 'X 'x255&32> 'x512<& '[ &range '] '?1=0= '[ &answer_type '] ']
+'1048: '3 '1048@2=6*+ 'Q '1048@65535> '[ '1048@16/Q ']
+'1060@4+@10= '[ 'q '1060@4+: ']
+'1060@4+@ 'q=0= '[ &answer_type ']
+'1060@12+@1073741824& '[ '2048@8+@4-@ '[ '2048@8+@4-@12+@1&0= '[ >checked_transition '] '] ']
+'1060@ &fallible '[ '0 '105 &emit 'd '1048@ &word_count '256*+ '82 &emit ') ']
+'d '1048@ &word_count '1-256*+ '82 &emit ')
+# A local result is stored exactly once on any terminating path. The
+# expression has already been compiled. Its type is on the compiler stack.
+:yield_value
+&managed_return
+'1200@ &emit_cleanups
+'1024@0= '[ &function_value &end_statement ') ']
+'?5= '[ &answer_type ']
+'1048@0> '1048@3=0= '& '[ '? '1048@=0= '[ &answer_type '] ']
+'1048: '1024@8+@ '1048@ &store_words
+'416@98= '[ '1044@1+ '66 &emit ']
+'416@98=0= '[ '1040@ 'r '1040: '74 &emit ']
+&end_statement ')
+
+# Evaluate ALL next arguments before writing a single state slot. Even a
+# parameter update rebinds only the current call's stack copy.
+# Delay a non-failing counter step until other next values are ready.
+:leading_step
+'O 'r 'o5+= 'r 'o15+= '|0= '[ '0) ']
+'0I &state_destination 'Q
+'o4194304+.103=0= 'o4194305+@ 'q=0=| '[ '0) ']
+'r 'o5+= '[ 'oR 'q) ']
+'o4194310+@B 'o4194314+.H
+'o4194309+.105=0= 'b4095>| 'h43=0= 'h45=0= '&| '[ '0) ']
+'oR 'b0= '[ 'q) ']
+'h45=1048576* 'b256*+ 'q+)
+:repeat_answer
+'1032@0= '[ &state_empty ']
+&next
+'t65536<0= '[ 't4+@0= 't@@1885693291= '& 't@4+. &word '0=& '[
+'1 '1072: &keep_rule ') '] ']
+'r 'r '0 &edit_argument &expression &state_width
+'?1= '[ '\ &leading_step '\ ']
+'?1=0= '[ '\, '0\ ']
+'t44= '[ '{ &next &edit_argument &expression &state_width 't44= '} ']
+'1032@=0= '[ &state_count ']
+'W 'w0>Q '1032@I 'i 'q> '[ '{ 'i1-I &state_destination '115 &emit 'i 'q> '} ']
+'w255> '[ 'w '65 &emit ']
+&repeat_jump &end_statement ')
+:jump_again
+'0
+:repeat_jump
+'1200@ &emit_cleanups
+'416@98= '[ ', '1044@ '66 &emit ') ']
+'?0> '1032@1=& '[ '1036@ &ec_inputHead '74 &emit ') ']
+', '1036@ '74 &emit ')
+
+# A guard can answer, repeat, or contain a nested block.
+:answer_arm
+'1044@1+ '1044: &answer_tail ')
+:answer_tail
+&enter &tail_body &leave ')
+:tail_body
+&next 't256= '[ &no_answer ']
+'t123= '[ &answer_suite ') ']
+&is_next '[ &repeat_answer ') ']
+&is_stop '[ &stop_answer ') ']
+&is_fail '[ &failure_answer ') ']
+&root_expression &yield_value ')
+:close_arm
+'1044@1- '1044: &patch '416@98= '[ '69 &simple '] ')
+:fit_answer
+&answer_arm &pop_scope &close_arm ')
+:keep_answer
+'r '74 &simple '\ &patch &answer_arm &close_arm ')
+
+# Immutable '=' and mutable ':=' create new bindings. A multi-line result
+# reserves a slot but is not readable until its full definition has closed.
+:local_answer
+&id '?4+@ '[ &bad_change '] &next
+'t58= '[ 'p.61=0= '[ &syntax '] &next '1 &bind_answer ') ']
+'0 &bind_answer ')
+# Record only an unconditional g argument + scalar read at function scope.
+# The next iteration checks its index again. No receiver or dynamic owner.
+:remember_index
+'\X '492@0= '1024@| '1044@| '2048@| '[ ') ']
+'r 'x10+=0= '[ ') ']
+'x4194304+.103=0= 'x4194305+@129< '| '[ ') ']
+'x4194309+. '?108= '\111= '|0= '[ ') ']
+'x4194310+@ '?31> '\ &is_list '| '[ ') ']
+'x '2272: ')
+:bind_answer
+'t91=0= '[
+'61 &need
+'t123=0= '[
+'t45= '[ '1 '8676: ']
+'?0= 't &num_nmCandidate '& '? '[ 'r '8692: ']
+'r '? &root_expression '0 '8692: &remember_index 'XGH
+'?0= 'x1= '& 'h& 'r 'g5+= '& 'g4194304+.105= '&
+'0= '[ '0G '] 'x
+'?5= '[ ', '[ &readonly '] '5 '500@8~255& &region_version
+'500@2147483647> '[
+'u 'd-1+65536* '500@65535&+ '444@| &bind
+'512 'u1-4*+@B '1X &grow_extra
+'u 'd- '115 &emit 'u 'd-1- '115 &emit &end_statement ') ']
+'500@ '444@| &bind &end_statement ') ']
+'?65535> '[
+'XQ &managed_binding 'x 'q 'u 'd-1+ &bind_words
+'512 'u1-4*+@ '?8+@ '\4+@ &store_words &managed_cleanup &end_statement ') ']
+'g '18432: '\ 'u 'd-1+ &bind '18432@ 'u 'd-4*17408+: 'u 'd- '115 &emit &end_statement ')
+'] ']
+'Q '? '8 'q 'u 'd-1+ &bind 'Q
+&save_answer 'q &reset_answer 'u
+'t91= '[ &seeds '61 &need ']
+&answer_body &pop_scope '1048@ '1024@4+: &grow_binding &restore_answer ')
+
+# name -> expression, name -> expression
+:change_values
+'r &begin_rule '1 '8192:
+'{
+&id &mark_write &next '7 &need
+'t63= '[ &solve_arrow ']
+&expression '\ '?4+@ 'Q '\q=0= '[ &type ']
+'8+@ '0 &pending
+'t44= '? '[ &next '] '}
+'0 '8192: &commit_changes &end_statement ')
+# Collapse consecutive constant updates to the same slot, preserving u32
+# wraparound. A block boundary always ends the run, even with no emitted
+# instruction. Other expressions and simultaneous writes follow commit.
+# Read a distinct slot into a packed accumulator chain. Keep two adjacent
+# local operations in one word if the first has no literal suffix.
+:pack_slot
+'2048@ 'r 'o-15= 'r 'o-25= '|0= '| '[ &commit ') ']
+'9216@K 'o4194310+@B 'o4194314+.H
+'b 'k= '[ &commit ') ']
+'h43= 'h45= '| 'h42= '| 'h38= '| 'h124= '| 'h94= '| 'h5= '| 'h6= '|0= '[ &commit ') ']
+'0W 'r 'o-25= '[ 'o4194319+X &step_word 'W 'w65535> '[ &commit ') '] ']
+'h256* 'b+H
+'oR '1100@ 'o= '1104@ 'k512+= '& '[ 'o5-R ']
+'r 'o= '[ 'k '103 &emit ']
+'r 'o< 'w0= '& 'o4194294+.130=& 'o4194295+@32768<& '[
+'o4194295+@32768+ 'h16`+ 'o4194295+: >slot_end ']
+'h 'w16`+ '130 &emit
+:slot_end
+'k '115 &emit 'k512+ '1104: 'r '1100: ')
+:commit_changes
+'O
+'8208@9224= 'r 'o-15<0= '& '[
+'o4194304+.103= 'o4194305+@ '9216@=& '[
+'o4194309+.103= '[ >pack_slot ']
+'o4194309+.105=0= '[ &commit ') ']
+'r 'o-15= 'o4194314+.140>& 'o4194314+.147<& '[ >fold_monotone ']
+'r 'o-15= 'o4194314+.43= 'o4194314+.45= '|& '[ &fold_update ') ']
+'r 'o-5-10%0= '[ &pack_chain ') ']
+']
+']
+&commit ')
+# Each packed step contains an immediate and the selector for its operation.
+:step_word
+'x.105=0= 'x1+@8191> '| '[ '65536) ']
+'x5+.Q
+'q43= '[ 'x1+@) ']
+'q45= '[ 'x1+@8192+) ']
+'q42= '[ 'x1+@16384+) ']
+'q38= '[ 'x1+@24576+) ']
+'q124= '[ 'x1+@32768+) ']
+'q94= '[ 'x1+@40960+) ']
+'q5= '[ 'x1+@49152+) ']
+'q6= '[ 'x1+@57344+) ']
+'65536)
+:pack_chain
+'o4194309+X 'r4194304+W '{
+&step_word '65535>Q
+'x10+X 'x 'w< 'q0= '& '}
+'q '[ &commit ') ']
+'oR '9216@K
+'1100@ 'o= '1104@ 'k256+= '& '[ 'o5-R ']
+'r 'o= '[ 'k '71 &emit ']
+'o4194309+X '{
+&step_word 'x10+X
+'x 'w< '[ &step_word '16`| 'x10+X ']
+'80 &emit
+'x 'w< '}
+'k '83 &emit 'k256+ '1104: 'r '1100: ')
+# Same delta direction and same failure convention, in one basic block.
+:fold_monotone
+'9216@K 'o4194314+.Q 'o4194310+@F
+'q256* 'k+X
+'1100@ 'o= '1104@ 'x=& 'o19>& '[
+'o4194284+.103= 'o4194285+@ 'k=& 'o4194289+.105=& 'o4194294+. 'q=&
+'o4194299+.115=& 'o4194300+@ 'k=& '[
+'o4194290+@B
+'q143= 'q146=|H
+'h0= '[ 'b '4294967295 'f->0= '[ 'b 'f+ 'o4194290+: 'oR ') '] ']
+'h 'f0>& '[ 'b '4294967295 'f/>0= '[ 'b 'f* 'o4194290+: 'oR ') '] ']
+']
+']
+'k '115 &emit 'x '1104: 'r '1100: ')
+:fold_update
+'oR '9216@K 'o4194310+@F 'o4194314+.45= '[ '0 'f-F ']
+'1100@ 'o= '1104@ 'k= '& '[ '1108@R 'f '1112@+F ']
+'r '1108: 'k '1104: 'f '1112:
+'f '[ &emit_delta '] 'r '1100: ')
+:emit_delta
+'f4096< '[ 'f256* 'k+ '65 &emit ') ']
+'0 'f-4096< '[ '0 'f-256* 'k+1048576+ '65 &emit ') ']
+'k '103 &emit 'f '105 &emit '43 &simple 'k '115 &emit ')
+:answer_write
+&next '1836020326 &io_name '[ '79 &byte_range &end_statement ') ']
+'t34= '[ &quoted_line '[ &end_statement ') '] ']
+&output_value '?5= '[ ', &write_view &end_statement ') '] &require_int '119 &simple &end_statement ')
+# Distinguish bytes[index] -> value from an expression beginning with a
+# buffer read. An alias remains read-only under either spelling.
+# Source B and destination Q are array indices. Only a whole range
+# ending at a statement boundary can take this shorter path.
+:fixed_replacement
+'t59=0= 't125=0= '& '[ '0) ']
+'?8+@16~ '[ '0) ']
+'\ '?8+@8~Q '\ '?8+@8~B
+'q &automatic '[ '0) ']
+'b &is_list '[ 'q &is_list '0= 'b &region_size 'q &region_size '<0=&) ']
+'q &is_list '[ 'b &region_size 'q &region_size '>0=) ']
+'b &region_size 'q &region_size '=)
+:replace_fixed
+&view_check 'B '?8+@8~Q
+'b &is_list '[ 'b &list_length 'q &region_size '105 &emit '2 &simple '72 &simple ']
+'b256*64+ 'q+ '67 &emit
+'q &is_list '[ 'q &list_header 'b &region_size '105 &emit '32 '112 &emit ']
+&end_statement &replace_owner ',0)
+# Only a whole replacement may write to a snapshot. The old header
+# remains live until the data transfer completes.
+:replacement_room
+'x2+ '103 &emit 'q &region_size '105 &emit
+'q &is_list '0= '[ '1 &simple ') ']
+'3 &simple '416@98=0= 'q &automatic '0= '| '[ ') ']
+'r '81 &simple 'x2+ '103 &emit 'r '81 &simple
+'x2+ '103 &emit 'q &stride &scale_offset 'q '88 &emit
+'r '74 &simple '\ &patch '1 '105 &emit &patch '69 &simple
+'r '74 &simple '\ &patch '0 '105 &emit &patch '69 &simple ')
+:replace_line
+&id &next '7 &need
+'t65536< '[ &replace_copy ']
+'t@@2037411683=0= 't@4+. &word '| '[ &replace_copy ']
+&next &sequence_source '?4+@4=0= '\?4+@5=0= 'Q '\q& '[ &range_buffer ']
+'\ '?8+@8~ &element_type 'Q '\ '?8+@8~ &element_type 'q=0= '[ &type ']
+&fixed_replacement '[ &replace_fixed ') ']
+'t91=0= '[ '0 '105 &emit '? &view_size ']
+'t91= '[
+&next &expression &require_int
+'t46=0= 'p.46=0= '| '[ &range_dots ']
+&next &next &expression &require_int '93 &need ']
+'? &checked_range &view_check 'B
+'?8+@8~Q 'u 'd-1+X 'x2+ &view_temp
+'x1+ '115 &emit 'x '115 &emit 'x1+ '103 &emit 'x '103 &emit '45 &simple
+'b31> 'q &stride '1> '& '[ 'q &stride '105 &emit '47 &simple ']
+'x2+ '115 &emit &replacement_room 'r '90 &simple
+'x '103 &emit 'x1+ '103 &emit '0 '105 &emit
+'b31> '[ '8320 'q+ '67 &emit ']
+'b32< '[ 'b256* 'q+ '67 &emit ']
+'q &is_list '[
+'q &automatic '[ 'q262144+ '86 &emit ']
+'q &automatic '0= '[ 'q &list_header ']
+'x2+ '103 &emit '32 '112 &emit ']
+'r '74 &simple '\ &patch
+'t69= '[ &answer_arm &close_arm &replace_owner ',0) ']
+'1 '105 &emit '72 &simple &end_statement &patch '416@98= '[ '69 &simple ']
+&replace_owner ',0)
+:size_line
+&id &next '46 &need &id &next
+'t7=0= '[ &size_value '0 '1 &enter &binary_tail &line_value ') ']
+'\ '?4+@4=0= '[ &readonly ']
+'?8+@8~ &is_list '0= '[ &list_size ']
+'\ &size_name '0= '[ &list_size ']
+&next '1 '8192: &expression &require_int '0 '8192:
+'?8+@8~Q 'u 'd-1+X 'x &view_temp
+'x '115 &emit 'x '103 &emit 'q &list_length '62 &simple '72 &simple
+'q &list_header 'x '103 &emit '32 '112 &emit
+&write_owner ', &end_statement '0)
+:element_key
+'q &element_type 'B 'q 'b1= '[ '65536+ '] 'b2> '[ '131072+ '] ')
+:append_list
+'?4+@4=0= '[ &list_only '] '?8+@8~ &is_list '0= '[ &list_only ']
+'91 &need '93 &need '7 &need
+'?8+@8~Q &list_room 'r '90 &simple 'q &list_length
+'1116@ '1 'q` '1116@| '1116: &element_key &expression &store_element '1116:
+'\ '?8+@8~Q 'q &automatic '[ 'q131072+ '86 &emit ']
+'q &automatic '0= '[ 'q &list_header '] 'q &list_length '1 '105 &emit '43 &simple '32 '112 &emit
+'\ 'r '74 &simple '\ &patch
+'t69= '[ &answer_arm &close_arm &write_owner ',0) ']
+'1 '105 &emit '72 &simple &end_statement &patch '416@98= '[ '69 &simple ']
+&write_owner ',0)
+# Constructor arguments that are all literals or locals can be moved
+# straight into a fixed array. Write back to front in instruction space.
+:fixed_row_write
+'E
+'492@0= '[ ') ']
+'r4194299+.68=0= 'e4194304+.105=0= '| '[ ') ']
+'r4194300+@B 'b31> 'b &is_list '| '[ ') ']
+'e4194305+@H 'h 'b &region_size '<0= '[ ') ']
+'b &record_width 'J
+'e10+ 'j5*+ 'r=0= 'e 'j15*+ '8408@> '| '[ ') ']
+'0I
+:fixed_row_input
+'e4194309+ 'i5*+.Q
+'q103=0= 'q105=0=& '[ ') ']
+'i1+I 'i 'j< '[ >fixed_row_input ']
+'jI '{
+'i1-I 'e4194309+ 'i5*+X 'x.O 'x1+@Q
+'e 'i15*+R 'h '105 &emit 'q 'o &emit 'i256* 'b+ '112 &emit
+'i '}
+'e 'j15*+R ')
+:buffer_line
+&id &next &look '.93= '[ &append_list ') ']
+'r\ &index '\ 't7= '[
+'?4+@4=0= '[ '? &editable '0= '[ &readonly '] '] '\ '?262143> '[ &readonly '] '\ &next
+'Q '1116@ '\ '1184@ '\q
+'?8+@8~ &is_list '[ '?8+@8~ '1\` '1116@| '1116: ']
+'?8+@8~255& &edit_mask '1184@| '1184:
+'\ '?131072< '[ '1 '] '?131072<0= '[ '?255& &element_type '] &numeric_destination &store_element '\ '1184: '\ '1116:
+&write_owner ', &fixed_row_write &end_statement '0) ']
+&view_check ', &read_element &selected_field '0\ &enter &binary_tail &line_value ')
+
+# A statement returns one for a terminal path, zero for a continuing line.
+:answer_line
+'t80= '[ &answer_write '0) ']
+'t65536< '[ &root_expression &line_value ') ']
+&look 'X
+'480@ '[ 'x.46= 'x.91= '| '[ 'x 't &module_value 't=0= '[ ', &root_expression &line_value ') '] 'X '] ']
+'x.61= 'x1+.61=0= '& 'x1+.62=0= '& 'x.58= '| '[ &local_answer '0) ']
+'t4+@65535> '[
+'x.45= 'x1+.62= '& '[ 't4+@ '23120@= '[ >collection_copy '] &record_change '0) ']
+'x.46= 'x1+.46=0= '& 't4+@ &is_object '0=& '[ &field_line ') ']
+']
+'x.46= 't4+@4= 't4+@5= '|& '[ &size_line ') ']
+'x.45= 'x1+.62= '& '[ 't4+@4= '[ &replace_line ') '] &change_values '0) ']
+'x.91= '[
+'t4+@0= '[ &local_answer '0) ']
+'t4+@4= 't4+@5= '| '[ &buffer_line ') ']
+']
+'t4+@0= '[
+'t@@1953064037= 't@4+. &word '0=& 'x. &alpha '& '[ &edit_objects '0) ']
+ 't@@1701209444= 't@4+.114= '& 't@5+. &word '0=& '[ &register_cleanup '0) ']
+&is_next '[ &repeat_answer '1) ']
+&is_stop '[ &stop_answer '1) ']
+&is_fail '[ &failure_answer '1) ']
+'t@@2037411683= 't@4+. &word '0=& '[ &look '.40=0= '[ &copy_line '0) '] ']
+'t@@1852404336= 't@4+.116= '& 't@5+. &word '0=& '[ &print_line '0) ']
+'t@@1852139639= 't@4+. &word '0=& '[ &when_action '0) ']
+'t@@1751343461= 't@4+. &word '0=& '[ &each_action '0) ']
+'t@@65535&28516= 't@2+. &word '0=& '[ &next &expression '?5= '[ &type '] &word_count 'X '{ '100 &simple 'x1-X 'x '} &end_statement '0) ']
+'t@@1885693291= 't@4+. &word '0=& '[ &keep_rule '0) ']
+'t@@16777215&7629158= 't@3+. &word '0=& '[ &fit_rule '0) ']
+']
+&root_expression &line_value ')
+:line_value
+'t8= '[ &require_bool 'r '90 &simple &answer_arm &close_arm '0) ']
+&yield_value '1)
+
+# An action suite continues with the surrounding definition after its last
+# action. Guards can still answer the surrounding definition early.
+:action_suite
+&brace_open
+'t125=0= '[ '{
+'t256= '[ &close_brace '] 't59= '[ &empty_stmt ']
+&answer_line '[ &action_value ']
+'t125=0= '} ']
+'? &emit_cleanups &brace_close ')
+:when_action
+&next '1100@ 'r &expression &require_bool 'r '90 &simple
+'1044@1+ '1044: &action_suite
+# Match a complete true arm containing exactly one checked update,
+# optionally forwarded through a temporary that left scope.
+'J 'O 'I
+'492@0= 'j 'o5+=0= '| '[ >ordinary_action ']
+'o4194304+.105=0= 'o4194305+@1=0= '| '[ >ordinary_action ']
+'o4194314+B 'r 'o-10-H
+'h20=0= 'h30=0= '& '[ >ordinary_action ']
+'b1+@K 'b10+.Q
+'b.103=0= 'b5+.105=0= '| 'q141< '| 'q146> '|
+'r4194299+.115=0= '| 'r4194300+@ 'k=0= '| '[ >ordinary_action ']
+'h30= '[
+'b16+@X 'x 'u 'd->0= 'x128> '| 'x 'k= '|
+'b15+.115=0= '| 'b20+.103=0= '| 'b21+@ 'x=0= '| '[ >ordinary_action '] ']
+'b6+@F 'oR 'k '103 &emit 'f '105 &emit 'q &simple
+'1044@1- '1044: 'i '1100: 'q256* 'k+ '1104: 'k '9216: >fold_monotone
+:ordinary_action
+'j &close_arm ')
+
+# Source descriptors: 0 counts from zero, 1 is an explicit numeric
+# range. Bit 1 distinguishes a view. Its offsets are already checked.
+:each_source
+'t60= '1220@0=& '[ &next &expression &require_int '0) ']
+'t65536< '[ &each_source_error ']
+'t@@65535&28265=0= 't@2+. &word '| '[ &each_source_error ']
+&next &expression '?5=0= '[
+&require_int '1220@0> 't46=0= '| 'p.46=0= '| '[ &each_source_error ']
+&next &next &expression &require_int '1) ']
+', '500@ '?16~X
+'x0= '[ '?8~255& &whole_size ']
+'?16~ '?0> '\32768< '& '[ '?16~ '? '103 &emit &end_slot '103 &emit ']
+'2|)
+
+# A hidden slot is popped like an ordinary binding.
+:frame_slot
+'? '[ '1 '0 'u 'd-1+ &bind 'u 'd-) ']
+', 'u126> '[ &tooLarge ']
+'352 '512 'u4*+: 'u1+U 'u 'd- '? &view_temp ')
+
+# Mark the read on the back edge before entering the body.
+:each_item
+'1228@32< '[ '1 '1228@` '444@8*4100+: ']
+'1228@ &edit_mask '? '[ '? '444@8*981748+: '] ',
+'1236@ '103 '1248@ '[ ',121 '] &emit '1228@Q &element_key &read_element
+'1220@ '?0= '[ ', '1216@ '] '\ '0 'u 'd-1+ &bind_words
+'512 'u1-4*+@ '?8+@ '\4+@ &store_words ')
+
+# Header scratch is dead before a nested body begins. Save both
+# counter increments on the data stack across nested action suites.
+# Fold a zero-based numeric each with exactly one independent update.
+# H header, X counter, B body, K accumulator, O source slot, Q operation.
+# F,G optional scale, W optional final addition/subtraction.
+:reduce_series
+'r4194300+@4194304+H 'h4-@X 'h20+B '416@98= '[ 'b5+B ']
+'r4194294+ 'b-I
+# Bound start is on the stack. The shared planner takes relative JIR offsets.
+'? 'h4194304- 'b4194304- 'i 'x &ec_checkedSeries '[ ',) ']
+'? 'h4194304- 'b4194304- 'i 'x '416@98= &ec_affineSeries '[ ',) ']
+'h4194304- 'b4194304- 'i 'x &ec_polynomialSeries '[ ') ']
+'i5= 'i15= '| 'i30= '|0= '[ ') ']
+'43Q '0O '0W '0F '0G 'b1+@K
+'i5= '[
+'b.65=0= 'k20~1> '| '[ ') ']
+'k1048576<0= '[ '45Q ']
+'105F 'k8~4095&G 'k255&K
+']
+'i5> '[
+'b.103=0= 'b 'i+5-.115=0= '| 'b 'i+4-@ 'k=0= '| '[ ') ']
+'b6+@O
+'i15= '[
+'b5+.130=0= 'o32768&0> '| '[ ') ']
+'o8~127&Q 'o16~W 'o255&O ']
+'i30= '[
+'b5+.103=0= 'b15+.42=0= '| '[ ') ']
+'b10+.F 'f103= 'f105= '|0= '[ ') ']
+'b20+.Q 'q94= '[ ') '] 'b11+@G ']
+']
+'q43= 'q45= '| 'q94= '|0= 'o 'k= '| '[ ') ']
+'f103= 'g 'k= 'g 'x= '|& '[ ') ']
+'w16383> 'q94= 'w0> '&| '[ ') ']
+'h4194314-R
+'k '103 &emit 'x1- '103 &emit
+'q94= '[ '1 '105 &emit '38 &simple ']
+'o 'x= '[
+# floor(n/2) * ((n-1)|1) keeps the carry until after division.
+'q94=0= '[ '1 '105 &emit '6 &simple ']
+'x1- '103 &emit '1 '105 &emit '45 &simple
+'q94=0= '[ '1 '105 &emit '124 &simple ']
+'42 &simple
+'q94= '[ 'x1- '103 &emit '1 '105 &emit '6 &simple '1 '105 &emit '38 &simple '94 &simple ']
+']
+'o0> 'o 'x=0= '& '[ 'o '103 &emit '42 &simple ']
+'f0> 'f105=0= 'g1=0= '|& '[ 'g 'f &emit '42 &simple ']
+'q &simple
+'w0> '[ 'x1- '103 &emit 'w8191& '105 &emit '42 &simple '43 'w8191> '[ ',45 '] &simple ']
+'k '115 &emit ')
+
+:each_action
+'u 'm &next &id '1216: &next '0 '1220:
+'t44= '[ &next &id '1220: &next ']
+'r &each_source '? '1224: '8~255& '1228:
+'1224@1=0= '1224@65536< '& '1244:
+'1220@0> '1244@0=& '1240:
+'1216@ '1224@2& '[ '1220@0= '1240@| '[ ',0 '] '] '1232:
+'492@ '1224@2&0> '& '1244@& '1228@32< '& '1228@ &is_list '0=& '1248:
+'0 &frame_slot '1248@ '[ ', 'r5-R '] '1248@0= '[ '115 &emit ']
+'1232@ &frame_slot '1236:
+'1244@ '[ '0 '105 &emit '] '1236@ '115 &emit
+'1240@ '[ '0 '105 &emit '1216@ &frame_slot '115 &emit ']
+'1224@ &loop_enter 'r '416@98= '[ '76 &simple ']
+'1236@ '103 &emit
+'1248@0= '[ '1236@1- '103 &emit ']
+'1248@ '[ '1228@ &region_size '105 &emit '] '60 &simple
+'r '90 '416@98= '[ ',87 '] &simple
+'1224@2& '[ &each_item ']
+'0 '1240@ '[ ', '1236@257+ ']
+'1228@ &view_unit '256* '1236@+
+'1044@2+ '1044: &action_suite '1044@2- '1044:
+'65 &emit '? '[ '? '65 &emit '] ',
+'\ '74 &emit &patch &finish_each &loop_leave &pop_scope ')
+
+# Stack: outer scope, previous frame size, bound, source. Nested suites may have
+# changed all the scratch words. Recover the header from the jump.
+:finish_each
+'492@0= '[ ',,,) ']
+'? 'r4194300+@ '416@98= &ec_walkSeries '[ ',,,) ']
+'? 'r4194300+@ '416@98= &ec_residueSeries '[ ',,,) ']
+'416@98=0= '[
+'X '? 'x '\ 'r4194300+@ 'x &ec_eachOutput '[ ', &ec_eachOutputSimple '[ 'M) '] ',) ']
+']
+'0= '[ '? &reduce_series '] ',,)
+
+# print formats u32 or a literal followed by LF. Each numeric use adds a
+# pending call. Only programs that need decimal formatting get the routine.
+:print_line
+&next 't34= '[
+'492@ '[ &direct_output '2= '[
+&read_text '? '106 &emit '109 &emit '32 '79 &emit &end_statement ') '] ']
+&quoted_line '[ &print_lf ') '] ']
+&output_value '?5= '[ ', &write_view &print_lf ') '] &require_int
+'416@98=0= '[ '492@0= '[ 'r '1064: '] '113 &simple &end_statement ') ']
+'1064@ 'r '1064: '99 &emit '100 &simple
+&print_lf ')
+:print_lf
+'10 '105 &emit '119 &simple &end_statement ')
+# Compare two byte spans. First reject unequal lengths. Compare words
+# on complete four-byte pieces and finish with byte loads.
+:reject_different
+'2 &simple 'r '90 &simple '0 '105 &emit '4 '82 &emit &patch
+'416@98= '[ '69 &simple '] ')
+:compare_chunks
+'BW 'r '416@98= '[ '76 &simple ']
+'132 '103 &emit 'w4= '[ '4 '105 &emit '43 &simple ']
+'131 '103 &emit 'w4= '[ '3 &simple '] 'w1= '[ '60 &simple ']
+'r '90 '416@98= '[ ',87 '] &simple
+'132 '103 &emit '32 'b &emit '130 '103 &emit '32 'b &emit &reject_different
+'132 '103 &emit 'w '105 &emit '43 &simple '132 '115 &emit
+'130 '103 &emit 'w '105 &emit '43 &simple '130 '115 &emit
+'\ '74 &emit &patch ')
+:comparison_support
+'8444@0= '[ ') ']
+'8444@ '{ '?4194305+@ '\ &patch '? '} ',
+'1024 '70 &emit
+'131 '103 &emit '132 '103 &emit '45 &simple
+'129 '103 &emit '130 '103 &emit '45 &simple &reject_different
+'4 '111 &compare_chunks '1 '108 &compare_chunks
+'1 '105 &emit '4 '82 &emit ')
+:print_support
+'416@98=0= '1064@0= '| '[ ') ']
+'1064@ '{ '?4194305+@ '\ &patch '? '} ',
+'r '1068: '256 '70 &emit
+'129 '103 &emit '10 '105 &emit '4 &simple 'r '90 &simple
+'129 '103 &emit '10 '105 &emit '47 &simple
+'1068@ '99 &emit '100 &simple &patch '416@98= '[ '69 &simple ']
+'129 '103 &emit '10 '105 &emit '37 &simple
+'48 '105 &emit '43 &simple '119 &simple '0 '105 &emit '1 '82 &emit ')
+
+# next keep uses the same checked relation as keep. The only eligible
+# destinations are the current input tuple, never mutable outer variables.
+# Success re-enters the loop; on failure the original tuple is still live.
+:state_member
+'K '1028@I '0W
+'{ '512 'i4*+@ 'k= '[ '1W '] 'i1+I 'i '1028@ '1032@+< '}
+'w)
+:repeat_keep
+'0 '1072: '1044@1+ '1044: &jump_again &close_arm &answer_tail ')
+
+# expected ; between statements
+:semi
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '59# '32# '98# '101# '116# '119# '101# '101# '110# '32# '115# '116# '97# '116# '101# '109# '101# '110# '116# '115# '10# '65!
+# expected } to close block
+:close_brace
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '125# '32# '116# '111# '32# '99# '108# '111# '115# '101# '32# '98# '108# '111# '99# '107# '10# '65!
+# expected { to start block
+:open_brace
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '123# '32# '116# '111# '32# '115# '116# '97# '114# '116# '32# '98# '108# '111# '99# '107# '10# '65!
+# empty statement
+:empty_stmt
+&line '101# '109# '112# '116# '121# '32# '115# '116# '97# '116# '101# '109# '101# '110# '116# '10# '65!
+# cannot read a result inside its own definition
+:unready
+&line '99# '97# '110# '110# '111# '116# '32# '114# '101# '97# '100# '32# '97# '32# '114# '101# '115# '117# '108# '116# '32# '105# '110# '115# '105# '100# '101# '32# '105# '116# '115# '32# '111# '119# '110# '32# '100# '101# '102# '105# '110# '105# '116# '105# '111# '110# '10# '65!
+# statement after final answer
+:unreachable
+&line '115# '116# '97# '116# '101# '109# '101# '110# '116# '32# '97# '102# '116# '101# '114# '32# '102# '105# '110# '97# '108# '32# '97# '110# '115# '119# '101# '114# '10# '65!
+# missing final answer
+:no_answer
+&line '109# '105# '115# '115# '105# '110# '103# '32# '102# '105# '110# '97# '108# '32# '97# '110# '115# '119# '101# '114# '10# '65!
+# expected => after condition
+:want_guard
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '61# '62# '32# '97# '102# '116# '101# '114# '32# '99# '111# '110# '100# '105# '116# '105# '111# '110# '10# '65!
+# wrong number of next values
+:state_count
+&line '119# '114# '111# '110# '103# '32# '110# '117# '109# '98# '101# '114# '32# '111# '102# '32# '110# '101# '120# '116# '32# '118# '97# '108# '117# '101# '115# '10# '65!
+# next needs parameters or initial state
+:state_empty
+&line '110# '101# '120# '116# '32# '110# '101# '101# '100# '115# '32# '112# '97# '114# '97# '109# '101# '116# '101# '114# '115# '32# '111# '114# '32# '105# '110# '105# '116# '105# '97# '108# '32# '115# '116# '97# '116# '101# '10# '65!
+# inconsistent answer type
+:answer_type
+&line '105# '110# '99# '111# '110# '115# '105# '115# '116# '101# '110# '116# '32# '97# '110# '115# '119# '101# '114# '32# '116# '121# '112# '101# '10# '65!
+# use -> to change a mutable binding
+:bad_change
+&line '117# '115# '101# '32# '45# '62# '32# '116# '111# '32# '99# '104# '97# '110# '103# '101# '32# '97# '32# '109# '117# '116# '97# '98# '108# '101# '32# '98# '105# '110# '100# '105# '110# '103# '10# '65!
+# action block expects actions or guarded answers
+:action_value
+&line '97# '99# '116# '105# '111# '110# '32# '98# '108# '111# '99# '107# '32# '101# '120# '112# '101# '99# '116# '115# '32# '97# '99# '116# '105# '111# '110# '115# '32# '111# '114# '32# '103# '117# '97# '114# '100# '101# '100# '32# '97# '110# '115# '119# '101# '114# '115# '10# '65!
+# next keep can only update the current loop inputs
+:state_target
+&line '110# '101# '120# '116# '32# '107# '101# '101# '112# '32# '99# '97# '110# '32# '111# '110# '108# '121# '32# '117# '112# '100# '97# '116# '101# '32# '116# '104# '101# '32# '99# '117# '114# '114# '101# '110# '116# '32# '108# '111# '111# '112# '32# '105# '110# '112# '117# '116# '115# '10# '65!
+# expected le32 after : in buffer index
+:bad_width
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '108# '101# '51# '50# '32# '97# '102# '116# '101# '114# '32# '58# '32# '105# '110# '32# '98# '117# '102# '102# '101# '114# '32# '105# '110# '100# '101# '120# '10# '65!
+# le32 needs a buffer of at least 4 bytes
+:short_word
+&line '108# '101# '51# '50# '32# '110# '101# '101# '100# '115# '32# '97# '32# '98# '117# '102# '102# '101# '114# '32# '111# '102# '32# '97# '116# '32# '108# '101# '97# '115# '116# '32# '52# '32# '98# '121# '116# '101# '115# '10# '65!
+# invalid digit or separator in integer literal
+:bad_digit
+&line '105# '110# '118# '97# '108# '105# '100# '32# '100# '105# '103# '105# '116# '32# '111# '114# '32# '115# '101# '112# '97# '114# '97# '116# '111# '114# '32# '105# '110# '32# '105# '110# '116# '101# '103# '101# '114# '32# '108# '105# '116# '101# '114# '97# '108# '10# '65!
+# expected buffer before byte range
+:range_buffer
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '98# '117# '102# '102# '101# '114# '32# '98# '101# '102# '111# '114# '101# '32# '98# '121# '116# '101# '32# '114# '97# '110# '103# '101# '10# '65!
+# expected .. between byte offsets
+:range_dots
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '46# '46# '32# '98# '101# '116# '119# '101# '101# '110# '32# '98# '121# '116# '101# '32# '111# '102# '102# '115# '101# '116# '115# '10# '65!
+# nested module declaration
+:module_inside
+&line '110# '101# '115# '116# '101# '100# '32# '109# '111# '100# '117# '108# '101# '32# '100# '101# '99# '108# '97# '114# '97# '116# '105# '111# '110# '10# '65!
+# main must be outside a module
+:module_main
+&line '109# '97# '105# '110# '32# '109# '117# '115# '116# '32# '98# '101# '32# '111# '117# '116# '115# '105# '100# '101# '32# '97# '32# '109# '111# '100# '117# '108# '101# '10# '65!
+# expected module name before .
+:module_field
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '109# '111# '100# '117# '108# '101# '32# '110# '97# '109# '101# '32# '98# '101# '102# '111# '114# '101# '32# '46# '10# '65!
+# expected . and a module member
+:module_use
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '46# '32# '97# '110# '100# '32# '97# '32# '109# '111# '100# '117# '108# '101# '32# '109# '101# '109# '98# '101# '114# '10# '65!
+# unknown record field
+:bad_field
+&line '117# '110# '107# '110# '111# '119# '110# '32# '114# '101# '99# '111# '114# '100# '32# '102# '105# '101# '108# '100# '10# '65!
+# expected a record, object or role type
+:record_type
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '32# '114# '101# '99# '111# '114# '100# '44# '32# '111# '98# '106# '101# '99# '116# '32# '111# '114# '32# '114# '111# '108# '101# '32# '116# '121# '112# '101# '10# '65!
+# declare functions with typed parameters before calling them
+:record_forward
+&line '100# '101# '99# '108# '97# '114# '101# '32# '102# '117# '110# '99# '116# '105# '111# '110# '115# '32# '119# '105# '116# '104# '32# '116# '121# '112# '101# '100# '32# '112# '97# '114# '97# '109# '101# '116# '101# '114# '115# '32# '98# '101# '102# '111# '114# '101# '32# '99# '97# '108# '108# '105# '110# '103# '32# '116# '104# '101# '109# '10# '65!
+# expected into before copy destination
+:copy_into
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '105# '110# '116# '111# '32# '98# '101# '102# '111# '114# '101# '32# '99# '111# '112# '121# '32# '100# '101# '115# '116# '105# '110# '97# '116# '105# '111# '110# '10# '65!
+# expected size after buffer name
+:buffer_size
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '115# '105# '122# '101# '32# '97# '102# '116# '101# '114# '32# '98# '117# '102# '102# '101# '114# '32# '110# '97# '109# '101# '10# '65!
+# expected a single byte literal
+:byte_literal
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '32# '115# '105# '110# '103# '108# '101# '32# '98# '121# '116# '101# '32# '108# '105# '116# '101# '114# '97# '108# '10# '65!
+# expected one to four bytes in packed literal
+:packed_literal
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '111# '110# '101# '32# '116# '111# '32# '102# '111# '117# '114# '32# '98# '121# '116# '101# '115# '32# '105# '110# '32# '112# '97# '99# '107# '101# '100# '32# '108# '105# '116# '101# '114# '97# '108# '10# '65!
+# byte operation requires an untyped buffer
+:byte_only
+&line '98# '121# '116# '101# '32# '111# '112# '101# '114# '97# '116# '105# '111# '110# '32# '114# '101# '113# '117# '105# '114# '101# '115# '32# '97# '110# '32# '117# '110# '116# '121# '112# '101# '100# '32# '98# '117# '102# '102# '101# '114# '10# '65!
+# declare buffers at top level before functions
+:buffer_order
+&line '100# '101# '99# '108# '97# '114# '101# '32# '98# '117# '102# '102# '101# '114# '115# '32# '97# '116# '32# '116# '111# '112# '32# '108# '101# '118# '101# '108# '32# '98# '101# '102# '111# '114# '101# '32# '102# '117# '110# '99# '116# '105# '111# '110# '115# '10# '65!
+# expected a writable list
+:list_only
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '32# '119# '114# '105# '116# '97# '98# '108# '101# '32# '108# '105# '115# '116# '10# '65!
+# only list size can be shortened
+:list_size
+&line '111# '110# '108# '121# '32# '108# '105# '115# '116# '32# '115# '105# '122# '101# '32# '99# '97# '110# '32# '98# '101# '32# '115# '104# '111# '114# '116# '101# '110# '101# '100# '10# '65!
+# snapshot contents are read-only, replace it with -> copy
+:snapshot_write
+&line '115# '110# '97# '112# '115# '104# '111# '116# '32# '99# '111# '110# '116# '101# '110# '116# '115# '32# '97# '114# '101# '32# '114# '101# '97# '100# '45# '111# '110# '108# '121# '44# '32# '114# '101# '112# '108# '97# '99# '101# '32# '105# '116# '32# '119# '105# '116# '104# '32# '45# '62# '32# '99# '111# '112# '121# '10# '65!
+# expected copy before replacement source
+:replace_copy
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '99# '111# '112# '121# '32# '98# '101# '102# '111# '114# '101# '32# '114# '101# '112# '108# '97# '99# '101# '109# '101# '110# '116# '32# '115# '111# '117# '114# '99# '101# '10# '65!
+# fail requires a function declared with ?
+:fail_site
+&line '102# '97# '105# '108# '32# '114# '101# '113# '117# '105# '114# '101# '115# '32# '97# '32# '102# '117# '110# '99# '116# '105# '111# '110# '32# '100# '101# '99# '108# '97# '114# '101# '100# '32# '119# '105# '116# '104# '32# '63# '10# '65!
+# handle this call with ? or catch name => value
+:unhandled_call
+&line '104# '97# '110# '100# '108# '101# '32# '116# '104# '105# '115# '32# '99# '97# '108# '108# '32# '119# '105# '116# '104# '32# '63# '32# '111# '114# '32# '99# '97# '116# '99# '104# '32# '110# '97# '109# '101# '32# '61# '62# '32# '118# '97# '108# '117# '101# '10# '65!
+# only a function declared with ? can fail
+:plain_call
+&line '111# '110# '108# '121# '32# '97# '32# '102# '117# '110# '99# '116# '105# '111# '110# '32# '100# '101# '99# '108# '97# '114# '101# '100# '32# '119# '105# '116# '104# '32# '63# '32# '99# '97# '110# '32# '102# '97# '105# '108# '10# '65!
+# use catch here or declare the caller with ?
+:propagate
+&line '117# '115# '101# '32# '99# '97# '116# '99# '104# '32# '104# '101# '114# '101# '32# '111# '114# '32# '100# '101# '99# '108# '97# '114# '101# '32# '116# '104# '101# '32# '99# '97# '108# '108# '101# '114# '32# '119# '105# '116# '104# '32# '63# '10# '65!
+# main already returns an exit status
+:main_mark
+&line '109# '97# '105# '110# '32# '97# '108# '114# '101# '97# '100# '121# '32# '114# '101# '116# '117# '114# '110# '115# '32# '97# '110# '32# '101# '120# '105# '116# '32# '115# '116# '97# '116# '117# '115# '10# '65!
+# declare a function that can fail before calling it
+:forward_mark
+&line '100# '101# '99# '108# '97# '114# '101# '32# '97# '32# '102# '117# '110# '99# '116# '105# '111# '110# '32# '116# '104# '97# '116# '32# '99# '97# '110# '32# '102# '97# '105# '108# '32# '98# '101# '102# '111# '114# '101# '32# '99# '97# '108# '108# '105# '110# '103# '32# '105# '116# '10# '65!
+# failure status must be nonzero
+:zero_code
+&line '102# '97# '105# '108# '117# '114# '101# '32# '115# '116# '97# '116# '117# '115# '32# '109# '117# '115# '116# '32# '98# '101# '32# '110# '111# '110# '122# '101# '114# '111# '10# '65!
+# edit requires a writable array or slice parameter
+:edit_input
+&line '101# '100# '105# '116# '32# '114# '101# '113# '117# '105# '114# '101# '115# '32# '97# '32# '119# '114# '105# '116# '97# '98# '108# '101# '32# '97# '114# '114# '97# '121# '32# '111# '114# '32# '115# '108# '105# '99# '101# '32# '112# '97# '114# '97# '109# '101# '116# '101# '114# '10# '65!
+# match edit on the parameter and the argument
+:edit_mark
+&line '109# '97# '116# '99# '104# '32# '101# '100# '105# '116# '32# '111# '110# '32# '116# '104# '101# '32# '112# '97# '114# '97# '109# '101# '116# '101# '114# '32# '97# '110# '100# '32# '116# '104# '101# '32# '97# '114# '103# '117# '109# '101# '110# '116# '10# '65!
+# next must keep each edit parameter on its own storage
+:edit_next
+&line '110# '101# '120# '116# '32# '109# '117# '115# '116# '32# '107# '101# '101# '112# '32# '101# '97# '99# '104# '32# '101# '100# '105# '116# '32# '112# '97# '114# '97# '109# '101# '116# '101# '114# '32# '111# '110# '32# '105# '116# '115# '32# '111# '119# '110# '32# '115# '116# '111# '114# '97# '103# '101# '10# '65!
+# expected each i < count, each i in start..end or each item in sequence
+:each_source_error
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '101# '97# '99# '104# '32# '105# '32# '60# '32# '99# '111# '117# '110# '116# '44# '32# '101# '97# '99# '104# '32# '105# '32# '105# '110# '32# '115# '116# '97# '114# '116# '46# '46# '101# '110# '100# '32# '111# '114# '32# '101# '97# '99# '104# '32# '105# '116# '101# '109# '32# '105# '110# '32# '115# '101# '113# '117# '101# '110# '99# '101# '10# '65!
+# expected a generic module, write use Source[Type] as Name;
+:generic
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '32# '103# '101# '110# '101# '114# '105# '99# '32# '109# '111# '100# '117# '108# '101# '44# '32# '119# '114# '105# '116# '101# '32# '117# '115# '101# '32# '83# '111# '117# '114# '99# '101# '91# '84# '121# '112# '101# '93# '32# '97# '115# '32# '78# '97# '109# '101# '59# '10# '65!
+# use needs a previously declared library module
+:library_missing
+&line '117# '115# '101# '32# '110# '101# '101# '100# '115# '32# '97# '32# '112# '114# '101# '118# '105# '111# '117# '115# '108# '121# '32# '100# '101# '99# '108# '97# '114# '101# '100# '32# '108# '105# '98# '114# '97# '114# '121# '32# '109# '111# '100# '117# '108# '101# '10# '65!
+# unknown or private library member
+:import_member
+&line '117# '110# '107# '110# '111# '119# '110# '32# '111# '114# '32# '112# '114# '105# '118# '97# '116# '101# '32# '108# '105# '98# '114# '97# '114# '121# '32# '109# '101# '109# '98# '101# '114# '10# '65!
+# expected as and a name after the type arguments
+:use_alias
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '115# '32# '97# '110# '100# '32# '97# '32# '110# '97# '109# '101# '32# '97# '102# '116# '101# '114# '32# '116# '104# '101# '32# '116# '121# '112# '101# '32# '97# '114# '103# '117# '109# '101# '110# '116# '115# '10# '65!
+# import a library with use Name;
+:import_word
+&line '105# '109# '112# '111# '114# '116# '32# '97# '32# '108# '105# '98# '114# '97# '114# '121# '32# '119# '105# '116# '104# '32# '117# '115# '101# '32# '78# '97# '109# '101# '59# '10# '65!
+# wrong number of module type arguments
+:generic_args
+&line '119# '114# '111# '110# '103# '32# '110# '117# '109# '98# '101# '114# '32# '111# '102# '32# '109# '111# '100# '117# '108# '101# '32# '116# '121# '112# '101# '32# '97# '114# '103# '117# '109# '101# '110# '116# '115# '10# '65!
+# generic module needs a concrete instance to check its body
+:generic_body
+&line '103# '101# '110# '101# '114# '105# '99# '32# '109# '111# '100# '117# '108# '101# '32# '110# '101# '101# '100# '115# '32# '97# '32# '99# '111# '110# '99# '114# '101# '116# '101# '32# '105# '110# '115# '116# '97# '110# '99# '101# '32# '116# '111# '32# '99# '104# '101# '99# '107# '32# '105# '116# '115# '32# '98# '111# '100# '121# '10# '65!
+# record fields must be u32 or bool
+:scalar_field
+&line '114# '101# '99# '111# '114# '100# '32# '102# '105# '101# '108# '100# '115# '32# '109# '117# '115# '116# '32# '98# '101# '32# '117# '51# '50# '32# '111# '114# '32# '98# '111# '111# '108# '10# '65!
+# defer needs a previously declared non-failing function
+:cleanup
+&line '100# '101# '102# '101# '114# '32# '110# '101# '101# '100# '115# '32# '97# '32# '112# '114# '101# '118# '105# '111# '117# '115# '108# '121# '32# '100# '101# '99# '108# '97# '114# '101# '100# '32# '110# '111# '110# '45# '102# '97# '105# '108# '105# '110# '103# '32# '102# '117# '110# '99# '116# '105# '111# '110# '10# '65!
+# expected a compile-time scalar expression
+:const_needed
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '32# '99# '111# '109# '112# '105# '108# '101# '45# '116# '105# '109# '101# '32# '115# '99# '97# '108# '97# '114# '32# '101# '120# '112# '114# '101# '115# '115# '105# '111# '110# '10# '65!
+# zero divisor in compile-time expression
+:const_zero
+&line '122# '101# '114# '111# '32# '100# '105# '118# '105# '115# '111# '114# '32# '105# '110# '32# '99# '111# '109# '112# '105# '108# '101# '45# '116# '105# '109# '101# '32# '101# '120# '112# '114# '101# '115# '115# '105# '111# '110# '10# '65!
+# use write value or print value without call parentheses
+:output_form
+&line '117# '115# '101# '32# '119# '114# '105# '116# '101# '32# '118# '97# '108# '117# '101# '32# '111# '114# '32# '112# '114# '105# '110# '116# '32# '118# '97# '108# '117# '101# '32# '119# '105# '116# '104# '111# '117# '116# '32# '99# '97# '108# '108# '32# '112# '97# '114# '101# '110# '116# '104# '101# '115# '101# '115# '10# '65!
+# expected tcp.listen, port, accept, close, poll, recv or send
+:tcp_expected
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '116# '99# '112# '46# '108# '105# '115# '116# '101# '110# '44# '32# '112# '111# '114# '116# '44# '32# '97# '99# '99# '101# '112# '116# '44# '32# '99# '108# '111# '115# '101# '44# '32# '112# '111# '108# '108# '44# '32# '114# '101# '99# '118# '32# '111# '114# '32# '115# '101# '110# '100# '10# '65!
+# expected a method of this object, fields are private
+:object_method
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '32# '109# '101# '116# '104# '111# '100# '32# '111# '102# '32# '116# '104# '105# '115# '32# '111# '98# '106# '101# '99# '116# '44# '32# '102# '105# '101# '108# '100# '115# '32# '97# '114# '101# '32# '112# '114# '105# '118# '97# '116# '101# '10# '65!
+# edit needs a mutable object and a transition
+:object_target
+&line '101# '100# '105# '116# '32# '110# '101# '101# '100# '115# '32# '97# '32# '109# '117# '116# '97# '98# '108# '101# '32# '111# '98# '106# '101# '99# '116# '32# '97# '110# '100# '32# '97# '32# '116# '114# '97# '110# '115# '105# '116# '105# '111# '110# '10# '65!
+# only a transition can change object state
+:object_action
+&line '111# '110# '108# '121# '32# '97# '32# '116# '114# '97# '110# '115# '105# '116# '105# '111# '110# '32# '99# '97# '110# '32# '99# '104# '97# '110# '103# '101# '32# '111# '98# '106# '101# '99# '116# '32# '115# '116# '97# '116# '101# '10# '65!
+# object actions require pure computation without I/O or external writes
+:object_effect
+&line '111# '98# '106# '101# '99# '116# '32# '97# '99# '116# '105# '111# '110# '115# '32# '114# '101# '113# '117# '105# '114# '101# '32# '112# '117# '114# '101# '32# '99# '111# '109# '112# '117# '116# '97# '116# '105# '111# '110# '32# '119# '105# '116# '104# '111# '117# '116# '32# '73# '47# '79# '32# '111# '114# '32# '101# '120# '116# '101# '114# '110# '97# '108# '32# '119# '114# '105# '116# '101# '115# '10# '65!
+# self is reserved inside object methods
+:object_self
+&line '115# '101# '108# '102# '32# '105# '115# '32# '114# '101# '115# '101# '114# '118# '101# '100# '32# '105# '110# '115# '105# '100# '101# '32# '111# '98# '106# '101# '99# '116# '32# '109# '101# '116# '104# '111# '100# '115# '10# '65!
+# expected an object type
+:object_role
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '110# '32# '111# '98# '106# '101# '99# '116# '32# '116# '121# '112# '101# '10# '65!
+# incompatible methods in role
+:object_contract
+&line '105# '110# '99# '111# '109# '112# '97# '116# '105# '98# '108# '101# '32# '109# '101# '116# '104# '111# '100# '115# '32# '105# '110# '32# '114# '111# '108# '101# '10# '65!
+# keep needs a zero-argument u32 observation on an object
+:object_law
+&line '107# '101# '101# '112# '32# '110# '101# '101# '100# '115# '32# '97# '32# '122# '101# '114# '111# '45# '97# '114# '103# '117# '109# '101# '110# '116# '32# '117# '51# '50# '32# '111# '98# '115# '101# '114# '118# '97# '116# '105# '111# '110# '32# '111# '110# '32# '97# '110# '32# '111# '98# '106# '101# '99# '116# '10# '65!
+# expected a nonempty edit check block with fail on rejection
+:object_block
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '97# '32# '110# '111# '110# '101# '109# '112# '116# '121# '32# '101# '100# '105# '116# '32# '99# '104# '101# '99# '107# '32# '98# '108# '111# '99# '107# '32# '119# '105# '116# '104# '32# '102# '97# '105# '108# '32# '111# '110# '32# '114# '101# '106# '101# '99# '116# '105# '111# '110# '10# '65!
+# object fields require a complete type with a finite size
+:recursive_field
+&line '111# '98# '106# '101# '99# '116# '32# '102# '105# '101# '108# '100# '115# '32# '114# '101# '113# '117# '105# '114# '101# '32# '97# '32# '99# '111# '109# '112# '108# '101# '116# '101# '32# '116# '121# '112# '101# '32# '119# '105# '116# '104# '32# '97# '32# '102# '105# '110# '105# '116# '101# '32# '115# '105# '122# '101# '10# '65!
+# methods under an object edit block need ? before ->
+:object_policy
+&line '109# '101# '116# '104# '111# '100# '115# '32# '117# '110# '100# '101# '114# '32# '97# '110# '32# '111# '98# '106# '101# '99# '116# '32# '101# '100# '105# '116# '32# '98# '108# '111# '99# '107# '32# '110# '101# '101# '100# '32# '63# '32# '98# '101# '102# '111# '114# '101# '32# '45# '62# '10# '65!
+# object keep needs a private u32 field or a nested object observation
+:law_field_error
+&line '111# '98# '106# '101# '99# '116# '32# '107# '101# '101# '112# '32# '110# '101# '101# '100# '115# '32# '97# '32# '112# '114# '105# '118# '97# '116# '101# '32# '117# '51# '50# '32# '102# '105# '101# '108# '100# '32# '111# '114# '32# '97# '32# '110# '101# '115# '116# '101# '100# '32# '111# '98# '106# '101# '99# '116# '32# '111# '98# '115# '101# '114# '118# '97# '116# '105# '111# '110# '10# '65!
+# solve one private u32 field from exactly one object keep
+:solve_field
+&line '115# '111# '108# '118# '101# '32# '111# '110# '101# '32# '112# '114# '105# '118# '97# '116# '101# '32# '117# '51# '50# '32# '102# '105# '101# '108# '100# '32# '102# '114# '111# '109# '32# '101# '120# '97# '99# '116# '108# '121# '32# '111# '110# '101# '32# '111# '98# '106# '101# '99# '116# '32# '107# '101# '101# '112# '10# '65!
+# change fields of the selected object keep
+:solve_target
+&line '99# '104# '97# '110# '103# '101# '32# '102# '105# '101# '108# '100# '115# '32# '111# '102# '32# '116# '104# '101# '32# '115# '101# '108# '101# '99# '116# '101# '100# '32# '111# '98# '106# '101# '99# '116# '32# '107# '101# '101# '112# '10# '65!
+# object keep needs one participating equation per ?
+:solve_count
+&line '111# '98# '106# '101# '99# '116# '32# '107# '101# '101# '112# '32# '110# '101# '101# '100# '115# '32# '111# '110# '101# '32# '112# '97# '114# '116# '105# '99# '105# '112# '97# '116# '105# '110# '103# '32# '101# '113# '117# '97# '116# '105# '111# '110# '32# '112# '101# '114# '32# '63# '10# '65!
+# no equation can solve just one remaining ?
+:solve_order
+&line '110# '111# '32# '101# '113# '117# '97# '116# '105# '111# '110# '32# '99# '97# '110# '32# '115# '111# '108# '118# '101# '32# '106# '117# '115# '116# '32# '111# '110# '101# '32# '114# '101# '109# '97# '105# '110# '105# '110# '103# '32# '63# '10# '65!
+# give an else branch for a computed failure code
+:solve_else
+&line '103# '105# '118# '101# '32# '97# '110# '32# '101# '108# '115# '101# '32# '98# '114# '97# '110# '99# '104# '32# '102# '111# '114# '32# '97# '32# '99# '111# '109# '112# '117# '116# '101# '100# '32# '102# '97# '105# '108# '117# '114# '101# '32# '99# '111# '100# '101# '10# '65!
+# write keep before a change with -> ?
+:solve_arrow
+&line '119# '114# '105# '116# '101# '32# '107# '101# '101# '112# '32# '98# '101# '102# '111# '114# '101# '32# '97# '32# '99# '104# '97# '110# '103# '101# '32# '119# '105# '116# '104# '32# '45# '62# '32# '63# '10# '65!
+# before needs a private field or a named edit participant
+:bad_before
+&line '98# '101# '102# '111# '114# '101# '32# '110# '101# '101# '100# '115# '32# '97# '32# '112# '114# '105# '118# '97# '116# '101# '32# '102# '105# '101# '108# '100# '32# '111# '114# '32# '97# '32# '110# '97# '109# '101# '100# '32# '101# '100# '105# '116# '32# '112# '97# '114# '116# '105# '99# '105# '112# '97# '110# '116# '10# '65!
+
+# Assignment and read-only arguments capture a versioned collection view.
+:collection_borrow
+'23128@8+@ '99 &emit '23124@)
+:collection_copy
+'t8+@ '103 &emit &next '7 &need
+'t65536< '[ &replace_copy ']
+'t@@2037411683=0= 't@4+. &word '| '[ &replace_copy ']
+&next &expression '? '23120@= '[ ', &collection_borrow ']
+'23124@=0= '[ &type ']
+'23136@ '? &callee '8+@ '99 &emit
+'t69= '[ 'r '90 &simple &answer_arm &close_arm '0) ']
+'u 'd-1+ '1060@384= '[
+'? &view_temp '? '115 &emit '? '103 &emit 'r\ '90 &simple &error_return &patch
+'416@98= '[ '69 &simple '] &end_statement '0) ']
+&numeric_status ', &end_statement '0)

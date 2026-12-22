@@ -1,0 +1,202 @@
+// Fallible calls produce the ordinary result followed by a status.
+// No status word is added to functions outside this contract.
+failCleanup() = { do location(); print "defer needs a previously declared non-failing function"; stop 65; }
+failSite() = { do location(); print "fail requires a function declared with ?"; stop 65; }
+failUnchecked() = { do location(); print "handle this call with ? or catch name => value"; stop 65; }
+failPlain() = { do location(); print "only a function declared with ? can fail"; stop 65; }
+failPropagate() = { do location(); print "use catch here or declare the caller with ?"; stop 65; }
+failMainMark() = { do location(); print "main already returns an exit status"; stop 65; }
+failForwardMark() = { do location(); print "declare a function that can fail before calling it"; stop 65; }
+failZero() = { do location(); print "failure status must be nonzero"; stop 65; }
+fallible(id) = (flags(id) & 0x10000000) != 0;
+returnShape(id, expected, shape) = {
+    mem[1172:le32] -> 0;
+    token() != '?' => shape;
+    id == 384 => failMainMark();
+    expected != 255 => failForwardMark();
+    do advance();
+    shape | 0x10000000;
+}
+
+catchWord() = {
+    token() < 65536 => false;
+    name = mem[token():le32];
+    mem[name:le32] == le"catc" and mem[name + 4] == 'h' and !isWord(mem[name + 5]);
+}
+
+// One scope-exit call is an ordinary call with arguments evaluated now.
+// The declaration arena above the current signature is free in a body.
+// Keep the function, first capture slot and prior borrow masks there.
+// Each block rewinds the arena when its closing brace is reached.
+cleanupBase() = mem[1196:le32];
+deferWord(id) = {
+    name = mem[id:le32];
+    mem[name:le32] == le"defe" and mem[name + 4] == 'r' and !isWord(mem[name + 5]);
+}
+registerCleanup() = {
+    pureRegion() => failObjectEffect();
+    do advance();
+    id = referenceName();
+    tag = kind(id);
+    tag != 3 and tag != 9 and (tag < 4096 or tag >= 65536) => failCleanup();
+    fallible(id) or owningType(resultType(id)) => failCleanup();
+    held = mem[496:le32];
+    exclusive = mem[1176:le32];
+    inputs = mem[1184:le32];
+    edits = mem[1188:le32];
+    when target()=='Q' { do qCallee(id); }
+    count = arguments(flags(id) & 0x0fffffff);
+    count != (flags(id) & 255) => failBadArgs();
+    token() == '?' or catchWord() => failCleanup();
+    first = localCount() + 1;
+    each i < count {
+        do frameSlot(0);
+        do emit(115, first + count - i - 1);
+    }
+    do appendPair(id, first);
+    do appendPair(held, exclusive);
+    do appendPair(inputs, edits);
+    endStatement();
+}
+
+// Leave the computed result on the evaluation stack under these calls.
+// An early exit emits its own path without popping the parser's state.
+// Staged proposals use the same arena as saved cleanup arguments.
+// A nested ? in an edit must stop at the last real cleanup record.
+cleanupEnd() = { mem[1276] != 0 => mem[1276:le32] >> 8; ruleEnd(); }
+emitCleanups(base) [end = cleanupEnd()] = {
+    base == end => 0;
+    at = end - 24;
+    id = mem[at:le32];
+    first = mem[at + 4:le32];
+    each i < (flags(id) & 255) { do emit(103, first + i); }
+    do emit(99, slot(id));
+    width = { kind(id) < 4096 => 1; flags(kind(id) * 16); };
+    each i < width { do simple(100); }
+    next at;
+}
+
+// Apply global effects at the lexical end, not at registration. A borrowed
+// argument stays live up to its call, including across inner blocks.
+closeCleanups(base) [end = ruleEnd()] = {
+    base == end => { mem[8232:le32] -> base; 0; }
+    at = end - 24;
+    do callEffects(mem[at:le32]);
+    do finishArguments(mem[at + 8:le32], mem[at + 12:le32],
+                       mem[at + 16:le32], mem[at + 20:le32]);
+    next at;
+}
+
+// Early exits can precede the first successful record. Leave a chain
+// in the operands until its width can be inferred from the result.
+errorReturn(temp) = {
+    do emitCleanups(cleanupBase());
+    functionName() == 384 => {
+        do emit(103, temp);
+        emit(82, 0);
+    }
+    mem[1172:le32] -> emit(89, mem[1172:le32]);
+    do emit(103, temp);
+    simple(82);
+}
+finishErrors(width) [at = mem[1172:le32]] = {
+    at == 0 => 0;
+    link = operand(at);
+    do fix(at, width);
+    do fix(at + 10, arity() + width * 256);
+    next link;
+}
+
+storeFailure(start, temp) = {
+    do emit(115, temp);
+    constant = here() == start + 10 and opcode(start) == 105;
+    constant and operand(start) == 0 => failZero();
+    when !constant {
+        do emit(103, temp);
+        do emit(105, 0);
+        do simple(1);
+        do simple(72);
+    }
+    0;
+}
+// A literal failure can return its immediate directly, even when the
+// result width will only be known later. Keep registered cleanups first.
+returnFailure(start) = {
+    here() == start + 5 and opcode(start) == 105 => {
+        code = operand(start);
+        code == 0 => failZero();
+        mem[152:le32] -> start;
+        do emitCleanups(cleanupBase());
+        mem[1172:le32] -> emit(89, mem[1172:le32]);
+        do emit(105, code);
+        simple(82);
+    }
+    temp = localCount() + 1;
+    do remember(temp);
+    do storeFailure(start, temp);
+    errorReturn(temp);
+}
+failureAnswer(ctx) = {
+    !fallible(functionName()) => failSite();
+    do advance();
+    start = here();
+    do requireInt(expression());
+    do returnFailure(start);
+    when mem[ctx + 20:le32] == 0 { mem[ctx + 20:le32] -> 3; }
+    endStatement();
+}
+
+checkedCall(id, type) = {
+    when qHole() {
+        when fallible(id) and !owningType(type) {write "H\n";true=>stop 0;}
+        when !fallible(id) and type==2 {write "O\n";true=>stop 0;}
+        write "X\n";true=>stop 0;
+    }
+    owningType(type) and catchWord() => ownershipError();
+    !fallible(id) => {
+        token() == '?' or catchWord() => failPlain();
+        type;
+    }
+    temp = localCount() + 1;
+    token() == '?' and ruleEnd() == cleanupBase() => {
+        functionName() != 384 and !fallible(functionName()) => failPropagate();
+        do advance();
+        when isWasm() { do remember(temp); do emit(126, temp); }
+        when !isWasm() { do simple(126); }
+        type;
+    }
+    do remember(temp);
+    do emit(115, temp);
+    token() == '?' => {
+        functionName() != 384 and !fallible(functionName()) => failPropagate();
+        do advance();
+        do emit(103, temp);
+        branch = simple(90);
+        do errorReturn(temp);
+        do patch(branch);
+        when isWasm() { do simple(69); }
+        type;
+    }
+    !catchWord() => failUnchecked();
+    do advance();
+    code = takeName();
+    do need(8);
+    base = live();
+    do bind(code, 1, 0, temp);
+    // Save the success value outside the conditional. The fallback
+    // may reuse its slots because it runs only after a failure.
+    first = temp + 1;
+    do remember(temp + wordCount(type));
+    do storeWords(first, type);
+    do emit(103, temp);
+    branch = simple(90);
+    mem[23092:le32] -> mem[23092:le32] + 1;
+    expression() != type => failType();
+    mem[23092:le32] -> mem[23092:le32] - 1;
+    do storeWords(first, type);
+    do patch(branch);
+    when isWasm() { do simple(69); }
+    do popScope(base);
+    each i < wordCount(type) { do emit(103, first + i); }
+    type;
+}

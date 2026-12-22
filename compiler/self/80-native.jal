@@ -1,0 +1,1719 @@
+
+// Establish the code and import positions before backpatching branches.
+// Virtual and file addresses differ for PE. Other targets round the
+// zero-initialized buffer up to their platform's load alignment.
+armDataPage(start,base) = {
+    pages = (base >> 12) -% (start >> 12);
+    0x90000013 | ((pages & 3) << 29) | ((pages >> 2) << 5);
+}
+dataPointer() = {
+    base = { tcpUsed() != 0 => dataOffset() + 4096; dataOffset(); };
+    start = { isWindows() => 4096; codeStart(); };
+    isArm() => {
+        do word32(armDataPage(start,base));
+        limit = armWordLimit();
+        limit == 0 => 0;
+        armLiteral(28, limit);
+    }
+    do word16(0x8d4c);
+    do byte8(0x3d);
+    word32(base -% start -% 7);
+}
+// Keep initialized bytes in the code image. A short entry sequence
+// copies the literal block once into the read-only language region.
+// On ARM64 the branch link gives the position of the following byte.
+// On x64 the LEA points past the 15-byte copy and jump sequence.
+nativeTexts() = {
+    count = textBytes();
+    count == 0 => 0;
+    isArm() => {
+        padded = align(count, 4);
+        do word32(0x94000001 + padded / 4);
+        do putTexts();
+        each i < padded - count { do byte8(0); }
+        nativeTables() => word32(0xaa1e03fc);
+        do word32(0xaa1e03eb);
+        do armAddress(9, textBase());
+        armKnownCopy(count);
+    }
+    nativeTables() => {
+        do word16(0x8d4c); do byte8(0x35); do word32(5);
+        do byte8(0xe9); do word32(count);
+        putTexts();
+    }
+    when textBase() == 0 { do word16(0x894c); do byte8(0xff); }
+    when textBase() != 0 { do word16(0x8d49); do byte8(0xbf); do word32(textBase()); }
+    do word16(0x8d48); do byte8(0x35); do word32(12);
+    do byte8(0xb9); do word32(count); do word16(0xa4f3);
+    do byte8(0xe9); do word32(count);
+    putTexts();
+}
+
+// A program whose only live instruction supplies its exit status can
+// place that value directly in the platform ABI register. Keep separate
+// labels for the value so a same-size edit can patch just the literal.
+constantProgram() = {
+    base = codeOrigin();
+    here() == base + 25 and opcode(base + 15) == 105 and opcode(base + 20) == 82 and operand(base + 20) == 0;
+}
+constantValueCode(n) = {
+    isArm() => armLiteral(0, n);
+    n == 0 and isRelease() => { isWindows() => word16(0xc931); word16(0xff31); }
+    when isWindows() { do byte8(0xb9); }
+    when !isWindows() { do byte8(0xbf); }
+    word32(n);
+}
+constantImage() = {
+    do setLabel(codeOrigin() + 15, position());
+    do constantValueCode(operand(codeOrigin() + 15));
+    do setLabel(codeOrigin() + 20, position());
+    isArm() => armExit();
+    xExitTail();
+}
+
+// Consume only instructions with no incoming edge. A merged operand
+// cannot be patched independently of the instruction it shares.
+following(at) = {
+    at + 5 >= here() or mem[labelBase() + 9 + at] == 1 => 0;
+    opcode(at + 5);
+}
+combine(count) = {
+    mem[300:le32] -> count;
+    0;
+}
+// A projection into consecutive stores does not need a physical copy of
+// the record on the evaluation stack. Keep the range check and the exact
+// order of stores. Reject the fusion if any store can be entered separately.
+unpackStores(at, region) = {
+    count = recordWidth(region);
+    each i < count {
+        following(at + i * 5) != 115 => false;
+    }
+    do combine(count);
+    true;
+}
+// The address and word are materialized once. X11 and W0 are scratch
+// registers. On x64 EAX must be free before REP STOSD.
+writeRun(address, value, count, arm:bool) = {
+    do combine(count * 3 - 1);
+    when arm {
+        do armAddress(11, address);
+        reg = { value == 0 => 31; do armLiteral(0, value); 0; };
+        each i < count / 2 {
+            do word32(0x29000160 + reg * 1025 + i * 65536);
+        }
+        when (count & 1) != 0 { do word32(0xb9000160 + reg + (count - 1) * 1024); }
+    }
+    when !arm {
+        do word16(0x8d49); do byte8(0xbf); do word32(address);
+        do byte8(0xb9); do word32(count);
+        when value == 0 { do word16(0xc031); }
+        when value != 0 { do byte8(0xb8); do word32(value); }
+        do word16(0xabf3);
+    }
+    0;
+}
+// An in-bounds literal source or a local, followed by a single
+// immediate update and a literal destination. The source is read before
+// any write, including overlapping or unaligned byte regions. Preserve
+// the checked arithmetic exit before storing, even for a byte result.
+nativeUpdate(at, index, use, second, arm:bool) = {
+    fromLocal = use == 103;
+    !fromLocal and (use != 105 or second != 108 and second != 111) => false;
+    pos = { fromLocal => at + 5; at + 10; };
+    step = following(pos);
+    change = step == 105;
+    !change and fromLocal => false;
+    op = { change => following(pos + 5); 0; };
+    term = { change => operand(pos + 5); 0; };
+    when change {
+        op != 43 and op != 45 and op != 141 and op != 142 and op != 144 and op != 145 => false;
+        term > 4095 => false;
+    }
+    last = { change => pos + 10; pos; };
+    storeOp = following(last);
+    storeOp != 112 and storeOp != 118 => false;
+    dest = knownAddress(operand(last + 5), storeOp, index);
+    dest == 0xffff_ffff => false;
+    value = operand(at + 5);
+    source = {
+        fromLocal => value;
+        knownAddress(operand(at + 10), second, value);
+    };
+    source == 0xffff_ffff => false;
+    do combine((last + 5 - at) / 5);
+    arm => {
+        when fromLocal { do armLocal(103, source, 3); }
+        when !fromLocal { do armFixed(second, source, 3); }
+        when term != 0 { do chainAdd(op, term, 3); }
+        do armFixed(storeOp, dest, 3);
+        true;
+    }
+    when fromLocal { do xLocal(0x8b, 0, source); }
+    when !fromLocal {
+        when second == 108 { do word16(0x0f41); do byte8(0xb6); }
+        when second == 111 { do word16(0x8b41); }
+        do xFixedField(source, 0);
+    }
+    when term != 0 {
+        sub = op == 45 or op == 142 or op == 145;
+        code = { sub => term + 8192; term; };
+        do xStep(code);
+        when op >= 141 {
+            status = { op >= 144 => 75; 71; };
+            do xTrap(status, 2);
+        }
+    }
+    when storeOp == 118 { do word16(0x8841); }
+    when storeOp == 112 { do word16(0x8941); }
+    do xFixedField(dest, 0);
+    true;
+}
+// A constant index and one side-effect-free value can be emitted
+// directly into the destination, without any evaluation stack traffic.
+directStore(at, index, arm:bool) = {
+    use = following(at);
+    use != 103 and use != 105 => false;
+    op = following(at + 5);
+    op != 118 and op != 112 => mem[296:le32] == 0 and nativeUpdate(at, index, use, op, arm);
+    address = knownAddress(operand(at + 10), op, index);
+    address == 0xffff_ffff => false;
+    value = operand(at + 5);
+    when isRelease() and use == 105 and op == 112 and (arm or !xLive()) {
+        count = repeatedWords(at, address, value);
+        count >= 5 => { do writeRun(address, value, count, arm); true; }
+    }
+    do combine(2);
+    when arm {
+        reg = {
+            use == 103 and armPinned(value) => armEntryReg(value);
+            use == 103 => { do armLocal(103, value, 0); 0; }
+            value == 0 => 31;
+            do armLiteral(0, value);
+            0;
+        };
+        do armFixed(op, address, reg);
+    }
+    when !arm { do xFixedStore(op, address, use, value); }
+    true;
+}
+// A previous unsigned test is useful only if every path reaching
+// the access passed it. Check all incoming edges of this short span.
+// A forward jump inside the span may not bypass a local definition.
+extentClosed(first, last) = {
+    frame = mem[8472:le32];
+    each i in 1..257 {
+        p = frame + 5 * i;
+        p >= here() or opcode(p) == 70 => p > last;
+        when opcode(p) == 74 or opcode(p) == 90 {
+            goal = operand(p) & 0x7fff_ffff;
+            when goal > first and goal <= last {
+                p < first or p >= goal => false;
+                each j in 1..(goal - p) / 5 {
+                    opcode(p + 5 * j) == 115 => false;
+                }
+            }
+        }
+    }
+    false;
+}
+
+// Return an inclusive upper bound for a transfer. UINT_MAX means the
+// length is already proven safe. Walk at most 48 JIR operations and
+// follow only exact local copies and constant left shifts. Calls,
+// indirect updates and all other unfamiliar operations end the proof.
+extentLimit(at, slotNo, maximum) = {
+    frame = mem[8472:le32];
+    at < frame + 10 or at > frame + 1280 or opcode(frame) != 70 => maximum;
+    item := slotNo;
+    cap := maximum;
+    each i in 1..49 {
+        at - frame <= i * 5 => maximum;
+        p = at - i * 5;
+        op = opcode(p);
+        when op == 115 and operand(p) == item {
+            p <= frame + 5 or following(p - 5) != 115 => maximum;
+            prior = opcode(p - 5);
+            // A successful range read returns at most its owner's
+            // capacity, also on EOF. Reject a join after the read, a
+            // smaller destination or a later write to the count.
+            prior == 73 and operand(p - 5) < 32 and !isList(operand(p - 5))
+                and bufferSize(operand(p - 5)) <= cap and extentClosed(p - 5, at) => 0xffff_ffff;
+            prior == 105 => {
+                operand(p - 5) <= cap and extentClosed(p - 5, at) => 0xffff_ffff;
+                maximum;
+            }
+            when prior == 103 { value = operand(p - 5); item -> value; }
+            when prior == 5 {
+                p < frame + 20 or opcode(p - 15) != 103 or following(p - 15) != 105
+                    or following(p - 10) != 5 => maximum;
+                amount = operand(p - 10);
+                source = operand(p - 15);
+                cap -> cap >> (amount & 31);
+                item -> source;
+            }
+            prior != 103 and prior != 5 => maximum;
+        }
+        when op == 90 and p >= frame + 20 and p + 15 <= at
+            and (operand(p) & 0x7fff_ffff) == p + 15 and opcode(p + 5) == 105
+            and (opcode(p + 10) == 82 or opcode(p + 10) == 120)
+            and opcode(p - 15) == 103 and operand(p - 15) == item
+            and following(p - 15) == 105 and following(p - 5) == 90 {
+            cmp = following(p - 10);
+            value = operand(p - 10);
+            safe = cmp == 62 and value <= cap or cmp == 4 and value != 0 and value - 1 <= cap;
+            safe and extentClosed(p - 15, at) => 0xffff_ffff;
+        }
+        when (op == 73 or op == 79) and p >= frame + 15 and opcode(p - 10) == 105
+            and operand(p - 10) == 0 and following(p - 10) == 103 and operand(p - 5) == item
+            and following(p - 5) == op {
+            region = operand(p);
+            region < 32 and !isList(region) and bufferSize(region) <= cap
+                and extentClosed(p - 10, at) => 0xffff_ffff;
+        }
+        op > 6 and op != 38 and op != 60 and op != 62 and op != 73 and op != 74
+            and op != 79 and op != 82 and op != 90 and op != 103 and op != 105
+            and op != 111 and op != 114 and op != 115 and op != 119 and op != 120 => maximum;
+    }
+    maximum;
+}
+
+// If only the upper endpoint is dynamic, 0..last needs a single
+// unsigned bound. The argument is fetched before the I/O can change it.
+// All three operations have to belong to the same straight-line block.
+literalRange(at, first, arm:bool) = {
+    use = following(at);
+    dynamic = use == 103 and first == 0 and !inRegisterFrame();
+    use != 105 and !dynamic => false;
+    op = following(at + 5);
+    op != 73 and op != 79 => false;
+    region = operand(at + 10);
+    last = operand(at + 5);
+    region > 32 or !dynamic and (first > last or last > bufferSize(region)) => false;
+    size = bufferSize(region);
+    limit = { dynamic => extentLimit(at, last, size); size; };
+    base = bufferBase(region) + first;
+    do combine(2);
+    arm and !isWindows() and !sharedIO(op) => {
+        do armSpill();
+        mem[296:le32] -> armPinRange(at, op, base, last - first, limit, dynamic, isDarwin());
+        true;
+    }
+    when arm {
+        do armSpill();
+        dynamic and armPinned(last) and !sharedIO(op) => {
+            when op == 73 { mem[296:le32] -> 1; }
+            do armPinWin(op, base, last, limit);
+            true;
+        }
+        when dynamic {
+            do armLocal(103, last, 10);
+            do armUpper(10, limit);
+        }
+        do armLiteral(9, base);
+        when !dynamic { do armLiteral(10, last - first); }
+        do armIO(op);
+    }
+    when !arm {
+        do xSpill();
+        !isWindows() and (!dynamic or last -% 1 < mem[8707]) and !sharedIO(op) => {
+            mem[296] -> xPinSpan(at, op, base, last - first, limit, dynamic, isDarwin());
+            true;
+        }
+        isWindows() and dynamic and last -% 1 < mem[8707] and !sharedIO(op) => {
+            when xPinWin(at, op, base, last, limit) { mem[296] -> 1; }
+            true;
+        }
+        when dynamic {
+            do byte8(0x44); do xLocal(0x8b, 1, last);
+            when limit != 0xffff_ffff {
+                do word16(0x8141); do byte8(0xf9);
+                do word32(limit);
+                do xValidRange(0x76);
+            }
+        }
+        !sharedIO(op) => {
+            when !dynamic { do word16(0xb941); do word32(last - first); }
+            do xInlineSpan(op, base);
+            true;
+        }
+        when base == 0 { do word16(0x3145); do byte8(0xc0); }
+        when base != 0 { do word16(0xb841); do word32(base); }
+        when !dynamic { do word16(0xb941); do word32(last - first); }
+        do xTransfer(op);
+    }
+    true;
+}
+// Helpers are issued after the last terminal instruction. A single use
+// remains inline. Windows system calls preserve X24 but replace X30.
+ioHelper(op, arm:bool) = {
+    !sharedIO(op) => 0;
+    slotAddr = ioSlot(op);
+    when mem[283] == 1 { do resolveLabel(slotAddr + 220, arm); }
+    mem[slotAddr:le32] -> position();
+    op == 113 => { arm => armFormat(); xFormat(); }
+    arm => {
+        when isWindows() and op != 79 { do word32(0xaa1e03f8); }
+        do armIOBody(op);
+        isWindows() => word32(0xd65f0300);
+        word32(0xd65f03c0);
+    }
+    when op == 119 { do byte8(0x50); }
+    do xTransferBody(op);
+    byte8(0xc3);
+}
+// A scalar self call immediately returned by its caller can reuse the
+// frame. Arguments are already evaluated, so install them in reverse
+// order and restart before any local initializers. A deferred action,
+// independent return label or multiple results prevent this rewrite.
+tailSelf(at, frame, arm:bool) = {
+    !isRelease() or entryBody() or frame != mem[8472:le32] or following(at) != 82 => false;
+    shape = operand(frame);
+    count = (shape >> 8) & 255;
+    shape >= 65536 or count > 8 or operand(at + 5) != count => false;
+    each i < count {
+        when arm { do armLower(at, 115, 129 + i); }
+        when !arm { do xLower(at, 115, 129 + i); }
+    }
+    do combine(1);
+    slots = shape & 255;
+    when arm {
+        do word32(0xd10003bf + armLocalArea(slots));
+        do armInstruction(74, frame + 5);
+    }
+    when !arm {
+        do byte8(0x48);
+        when slots == 0 { do word16(0xec89); }
+        when slots != 0 { do xLocal(0x8d, 4, slots); }
+        back = frame + 5;
+        goal = { position() + 2 - label(back) <= 128 => back | 0x8000_0000; back; };
+        do xInstruction(74, goal);
+    }
+    true;
+}
+// Select one word from a multi-value result. The last words may still
+// reside in registers. The remaining words are in reverse order at SP.
+// Only the selected word needs loading. No spill or temporary is needed.
+xDropSlots(words) = {
+    words == 0 => 0;
+    words < 4 => { each i < words { do byte8(0x59); } 0; }
+    words < 16 => { do word16(0x8348); do byte8(0xc4); byte8(words * 8); }
+    do word16(0x8148); do byte8(0xc4); word32(words * 8);
+}
+selectResult(arg, arm:bool) = {
+    count = arg >> 8;
+    index = arg & 255;
+    cached = mem[296:le32];
+    cached >= count => {
+        dest = 3 + cached - count;
+        mem[296:le32] -> cached - count + 1;
+        when index != 0 { do word32(0x2a0003e0 + (dest + index) * 65536 + dest); }
+        0;
+    }
+    mem[296:le32] -> 1;
+    stacked = count - cached;
+    offset = { index < stacked => stacked - 1 - index; 0; };
+    arm => {
+        when index < stacked { do word32(0xb94003e3 + offset * 4096); }
+        when index > stacked { do word32(0x2a0003e3 + (index - stacked + 3) * 65536); }
+        word32(0x910003ff + stacked * 16384);
+    }
+    index == stacked => xDropSlots(stacked);
+    offset == 0 => { do byte8(0x58); xDropSlots(stacked - 1); }
+    when offset < 16 { do word32(0x24448b + (offset << 27)); }
+    when offset >= 16 { do word16(0x848b); do byte8(0x24); do word32(offset * 8); }
+    xDropSlots(stacked);
+}
+// Consecutive discards never need to read the discarded payload. Consume
+// cached values first, then advance SP once. Stop before any branch target.
+dropValues(at, arm:bool) = {
+    count [n = 1] = {
+        n == 255 or following(at + (n - 1) * 5) != 100 => n;
+        next n + 1;
+    };
+    do combine(count - 1);
+    cached = mem[296:le32];
+    count <= cached => { mem[296:le32] -> cached - count; 0; }
+    mem[296:le32] -> 0;
+    words = count - cached;
+    arm => word32(0x910003ff + words * 16384);
+    xDropSlots(words);
+}
+// The caller's frame fixes the width of a failed return, even when the
+// callees have different result types. No cleanup is pending at this point.
+// Each frame has one failure path. The success path consumes only the status.
+armStatus() = {
+    depth = armDepth();
+    from = {
+        depth == 0 => { do armPop(); 0; }
+        mem[296:le32] -> depth - 1;
+        depth + 2;
+    };
+    site = position();
+    // Each shared handler reads the same register. Keep its number
+    // above the 28-bit image offset so successful calls need no MOV.
+    prior = mem[8480:le32];
+    handler = prior & 0x0fff_ffff;
+    handler != 0 and (prior >> 28) == from => {
+        site - handler <= 1048576 => word32(0x35000000 + (((handler -% site) >> 2) & 0x7ffff) * 32 + from);
+        do word32(0x34000040 + from);
+        word32(0x14000000 + (((handler -% position()) >> 2) & 0x03ff_ffff));
+    }
+    do word32(0);
+    mem[8480:le32] -> position() + (from << 28);
+    shape = operand(mem[8472:le32]) >> 8;
+    dest = { shape >= 256 and shape < 1536 => 3 + (shape >> 8); 0; };
+    when dest != from { do word32(0x2a0003e0 + from * 65536 + dest); }
+    when shape < 256 { do armReturn(shape); }
+    when dest != 0 {
+        each i < (shape >> 8) { do armLiteral(3 + i, 0); }
+        do armEndSmall(shape);
+    }
+    when shape >= 1536 {
+        each i < (shape >> 8) { do word32(0xb81f0fff); }
+        do armPush();
+        do armReturnWords(shape);
+    }
+    image32(site, 0x34000000 + (position() - site) * 8 + from);
+}
+// A successful edit has materialized the new fields in their local
+// slots. They are also still live in the return registers. Reuse them
+// for a following straight-line scalar assignment. Stop at any incoming
+// edge, foreign right operand or operation needing a conflicting register.
+// Directly consume fields still in return registers. A checked add or
+// subtract can follow the first field. A second update may join only
+// when its operands all precede the store and are disjoint from it.
+freshChecked(start, first, width) = {
+    following(start) != 103 or following(start + 10) != 105 => 0;
+    op = following(start + 5);
+    !regOperation(op) => 0;
+    amount = operand(start + 15);
+    amount == 0 or amount > 4095 => 0;
+    checked = following(start + 15);
+    checked != 141 and checked != 142 and checked != 144 and checked != 145 => 0;
+    following(start + 20) != 115 => 0;
+    local = operand(start + 25);
+    (local -% first) < width => 0;
+    mem[8512:le32] -> 65536 + op * 256 + operand(start + 5);
+    mem[8516:le32] -> 131072 + (checked - 141) * 4096 + amount;
+    last = start + 25;
+    when following(last) == 103 and operand(last + 5) == local and following(last + 5) == 130
+        and following(last + 10) == 115 and operand(last + 15) == local {
+        pair = operand(last + 10);
+        (pair & 32768) != 0 => {
+            mem[8520:le32] -> 65536 + (pair & 32767);
+            mem[8524:le32] -> 65536 + (pair >> 16);
+            mem[8508:le32] -> last + 15;
+            8528;
+        }
+    }
+    mem[8508:le32] -> last;
+    8520;
+}
+freshImmediate(code, arm:bool, reg) = {
+    kindOp = (code - 131072) >> 12;
+    subtract = kindOp == 1 or kindOp == 4;
+    status = { kindOp >= 3 => 75; 71; };
+    amount = code & 4095;
+    arm => {
+        subtract => {
+            do word32(0x71000000 + amount * 1024 + reg * 33);
+            armTrap(status, 0x54000003, 0x54000002);
+        }
+        do word32(0x31000000 + amount * 1024 + reg * 33);
+        armTrap(status, 0x54000002, 0x54000003);
+    }
+    field = { subtract => 5; 0; };
+    do xRegImm(2, field, amount);
+    xTrap(status, 2);
+}
+freshFields(at, first, width) = {
+    following(at) != 103 => 0;
+    start = at + 5;
+    guarded = freshChecked(start, first, width);
+    end = { guarded != 0 => guarded; regPlan(start); };
+    end == 0 => 0;
+    last = mem[8508:le32];
+    opcode(last) != 115 => 0;
+    arm = isArm();
+    !arm and following(last) == 103 and operand(last) == operand(last + 5) => 0;
+    steps = (end - 8512) / 4;
+    sawField := false;
+    each i < steps {
+        code = mem[8512 + 4 * i:le32];
+        when code >= 65536 and code < 131072 {
+            (code & 255) -% first >= width => 0;
+            op = (code >> 8) & 127;
+            !arm and (op == 5 or op == 6) => 0;
+            sawField -> true;
+        }
+    }
+    !sawField => 0;
+    src = operand(start);
+    // A forwarded receiver has no stack copy until its next spill.
+    arm and armDepth() != 0 and (src -% first < width or operand(last) -% first < width) => 0;
+    carry = arm and armDepth() != 0;
+    carry and mem[8705] != 0 and (src != mem[8705] or operand(last) != src) => 0;
+    reg = { carry => 17; 0; };
+    when arm { do armLocal(103, src, reg); }
+    when !arm { do xLocal(0x8b, 2, src); }
+    each i < steps {
+        code = mem[8512 + 4 * i:le32];
+        when code >= 131072 { do freshImmediate(code, arm, reg); }
+        when code < 65536 {
+            when arm { do armStep(code, reg); }
+            when !arm { do xRegStep(2, code); }
+        }
+        when code >= 65536 and code < 131072 {
+            offset = (code & 255) - first;
+            op = (code >> 8) & 127;
+            when arm { do word32(armOpBits(op) + (3 + offset) * 65536 + reg * 33); }
+            when !arm {
+                instruction = { op == 42 => 0xaf; xOperation(op) - 2; };
+                do xRegPair(instruction, 2, xResultReg(width - offset));
+            }
+        }
+    }
+    when arm and !carry { do armLocal(115, operand(last), 0); }
+    when carry { mem[8705] -> operand(last); }
+    when !arm { do xLocal(0x89, 2, operand(last)); }
+    (last - at) / 5;
+}
+// A statement starts with an empty evaluation stack. If the receiver
+// ends at SP, its fields already occupy the exact outgoing argument slots.
+// Multi-word returns replace those slots, followed by a single status.
+// Any extra local or recovery arm needs the ordinary value copy instead.
+// A propagated edit consumes the former stack slots. Do not recreate
+// them between consecutive edits if evaluation only needs unrelated
+// locals and arithmetic. Any other edge or read uses the regular spill.
+armCanCarry(at, arg, width) = {
+    following(at) != 128 or operand(at + 5) != arg => 0;
+    start = at + 5;
+    call [p = start] = {
+        p - start >= 100 => 0;
+        op = following(p);
+        op == 99 => p + 5;
+        op == 103 and operand(p + 5) -% (arg & 255) < width => 0;
+        op == 103 or op == 105 or regOperation(op) or op >= 141 and op <= 146 => next p + 5;
+        0;
+    };
+    call != 0 and armPacked(operand(operand(call))) == width + 1 => call;
+    0;
+}
+// The complete checked leaf above uses W0 and W3..W16. W17 can
+// retain one scalar between consecutive edits, but only on a straight
+// success path into another immediate in-place commit. Consult the proof
+// installed by nativeTargets before emitting either function.
+armReuse(call, arg) = {
+    call == 0 or following(call) != 126 or following(call + 5) != 129 or operand(call + 10) != arg => false;
+    frame = mem[8472:le32];
+    callee = operand(call);
+    frame != entry() and callee < frame and opcode(callee + 5) == 139
+        and mem[labelBase() + 9 + callee] == 2;
+}
+// A straight return tail cannot observe this receiver again. A jump,
+// call, other effect, or direct or packed field load retains the stores.
+armCarry(at, arg, width) = {
+    first = arg & 255;
+    used = freshFields(at, first, width);
+    last = at + used * 5;
+    call = armCanCarry(last, arg, width);
+    when mem[8705] != 0 and !armReuse(call, arg) {
+        do armLocal(115, mem[8705], 17);
+        mem[8705] -> 0;
+    }
+    call != 0 => combine(used + 1);
+    armDeadReceiver(last, first, width) => {
+        mem[296:le32] -> 0;
+        combine(used);
+    }
+    do armSpill();
+    combine(used);
+}
+receiverRange(at, op, arg, arm:bool) = {
+    first = arg & 255;
+    width = (arg >> 8) & 255;
+    last = first + width - 1;
+    arg >= 65536 and last == (operand(mem[8472:le32]) & 255) => {
+        // An in-place call consumes the old local slots. Materialize the
+        // returned register words only after the status check succeeds.
+        op == 128 => 0;
+        arm and armDepth() == width => armCarry(at, arg, width);
+        arm => armSpill();
+        xSpill();
+    }
+    arm and op == 129 and armDepth() >= width => {
+        mem[296:le32] -> armDepth() - width;
+        each i < width { do armLocal(115, first + i, armDepth() + 3 + i); }
+        armDepth() == 0 => combine(freshFields(at, first, width));
+        0;
+    }
+    when arm { do armSpill(); }
+    when !arm { do xSpill(); }
+    each i < width {
+        when op == 128 {
+            when arm { do armLocal(103, first + i, 0); do armPush(); }
+            when !arm { do xLocal(0xff, 6, first + i); }
+        }
+        when op == 129 {
+            when arm { do armPop(); do armLocal(115, last - i, 0); }
+            when !arm { do xLocal(0x8f, 0, last - i); }
+        }
+    }
+    0;
+}
+// A unary recursive call shares W0 / EAX with its result. The base
+// case can therefore return its input without issuing a move.
+registerArgs(frame, arm:bool) = {
+    mem[labelBase() + 4 + frame] >= 9 => {
+        arm => {
+            depth = armDepth();
+            depth == 0 => armPop();
+            mem[296:le32] -> depth - 1;
+            do armSpill();
+            word32(0x2a0003e0 + (2 + depth) * 65536);
+        }
+        xLive() => { mem[296] -> 0; 0; }
+        do byte8(0x59);
+        word16(0xc889);
+    }
+    n = (operand(frame) >> 8) & 255;
+    arm => {
+        // A zero-argument getter can become a load in the next free
+        // register. An actual BL still spills its inputs in armCall.
+        n == 0 => 0;
+        depth = armDepth();
+        saved = { depth > n => depth - n; 0; };
+        each i < saved { do word32(0xf81f0fe3 + i); }
+        held = depth - saved;
+        each i < held { do word32(0x2a0003eb + (2 + depth - i) * 65536 + i); }
+        each i in held..n { do word32(0xf84107eb + i); }
+        mem[296:le32] -> 0;
+        0;
+    }
+    n == 0 => xSpill();
+    first = {
+        xLive() => { do word16(0xc789); mem[296] -> 0; 1; }
+        0;
+    };
+    each i in first..n {
+        reg = xParam(i);
+        when reg >= 8 { do byte8(0x41); }
+        do byte8(0x58 + (reg & 7));
+    }
+    0;
+}
+// Exactly one jump may enter this catch, at its join. The temporary
+// holding the value must not be used after the selection. Test the
+// returned status before touching either destination.
+selectStatus(at, arm) = {
+    mem[8705] != 0 or mem[8484:le32] != 0 or at + 40 >= here() => 0;
+    opcode(at + 5) != 115 or opcode(at + 10) != 115 or opcode(at + 15) != 103
+        or opcode(at + 20) != 90 or (operand(at + 20) & 0x7fff_ffff) != at + 35
+        or opcode(at + 25) != 103 or opcode(at + 30) != 115
+        or opcode(at + 35) != 103 or opcode(at + 40) != 115 => 0;
+    status = operand(at + 5);
+    value = operand(at + 10);
+    status == 0 or status > 128 or value == 0 or value > 128 or status == value
+        or operand(at + 15) != status or operand(at + 25) != status
+        or operand(at + 30) != value or operand(at + 35) != value or operand(at + 40) != status => 0;
+    first = mem[8472:le32];
+    at <= first or at > first + 1240 => 0;
+    clear [p = first + 5] = {
+        p >= here() or opcode(p) == 70 => p > at + 40;
+        p - first > 1280 => false;
+        when p != at + 20 and (opcode(p) == 74 or opcode(p) == 90) {
+            dest = operand(p) & 0x7fff_ffff;
+            dest > at and dest <= at + 40 => false;
+        }
+        next p + 5;
+    };
+    !clear or !flowPrivate(at + 5, at + 45, value, 1) => 0;
+    when arm != 0 {
+        pinned = armPinned(status);
+        dst = { pinned => armEntryReg(status); 3; };
+        do word32(0x7100009f); do word32(0x1a840060 + dst);
+        when !pinned { do armLocal(115, status, dst); }
+    }
+    when arm == 0 {
+        do word32(0x450fd285); do byte8(0xc2);
+        do xLocal(0x89, 0, status);
+    }
+    do combine(8);
+    1;
+}
+// A run of independently proven scalar reads can feed the internal
+// register convention directly. Do not commit any load until the entire
+// call, including its input count and incoming edges, is known to fit.
+fixedArgs(at, arm:bool) = {
+    count [i = 0] = {
+        p = at + 10 * i;
+        kindOp = following(p);
+        kindOp != 108 and kindOp != 111 => 0;
+        knownAddress(operand(p + 5), kindOp, operand(p)) == 0xffff_ffff => 0;
+        use = following(p + 5);
+        use == 99 => i + 1;
+        use != 105 or i == 5 => 0;
+        next i + 1;
+    };
+    count == 0 => 0;
+    callee = operand(at + 10 * count);
+    mem[labelBase() + 4 + callee] != 2 or ((operand(callee) >> 8) & 255) != count => 0;
+    emitArgs [i = 0] = {
+        i == count => 2 * count;
+        p = at + 10 * i;
+        op = opcode(p + 5);
+        addr = knownAddress(operand(p + 5), op, operand(p));
+        index = count - i - 1;
+        when arm {
+            dst = 11 + index;
+            op == 111 and index != 0 and addr <= 252 and (addr & 3) == 0
+                and opcode(p + 15) == 111 and knownAddress(operand(p + 15), 111, operand(p + 10)) == addr + 4 => {
+                do word32(0x29400260 + (addr << 13) + (dst - 1) * 1024 + dst);
+                next i + 2;
+            }
+            do armFixed(op, addr, dst);
+        }
+        when !arm {
+            dst = xParam(index);
+            prefix = { dst >= 8 => 0x45; 0x41; };
+            do byte8(prefix);
+            when op == 108 { do word16(0xb60f); }
+            when op == 111 { do byte8(0x8b); }
+            do xFixedField(addr, (dst & 7) * 8);
+        }
+        next i + 1;
+    };
+    emitArgs;
+}
+// The entire argument list consists of locals or literals. Do not
+// materialize it on the evaluation stack only to pop it for the call.
+// Check all incoming edges here since a later backedge may cross the run.
+directArgs(at, n, arm:bool) = {
+    callAt = at + n * 5;
+    frame = operand(callAt);
+    !registerCallee(frame) => false;
+    unary = mem[labelBase() + 4 + frame] >= 9;
+    each i < n {
+        pos = at + i * 5;
+        op = opcode(pos);
+        op != 103 and op != 105 or mem[labelBase() + 9 + pos] == 1 => false;
+    }
+    when arm { do armSpill(); }
+    when !arm { do xSpill(); }
+    // x64 can address EDI and ESI without a REX prefix. Produce those
+    // first so later constants can be formed relative to either one.
+    each i < n {
+        slotNo = { arm => n - 1 - i; i; };
+        pos = callAt - (slotNo + 1) * 5;
+        src = operand(pos);
+        literal = opcode(pos) == 105;
+        when arm {
+            to = { unary => 0; 11 + slotNo; };
+            when literal { do armLiteral(to, src); }
+            when !literal { do armLocal(103, src, to); }
+        }
+        when !arm {
+            reg = { unary => 0; xParam(slotNo); };
+            when literal { do xLiteralArg(at, n, reg, src); }
+            when !literal {
+                when reg >= 8 { do byte8(0x44); }
+                do xLocal(0x8b, reg & 7, src);
+            }
+        }
+    }
+    when arm { do armCall(callAt, frame); }
+    when !arm { do xLower(callAt, 99, frame); }
+    do combine(n + mem[300:le32]);
+    true;
+}
+// Plan at most sixteen fault-free operations. The first right operand
+// can read the destination before it is changed. Later reads require the
+// old value to survive, except on a return into the separate result register.
+regPlan(at) [pos = at, end = 8512] = {
+    op = following(pos);
+    op == 115 or op == 83 or op == 82 => {
+        end == 8512 or op == 82 and operand(pos + 5) >= 256 => 0;
+        when op != 82 {
+            to = operand(pos + 5);
+            each i in 1..(end - 8512) / 4 {
+                readStep = mem[8512 + i * 4:le32];
+                readStep >= 65536 and (readStep & 255) == to => 0;
+            }
+        }
+        mem[8508:le32] -> pos + 5;
+        end;
+    }
+    end > 8568 => 0;
+    op == 130 or op == 97 or op == 80 => {
+        code = operand(pos + 5);
+        a = { op == 130 => 65536 + (code & 32767); code & 65535; };
+        b = { op == 130 and (code & 32768) != 0 => 65536 + (code >> 16); code >> 16; };
+        mem[end:le32] -> a;
+        mem[end + 4:le32] -> b;
+        next pos + 5, end + 8;
+    }
+    op != 103 and op != 105 => 0;
+    kindOp = following(pos + 5);
+    !regOperation(kindOp) => 0;
+    value = operand(pos + 5);
+    op == 105 and value > 8191 => 0;
+    packed = { op == 103 => 65536 + kindOp * 256 + value; stepWord(pos + 5); };
+    mem[end:le32] -> packed;
+    next pos + 10, end + 4;
+}
+// Simultaneous update Y,X <- X,Y op X. Match operands and stores by
+// identity, and refuse interior branch targets. The unguarded form
+// retains both the divide-by-zero check and the original evaluation order.
+pairOperation(at, index) = {
+    following(at) != 103 or following(at + 5) != 103 or operand(at + 10) != index => 0;
+    other = operand(at + 5);
+    other == index => 0;
+    op = following(at + 10);
+    op != 37 and op != 47 and !regOperation(op) => 0;
+    following(at + 15) != 115 or operand(at + 20) != index
+        or following(at + 20) != 115 or operand(at + 25) != other => 0;
+    op;
+}
+rotatePair(at, index, arm:bool, guarded:bool) = {
+    op = pairOperation(at, index);
+    op == 0 => false;
+    other = operand(at + 5);
+    when guarded {
+        other != operand(at - 10) or following(at + 25) != 74 => false;
+        (operand(at + 30) & 0x7fff_ffff) != at - 30 => false;
+        at + 35 != here() and opcode(at + 35) != 70 => false;
+    }
+    when arm { do armRotate(op, index, other, guarded); }
+    when !arm { do xRotate(op, index, other, guarded); }
+    size = { guarded => 12; 5; };
+    do combine(size);
+    true;
+}
+// Rotate a complete scalar loop only when its guard, update and backedge
+// have no other predecessors. Evaluate the accumulator with the old count,
+// then consume the flags of the counter step. A zero count skips all work.
+countedRegisterLoop(at, index, goal, arm:bool) = {
+    body = at + 30;
+    (goal & 0x7fff_ffff) != body or at != mem[8472:le32] + 5 => false;
+    body >= here() or following(at + 15) != 103 or following(at + 20) != 82 or operand(at + 25) >= 256 or opcode(body) != 103 => false;
+    state = operand(body);
+    state == index => rotatePair(body, index, arm, true);
+    end = regPlan(body);
+    end == 0 => false;
+    last = mem[8508:le32];
+    opcode(last) != 115 or operand(last) != state or following(last) != 65 or following(last + 5) != 74 => false;
+    step = operand(last + 5);
+    (step & 255) != index or (operand(last + 10) & 0x7fff_ffff) != at => false;
+    last + 15 != here() and opcode(last + 15) != 70 => false;
+    answer = operand(at + 20);
+    when arm { do armCounted(index, state, end, step, answer); }
+    when !arm { do xCounted(index, state, end, step, answer); }
+    do combine((last + 10 - at) / 5);
+    true;
+}
+registerExpression(at, index, arm:bool) = {
+    mem[8596:le32] -> 0;
+    op = following(at);
+    when op == 103 or op == 105 {
+        cmp = following(at + 5);
+        comparison(cmp) and following(at + 10) == 90 => {
+            right = operand(at + 5);
+            goal = operand(at + 15);
+            op == 105 and right == 0 and cmp == 1 and countedRegisterLoop(at, index, goal, arm) => true;
+            when arm {
+                op == 105 and right >= 4096 => false;
+                do armRegBranch(at, cmp, index, right, op == 103, goal);
+            }
+            when !arm { do xRegBranch(cmp, index, right, op == 103, goal); }
+            do combine(3);
+            true;
+        }
+    }
+    op == 103 and rotatePair(at, index, arm, false) => true;
+    // A private packed chain can consume the original argument without
+    // first copying it to the local that will hold the final result.
+    base = {
+        op == 115 and following(at + 5) == 71 and operand(at + 10) == operand(at + 5) => at + 10;
+        at;
+    };
+    end = regPlan(base);
+    end == 0 => false;
+    storeAt = mem[8508:le32];
+    last = {
+        opcode(storeAt) != 82 and following(storeAt) == 103 and operand(storeAt + 5) == operand(storeAt)
+            and following(storeAt + 5) == 82 and operand(storeAt + 10) < 256 => storeAt + 10;
+        storeAt;
+    };
+    to = { opcode(last) == 82 => 0; operand(last); };
+    when arm { do armRegSteps(index, end, to); }
+    when !arm { do xRegSteps(index, end, to); }
+    do combine((last - at) / 5);
+    true;
+}
+// Copy directly between scalar slots. Do not disturb the expression
+// stack or use the return register for a temporary round trip.
+registerCopy(at, op, value, arm:bool) = {
+    to = operand(at + 5);
+    do combine(1);
+    op == 103 and value == to => 0;
+    reg = registerSlot(to);
+    arm => {
+        op == 105 => armLiteral(11 + reg, value);
+        armLocal(103, value, 11 + reg);
+    }
+    op == 105 => xLiteralArg(at, 1, xParam(reg), value);
+    xRegPair(0x8b, xParam(reg), xParam(registerSlot(value)));
+}
+// Form a one-word argument directly in the callee's input register.
+// Flush older results before touching any argument or calling another frame.
+offsetArgument(at, index, arm:bool) = {
+    following(at) != 105 => false;
+    op = following(at + 5);
+    op != 43 and op != 45 or following(at + 10) != 99 => false;
+    frame = operand(at + 15);
+    !registerCallee(frame) or ((operand(frame) >> 8) & 255) != 1 => false;
+    amount = operand(at + 5);
+    amount > 8191 => false;
+    code = { op == 43 => amount; amount + 8192; };
+    to = { mem[labelBase() + 4 + frame] >= 9 => 0; arm => 11; 7; };
+    when arm {
+        do armSpill();
+        src = {
+            inRegisterFrame() => 11 + registerSlot(index);
+            do armLocal(103, index, to);
+            to;
+        };
+        do armStepBits(code, src * 32 + to);
+        do armCall(at + 15, frame);
+    }
+    when !arm {
+        do xSpill();
+        when inRegisterFrame() { do xLea(to, xParam(registerSlot(index)), 0, xSignedStep(code)); }
+        when !inRegisterFrame() {
+            do xLocal(0x8b, to, index);
+            do xRegStep(to, code);
+        }
+        do xLower(at + 15, 99, frame);
+    }
+    do combine(3 + mem[300:le32]);
+    true;
+}
+// A guarded scalar recurrence can end with two self calls, each
+// taking the original argument plus a constant. The base case still
+// returns before any save. The order and number of calls stay intact.
+// Defer saving the argument while the second guard and both calls
+// can use the incoming register. Nothing may enter the guarded body or
+// return here after the argument has been saved on the longer path.
+treeSumGuard(at,frame) = {
+    at != frame + 35 or at + 70 >= here() or opcode(at) != 103 or operand(at) != 129
+        or following(at) != 105 or operand(at + 5) >= 4096 or following(at + 5) != 60
+        or following(at + 10) != 90 or operand(at + 15) != at + 70 => false;
+    each i in 4..14 { following(at + i * 5 - 5) == 0 => false; }
+    op = opcode(at + 60);
+    op != 43 and op != 141 or opcode(at + 65) != 82 or operand(at + 65) != 1 => false;
+    treeSumStep(at + 20,frame) -% 1 >= 4095 or treeSumStep(at + 40,frame) -% 1 >= 4095
+        or opcode(at + 30) != 45 or opcode(at + 50) != 45 => false;
+    tail [p=at + 70] = {
+        p >= here() or opcode(p) == 70 => true;
+        opcode(p) == 74 or opcode(p) == 90 or opcode(p) == 131 => false;
+        next p + 5;
+    };
+    tail;
+}
+recursiveOffset(at, frame) = {
+    opcode(at) != 103 or operand(at) != 129 or following(at) != 105
+        or following(at + 10) != 99 or operand(at + 15) != frame => 65536;
+    op = following(at + 5);
+    delta = operand(at + 5);
+    delta > 8191 => 65536;
+    op == 43 => delta;
+    op == 45 => delta + 8192;
+    65536;
+}
+recurCall(frame, arm:bool) = {
+    arm => word32(0x94000000 + (((destination(frame) -% position()) >> 2) & 0x03ff_ffff));
+    do byte8(0xe8);
+    word32(destination(frame) -% position() -% 4);
+}
+recurPair(at, arm:bool) = {
+    at + 45 >= here() or following(at + 40) != 82 or operand(at + 45) != 1
+        or following(at + 15) != 103 or mem[296:le32] != 0 => false;
+    op = following(at + 35);
+    !regOperation(op) and op != 141 => false;
+    frame = mem[8472:le32];
+    left = recursiveOffset(at, frame);
+    right = recursiveOffset(at + 20, frame);
+    left >= 65536 or right >= 65536 => false;
+    do combine(9);
+    arm => {
+        // Save the input and link once. Reuse the input slot for the
+        // first result once its old value is in W2. Large deltas use W1.
+        do word32(0xa9bf7be0);
+        do armStepBits(left, 0);
+        do recurCall(frame, true);
+        do word32(0xb94003e2);
+        do word32(0xb90003e0);
+        do armStepBits(right, 64);
+        do recurCall(frame, true);
+        do word32(0xa8c17be1);
+        when op == 141 {
+            do word32(0x2b00_0020);
+            do armTrap(71, 0x5400_0002, 0x5400_0003);
+        }
+        when op != 141 { do word32(armOpBits(op) + 32); }
+        do word32(0xd65f03c0);
+        true;
+    }
+    // Exchange the first result in EAX with the old input in EBX.
+    // Both recursive calls preserve the enclosing value of RBX.
+    do byte8(0x53);
+    do word16(0xc389);
+    do xLea(0, 3, 0, xSignedStep(left));
+    do recurCall(frame, false);
+    do byte8(0x93);
+    do xLea(0, 0, 0, xSignedStep(right));
+    do recurCall(frame, false);
+    when op == 45 { do word16(0xd82b); do word16(0xc38b); }
+    when op == 42 { do xRegPair(0xaf, 0, 3); }
+    when op == 5 or op == 6 {
+        do word16(0xc88b); do word16(0xc38b);
+        do word16(0xe0d3 + (op - 5) * 2048);
+    }
+    when op == 141 { do word16(0xc303); do xTrap(71, 2); }
+    when op != 141 and op != 45 and op != 42 and op != 5 and op != 6 { do xRegPair(xOperation(op) - 2, 0, 3); }
+    do word16(0xc35b);
+    true;
+}
+saveArgument(arm:bool) = {
+    mem[8484:le32] -> 9;
+    arm => { do word32(0xa9bf7bf4); word32(0x2a0003f4); }
+    do byte8(0x53);
+    word16(0xc389);
+}
+// At most two leading constants around a local computation. Normalize
+// the outer arithmetic to scale * value + bias modulo 2^32. All inner
+// operations are checked before emission and cannot branch or trap.
+affineOp(op) = op == 43 or op == 45 or op == 42;
+constantPrefix(at, outer, arm:bool) = {
+    depth = mem[296:le32];
+    depth >= 6 or depth != 0 and !arm or following(at) != 105 or following(at + 5) != 103 => false;
+    start = at + 10;
+    end [pos = start] = {
+        following(pos) != 105 => pos;
+        pos - start >= 160 or operand(pos + 5) > 8191 => 0;
+        op = following(pos + 5);
+        safe = arm and (op == 141 or op == 142 or op == 144 or op == 145) and operand(pos + 5) < 4096;
+        !safe and !regOperation(op) => 0;
+        next pos + 10;
+    };
+    end == 0 => false;
+    innerOp = following(end);
+    !affineOp(innerOp) => false;
+    outerOp = following(end + 5);
+    !affineOp(outerOp) => false;
+    inner = operand(at + 5);
+    mul = { innerOp == 42 => inner; innerOp == 43 => 1; 0 -% 1; };
+    add = { innerOp == 42 => 0; inner; };
+    // Coefficients describe wrapping operators, including negative slopes.
+    scale := { outerOp == 42 => mul *% outer; outerOp == 43 => mul; 0 -% mul; };
+    bias := { outerOp == 42 => add *% outer; outerOp == 43 => outer +% add; outer -% add; };
+    stopAt [cur = end] = {
+        cur == start => cur;
+        op = opcode(cur);
+        !affineOp(op) and op != 5 => cur;
+        n = operand(cur - 5);
+        when op == 43 { bias -> bias +% scale *% n; }
+        when op == 45 { bias -> bias -% scale *% n; }
+        when op == 42 { scale -> scale *% n; }
+        when op == 5 { scale -> scale << n; }
+        next cur - 10;
+    };
+    index = operand(start);
+    reg = 3 + depth;
+    when arm { do armLocal(103, index, reg); }
+    when !arm { do xLocal(0x8b, 0, index); }
+    each i < (stopAt - start) / 10 {
+        cur = start + 5 + 10 * i;
+        op = opcode(cur + 5);
+        when op >= 141 { do armCheckedImmediate(op, operand(cur), reg); }
+        when op < 141 {
+            step = stepWord(cur);
+            when arm { do armStep(step, reg); }
+            when !arm { do xStep(step); }
+        }
+    }
+    when arm { do armAffine(scale, bias, reg); }
+    when !arm {
+        when scale != 1 { do xTimes(scale); }
+        when bias != 0 { do xSmallImm(5, bias); }
+    }
+    mem[296:le32] -> depth + 1;
+    do combine((end - at) / 5 + 2);
+    true;
+}
+// Share the load's checked address only for two identical, side-effect
+// free expressions on a single straight-line path. following() rejects
+// labels. Require the same flat, writable region and the same width.
+// A checked u32 product and an out-of-range access both stop with 71.
+// Compare before scaling to catch wraparound in one test. A recoverable
+// product can return 75, so it must keep the ordinary pair of checks.
+nativeModify(at, index, first, arm:bool) = {
+    mem[8484:le32] >= 9 => false;
+    scaled = first == 105;
+    step = { scaled => following(at + 5); 0; };
+    amount = operand(at + 5);
+    when scaled {
+        step != 43 and step != 141 and step != 144 and step != 143 and step != 5 => false;
+        amount > 4095 or step == 143 and amount == 0 => false;
+        following(at + 10) != 103 or operand(at + 15) != index
+            or following(at + 15) != 105 or operand(at + 20) != amount
+            or following(at + 20) != step => false;
+    }
+    !scaled and amount != index => false;
+    end = { scaled => at + 25; at + 5; };
+    load = following(end);
+    load != 111 and load != 108 => false;
+    key = operand(end + 5);
+    key >= 32768 => false;
+    source = following(end + 5);
+    source != 103 and source != 105 => false;
+    op = following(end + 10);
+    !regOperation(op) and op != 141 and op != 142 and op != 144 and op != 145 => false;
+    !arm and (op == 42 or load == 108 and (op == 5 or op == 6)) => false;
+    storeOp = following(end + 15);
+    load == 111 and storeOp != 112 or load == 108 and storeOp != 118 => false;
+    operand(end + 20) != key or stride(key) != 1 => false;
+    wide = load == 111;
+    size = bufferSize(key);
+    size == 0 or wide and size < 4 => false;
+    bytes = { wide => size - 3; size; };
+    limit = { step == 143 => 1 + (bytes - 1) / amount; bytes; };
+    base = bufferBase(key);
+    rhs = operand(end + 10);
+    do combine((end - at) / 5 + 4);
+    arm => {
+        addr = armPinAddress(index, step, amount, limit, base);
+        armPinModify(addr, wide, op, source == 103, rhs);
+    }
+    do xPinAddress(index, step, amount, limit, base);
+    xPinModify(wide, op, source == 103, rhs);
+}
+// Integer byte sums with no observable operations between additions.
+// A checked loop without cleanups can test the exact widened sum once.
+// For a fallible indexed loop, an overflow in the valid prefix must win
+// over a later out-of-range load. The back ends clamp that prefix first.
+byteSum(at, index, arm:bool) = {
+    at + 50 >= here() or opcode(at + 10) != 60 or opcode(at + 15) != 90 => false;
+    test = opcode(at + 5);
+    test != 103 and test != 105 => false;
+    limit = operand(at + 5);
+    indexed = opcode(at + 30) == 108;
+    scalar = !indexed and at + 60 < here() and opcode(at + 40) == 103;
+    jump = { indexed => at + 50; scalar => at + 60; at + 55; };
+    jump >= here() or opcode(jump) != 74 or (operand(jump) & 0x7fff_ffff) != at => false;
+    opcode(jump - 5) != 65 or operand(jump - 5) != 256 + index => false;
+    (operand(at + 15) & 0x7fff_ffff) != jump + 5 or opcode(jump - 10) != 115 => false;
+    each i < (jump - at) / 5 { mem[labelBase() + 9 + at + 5 * i] == 1 => false; }
+    state = operand(jump - 10);
+    state == index or test == 103 and (limit == index or limit == state) => false;
+    tag = { indexed or scalar => opcode(jump - 15); 43; };
+    tag != 43 and tag != 141 and tag != 144 => false;
+    item := 0;
+    when indexed {
+        opcode(at + 20) != 103 or operand(at + 20) != state or opcode(at + 25) != 103 => false;
+        operand(at + 25) != index => false;
+    }
+    when !indexed {
+        opcode(at + 20) != 103 and opcode(at + 20) != 121 or operand(at + 20) != index => false;
+        opcode(at + 25) != 108 or opcode(at + 30) != 115 or opcode(at + 35) != 103 => false;
+        place = operand(at + 30);
+        place == index or place == state or test == 103 and limit == place => false;
+        operand(at + 35) != state => false;
+        scalar and operand(at + 40) != place => false;
+        !scalar and (opcode(at + 40) != 130 or operand(at + 40) != 11008 + place) => false;
+        item -> place;
+    }
+    load = { indexed => at + 30; at + 25; };
+    region = operand(load);
+    region >= 32 or stride(region) != 1 or isList(region) => false;
+    size = bufferSize(region);
+    test == 105 and limit != size => false;
+    bound = { test == 105 => 0; limit; };
+    base = bufferBase(region);
+    when arm { do armByteSum(index, bound, state, item, base, size, tag); }
+    when !arm { do xByteSum(index, bound, state, item, base, size, tag); }
+    do combine((jump - at) / 5);
+    true;
+}
+
+// A function with I/O or other calls can still keep a whole numeric
+// loop in registers. Require a single accumulator, unit step, no joins
+// and at most one other invariant input. The empty edge skips all stores.
+scalarEach(at, index, arm:bool) = {
+    at + 45 >= here() or following(at) != 103 or following(at + 5) != 60
+        or following(at + 10) != 90 => false;
+    first = following(at + 15);
+    first != 103 and first != 71 => false;
+    limit = operand(at + 5);
+    state = operand(at + 20);
+    index == state or index == limit or state == limit => false;
+    end = regPlan(at + 20);
+    end == 0 or end > 8552 => false;
+    last = mem[8508:le32];
+    opcode(last) != 115 and opcode(last) != 83 or operand(last) != state => false;
+    following(last) != 65 or operand(last + 5) != 256 + index or following(last + 5) != 74 => false;
+    (operand(last + 10) & 0x7fff_ffff) != at or (operand(at + 15) & 0x7fff_ffff) != last + 15 => false;
+    other := 0;
+    each j < (end - 8512) / 4 {
+        code = mem[8512 + j * 4:le32];
+        when code > 65535 and (code & 255) != index {
+            slotNo = code & 255;
+            op = (code >> 8) & 127;
+            slotNo == state or other != 0 and other != slotNo or op == 5 or op == 6 => false;
+            other -> slotNo;
+        }
+    }
+    when arm { do armScalarEach(index, limit, state, other, end); }
+    when !arm { do xScalarEach(index, limit, state, other, end); }
+    do combine((last + 10 - at) / 5);
+    true;
+}
+
+
+// Recognize only a complete translator, including the clear of the low
+// byte and the optional constant success word. Its immutable table must
+// occupy 256 whole little-endian words within the initialized region.
+lookupBody(frame) = {
+    shape = operand(frame);
+    shape != 256 and shape != 65792 => 0;
+    end = frame + 65 + (shape >> 16) * 5;
+    end >= here() or opcode(end) != 82 or operand(end) != shape >> 8 => 0;
+    shape > 256 and (opcode(end - 5) != 105 or operand(end - 5) != 0) => 0;
+    opcode(frame + 5) != 103 or operand(frame + 5) != 129 => 0;
+    opcode(frame + 10) != 105 or operand(frame + 10) != 255 or opcode(frame + 15) != 38 => 0;
+    opcode(frame + 20) != 105 or operand(frame + 20) != 2 or opcode(frame + 25) != 5 => 0;
+    opcode(frame + 30) != 105 or opcode(frame + 35) != 43 => 0;
+    opcode(frame + 40) != 111 or operand(frame + 40) != 0x18020 => 0;
+    opcode(frame + 45) != 103 or operand(frame + 45) != 129 => 0;
+    opcode(frame + 50) != 105 or operand(frame + 50) != 0xffff_ff00 => 0;
+    opcode(frame + 55) != 38 or opcode(frame + 60) != 43 => 0;
+    data = operand(frame + 30);
+    textBytes() < 1280 or data -% tableBase() > textBytes() - 1280 => 0;
+    data + 1;
+}
+// One shared, private block after all language buffers and literals.
+// A lookup loop makes no calls, so only one can be active at a time.
+// Use only spare space on the final data page, never an extra page.
+lookupScratch() = {
+    end = { nativeTables() => textBase(); textBase() + textBytes(); };
+    base = align(end, 4);
+    base + 1024 > align(end, 4096) or tcpUsed() != 0 => 0;
+    when capacity() == end { mem[192:le32] -> base + 1024; }
+    capacity() != base + 1024 => 0;
+    base;
+}
+// Emit no out-of-line copy of a translator when its calls have all
+// been folded into loops in the entry frame. Recount every JIR call,
+// including those in other frames, before omitting it. Work is bounded
+// by eight candidates and 64 KiB of compact release JIR. The vector
+// planner uses the same scratch page but leaves bytes 52..55 and
+// 3840..3871 free, beyond the local use map. Each record packs a 16-bit frame and call count.
+foldedCall(frame) = {
+    here() >= 65536 or mem[8472:le32] != entry() or frame == entry() => 0;
+    n = mem[Flow.work + 52:le32];
+    each i < n {
+        p = Flow.outside + 256 + 4 * i;
+        value = mem[p:le32];
+        (value & 65535) == frame => { mem[p:le32] -> value + 65536; 0; }
+    }
+    n == 8 => 0;
+    mem[Flow.outside + 256 + 4 * n:le32] -> frame + 65536;
+    mem[Flow.work + 52:le32] -> n + 1;
+    0;
+}
+fullyFolded(frame, n) = {
+    each i < n {
+        record = mem[Flow.outside + 256 + 4 * i:le32];
+        when (record & 65535) == frame {
+            calls := 0;
+            each j in 2..here() / 5 {
+                p = j * 5;
+                when opcode(p) == 99 and operand(p) == frame { calls -> calls + 1; }
+            }
+            calls == record >> 16 => true;
+        }
+    }
+    false;
+}
+lookupLoop(at, index, arm:bool) = {
+    at + 45 >= here() or inRegisterFrame() or mem[296:le32] != 0 => false;
+    opcode(at + 5) != 103 or opcode(at + 10) != 60 or opcode(at + 15) != 90 => false;
+    opcode(at + 20) != 103 => false;
+    limit = operand(at + 5);
+    state = operand(at + 20);
+    index == limit or index == state or limit == state => false;
+    mix = opcode(at + 25) == 103 and operand(at + 25) == index and opcode(at + 30) == 94;
+    callAt = { mix => at + 35; at + 25; };
+    opcode(callAt) != 99 => false;
+    callee = operand(callAt);
+    address = lookupBody(callee);
+    address == 0 => false;
+    checked = operand(callee) > 256;
+    checked and opcode(callAt + 5) != 126 => false;
+    store = { checked => callAt + 10; callAt + 5; };
+    opcode(store) != 115 => false;
+    temp = operand(store);
+    temp == index or temp == limit => false;
+    save = { temp == state => store; store + 10; };
+    save + 10 >= here() => false;
+    when temp != state {
+        opcode(store + 5) != 103 or operand(store + 5) != temp => false;
+        opcode(save) != 115 or operand(save) != state => false;
+    }
+    opcode(save + 5) != 65 or operand(save + 5) != 256 + index => false;
+    jump = save + 10;
+    opcode(jump) != 74 or (operand(jump) & 0x7fff_ffff) != at => false;
+    (operand(at + 15) & 0x7fff_ffff) != jump + 5 => false;
+    each i < (jump - at) / 5 { mem[labelBase() + 9 + at + i * 5] == 1 => false; }
+    when arm { do armLookupLoop(index, limit, state, temp, address - 1, mix); }
+    when !arm { do xLookupLoop(index, limit, state, temp, address - 1, mix); }
+    do foldedCall(callee);
+    do combine((jump - at) / 5);
+    true;
+}
+// A complete affine step is a single basic block. For adjacent scalar
+// operands load the final registers directly. No user source may enter
+// the middle. A projection, a stacked value or a join keeps normal loads.
+affineInputs(at, arm:bool) = {
+    at + 25 >= here() or opcode(at + 20) != 148 => false;
+    state = operand(at);
+    following(at + 15) != 148 or following(at + 20) != 115 or operand(at + 25) != state => false;
+    each i < 3 {
+        op = following(at + 5 * i);
+        op != 103 and op != 105 => false;
+    }
+    arm and !armPinned(state) => false;
+    when !arm { do xLocal(0x8b, 0, state); }
+    each i in 1..4 {
+        p = at + i * 5;
+        slotNo = operand(p);
+        when arm {
+            when opcode(p) == 103 { do armLocal(103, slotNo, 3 + i); }
+            when opcode(p) == 105 { do armLiteral(3 + i, slotNo); }
+        }
+        when !arm {
+            reg = { i == 3 => 6; i; };
+            when opcode(p) == 103 { do xLocal(0x8b, reg, slotNo); }
+            when opcode(p) == 105 { do byte8(0xb8 + reg); do word32(slotNo); }
+        }
+    }
+    op = operand(at + 20);
+    when arm { do affineArm(op, armEntryReg(state)); }
+    when !arm { do affineX(op); do xLocal(0x89, 0, state); }
+    do combine(5);
+    true;
+}
+
+nativeInstruction(at, arm:bool) = {
+    consumed = mem[300:le32];
+    consumed != 0 => {
+        do setLabel(at, position());
+        combine(consumed - 1);
+    }
+    mark = mem[labelBase() + 4 + at];
+    when mark == 1 {
+        when arm { do armSpill(); }
+        when !arm { do xSpill(); }
+    }
+    op = opcode(at);
+    when (mark == 1 or op == 70) and mem[283] == 1 { do resolveLabel(labelBase() + at, arm); }
+    do setLabel(at, position());
+    op == 0 => 0;
+    when mem[8484:le32] == 10 and op != 70 and at >= mem[8472:le32] + 35
+        and !treeSumGuard(at,mem[8472:le32]) {
+        recurPair(at, arm) => 0;
+        do saveArgument(arm);
+    }
+    arm and op == 103 and isRelease() and mem[296:le32] == 0 and mem[8484:le32] < 9
+        and (armPinShiftCall(at,operand(at)) or armPinShift(at,operand(at)) or armPinGuard(at,operand(at)) or armPinChecked(at,operand(at))) => 0;
+    arm and op == 103 and isRelease() and opcode(at+5) == 99 and armPinCallRun(at,operand(at)) => 0;
+    mark > 2 and mark <= 8 and directArgs(at, mark - 2, arm) => 0;
+    arg = operand(at);
+    when op == 70 {
+        do startFrame(at);
+        arm and mark == 2 and arg == 771 and isRelease() and armPinProbe(at) => 0;
+        arm and mark == 2 and arg == 770 and isRelease() and scanEqual(at) => 0;
+        arm and mark == 2 and arg == 66561 and isRelease() and pairAddLeaf(at,true) => 0;
+        arm and mark == 0 and (arg == 65792 or arg == 65794) and armPackedMap(at,arg) => 0;
+        arm and mark == 0 and isRelease() and (roleArmLeaf(at,arg) or fpLeaf(at,arg) or scanLeaf(at,arg)) => 0;
+        arm and opcode(at + 5) == 139 and armPacked(arg) != 0 and armLawBody(at, armPacked(arg), arg & 255) => 0;
+        mark == 9 => saveArgument(arm);
+        inRegisterFrame() => 0;
+    }
+    when op == 99 and registerCallee(arg) {
+        arm and mem[296:le32] == 4 and isRelease() and pairAddLeaf(arg,false) => {
+            mem[296:le32] -> 2;
+            0;
+        }
+        do registerArgs(arg, arm);
+    }
+    op == 103 and isRelease() and mem[296:le32] == 0 and !inRegisterFrame() and affineInputs(at, arm) => 0;
+    op == 103 and isRelease() and textBytes() >= 256 and mem[296:le32] == 0
+        and !inRegisterFrame() and wordMapStart(at, arg, arm) => 0;
+    op == 103 and mark == 1 and mem[296:le32] == 0 and mem[8484:le32] < 9 and flowWordMap(at, arg, arm, target() == 119) => 0;
+    op == 103 and mark == 1 and isRelease() and mem[296:le32] == 0
+        and (mem[8484:le32] < 9 and scanClear(at,arg,arm)
+            or arm and mem[8484:le32] < 9 and scanFold(at,arg)
+            or byteSum(at, arg, arm) or !inRegisterFrame() and (arm and (fpRange(at,arg) or armPinLineLoop(at,arg) or armPinGather(at,arg) or scanLoop(at,arg))
+            or scalarEach(at, arg, arm) or flowLoop(at, arg, arm)
+            or textBytes() >= 256 and wordMapLoop(at, arg, arm, 0)) or arm and armPinWindow(at,arg)) => 0;
+    op == 103 and isRelease() and textBytes() >= 1024 and lookupLoop(at, arg, arm) => 0;
+    op == 103 and offsetArgument(at, arg, arm) => 0;
+    when op == 103 and mem[296:le32] == 0 {
+        first = following(at);
+        (first == 103 or first == 105) and nativeModify(at, arg, first, arm) => 0;
+    }
+    when inRegisterFrame() and mem[296:le32] == 0 {
+        arm and op == 103 and mem[8484:le32] < 9 and armDivTest(at,arg) => 0;
+        (op == 103 or op == 71) and registerExpression(at, arg, arm) => 0;
+        (op == 103 or op == 105) and following(at) == 115 => registerCopy(at, op, arg, arm);
+    }
+    op == 131 => nativeBodyDelta(at, arg);
+    op == 126 => { arm => armStatus(); xStatus(false); }
+    op == 128 or op == 129 => receiverRange(at, op, arg, arm);
+    op == 100 => dropValues(at, arm);
+    op == 122 => selectResult(arg, arm);
+    op == 99 and tailSelf(at, arg, arm) => 0;
+    op == 74 and arg == at + 5 => 0;
+    op == 74 and isRelease() and inRegisterFrame() and mem[8484:le32] < 9 => {
+        first = flowInvariantTarget(arg,at);
+        arm => armLower(at,op,first);
+        xLower(at,op,first);
+    }
+    // The immediately preceding unsigned comparison used W3 or EAX.
+    // Its false branch leaves that register intact on the taken body.
+    op == 121 => { mem[296:le32] -> 1; 0; }
+    when op == 105 {
+        when isRelease() and mem[296:le32] == 0 and !inRegisterFrame() {
+            arm and batchPlan(at,arg) => batchEmit(at);
+            span = fixedArgs(at, arm);
+            span != 0 => {
+                callAt = at + span * 5;
+                frame = operand(callAt);
+                when arm { do armCall(callAt, frame); }
+                when !arm { do xLower(callAt, 99, frame); }
+                combine(span + mem[300:le32]);
+            }
+        }
+        arm and mem[296:le32] == 0 and !inRegisterFrame() and armChain(at) => 0;
+        arm and isRelease() and mem[296:le32] == 0 and !inRegisterFrame() and armPinPair(at, arg) => 0;
+        directStore(at, arg, arm) => 0;
+        isRelease() and literalRange(at, arg, arm) => 0;
+        constantPrefix(at, arg, arm) => 0;
+    }
+    op == 75 and unpackStores(at, arg) => {
+        arm => armUnpack(at, arg);
+        xUnpack(at, arg);
+    }
+    arm => armLower(at, op, arg);
+    xLower(at, op, arg);
+}
+// If a scalar register-only leaf is called just once, as the final
+// answer of main, lay out its body immediately after its arguments.
+// The call and return disappear. Leave shared epilogues and any
+// independently reachable return in place.
+frameEnd(frame) [at = frame + 5] = {
+    at >= here() or opcode(at) == 70 => at;
+    next at + 5;
+}
+exitLeaf(end) = {
+    end < entry() + 15 or opcode(end - 10) != 99 or following(end - 10) != 82
+        or operand(end - 5) != 0 => 0;
+    frame = operand(end - 10);
+    mem[labelBase() + 4 + frame] != 2 or operand(frame) >= 65536 => 0;
+    each i in 2..here() / 5 {
+        at = i * 5;
+        op = opcode(at);
+        op == 99 and operand(at) == frame and at != end - 10 => 0;
+    }
+    // Repeating x64 process exits at many returns can cost more than
+    // the original CALL. ARM64 can use a single branch to the first exit.
+    when !isArm() {
+        exits := 0;
+        each i in frame / 5 + 1..frameEnd(frame) / 5 {
+            when opcode(i * 5) == 82 {
+                exits == 2 => 0;
+                exits -> exits + 1;
+            }
+        }
+    }
+    frame;
+}
+// After inlining, a reachable source function can have no emitted
+// callers. For a graph with only backward calls, the frame label is
+// a complete live mark by the time this reverse walk reaches it.
+// Zero means no call was emitted. A pending chain or a resolved
+// address is live. Reuse these marks on a possible second pass.
+// Self calls do not create roots. Main and its exit leaf are done.
+nativeLiveFrames(leaf,arm:bool) [end=here(),p=here()] = {
+    p <= 10 => 0;
+    at = p-5;
+    opcode(at) != 70 => next end,at;
+    when at != entry() and at != leaf and label(at) != 0 {
+        each i in at/5..end/5 { do nativeInstruction(i*5,arm); }
+    }
+    next at,at;
+}
+// A release executable enters main after device and data setup.
+// Its body comes first, with no entry call or return.
+nativeSections(arm:bool) = {
+    mem[282] -> 0;
+    !isRelease() => {
+        root = previewByteRoot();
+        first = { root == 0 => codeOrigin(); entry(); };
+        when root != 0 {
+            do nativeInstruction(codeOrigin(),arm);
+            do nativeInstruction(codeOrigin() + 5,arm);
+            do nativeByteBody(root,arm);
+        }
+        each i in first / 5..here() / 5 { do nativeInstruction(i * 5, arm); }
+        ioHelper(113,arm);
+    }
+    // Offset 5 was the exit instruction of the development trampoline.
+    // Reuse its label for the common release exit.
+    do setLabel(5, 0);
+    mem[282] -> 1;
+    end = frameEnd(entry());
+    leaf = { directory() != 0 => 0; exitLeaf(end); };
+    mem[8640:le32] -> leaf;
+    mem[Flow.work + 52:le32] -> 0;
+    each i in entry() / 5..end / 5 { do nativeInstruction(i * 5, arm); }
+    leafEnd = { leaf == 0 => 0; frameEnd(leaf); };
+    when leaf != 0 {
+        each i in leaf / 5..leafEnd / 5 { do nativeInstruction(i * 5, arm); }
+    }
+    mem[282] -> 0;
+    folded = { directory() != 0 => 0; mem[Flow.work + 52:le32]; };
+    fused = mem[BatchCode.used] != 0 or leaf == 0 and folded == 0 and (directory() == 0 or previewByteRoot() != 0) and nativeByteRuns(end,arm);
+    // No labels are assigned to the replaced function bodies. The
+    // entry-leaf slot is free after main, flag this layout so xRelax
+    // never rewrites branches inside the unmaterialized bodies.
+    when fused { mem[8640:le32] -> 0xffff_ffff; }
+    ordered = directory() == 0 and codeOrigin() == 0 and mem[Layout.forwardCall] == 0;
+    when ordered and !fused { do nativeLiveFrames(leaf,arm); }
+    rest [at = codeOrigin() + 10] = {
+        fused or ordered => 0;
+        at >= here() => 0;
+        at == entry() => next end;
+        at == leaf => next leafEnd;
+        folded != 0 and opcode(at) == 70 and fullyFolded(at, folded) => next frameEnd(at);
+        do nativeInstruction(at, arm);
+        next at + 5;
+    };
+    do ioHelper(73, arm); do ioHelper(79, arm);
+    do ioHelper(114, arm); do ioHelper(119, arm); do ioHelper(113, arm);
+    0;
+}
+nativePass(pass) = {
+    // The parser's module slot is free for a private decoded column.
+    mem[348:le32] -> 0;
+    mem[BatchCode.used] -> 0;
+    mem[8688:le32] -> 0;
+    mem[8640:le32] -> 0;
+    mem[8484:le32] -> 0;
+    mem[280] -> pass & 1;
+    do seek(codeStart());
+    when isLinux() { do image32(24,0x0040_0100); }
+    when capacity() != 0 { do dataPointer(); }
+    when systemUsed() != 0 and !isWindows() {
+        when isDarwin() and isArm() { do arm64MacStart(); }
+        when isDarwin() and !isArm() { do x64MacStart(); }
+        when isLinux() and isArm() { do arm64LinuxStart(); }
+        when isLinux() and !isArm() { do x64LinuxStart(); }
+    }
+    do nativeTexts();
+    arm = isArm();
+    do chainReset();
+    when tcpUsed() != 0 {
+        when arm { do armTcpRuntime(); }
+        when !arm { do xTcpRuntime(); }
+    }
+    mem[296:le32] -> 0;
+    mem[300:le32] -> 0;
+    mem[304:le32] -> 0;
+    mem[308:le32] -> 0;
+    when pass == 0 { do nativeTargets(); }
+    tiny = constantProgram();
+    when tiny { do constantImage(); }
+    when !tiny { do nativeSections(arm); }
+    when target() == 118 and position() > 1044992 { do armThunks(); }
+    when isWindows() { mem[284:le32] -> align(position() - 512, 4096) + 512; }
+    when capacity() != 0 {
+        offset = {
+            isWindows() => importOffset() - 512 + 8192;
+            isLinux() => align(position(), 65536);
+            align(position(), pageSize());
+        };
+        mem[288:le32] -> offset;
+    }
+    position();
+}
+finishImportChain(offset, arm:bool, head) [site = head] = {
+    site == 0 => 0;
+    prior = read32(site);
+    do seek(site);
+    when arm { do armImport(offset); }
+    when !arm { do xImport(offset); }
+    next prior;
+}
+finishImports(end, arm:bool) = {
+    when arm and end > 1044992 {
+        do seek(mem[292:le32]);
+        do armThunks();
+    }
+    when tcpUsed() != 0 {
+        when arm { do seek(tcpUsed() - 4); do armTcpRuntime(); }
+        when !arm { do seek(tcpUsed() - 5); do xTcpRuntime(); }
+    }
+    each i < 5 {
+        do finishImportChain(96 + i * 8, arm, mem[8644 + i * 4:le32]);
+    }
+    0;
+}
+completeNative(end) = {
+    active = mem[283];
+    mem[283] -> 0;
+    active != 1 or mem[8664:le32] != 0 => nativePass(1);
+    mem[280] -> 1;
+    when capacity() != 0 { do seek(codeStart()); do dataPointer(); }
+    when isWindows() { do finishImports(end, isArm()); }
+    seek(end);
+}
+nativeImage() = {
+    // 8644..8663 contain five IAT heads, 8664 counts unresolved
+    // label chains, 8668..8687 hold five optional shared I/O heads.
+    mem[283] -> 1;
+    mem[8664:le32] -> 0;
+    when isWindows() { each i < 5 { mem[8644 + i * 4:le32] -> 0; } }
+    when isRelease() { each i < 5 { mem[8668 + i * 4:le32] -> 0; } }
+    when !isRelease() { mem[8684:le32] -> 0; }
+    when tcpUsed() != 0 { mem[192:le32] -> capacity() + 4096; }
+    // Private tables occupy file space only. Replay scratch, if needed,
+    // is allocated after the last writable buffer by lookupScratch.
+    when nativeTables() and textBytes() != 0 { mem[192:le32] -> textBase(); }
+    limit = nativePass(0);
+    when isRelease() and !isArm() and mem[8640:le32] != 0xffff_ffff and xRelax() {
+        mem[283] -> 0;
+        do nativePass(2);
+    }
+    end = completeNative(limit);
+    mem[192:le32] -> capacity() + mem[348:le32];
+    // Do not leave stale bytes in Mach-O or PE alignment padding.
+    when end < limit and !isLinux() {
+        each i in end..limit { mem[Layout.image + i] -> 0; }
+    }
+    isLinux() => elfImage();
+    isWindows() => peImage();
+    machImage();
+}

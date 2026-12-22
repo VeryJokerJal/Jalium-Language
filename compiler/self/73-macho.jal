@@ -1,0 +1,215 @@
+
+// The code signature uses SHA-256 for the UUID and every signed page.
+// K[64] at 1024, digest at 1280 and schedule at 1408 reuse parser storage.
+shaConstants() = {
+    mem[1024:le32] -> 0x428a2f98; mem[1028:le32] -> 0x71374491;
+    mem[1032:le32] -> 0xb5c0fbcf; mem[1036:le32] -> 0xe9b5dba5;
+    mem[1040:le32] -> 0x3956c25b; mem[1044:le32] -> 0x59f111f1;
+    mem[1048:le32] -> 0x923f82a4; mem[1052:le32] -> 0xab1c5ed5;
+    mem[1056:le32] -> 0xd807aa98; mem[1060:le32] -> 0x12835b01;
+    mem[1064:le32] -> 0x243185be; mem[1068:le32] -> 0x550c7dc3;
+    mem[1072:le32] -> 0x72be5d74; mem[1076:le32] -> 0x80deb1fe;
+    mem[1080:le32] -> 0x9bdc06a7; mem[1084:le32] -> 0xc19bf174;
+    mem[1088:le32] -> 0xe49b69c1; mem[1092:le32] -> 0xefbe4786;
+    mem[1096:le32] -> 0x0fc19dc6; mem[1100:le32] -> 0x240ca1cc;
+    mem[1104:le32] -> 0x2de92c6f; mem[1108:le32] -> 0x4a7484aa;
+    mem[1112:le32] -> 0x5cb0a9dc; mem[1116:le32] -> 0x76f988da;
+    mem[1120:le32] -> 0x983e5152; mem[1124:le32] -> 0xa831c66d;
+    mem[1128:le32] -> 0xb00327c8; mem[1132:le32] -> 0xbf597fc7;
+    mem[1136:le32] -> 0xc6e00bf3; mem[1140:le32] -> 0xd5a79147;
+    mem[1144:le32] -> 0x06ca6351; mem[1148:le32] -> 0x14292967;
+    mem[1152:le32] -> 0x27b70a85; mem[1156:le32] -> 0x2e1b2138;
+    mem[1160:le32] -> 0x4d2c6dfc; mem[1164:le32] -> 0x53380d13;
+    mem[1168:le32] -> 0x650a7354; mem[1172:le32] -> 0x766a0abb;
+    mem[1176:le32] -> 0x81c2c92e; mem[1180:le32] -> 0x92722c85;
+    mem[1184:le32] -> 0xa2bfe8a1; mem[1188:le32] -> 0xa81a664b;
+    mem[1192:le32] -> 0xc24b8b70; mem[1196:le32] -> 0xc76c51a3;
+    mem[1200:le32] -> 0xd192e819; mem[1204:le32] -> 0xd6990624;
+    mem[1208:le32] -> 0xf40e3585; mem[1212:le32] -> 0x106aa070;
+    mem[1216:le32] -> 0x19a4c116; mem[1220:le32] -> 0x1e376c08;
+    mem[1224:le32] -> 0x2748774c; mem[1228:le32] -> 0x34b0bcb5;
+    mem[1232:le32] -> 0x391c0cb3; mem[1236:le32] -> 0x4ed8aa4a;
+    mem[1240:le32] -> 0x5b9cca4f; mem[1244:le32] -> 0x682e6ff3;
+    mem[1248:le32] -> 0x748f82ee; mem[1252:le32] -> 0x78a5636f;
+    mem[1256:le32] -> 0x84c87814; mem[1260:le32] -> 0x8cc70208;
+    mem[1264:le32] -> 0x90befffa; mem[1268:le32] -> 0xa4506ceb;
+    mem[1272:le32] -> 0xbef9a3f7; mem[1276:le32] -> 0xc67178f2;
+    0;
+}
+reverseBytes(n) = ((n & 255) << 24) | (((n >> 8) & 255) << 16) | (((n >> 16) & 255) << 8) | (n >> 24);
+
+compressPage(start) = {
+    each i < 16 {
+        mem[1408 + i * 4:le32] -> reverseBytes(mem[start + i * 4:le32]);
+    }
+    each i < 48 {
+        at = 1472 + 4 * i;
+        j = mem[at - 60:le32];
+        k = mem[at - 8:le32];
+        s0 = ((j >> 7) | (j << 25)) ^ ((j >> 18) | (j << 14)) ^ (j >> 3);
+        s1 = ((k >> 17) | (k << 15)) ^ ((k >> 19) | (k << 13)) ^ (k >> 10);
+        mem[at:le32] -> s0 +% s1 +% mem[at - 64:le32] +% mem[at - 28:le32];
+    }
+    a := mem[1280:le32];
+    b := mem[1284:le32];
+    c := mem[1288:le32];
+    d := mem[1292:le32];
+    e := mem[1296:le32];
+    f := mem[1300:le32];
+    g := mem[1304:le32];
+    h := mem[1308:le32];
+    each i < 64 {
+        big1 = ((e >> 6) | (e << 26)) ^ ((e >> 11) | (e << 21)) ^ ((e >> 25) | (e << 7));
+        choose = (e & (f ^ g)) ^ g;
+        t1 = h +% big1 +% choose +% mem[1024 + 4 * i:le32] +% mem[1408 + 4 * i:le32];
+        big0 = ((a >> 2) | (a << 30)) ^ ((a >> 13) | (a << 19)) ^ ((a >> 22) | (a << 10));
+        majority = (a & b) ^ (c & (a ^ b));
+        t2 = big0 +% majority;
+        h -> g, g -> f, f -> e, e -> d +% t1,
+        d -> c, c -> b, b -> a, a -> t1 +% t2;
+    }
+    mem[1280:le32] -> mem[1280:le32] +% a;
+    mem[1284:le32] -> mem[1284:le32] +% b;
+    mem[1288:le32] -> mem[1288:le32] +% c;
+    mem[1292:le32] -> mem[1292:le32] +% d;
+    mem[1296:le32] -> mem[1296:le32] +% e;
+    mem[1300:le32] -> mem[1300:le32] +% f;
+    mem[1304:le32] -> mem[1304:le32] +% g;
+    mem[1308:le32] -> mem[1308:le32] +% h;
+    0;
+}
+hashRegion(offset, size, dest, words) = {
+    mem[1280:le32] -> 0x6a09e667; mem[1284:le32] -> 0xbb67ae85;
+    mem[1288:le32] -> 0x3c6ef372; mem[1292:le32] -> 0xa54ff53a;
+    mem[1296:le32] -> 0x510e527f; mem[1300:le32] -> 0x9b05688c;
+    mem[1304:le32] -> 0x1f83d9ab; mem[1308:le32] -> 0x5be0cd19;
+    start = Layout.image + offset;
+    each i < size / 64 { do compressPage(start + i * 64); }
+    each i < 32 { mem[4096 + i * 4:le32] -> 0; }
+    tail = size % 64;
+    copy mem[start + size - tail..start + size] into mem[4096];
+    mem[4096 + tail] -> 128;
+    last = { tail <= 55 => 4096; do compressPage(4096); 4160; };
+    mem[last + 60:le32] -> reverseBytes(size * 8);
+    do compressPage(last);
+    each i < words { do image32(dest + 4 * i, reverseBytes(mem[1280 + 4 * i:le32])); }
+    0;
+}
+
+// Insert a zero-fill section before LINKEDIT when a buffer is declared.
+machData(size) = {
+    do image32(16, 13);
+    do image32(20, 776);
+    each i < 100 { do image32(804 - i * 4, read32(652 - i * 4)); }
+    each i < 38 { do image32(256 + i * 4, 0); }
+    base = 256;
+    do image32(base, 25); do image32(base + 4, 152);
+    do image32(base + 8, 0x41445f5f); do image32(base + 12, 0x00004154);
+    do image32(base + 28, 1); do image32(base + 56, 3);
+    do image32(base + 60, 3); do image32(base + 64, 1);
+    do image32(base + 72, 0x73625f5f); do image32(base + 76, 115);
+    do image32(base + 88, 0x41445f5f); do image32(base + 92, 0x00004154);
+    do image32(base + 108, 1); do image32(base + 124, 2);
+    do image32(base + 136, 1);
+    do image32(base + 24, size);
+    do image32(base + 40, size);
+    do image32(base + 104, size);
+    do image32(base + 112, capacity());
+    bytes = align(capacity(), pageSize());
+    do image32(base + 32, bytes);
+    image32(432, size + bytes);
+}
+
+machHeader(code, size, signature) = {
+    // PAGEZERO, TEXT, LINKEDIT, dyld, LC_MAIN, libSystem, code signature.
+    do image32(0, 0xfeedfacf); do image32(4, 0x0100000c); do image32(12, 2);
+    do image32(16, 12); do image32(20, 624); do image32(24, 0x00200085);
+    do image32(32, 25); do image32(36, 72); do image32(40, 0x41505f5f);
+    do image32(44, 0x455a4547); do image32(48, 0x00004f52); do image32(68, 1);
+    do image32(104, 25); do image32(108, 152); do image32(112, 0x45545f5f);
+    do image32(116, 0x00005458); do image32(132, 1); do image32(160, 5);
+    do image32(164, 5); do image32(168, 1); do image32(176, 0x65745f5f);
+    do image32(180, 0x00007478); do image32(192, 0x45545f5f); do image32(196, 0x00005458);
+    do image32(208, codeStart()); do image32(212, 1); do image32(224, codeStart());
+    do image32(228, 2); do image32(240, 0x80000400); do image32(256, 25);
+    do image32(260, 72); do image32(264, 0x494c5f5f); do image32(268, 0x44454b4e);
+    do image32(272, 0x00005449); do image32(284, 1); do image32(312, 1);
+    do image32(316, 1); do image32(328, 0x80000022); do image32(332, 48);
+    do image32(376, 2); do image32(380, 24); do image32(396, 16);
+    do image32(400, 11); do image32(404, 80); do image32(480, 14);
+    do image32(484, 32); do image32(488, 12); do image32(492, 0x7273752f);
+    do image32(496, 0x62696c2f); do image32(500, 0x6c79642f); do image32(504, 100);
+    do image32(512, 27); do image32(516, 24); do image32(536, 50);
+    do image32(540, 24); do image32(544, 1); do image32(548, 0x000b0000);
+    do image32(552, 0x000b0000); do image32(560, 0x80000028); do image32(564, 24);
+    do image32(568, codeStart()); do image32(584, 12); do image32(588, 56);
+    do image32(592, 24); do image32(596, 2); do image32(600, 0x00010000);
+    do image32(604, 0x00010000); do image32(608, 0x7273752f); do image32(612, 0x62696c2f);
+    do image32(616, 0x62696c2f); do image32(620, 0x74737953); do image32(624, 0x422e6d65);
+    do image32(628, 0x6c79642e); do image32(632, 0x00006269); do image32(640, 29);
+    do image32(644, 16);
+    when target() == 100 { do image32(4, 0x01000007); do image32(8, 3); }
+    do image32(136, size); do image32(152, size);
+    do image32(216, code); do image32(280, size);
+    do image32(288, align(signature + 16, pageSize())); do image32(296, size);
+    do image32(304, signature + 16);
+    do image32(384, size); do image32(392, size);
+    do image32(648, size + 16); do image32(652, signature);
+    when capacity() != 0 { do machData(size); }
+    0;
+}
+
+// A large image spans hundreds of pages. Derive its UUID from the page
+// digests with the UUID field zeroed. An edit then hashes the touched pages,
+// the digest array, and page zero with the final UUID.
+signPages(first, last, sparse) = {
+    size = read32(136);
+    code = read32(216);
+    pages = size / 4096 + 1;
+    table = size + 132;
+    do shaConstants();
+    // A session patch does not rebuild private runtime pages. Read the
+    // actual segment layout from the image before updating LC_UUID.
+    uuid = { read32(16) == 13 => 672; 520; };
+    when size < 65536 { do hashRegion(read32(224), code, uuid, 4); }
+    when size >= 65536 { each i < 4 { do image32(uuid + i * 4, 0); } }
+    each page in first..last + 1 {
+        when sparse == 0 or page == 0 or mem[49152 + page] != 0 {
+            length = { page + 1 == pages => 16; 4096; };
+            do hashRegion(page * 4096, length, table + page * 32, 8);
+        }
+    }
+    when first != 0 { do hashRegion(0, 4096, table, 8); }
+    when size >= 65536 {
+        do hashRegion(table, pages * 32, uuid, 4);
+        do hashRegion(0, 4096, table, 8);
+    }
+    0;
+}
+machImage() = {
+    code = position() - codeStart();
+    size = align(position(), pageSize());
+    pages = size / 4096 + 1;
+    signature = pages * 32 + 116;
+    base = size + 16;
+    base + signature > Layout.imageBytes => failTooLarge();
+    // Large images can reuse the symbolic evaluator's pages. Only
+    // alignment, empty LINKEDIT slots and sparse fields need clearing.
+    do clearLabels(Layout.image + position(), size + 132 - position());
+    do machHeader(code, size, signature);
+
+    // Embedded SuperBlob and ad-hoc CodeDirectory version 0x20400.
+    do image32(base, 0xc00cdefa); do image32(base + 8, 0x01000000);
+    do image32(base + 16, 0x14000000); do image32(base + 20, 0x020cdefa);
+    do image32(base + 28, 0x00040200); do image32(base + 32, 0x02000200);
+    do image32(base + 36, 0x60000000); do image32(base + 40, 0x58000000);
+    do image32(base + 56, 0x0c000220); do image32(base + 104, 0x01000000);
+    do image32(base + 108, 0x696c616a); do image32(base + 112, 0x00006d75);
+    do image32(base + 4, reverseBytes(signature));
+    do image32(base + 24, reverseBytes(signature - 20));
+    do image32(base + 48, reverseBytes(pages));
+    do image32(base + 52, reverseBytes(size + 16));
+    do image32(base + 96, reverseBytes(size));
+    do signPages(0, pages - 1, 0);
+    seek(base + signature);
+}

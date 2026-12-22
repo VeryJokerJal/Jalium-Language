@@ -1,0 +1,59 @@
+// The host may complete a save after the next edit, or after close.
+// One outstanding save. A later edit detaches it from the live document.
+list document[4096];
+snapshot pending[4096];
+
+editLine() = {
+    document.size -> 0;
+    length [ch = read] = {
+        ch == '\n' or ch == 256 => document.size;
+        document[] -> ch else stop 75;
+        next read;
+    };
+    length;
+}
+
+show(text:[u8], mark) = {
+    write mark;
+    write from text[0..text.size];
+    write '\n';
+    0;
+}
+
+detached(save) = { save == 0 => 0; 2; }
+
+// view 0 closed, 1 saved, 2 edited. save 0 idle, 1 current, 2 detached.
+main noalloc [view = 0, save = 0] = {
+    cmd = read;
+    cmd == 256 => { save != 0 => 75; 0; }
+    cmd == '\n' or cmd == '\r' => next view, save;
+    cmd == '=' or cmd == '*' => {
+        do editLine();
+        fresh = { cmd == '=' => 1; 2; };
+        next fresh, detached(save);
+    }
+    cmd == '-' => {
+        document.size -> 0;
+        next 0, detached(save);
+    }
+    cmd == '?' => {
+        view == 0 => { print "closed"; next view, save; }
+        mark = { view == 1 => '='; '*'; };
+        do show(document, mark);
+        next view, save;
+    }
+    cmd == '>' => {
+        save != 0 => { print "busy"; next view, save; }
+        view == 0 => { print "closed"; next view, 0; }
+        pending -> copy document;
+        next view, 1;
+    }
+    cmd == '!' or cmd == 'x' => {
+        save == 0 => { print "idle"; next view, 0; }
+        cmd == 'x' => { print "failed"; next view, 0; }
+        do show(pending, '>');
+        save == 1 => next 1, 0;
+        next view, 0;
+    }
+    65;
+}

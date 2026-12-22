@@ -1,0 +1,74 @@
+// State survives a Wasm trap. Request 99 reads back the bounded list.
+record Item(a, b, c);
+buffer unused[17]:Item;
+buffer head[1];
+list items[4]:Item;
+list fixed[6];
+buffer tail[1];
+list numbers:u32;
+list spare[8]:u32;
+buffer calls[1];
+
+snapshot() = {
+    write head[0];
+    write tail[0];
+    write calls[0];
+    write items.size;
+    each i < items.size {
+        row = items[i];
+        write row.a;
+        write row.b;
+        write row.c;
+    }
+    write from fixed[0..fixed.size];
+    0;
+}
+
+make(n) = {
+    calls[0] -> calls[0] + 1;
+    Item(n, n + 10, n + 20);
+}
+main = {
+    mode = read;
+    mode == 99 => snapshot();
+    head[0] -> 151;
+    tail[0] -> 152;
+    calls[0] -> 0;
+    fixed.size -> 0;
+    items.size -> 0;
+    numbers.size -> 0;
+    spare.size -> 0;
+    each i < 4 { fixed[] -> 60 + i; }
+    each i < 3 { items[] -> make(i); }
+    mode == 0 => { items[] -> make(3); items[] -> make(4) else snapshot(); 70; }
+    mode == 1 => { items[] -> make(3); items[] -> make(4); 0; }
+    mode == 2 => { i = read; items[i] -> Item(5, 6, 7); snapshot(); }
+    mode == 3 => { n = read; items.size -> n; snapshot(); }
+    mode == 4 => { items.size -> 1; items[] -> make(6); snapshot(); }
+    mode == 5 => { items[3].a; }
+    mode == 6 => { items[3].a -> 2; 0; }
+    mode == 7 => { fixed[1:le32]; }
+    mode == 8 => { write from fixed[1..5]; 0; }
+    mode == 9 => { do read into fixed[1..5]; 0; }
+    mode == 10 => { copy items[read..read] into items[read]; snapshot(); }
+    mode == 11 => { x = items[1..4]; x.size; }
+    mode == 12 => { fixed[0:le32] -> 0x01020304; snapshot(); }
+    mode == 13 => { items.size -> 0xffff_ffff; 0; }
+    mode == 14 => { i = read; write items[i].c; 0; }
+    mode == 15 => { items[] -> make(3); items[] -> make(read) else { write read; 0; } 70; }
+    mode == 16 => {
+        each i < 20000 { numbers[] -> 70000 + i; }
+        print numbers.size;
+        print numbers[0];
+        print numbers[16384];
+        print numbers[19999];
+        numbers.size -> 16384;
+        numbers[] -> 41;
+        print numbers[16384] + 1;
+        0;
+    }
+    mode == 17 => { copy fixed[0..5] into fixed; 0; }
+    mode == 18 => { copy fixed[0..2] into fixed[3]; 0; }
+    mode == 19 => { write from fixed[0..fixed.size]; 0; }
+    stop 65;
+}

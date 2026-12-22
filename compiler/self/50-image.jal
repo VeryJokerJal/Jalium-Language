@@ -1,0 +1,280 @@
+
+// Section-relative positions occupy the final 23 MiB. Page contents outside
+// the emitted range never enter the result. Metadata is separate from code.
+position() = mem[256:le32];
+seek(at) = {
+    at > Layout.imageBytes => failTooLarge();
+    mem[256:le32] -> at;
+    at;
+}
+byte8(n) = {
+    at = position();
+    at >= Layout.imageBytes => failTooLarge();
+    mem[Layout.image + at] -> n;
+    mem[256:le32] -> at + 1;
+    0;
+}
+word16(n) = { do byte8(n); byte8(n >> 8); }
+word32(n) = {
+    at = position();
+    at > Layout.lastImageWord => failTooLarge();
+    mem[Layout.image + at:le32] -> n;
+    mem[256:le32] -> at + 4;
+    0;
+}
+word64(n) = { do word32(n); word32(0); }
+image32(at, value) = {
+    at > Layout.lastImageWord => failTooLarge();
+    mem[Layout.image + at:le32] -> value;
+    0;
+}
+read32(at) = mem[Layout.image + at:le32];
+
+// Four address bytes plus one register/branch tag per 5-byte instruction.
+labelBase() = mem[504:le32];
+setLabel(offset, address) = { mem[labelBase() + offset:le32] -> address; 0; }
+label(offset) = {
+    offset >= here() or offset % 5 != 0 => stop 70;
+    mem[labelBase() + offset:le32];
+}
+comparison(op) = op >= 1 and op <= 4 or op == 60 or op == 62;
+regOperation(op) = op == 43 or op == 45 or op == 42 or op == 38 or op == 124
+    or op == 94 or op == 5 or op == 6;
+// F tags 2, 9 and 10 are internal scalar calling conventions. Tag 2
+// uses up to six volatile slots and up to six return words. A single-argument function
+// whose only calls are non-tail self calls preserves its argument in
+// W20 or EBX. Tag 10 defers that save past an early scalar return.
+earlyScalar(frame) = {
+    frame + 35 >= here() => false;
+    opcode(frame + 5) == 103 and opcode(frame + 10) == 105 and operand(frame + 10) < 4096
+        and comparison(opcode(frame + 15)) and opcode(frame + 20) == 90
+        and operand(frame + 20) == frame + 35
+        and (opcode(frame + 25) == 103 or opcode(frame + 25) == 105)
+        and opcode(frame + 30) == 82;
+}
+// A recoverable overflow returns directly to the caller. With no frame
+// pointer there must be nothing below the operands on the machine stack
+// at any such return. ARM retains six live words, x64 consumes the two
+// operands before testing carry. Reject any join, call or other effect.
+checkedLeaf(frame, arm:bool) = {
+    height := 0;
+    each i in 1..97 {
+        p = frame + i * 5;
+        p >= here() => false;
+        op = opcode(p);
+        op == 82 => height == 2 and operand(p) == (operand(frame) >> 8)
+            and (p + 5 >= here() or opcode(p + 5) == 70);
+        when op == 103 or op == 105 {
+            height -> height + 1;
+            height > 6 => false;
+        }
+        when op == 115 {
+            height == 0 => false;
+            height -> height - 1;
+        }
+        when op >= 144 and op <= 146 {
+            height < 2 or !arm and height != 2 => false;
+            height -> height - 1;
+        }
+        op != 103 and op != 105 and op != 115 and (op < 144 or op > 146) => false;
+    }
+    false;
+}
+// The scalar ABI passes at most six arguments. An ARM64 leaf may
+// keep a seventh slot in W17 if there is only one return word.
+// Call setup still sees the same argument window on every path.
+stackShape(shape) = {
+    params = (shape >> 8) & 255;
+    words = params + (shape & 255);
+    (shape >> 16) > 5 or params > 6 or words > 7
+        or words == 7 and (!isArm() or (shape >> 16) != 0);
+}
+registerKind(frame) = {
+    shape = operand(frame);
+    stackShape(shape) => 0;
+    mode [at = frame + 5, selfCalls = 0, incoming = 0] = {
+        at >= here() or opcode(at) == 70 => {
+            selfCalls == 0 => 2;
+            incoming == 0 and earlyScalar(frame) => 10;
+            9;
+        }
+        op = opcode(at);
+        op == 99 => {
+            shape != 256 or operand(at) != frame or at + 5 >= here() or opcode(at + 5) == 82 => 0;
+            next at + 5, 1, incoming;
+        }
+        op == 90 or op == 74 => {
+            at != frame + 20 and operand(at) <= frame + 35 => next at + 5, selfCalls, 1;
+            next at + 5, selfCalls, incoming;
+        }
+        op >= 144 and op <= 146 and isRelease() and (shape >> 16) == 1
+            and checkedLeaf(frame, isArm()) => 2;
+        op == 103 or op == 105 or op == 115 or op == 82 or op == 65 or op == 71
+            or op == 80 or op == 83 or op == 97 or op == 100 or op == 130 or op == 89
+            // Scalar buffer loads and stores use only scratch registers.
+            // Their failure path exits and cannot clobber a live local.
+            or op == 108 or op == 111 or op == 118 or op == 112 or op == 147
+            // ARM row bounds, addressing and loads/stores use W0..W10.
+            // A register leaf keeps its scalar slots in W11..W16.
+            or (op == 75 or op == 68) and isArm()
+            or inlineOperator(op) => next at + 5, selfCalls, incoming;
+        0;
+    };
+    mode;
+}
+inRegisterFrame() = mem[8484:le32] != 0;
+registerCallee(frame) = mem[labelBase() + 4 + frame] >= 2;
+registerSlot(index) = {
+    mem[8484:le32] == 9 => 9;
+    index > 128 => index - 129;
+    mem[8484:le32] + index - 2;
+}
+startFrame(at) = {
+    // Bounds and zero-divisor failures terminate the process. Release
+    // images can branch to a preceding frame's handler. Development
+    // can re-emit one frame in isolation and needs a local destination.
+    when !isRelease() {
+        mem[304:le32] -> 0;
+        mem[308:le32] -> 0;
+    }
+    mem[8472:le32] -> at;
+    mem[8480:le32] -> 0;
+    mem[8696:le32] -> 0;
+    mem[8708:le32] -> 0;
+    mem[8484:le32] -> 0;
+    tag = mem[labelBase() + 4 + at];
+    localStride = { tag == 1 => 16; 4; };
+    mem[8700:le32] -> localStride;
+    mem[8705] -> 0;
+    mem[8707] -> 0;
+    when !isRelease() { mem[8688:le32] -> 0; }
+    when tag == 2 { mem[8484:le32] -> 1 + ((operand(at) >> 8) & 255); }
+    when tag >= 9 { mem[8484:le32] -> tag; }
+    0;
+}
+xParam(i) = { i < 2 => 7 - i; i == 9 => 3; 6 + i; }
+flushImage() = {
+    target() == 106 => systemImage();
+    write from mem[Layout.image..Layout.image + position()];
+    0;
+}
+
+// Resolve only a fixed owner's in-bounds address. Slices and lists
+// retain their range checks and the current physical mapping.
+knownAddress(region, op, index) = {
+    (region & 255) >= 32 or isList(region & 31) => 0xffff_ffff;
+    index >= accessLimit(region, op) => 0xffff_ffff;
+    // Bit 15 records a checked index. Only the low seven field bits
+    // contribute to the byte offset in an immediate address.
+    bufferBase(region & 32767) + index * stride(region);
+}
+
+// Find adjacent, independently in-bounds stores of the same word.
+// Do not absorb a native branch target. Wasm joins have explicit ops.
+// A batch of 64 fits the signed positive offsets of a pair store.
+repeatedWords(at, address, value) [n = 1] = {
+    pos = at + n * 15;
+    n == 64 or pos + 10 >= here() => n;
+    opcode(pos) != 105 or opcode(pos + 5) != 105 or opcode(pos + 10) != 112 => n;
+    operand(pos + 5) != value => n;
+    when !isWasm() {
+        flagsAt = labelBase() + 4 + pos;
+        mem[flagsAt] == 1 or mem[flagsAt + 5] == 1 or mem[flagsAt + 10] == 1 => n;
+    }
+    key = operand(pos + 10);
+    (key & 255) != (operand(at + 10) & 255) => n;
+    knownAddress(key, 112, operand(pos)) != address + n * 4 => n;
+    next n + 1;
+}
+// Native image offsets and platform properties.
+isDarwin() = target() == 109 or target() == 100 or target() == 115;
+isWindows() = target() == 119 or target() == 118;
+isLinux() = target() == 108 or target() == 97;
+// A release whose only literals are compiler-private tables reads them
+// in place. Their offsets are relative to the first byte of the tables.
+// X28 and R14 are reserved in this mode.
+// User strings, TCP, automatic lists and sessions keep the regular layout.
+tableLoad(key) = (key == 0x8020 or key == 0x18020 or key == 0x28020 or key == 0x38020) and nativeTables();
+
+// Mach-O load commands end at byte 656, or 808 with zero-fill
+// data. Start code on the next 64-byte boundary in either layout.
+codeStart() = {
+    isDarwin() => { capacity() == 0 => 704; 832; }
+    isWindows() => 512;
+    256;
+}
+pageSize() = { target() == 100 or target() == 115 => 4096; 16384; }
+align(n, unit) = (n + unit - 1) / unit * unit;
+secondPass() = mem[280] != 0;
+entryBody() = mem[282] != 0;
+importOffset() = mem[284:le32];
+dataOffset() = mem[288:le32];
+// During a single native pass an unseen target has label 0. Its first
+// incoming reference starts a list inside the final instruction bytes.
+// A marked label points to the newest site, a normal address is final.
+// Each older site is encoded as an ordinary backwards displacement.
+// There is no relocation buffer. The seed's two-pass encoder provides
+// an independent byte-for-byte check of the resulting image.
+destination(offset) = {
+    secondPass() => label(offset);
+    mem[283] != 1 => {
+        // A long conditional may have disabled the one-pass fixups.
+        // Preserve live marks even when a second pass will resolve calls.
+        when mem[283] == 2 and isRelease() and isArm() and offset < here() and opcode(offset) == 70 and label(offset) == 0 { do setLabel(offset,1); }
+        position();
+    }
+    offset >= here() or offset % 5 != 0 => stop 70;
+    pendingSite(labelBase() + offset);
+}
+pendingSite(cell) = {
+    old = mem[cell:le32];
+    old != 0 and old < 0x8000_0000 => old;
+    site = position();
+    mem[cell:le32] -> site | 0x8000_0000;
+    old == 0 => {
+        mem[8664:le32] -> mem[8664:le32] + 1;
+        site;
+    }
+    old & 0x7fff_ffff;
+}
+resolveLabel(cell, arm:bool) = {
+    chainHead = mem[cell:le32];
+    chainHead < 0x8000_0000 => 0;
+    mem[8664:le32] -> mem[8664:le32] - 1;
+    dest = position();
+    link [pos = chainHead & 0x7fff_ffff] = {
+        inst = read32(pos);
+        !arm => {
+            // The rel32 operand follows its opcode. The very first
+            // reference aimed back at its own four-byte operand.
+            prior = pos +% 4 +% inst;
+            do image32(pos, dest -% pos -% 4);
+            prior == pos => 0;
+            next prior;
+        }
+        (inst & 0x7c00_0000) == 0x1400_0000 => {
+            // B or BL, measured in instruction words.
+            prev = (0 -% inst) & 0x03ff_ffff;
+            do image32(pos, (inst & 0xfc00_0000) | ((dest - pos) >> 2));
+            prev == 0 => 0;
+            next pos - 4 * prev;
+        }
+        // B.cond and CBZ/CBNZ keep their condition or register.
+        distance = (0 -% (inst >> 5)) & 0x7ffff;
+        dest - pos >= 0x10_0000 => { mem[283] -> 2; 0; }
+        do image32(pos, (inst & 0xff00_001f) | ((dest - pos) << 3));
+        distance == 0 => 0;
+        next pos - 4 * distance;
+    };
+    link;
+}
+// Keep each Windows import chain in the space reserved for its call.
+// The final import addresses and ARM64 thunks depend on the code size.
+pendingImport(offset, arm:bool) = {
+    slotAddr = 8644 + (offset - 96) / 2;
+    old = mem[slotAddr:le32];
+    mem[slotAddr:le32] -> position();
+    do word32(old);
+    arm => word32(0);
+    word16(0);
+}

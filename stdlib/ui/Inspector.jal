@@ -1,0 +1,95 @@
+module UI.Inspector {
+    use UI.Window;
+    use UI.Controls;
+    use UI.Layout;
+    use System;
+    use Text;
+    use Memory;
+    // Inspect a committed JUI1 frame without copying text values. Field values
+    // and user input must never enter the inspector's event history.
+    _end(frame:[u8],at,end)? noalloc = {
+        end-at<32 => fail System.invalid;
+        op=frame[at:le32];r=frame[at+28:le32];
+        op==1 or op==2 or op==3 or op==8 => at+32;
+        op==4 and frame[at+12:le32]<=4096 => at+32+frame[at+12:le32];
+        op==6 and end-at>=40 and r<=4096 and frame[at+36:le32]<=4096 => at+40+r+frame[at+36:le32];
+        op==7 and end-at>=120 and frame[at+108:le32]<=4 => at+120+frame[at+108:le32]*20;
+        op==9 and frame[at+20:le32]<=256 and frame[at+24:le32]<=32 => at+32+frame[at+20:le32]*frame[at+24:le32]*8;
+        fail System.invalid;
+    }
+    // [command count, histogram 1..9, bytes, focusable, text bytes, max depth]
+    profile(edit stats:[u32],frame:[u8])? noalloc = {
+        stats.size<14 or frame.size<16 or frame[4:le32]!=le"JUI1" => fail System.invalid;
+        end=frame[0:le32];
+        end<16 or end>frame.size or end>262144 => fail System.invalid;
+        each i<14 {stats[i] -> 0;}
+        stats[10] -> end;
+        at:=16;depth:=0;
+        each i<end/32+1 {
+            at==end and depth==0 => stats[0];
+            at>=end => fail System.invalid;
+            stop=_end(frame,at,end)?;
+            stop>end=>fail System.invalid;
+            op=frame[at:le32];
+            stats[op] -> stats[op]+1;stats[0] -> stats[0]+1;
+            when op==2 {depth -> depth+1;when depth>stats[13] {stats[13] -> depth;}}
+            when op==3 {depth==0=>fail System.invalid;depth -> depth-1;}
+            when op==6 {
+                role=frame[at+24];flags=frame[at+25];
+                when (flags&65)==0 and (role>=3 and role<=5 or role>=9 and role<=12 or role==14 or role==15) {
+                    stats[11] -> stats[11]+1;
+                }
+                stats[12] -> stats[12]+stop-at-40;
+            }
+            at -> stop;
+        }
+        fail System.invalid;
+    }
+    // Return the semantic name by ordinal. Truncate at a cluster boundary.
+    nameAt(edit dst:[u8],frame:[u8],ordinal)? noalloc = {
+        frame.size<16 or frame[4:le32]!=le"JUI1" => fail System.invalid;
+        end=frame[0:le32];
+        end<16 or end>frame.size or end>262144 => fail System.invalid;
+        at:=16;idx:=0;
+        each i<end/32 {
+            at==end=>0;
+            stop=_end(frame,at,end)?;
+            stop>end=>fail System.invalid;
+            when frame[at:le32]==6 {
+                idx==ordinal => {
+                    name=frame[at+40..at+40+frame[at+28:le32]];
+                    n:=0;
+                    each j<name.size {
+                        n==name.size => Memory.copy(edit dst,name)?;
+                        last=Text.nextBoundary(name,n)?;
+                        last>dst.size => Memory.copy(edit dst,name[0..n])?;
+                        n -> last;
+                    }
+                    Memory.copy(edit dst,name)?;
+                }
+                idx -> idx+1;
+            }
+            at -> stop;
+        }
+        0;
+    }
+    record Element(id,parent,role,flags,x,y,width,height);
+    element(tree:[u32],ordinal)? noalloc = {
+        ordinal>=Controls.count(tree)?=>fail System.invalid;
+        p=1+ordinal*Controls.stride;
+        row=tree[p+1];
+        row>=p=>fail System.invalid;
+        parent={row==0=>0;tree[row];};
+        b=Controls.bounds(tree,tree[p])?;
+        Element(tree[p],parent,tree[p+2],tree[p+3],b.x,b.y,b.width,b.height);
+    }
+    trace(edit log:[u32],e:Window.Event,focus)? noalloc = {
+        log.size<5 or (log.size-1)%4!=0 => fail System.invalid;
+        slot=log[0]%(log.size-1);
+        slot%4!=0=>fail System.invalid;
+        log[slot+1] -> e.kind;log[slot+2] -> focus;
+        log[slot+3] -> e.width;log[slot+4] -> e.height;
+        log[0] -> (slot+4)%(log.size-1);
+        slot;
+    }
+}

@@ -1,0 +1,1892 @@
+# Lower the instruction stream twice. Pass 0 establishes the native address
+# of every instruction. Pass 1 writes branches to those addresses. No .o files.
+# b image start, p write cursor, i IR offset, r IR length, a operand, t opcode,
+# h target ('m' Darwin arm64, 'a' Linux arm64, 'l' Linux x64, 'w' Windows x64),
+# d = Darwin x64, v = Windows arm64, b = WebAssembly, s = 4K Darwin test.
+# j 1 on pass two, k start of instructions. Use only scratch x/y/z in emitters.
+:native
+'416@H '16384 '424: 'h100= '[ '4096 '424: '] 'h115= '[ '109H '4096 '424: ']
+'h109= 'h97= '| 'h108= '| 'h119= '| 'h118= '| 'h100= '| 'h98= '|0= '[ '64! ']
+'r1966080> '[ &tooLarge ']
+'2097152B
+# The scanner may have occupied the same pages. Zero reused space, including
+# one word across the source boundary. The instruction stream starts at 4 MiB.
+'bP 'p 'z< '[ '{ '0 'p: 'p4+P 'p 'z< '} ']
+'h98= '[ &wasm '8228@ '[ >system_image '] >flush ']
+'8388@ '[ '432@4096+ '432: ']
+'704K '432@ '[ '832K '] 'h97= 'h108= '| '[ '256K '] 'h119= 'h118= '| '[ '512K ']
+&arm_targets &native_dispatch
+'0 '8476: '0J '{
+'b 'k+P '0I '432@ '[ &data_pointer ']
+'23140@2& '[ 'h109= '[ &arm64MacStart '] 'h100= '[ &x64MacStart ']
+'h97= '[ &arm64LinuxStart '] 'h108= '[ &x64LinuxStart '] ']
+&native_texts '8388@ '[ &tcp_runtime ']
+'0 '460: '0 '464: '0 '468: '0 '472: '0 '476: '0 '8484: '0 '8640: '0 '8688:
+&ec_chainReset ',
+'r25= '4194319.105= '& '4194324.82= '& '4194325@0= '& '[
+&constant_image 'rI ']
+'i 'r< '492@ '& '[ &native_main ']
+'i 'r< '[ '{ &native_one 'i5+I 'i 'r< '} ']
+'492@ '[ '73T &io_helper '79T &io_helper '114T &io_helper '119T &io_helper '] '113T &io_helper
+'h118= 'p 'b-1044992> '& '[ &arm_thunks ']
+'p 'b-512-4095+4096/4096* 'b+512+ '420:
+'432@ '[ &data_offset ']
+'j0= '8476@0= '& '492@& 'h108= 'h100= '| 'h119= '| '& '[
+'p '8476: &x_relax '[ '4294967295J '] ']
+'j1+J 'j2< '}
+'p '8476@< 'h108=0= '& '[ 'pX '{ '0 'x; 'x1+X 'x '8476@< '} ']
+'h109= 'h100= '| '[ &mach ']
+'h97= 'h108= '| '[ &elf ']
+'h119= 'h118= '| '[ &pe ']
+:flush
+# Remove the loop test from seven of every eight byte transfers.
+'bIp7-Xix<[{
+'i.#i1+.#i2+.#i3+.#i4+.#i5+.#i6+.#i7+.#i8+Iix<}]
+'ip<[{i.#i1+Iip<}]0!
+
+# Main is first in a release executable. Visit callers before
+# callees when the graph permits it. 476 marks the entry body. Reuse label 5 for the shared exit.
+# The last single-use scalar leaf can fall through from main and
+# share its exit. 8640 = leaf, 8644 = end of main, 8648 = leaf end.
+:frame_end
+'x5+X
+:find_frame_end
+'x 'r<0= '[ ') '] 'x4194304+.70= '[ ') '] 'x5+X >find_frame_end
+:exit_leaf
+'8644@Y 'y4194305@15+< '[ ') ']
+'y4194294+.99=0= 'y4194299+.82=0=| 'y4194300+@0>| 'y65535+.1=| '[ ') ']
+'y4194295+@Z 'z65540+.2=0= 'z4194305+@65535>| '[ ') ']
+'10X
+:unique_exit_leaf
+'x4194304+.99= 'x4194305+@ 'z=& 'x10+ 'y=0=& '[ ') ']
+'x5+X 'x 'r< '[ >unique_exit_leaf ']
+'zX &frame_end 'x '8648:
+'h108= 'h100=| 'h119=| '[ '0Y 'z5+X >count_leaf_exits ']
+:use_exit_leaf
+'z '8640: ')
+:count_leaf_exits
+'x4194304+.82= '[ 'y2= '[ ') '] 'y1+Y ']
+'x5+X 'x '8648@< '[ >count_leaf_exits '] >use_exit_leaf
+:native_main
+'0 '24628:
+'0 '65541: '1 '476:
+'4194305@X &frame_end 'x '8644: &exit_leaf
+'4194305@I '{ &native_one 'i5+I 'i '8644@< '}
+'8640@ '[ '8640@I '{ &native_one 'i5+I 'i '8648@< '} ']
+'0 '476:
+'24636.0= '[ 'rI >native_live_frames ']
+'10I
+:native_rest
+'i 'r<0= '[ ') ']
+'i4194305@= '[ '8644@I >native_rest ']
+'i '8640@= '[ '8648@I >native_rest ']
+'24628@ '[ 'i4194304+.70= '[ 'i '24628@ &ec_fullyFolded '[ 'iX &frame_end 'xI >native_rest '] '] ']
+&native_one 'i5+I >native_rest
+# On the first pass destination marks every materialized call.
+# Keep a frame's start on the stack while emitting its body.
+:native_live_frames
+'i10>0= '[ 'rI ') ']
+'i5-I '4194304 'i+.70=0= '[ >native_live_frames ']
+'i4194305@= 'i '8640@=| '65536 'i+@0=| '[ >native_live_frames ']
+'i
+:native_live_body
+&native_one 'i5+I
+'i 'r< '[ '4194304 'i+.70=0= '[ >native_live_body '] ']
+'I >native_live_frames
+:constant_image
+'4194320@A
+'h109= 'h97= '| 'h118= '| '[ '0X 'aY &arm_reg_lit >arm_exit ']
+&x_constant >x_exit_tail
+:x_constant
+'a0= '492@ '& '[ 'h119= '[ '51505 &word16 '] 'h119=0= '[ '65329 &word16 '] ']
+'a0> '492@0= '| '[ 'h119= '[ '185 &byte8 '] 'h119=0= '[ '191 &byte8 '] 'a &word32 '] ')
+
+# 464: consumed instructions. A branch target cannot be absorbed.
+:following
+'i5+r<0=i65545+.1=|[0)]i4194309+.)
+:after_two
+'i10+r<0=i65550+.1=|[0)]i4194314+.)
+:combine
+'464: ')
+# A scalar tail recursion can reuse the frame. The argument values
+# already reside in registers or on the evaluation stack.
+:tail_self
+'492@0= '476@| 'a '8472@=0= '| '[ '0) ']
+&following '82=0= '[ '0) ']
+'4194305 'a+@65535> '[ '0) ']
+'4194305 'a+@8~ '?8> '\? '4194310 'i+@=0= '\X '| '[ '0) ']
+'x '[ '129 '{
+'?A '115T
+'h109= 'h97= '| 'h118= '| '[ &arm_lower ']
+'h108= 'h119= '| 'h100= '| '[ &x_lower ']
+'1+ '? '8472@4194305+@8~129+< '} ', ']
+'1 &combine '8472@5+A '74T '4194305 '8472@+@255&X
+'h109= 'h97= '| 'h118= '| '[ 'x &arm_local_area '3506439103+ &word32 &arm '1) ']
+'72 &byte8 'x0= '[ '60553 &word16 ']
+'x '[ '141 '4 'x &x_local ']
+'p2+ '65536 'a+@-129< '[ 'a2147483648|A ']
+&x64 '1)
+# Native projection. X is the selected index. Z is the number of
+# physical words excluding the values already in the register cache.
+:select_native
+'a255&X 'a8~Z
+'460@ 'z<0= '[
+'460@ 'z-1+ '? '460: '2+Y
+'x '[ 'y 'x+65536* 'y+704644064+ &word32 '] ') ']
+'z '460@-Z '1 '460: 'z1- 'x-Y
+'h109= 'h97= '| 'h118= '| '[
+'x 'z< '[ 'y4096*3107980259+ &word32 ']
+'x 'z> '[ 'x 'z-3+65536*704644067+ &word32 ']
+'z16384*2432697343+ >word32 ']
+'x 'z= '[ >x_drop_slots ']
+'y0= '[ '88 &byte8 'z1-Z >x_drop_slots ']
+'y16< '[ 'y27`2376843+ &word32 ']
+'y15> '[ '33931 &word16 '36 &byte8 'y8* &word32 ']
+>x_drop_slots
+# Drop a sequence without fetching dead words from the physical stack.
+:drop_values
+'1Z 'i5+X
+:drop_more
+'z255< 'x 'r< '& '[ '65540 'x+.1=0= '4194304 'x+.100= '& '[
+'z1+Z 'x5+X >drop_more '] ']
+'z1- &combine
+'z '460@>0= '[ '460@ 'z- '460: ') ']
+'z '460@-Z '0 '460:
+'h109= 'h97= '| 'h118= '| '[ 'z16384*2432697343+ >word32 ']
+:x_drop_slots
+'z0= '[ ') ']
+'z4< '[ '{ '89 &byte8 'z1-Z 'z '} ') ']
+'z16< '[ '33608 &word16 '196 &byte8 'z8* >byte8 ']
+'33096 &word16 '196 &byte8 'z8* >word32
+# No deferred calls. Pop the status, share the error return per frame,
+# and leave every payload word in place on the success path.
+# A shared status exit can branch directly on the original register.
+# Its index occupies the high nibble above the 28-bit handler address.
+:arm_status
+'460@0= '[ &arm_pop '0 '8504: ']
+'460@ '[ '460@2+ '8504: '460@1- '460: ']
+'8480@268435455&X 'x0> '8480@28~ '8504@=& '[
+'p 'x-1048577< '[ 'x 'p-2~524287&32*889192448+ '8504@+ >word32 ']
+'872415296 '8504@+ &word32 'x 'p-2~67108863&335544320+ >word32 ']
+'p '0 &word32 '8504@268435456* 'p+ '8480:
+'8472@4194305+@8~A '0Z
+'a255> 'a1536<& '[ 'a8~3+Z ']
+'z '8504@=0= '[ '8504@65536* 'z+704644064+ &word32 ']
+'a256< '[ &arm_return ']
+'z '[ '3X '{ '1384120320 'x+ &word32 'x1+X 'x 'z< '} &arm_end_small ']
+'a1535> '[ 'a8~X '{ '3089043455 &word32 'x1-X 'x '} &arm_push &arm_return_words ']
+'X 'p 'x-8*872415232+ '8504@+ 'x: ')
+:x_status
+'460@ '[ '49801 &word16 '] '460@0= '[ '90 &byte8 ']
+:x_status_dx
+'0 '460: '53893 &word16
+'8480@ '[
+'p2+ '8480@-129< '[ '117 &byte8 '8480@ 'p-1- >byte8 ']
+'34063 &word16 '8480@ 'p-4- >word32 ']
+'8472@4194305+@8~A
+'a8~33< '[ '116 &word16 '] 'a8~32> '[ '33807 &word16 '0 &word32 ']
+'p '8480:
+'a256< '[ '53385 &word16 &x_return ']
+'a255> 'a1536<& '[ 'a8~ &x_clear_fields 'a255&A &x_return ']
+'a1535> '[ 'a8~X '{ '106 &word16 'x1-X 'x '} '82 &byte8 &x_return_words ']
+'p '8480@- '8472@4194305+@16~33< '[ '8480@1-; ') '] '8480@4-: ')
+# A paired local range at the bottom of this frame coincides with
+# the argument and return slots. Other ranges still need a copy.
+# The receiver has been committed, and its fields still occupy the
+# result window. 8612..8628: IR position, first slot, width, cursor,
+# seen field. The validated plan is shared with scalar register ops.
+# Consume an immediately following receiver load while W3..W7 still
+# hold the result. No branch or read of the absent home slots is legal.
+:arm_carry
+'i 'i4194305+. 'i4194306+. &fresh_fields
+'? 'i 'i4194305+@ 'i4194306+. &arm_can_carry
+'8705. '[ '? &arm_reuse '0= '[ '115T '8705.A '17X &arm_local '0 '8705; '] ']
+'[ '1+ >combine ']
+'?5* 'i+Y 'y120+Z &arm_dead_receiver '[ '0 '460: >combine ']
+&arm_spill >combine
+:arm_reuse
+'Y 'y0= 'y10+ 'r<0=| '8472@4194305@=| '[ '0) ']
+'y65545+.1= 'y65550+.1=| 'y4194309+.126=0=| 'y4194314+.129=0=| '[ '0) ']
+'y4194315+@ 'i4194305+@=0= '[ '0) ']
+'y4194305+@Y 'y '8472@< 'y4194309+.139=& 'y65545+.2=& ')
+:arm_dead_receiver
+'y 'z> 'y5+ 'r<0=| 'y65545+.1=| '[ '0) ']
+'y5+Y 'y4194304+.X
+'x82= 'x120=| '[ '1) ']
+'x103= 'x115=| 'x71=| 'x83=| '[ 'y4194305+@ 'i4194305+.- 'i4194306+.< '[ '0) '] >arm_dead_receiver ']
+'x105= 'x97=| 'x80=| &arm_reg_operator '| 'x140> 'x148<&| '[ >arm_dead_receiver '] '0)
+:arm_can_carry
+'Z 'A 'Y '5* 'y+Y
+'y5+ 'r<0= 'y65545+.1=| 'y4194309+.128=0=| 'y4194310+@ 'a=0=| '[ '0) ']
+'y5+Y 'y100+T
+:carry_next
+'y 't<0= 'y5+ 'r<0=| 'y65545+.1=| '[ '0) ']
+'y5+Y 'y4194304+.X
+'x99= '[ 'y 'z1+ 'y4194305+@4194305+@ &arm_packed '=*) ']
+'x103= 'y4194305+@ 'a255&- 'z<& '[ '0) ']
+'x103= 'x105=| &arm_reg_operator '| 'x140> 'x147<&| '[ >carry_next '] '0)
+:arm_fresh
+'i 'i4194305+. 'i4194306+. &fresh_fields >combine
+# A checked immediate between two operations on fresh result fields.
+# 131072..151551 encode ADD/SUB, failure mode and a 12-bit amount.
+:fresh_checked
+'y25+ 'r<0= '[ '0) ']
+'y4194309+.103=0= 'y4194319+.105=0=| 'y4194329+.115=0=| '[ '0) ']
+'y65545+.1= 'y65550+.1=| 'y65555+.1=| 'y65560+.1=| 'y65565+.1=| '[ '0) ']
+'y4194314+.X &arm_reg_operator '0= '[ '0) ']
+'y4194320+@A 'a0= 'a4095>| '[ '0) ']
+'y4194324+.T 't141= 't142=| 't144=| 't145=|0= '[ '0) ']
+'y4194330+@ '8616@- '8620@< '[ '0) ']
+'x256*65536+ 'y4194310+@+ '8512:
+'t141-4096*131072+ 'a+ '8516:
+'y25+ '8508: '8520 '8504:
+'y40+ 'r<0= '[ '1) ']
+'y65570+.1= 'y65575+.1=| 'y65580+.1=| '[ '1) ']
+'y4194334+.103=0= 'y4194335+@ 'y4194330+@=0=| '[ '1) ']
+'y4194339+.130=0= 'y4194344+.115=0=| 'y4194345+@ 'y4194330+@=0=| '[ '1) ']
+'y4194340+@A 'a32768&0= '[ '1) ']
+'a32767&65536+ '8520: 'a16~65536+ '8524:
+'y40+ '8508: '8528 '8504: '1)
+:fresh_imm
+'a131072-12~141+T 'a4095&A
+'8592@ '[
+'t142= 't145=| '[ 'a1024*1895825408+ '460@0>561*+ &word32 '1409286147 '1409286146 >arm_overflow ']
+'a1024*822083584+ '460@0>561*+ &word32 '1409286146 '1409286147 >arm_overflow ']
+'t142= 't145=|5*Y '2X 'aZ &x_reg_imm >x_overflow
+:fresh_fields
+'8620: '8616: '8612:
+'8612@Y 'y5+ 'r<0= 'y65545+.1=| 'y4194309+.103=0=| '[ '0) ']
+'y5+Y &fresh_checked '0= '[ '8512Z &reg_plan '0= '[ '0) '] ']
+'8508@Y 'y4194304+.115=0= '[ '0) ']
+'h109= 'h97=| 'h118=| '8592:
+'8592@0= 'y5+ 'r<& 'y65545+.1=0=& 'y4194309+.103=& 'y4194305+@ 'y4194310+@=& '[ '0) ']
+'0 '8628: '8512X
+:check_fresh
+'x@A 'a65535> 'a131072<& '[
+'a255& '8616@- '8620@<0= '[ '0) ']
+'a8~127&T '8592@0= 't5= 't6=|& '[ '0) ']
+'1 '8628: ']
+'x4+X 'x '8504@< '[ >check_fresh ']
+'8628@0= '[ '0) ']
+'8612@4194310+@A
+'8592@ '460@0>& '[ 'a '8616@- '8620@< '8508@4194305+@ '8616@- '8620@<| '[ '0) '] ']
+'8592@ '[
+'460@0> '8705.0>& '[ 'a '8705.=0= '8508@4194305+@ 'a=0=| '[ '0) '] ']
+'460@0>17*X '103T &arm_local ']
+'8592@0= '[ '139 '2 'a &x_local '2 '8580: ']
+'8512 '8624: '{
+'8624@@A
+'a65535> 'a131072<& '[
+'a8~127&T 'a255& '8616@-X
+'8592@ '[ 'x3+65536* '460@0>561*+ &arm_op_bits ']
+'8592@0= '[ '8620@ 'x- &x_result_reg 'Y
+'t42= '[ '175 '] 't42=0= '[ &x_operation '2- '] '2X &x_reg_pair '] ']
+'8624@@65536< '[ '8624@@A '8592@ '[ '460@0>17* '2224: 'a &arm_step '] '8592@0= '[ &x_reg_step '] ']
+'8624@@131071> '[ '8624@@A &fresh_imm ']
+'8624@4+ '? '8624: '8504@< '}
+'8508@4194305+@A
+'8592@ '[ '460@0= '[ '0X '115T &arm_local '] '460@ '[ 'a '8705; '] ']
+'8592@0= '[ '137 '2 'a &x_local ']
+'8508@ '8612@-5/)
+:receiver_range
+'a8~255&Y 'a255& 'y+1-Z
+'a65535> 'z '8472@4194305+.=& '[
+'t128= '[ ') '] 'h109= 'h97=| 'h118=| '[
+'460@ 'y= '[ >arm_carry '] >arm_spill '] >x_spill ']
+'h109= 'h97= '| 'h118= '| '[
+'t129= '460@ 'y<0=& '[
+'460@ 'y- '? '460: '3+X 'a255&A '115T
+'y '{ &arm_local 'a1+A 'x1+X '1- '? '} ', '460@0= '[ >arm_fresh '] ') ']
+&arm_spill 'y
+'t128= '[ 'a255&A '103T '0X '{ &arm_local &arm_push 'a1+A '1- '? '} ',) ']
+'zA '115T '0X '{ &arm_pop &arm_local 'a1-A '1- '? '} ',) ']
+&x_spill 'y
+'t128= '[ 'a255&A '{ '255 '6 'a &x_local 'a1+A '1- '? '} ',) ']
+'zA '{ '143 '0 'a &x_local 'a1-A '1- '? '} ',)
+# Tag 2: scalar leaf, 9: unary self calls, 10: same with a
+# guard-return prefix before the save. X points to the frame.
+:register_kind
+'4194305 'x+@ '?16~5> '[ ', '0) '] '?8~255&6> '[ ', '0) ']
+'?8~255& '\255&+ 'h109= 'h97=| 'h118=| '4194305 'x+@16~0=&6+> '[ '0) ']
+'0 '8612: '0 '8616: 'x5+Y
+:leaf_more
+'y 'r<0= '[ >leaf_end ']
+'4194304 'y+.Z 'z70= '[ >leaf_end ']
+'z99= '[
+'4194305 'x+@256=0= '4194305 'y+@ 'x=0=| 'y5+ 'r<0=| '4194309 'y+.82=| '[ '0) ']
+'1 '8612: 'y5+Y >leaf_more ']
+'z90= 'z74=| '[
+'y 'x20+=0= '4194305 'y+@ 'x35+>0=& '[ '1 '8616: ']
+'y5+Y >leaf_more ']
+'z103= 'z105=| 'z115=| 'z82=| 'z65=| 'z71=| 'z80=| 'z83=| 'z97=| 'z100=| 'z130=| 'z89=| 'z108=| 'z111=| 'z118=| 'z112=| 'z147=| 'z75= 'z68=| 'h109= 'h97=| 'h118=|&| '[
+'y5+Y >leaf_more ']
+'z143> 'z147< '& '[
+'492@0= '4194305 'x+@16~1=0=| '[ '0) ']
+'x 'h109= 'h97=| 'h118=| &ec_checkedLeaf '2*) ']
+'z '2220: &inline_operator '0= '[ '0) ']
+'y5+Y >leaf_more
+:leaf_end
+'8612@0= '[ '2) ']
+'8616@ 'x35+ 'r<0=| '[ '9) ']
+'x4194309+.103= 'x4194314+.105=& 'x4194315+@4096<&
+'x4194319+. &comparison '& 'x4194324+.90=& 'x4194325+@ 'x35+=&
+'x4194329+. '?103= '\105=|& 'x4194334+.82=& '9+)
+:register_slot
+'8484@9= '[ ',9) ']
+'?128> '[ '129-) '] '8484@+2-)
+:x_param
+'?9= '[ ',3) ']
+'?2< '[ '7\-) '] '6+)
+:register_args
+'a65540+.8> '[
+'h109= 'h97=| 'h118=| '[
+'460@0= '[ >arm_pop ']
+'460@1- '? '460: &arm_spill '3+65536*704644064+ >word32 ']
+'460@ '[ '0 '460: ') '] '89 &byte8 '51337 >word16 ']
+'a4194305+@8~255&Y
+'h109= 'h97= '| 'h118= '| '[
+'y0= '[ ') ']
+'0Z '460@ 'y> '[ '460@ 'y-Z
+'0X '{ '4162785251 'x+ &word32 'x1+X 'x 'z< '} ']
+'460@ 'z-Z '0X
+'z '[ '{ '460@2+ 'x-65536*704644075+ 'x+ &word32 'x1+X 'x 'z< '} ']
+'x 'y< '[ '{ '4165011435 'x+ &word32 'x1+X 'x 'y< '} ']
+'0 '460: ') ']
+'y0= '[ >x_spill ']
+'0X '460@ '[ '51081 &word16 '0 '460: '1X ']
+'x 'y< '[ '{ 'x &x_param '?7> '[ '65 &byte8 '] '7&88+ &byte8 'x1+X 'x 'y< '} '] ')
+# Tags 3..8 start direct register arguments. Only plain values, and
+# never an independently reachable instruction inside the range.
+:direct_args
+'65540 'i+.2- '8488: 'i '8488@5*+ '8492:
+'4194305 '8492@+@65540+. '?2< '[ ', '0) '] '8> '8616:
+'iX
+:validate_register_arg
+'4194304 'x+. '?103= '\105= '|0= '65545 'x+.1=| '[ '0) ']
+'x5+X 'x '8492@< '[ >validate_register_arg ']
+'i 'h109= 'h97= '| 'h118= '| '[
+&arm_spill '{
+'4194305 'i+@A '8492@ 'i-5/10+X '8616@ '[ '0X ']
+'4194304 'i+.105= '[ 'aY &arm_reg_lit ']
+'4194304 'i+.103= '[ '103T &arm_local ']
+'i5+I 'i '8492@< '}
+'4194305 'i+@A '99T &arm_call >direct_args_end ']
+&x_spill '8492@5-I '{
+'4194305 'i+@A '8492@ 'i-5/1- &x_param 'X '8616@ '[ '0X ']
+'4194304 'i+.105= '[ &x_literal_arg ']
+'4194304 'i+.103= '[ 'x7> '[ '68 &byte8 '] '139 'x7& 'a &x_local ']
+'i5-I 'i '8492@ '8488@5*-<0= '}
+'8492@I '4194305 'i+@A '99T &x_lower
+:direct_args_end
+'I '464@ '8488@+ &combine '1)
+# Evaluate a straight-line chain in the receiver register. Never start
+# across a join or forward through a later read of the old destination.
+# Whole counted loop. Only an independent simple update and an A
+# step on the tested counter may precede its sole backedge.
+# Simultaneous Y,X <- X,Y op X. Y is the IR cursor. Scratch words
+# 8496,8504,8508,8512 = index, guard, other, op. No interior targets.
+:rotate_pair
+'y25+ 'r<0= '[ '0) ']
+'y4194309+.103=0= 'y4194314+.103=0=| 'y4194315+@ '8496@=0=| '[ '0) ']
+'y65545+.1= 'y65550+.1=| 'y65555+.1=| 'y65560+.1=| 'y65565+.1=| '[ '0) ']
+'y4194310+@ '? '8496@= '[ ', '0) '] '8508:
+'y4194319+.X &arm_reg_operator 'x37=| 'x47=|0= '[ '0) '] 'x '8512:
+'y4194324+.115=0= 'y4194325+@ '8496@=0=| '[ '0) ']
+'y4194329+.115=0= 'y4194330+@ '8508@=0=| '[ '0) ']
+'8504@ '[
+'8508@ 'y4194295+@=0= 'y30+ 'r<0=| '[ '0) ']
+'y65570+.1= 'y4194334+.74=0=| 'y4194335+@2147483647& 'i=0=| '[ '0) ']
+'y35+ 'r< '[ 'y4194339+.70=0= '[ '0) '] ']
+']
+'8592@ '[ &arm_rotate '] '8592@0= '[ &x_rotate ']
+'8504@7*5+ &combine '1)
+# 8520 distinguishes wrapping, trapping and propagating addition.
+# Use the scalar lowering for lists, wider elements and extra entries.
+# Slots 8488..8512 hold index, bound, state, item, size, base and jump.
+:byte_sum
+'i50+ 'r<0= 'i4194314+.60=0=| 'i4194319+.90=0=| '[ '0) ']
+'i4194309+.T 't103= 't105=|0= '[ '0) ']
+'a '8488: 'i4194310+@ '8492:
+'i50+Y 'i4194334+.108=0= '[ 'y5+Y 'i4194344+.103= '[ 'y5+Y '] ']
+'y 'r<0= 'y4194304+.74=0=| 'y4194305+@2147483647& 'i=0=| '[ '0) ']
+'y4194299+.65=0= 'y4194300+@ 'a256+=0=| '[ '0) ']
+'i4194320+@2147483647& 'y5+=0= 'y4194294+.115=0=| '[ '0) ']
+'i5+X '{
+'x65540+.1= '[ '0) ']
+'x5+X 'x 'y>0= '}
+'y '8512: 'y4194295+@ '8496:
+'a '8496@= '8492@ 'a= '8492@ '8496@=| 't103=&| '[ '0) ']
+'0 '8500:
+'43 '8520: 'i55+ 'y=0= '[ 'y4194289+. '8520: ']
+'8520@43= '8520@141=| '8520@144=|0= '[ '0) ']
+'i50+ 'y= '[
+'i4194324+.103=0= 'i4194325+@ '8496@=0=| 'i4194329+.103=0=| '[ '0) ']
+'i4194330+@ 'a=0= '[ '0) ']
+'i4194335+@X ']
+'i50+ 'y=0= '[
+'i4194324+. '?103= '\121= '|0= 'i4194325+@ 'a=0=| '[ '0) ']
+'i4194329+.108=0= 'i4194334+.115=0=| 'i4194339+.103=0=| '[ '0) ']
+'i4194335+@X 'x 'a= 'x '8496@=| 'x '8492@= 't103=&| '[ '0) ']
+'i4194340+@ '8496@=0= '[ '0) ']
+'i55+ 'y= '[ 'i4194344+.130=0= 'i4194345+@ 'x11008+=0=| '[ '0) '] ']
+'i60+ 'y= 'i4194345+@ 'x=0=& '[ '0) ']
+'x '8500: 'i4194330+@X ']
+'x31> 'x &stride '1=0=| 'x &is_list '| '[ '0) ']
+'x &region_size '8504:
+'t105= '[ '8492@ '8504@=0= '[ '0) '] '0 '8492: ']
+'x &region_base '8508:
+'h109= 'h97=| 'h118=| '[ &arm_byte_sum ']
+'h108= 'h119=| 'h100=| '[ &x_byte_sum ']
+'8512@ 'i-5/ &combine '1)
+# A zero-call numeric loop inside a stack frame. The old header remains
+# the only entry. Reuse the register plan and reject all interior joins.
+# 8488 counter, 8492 limit, 8496 accumulator, 8500 loop invariant.
+:scalar_each
+'i45+ 'r<0= &following '103=0=| &after_two '60=0=| '[ '0) ']
+'i65555+.1= 'i65560+.1=| 'i4194319+.90=0=| '[ '0) ']
+'i4194324+. '?103= '\71= '|0= '[ '0) ']
+'a '8488: 'i4194310+@ '8492: 'i4194325+@ '8496:
+'a '8496@= 'a '8492@=| '8496@ '8492@=| '[ '0) ']
+'i20+Y '8512Z &reg_plan '0= '8504@8552>| '[ '0) ']
+'8508@Y 'y10+ 'r<0= '[ '0) ']
+'y4194304+. '?115= '\83= '|0= 'y4194305+@ '8496@=0=| '[ '0) ']
+'y65545+.1= 'y65550+.1=| 'y4194309+.65=0=| 'y4194310+@ '8488@256+=0=| '[ '0) ']
+'y4194314+.74=0= 'y4194315+@2147483647& 'i=0=| 'i4194320+@2147483647& 'y15+=0=| '[ '0) ']
+'0 '8500: '8512X '{
+'x@A 'a65535> 'a255& '8488@=0=& '[
+'a255&Y 'a8~127&T
+'y '8496@= '8500@0> '8500@ 'y=0=&| 't5=| 't6=| '[ '0) ']
+'y '8500: ']
+'x4+X 'x '8504@< '}
+'8512 '8584:
+'h109= 'h97=| 'h118=| '[ &arm_scalar_each ']
+'h108= 'h119=| 'h100=| '[ &x_scalar_each ']
+'8508@10+ 'i-5/ &combine '1)
+
+:try_counted
+'a2147483647& 'i30+=0= 'i '8472@5+=0=| 'i30+ 'r<0=| '[ '0) ']
+'i4194324+.103=0= 'i4194329+.82=0=| 'i4194330+@255>| 'i4194334+.103=0=| '[ '0) ']
+'i65560+.1= 'i65565+.1=| '[ '0) ']
+'i4194335+@ '? '8496@= '[ ', '1 '8504: 'i30+Y >rotate_pair '] '8496:
+'i30+Y '8512Z &reg_plan '0= '[ '0) ']
+'8508@Y 'y10+ 'r<0= '[ '0) ']
+'y4194304+.115=0= 'y4194305+@ '8496@=0=| 'y4194309+.65=0=| 'y4194314+.74=0=| '[ '0) ']
+'y65545+.1= 'y65550+.1=| '[ '0) ']
+'y4194310+. 'i4194305+@=0= 'y4194315+@2147483647& 'i=0=| '[ '0) ']
+'y15+ 'r< '[ 'y4194319+.70=0= '[ '0) '] ']
+'8592@ '[ &arm_counted '] '8592@0= '[ &x_counted ']
+'8508@10+ 'i-5/ &combine '1)
+# Constant-left arithmetic. Collapse the outer affine operations
+# and the consecutive inner affine suffix before selecting instructions.
+:affine_op
+'?43= '\?45= '\42= '||)
+:constant_prefix
+'h109= 'h97=| 'h118=| '8592:
+'460@5> '460@0> '8592@0=&| &following '105=0=| &after_two '103=0=| '[ '0) ']
+'i10+Y
+:affine_scan
+'y10+ 'r<0= 'y65545+.1=| 'y65550+.1=| '[ '0) ']
+'y4194309+.105= '[
+'y 'i-170<0= 'y4194310+@8191>| '[ '0) ']
+'y4194314+.X &arm_reg_operator
+'8592@ 'y4194310+@4096<& 'x141= 'x142=| 'x144=| 'x145=|&|0= '[ '0) ']
+'y10+Y >affine_scan ']
+'y4194309+.T 't &affine_op '0= '[ '0) ']
+'y4194314+.Z 'z &affine_op '0= '[ '0) ']
+'y '8520:
+'i4194310+@X 'i4194305+@A
+'t42= '[ 'x '8512: '0 '8516: ']
+'t42=0= '[ 'x '8516: 't43= '[ '1 '8512: '] 't45= '[ '4294967295 '8512: '] ']
+'z42= '[ '8512@ 'a* '8512: '8516@ 'a* '8516: ']
+'z43= '[ 'a '8516@+ '8516: ']
+'z45= '[ '0 '8512@- '8512: 'a '8516@- '8516: ']
+:affine_suffix
+'y 'i10+= '[ >affine_load ']
+'y4194304+.T 't &affine_op 't5=|0= '[ >affine_load ']
+'y4194300+@X
+'t43= '[ '8516@ '8512@ 'x*+ '8516: ']
+'t45= '[ '8516@ '8512@ 'x*- '8516: ']
+'t42= '[ '8512@ 'x* '8512: ']
+'t5= '[ '8512@ 'x` '8512: ']
+'y10-Y >affine_suffix
+:affine_load
+'y '8524: 'i10+ '8528:
+'h109= 'h97=| 'h118=| '8592:
+'i4194315+@A
+'8592@ '[ '103T '460@3+X &arm_local ']
+'8592@0= '[ '139 '0 'a &x_local ']
+'8528@ '8524@< '[ '{
+'8528@4194314+.140> '[ '8528@4194314+.Z '8528@4194310+@A '460@4+X &arm_imm ', ']
+'8528@4194314+.141< '[ '8528@4194309+X &step_word
+'8592@ '[ '460@3+ '2224: &arm_step ']
+'8592@0= '[ &x_step '] ']
+'8528@10+ '? '8528: '8524@< '} ']
+'8592@ '[ &arm_affine ']
+'8592@0= '[ '8512@1=0= '[ '8512@ &x_times '] '8516@ '[ '5 '8516@ &x_small_imm '] ']
+'460@1+ '460: '8520@ 'i-5/2+ &combine '1)
+:reg_expression
+'0 '8596: 'a '8496:
+'h109= 'h97=| 'h118=| '8592:
+&following 'X 'x103= 'x105=| '[
+&after_two 'T 't &comparison 'i15+ 'r<& '65555 'i+.1=0=& '4194319 'i+.90=& '[
+'4194310 'i+@Y '4194320 'i+@A
+'x105= 'y0=& 't1=& '[ '8496@ &try_counted '[ ', '1) '] '8496: '105X '0Y '1T 'i4194320+@A ']
+'8592@ '[
+'x105= 'y4095>& '[ '0) ']
+&arm_reg_branch ']
+'8592@0= '[ &x_reg_branch ']
+'3 &combine '1) '] ']
+'x103= '[ '0 '8504: 'iY &rotate_pair '[ '1) '] ']
+'iY
+&following '115= '[ &after_two '71= 'i4194310+@ 'i4194315+@=& '[ 'i10+Y '] ']
+'8512Z &reg_plan '0= '[ '0) ']
+'8508@Y
+'8588@0= 'y10+ 'r<& '[
+'y65545+.1=0= 'y65550+.1=0=& 'y4194309+.103=& 'y4194314+.82=& 'y4194315+@256<&
+'y4194305+@ 'y4194310+@=& '[ 'y10+ '8508: '1 '8588: '] ']
+>reg_emit_steps
+:reg_plan
+'y5+ 'r<0= '65545 'y+.1=| '[ '0) ']
+'4194309 'y+.T '4194310 'y+@A
+'t115= 't83=| 't82=| '[ 'z8512= 't82= 'a255>&| '[ '0) '] 't82= '[ >reg_plan_done '] '8516X >reg_plan_alias ']
+'z8568> '[ '0) ']
+'t130= 't97=| 't80=| '[
+'t130=0= '[ 'a65535& 'z: 'a16~ 'z4+: ']
+'t130= '[ 'a32767&65536+ 'z: 'a16~ 'a32768& '[ '65536+ '] 'z4+: ']
+'y5+Y 'z8+Z >reg_plan ']
+'t103= 't105=|0= 'y10+ 'r<0=| '65550 'y+.1=| '[ '0) ']
+'4194314 'y+.X &arm_reg_operator '0= '[ '0) ']
+'t103= '[ 'x256* 'a+65536+ 'z: ']
+'t105= '[ 'a8191> '[ '0) '] '4194309 'y+X &step_word 'z: ']
+'y10+Y 'z4+Z >reg_plan
+:reg_plan_alias
+'x 'z< '[ 'x@65535> 'x@255& 'a=& '[ '0) '] 'x4+X >reg_plan_alias ']
+:reg_plan_done
+'y5+ '8508: 'z '8504: 't82= '8588: '1)
+:reg_physical
+&register_slot '8592@ '[ '11+) '] >x_param
+:reg_emit_steps
+'8512 '8584:
+'8496@ &reg_physical '8576:
+'8588@ '[ '0 '8580: '8592@0= '[ &x_plan_exit '8580: '] ']
+'8588@0= '[ '8508@4194305+@ &reg_physical '8580: ']
+'8592@0= '8580@ '8576@=0=& '[ &x_reg_head '8584@ '8504@= '[ >reg_plan_finish '] ']
+:reg_plan_emit
+'8584@@A
+'8592@ '[ &arm_reg_step '] '8592@0= '[ &x_reg_step ']
+'8580@ '8576: '8584@4+ '8584:
+'8584@ '8504@< '[ >reg_plan_emit ']
+:reg_plan_finish
+'8508@ 'i-5/ &combine
+'8588@ '[ '0A '8592@ '[ &arm_return '] '8592@0= '[ '8580@ '[ &x_shared_exit '] '8580@0= '[ &x_return '] '] ']
+'1)
+# Deliver literals and copies straight to the register for the destination.
+:register_copy
+'1 &combine 'i4194310+@Z
+'t103= 'z 'a=& '[ ') ']
+'z &register_slot
+'h109= 'h97=| 'h118=| '[
+'11+X 't105= '[ 'aY >arm_reg_lit '] >arm_local ']
+&x_param 'X
+'t105= '[ '1 '8488: 'i5+ '8492: >x_literal_arg ']
+'a &register_slot &x_param 'Y '139 >x_reg_pair
+# Materialize a slot plus or minus one literal in the input register.
+:offset_argument
+&following '105=0= '[ '0) ']
+&after_two 'X 'x43= 'x45=|0= 'i15+ 'r<0=| 'i65555+.1=| 'i4194319+.99=0=| '[ '0) ']
+'i4194320+@Z 'z65540+.2< 'z4194305+@8~255&1=0=| '[ '0) ']
+'i4194310+@Y 'y8191> '[ '0) ']
+'y 'x45=8192*+ '8612:
+'u 'i
+'h109= 'h97=| 'h118=| '[
+'z65540+.8> '[ '0U '] 'z65540+.8>0= '[ '11U ']
+&arm_spill
+'8484@ '[ 'a &register_slot '11+ ']
+'8484@0= '[ '103T 'uX &arm_local 'u ']
+'32* 'u+ '8604: '8612@ &arm_step_bits
+'i15+I 'i4194305+@A '99T &arm_call >offset_done ']
+'z65540+.8> '[ '0U '] 'z65540+.8>0= '[ '7U ']
+&x_spill
+'8484@ '[ 'uX 'a &register_slot &x_param 'Y '8612@ &x_signed_step 'Z '0 '8608: &x_lea ']
+'8484@0= '[ '139 'u 'a &x_local 'u '8580: '8612@A &x_reg_step ']
+'i15+I 'i4194305+@A '99T &x_lower
+:offset_done
+'IU '464@3+ &combine '1)
+# Final pair of calls in a scalar frame. 8652 = operator, 8656 and
+# 8660 = independent signed offsets of the two recursive arguments.
+:recursive_offset
+'x4194304+.103=0= 'x4194305+@129=0=| 'x4194309+.105=0=| 'x4194319+.99=0=| '[ '65536) ']
+'x65545+.1= 'x65550+.1=| 'x65555+.1=| 'x4194320+@ '8472@=0=| '[ '65536) ']
+'x4194314+.Z 'x4194310+@Y 'y8191> '[ '65536) ']
+'z43= '[ 'y) '] 'z45= '[ 'y8192+) '] '65536)
+:recur_arm_call
+'8472@A &destination 'p-2~67108863&2483027968+ >word32
+:recur_x_call
+'232 &byte8 '8472@A &destination 'p-4- >word32
+:recur_pair
+'i45+ 'r<0= '460@0>| '[ '0) ']
+'i4194349+.82=0= 'i4194350+@1=0=| 'i65585+.1=| 'i65580+.1=| 'i65560+.1=| '[ '0) ']
+'i4194344+.X &arm_reg_operator 'x141=| '0= '[ '0) '] 'x '8652:
+'iX &recursive_offset '8656: 'i20+X &recursive_offset '8660:
+'8656@65535> '8660@65535>| '[ '0) ']
+'9 &combine
+'h109= 'h97=| 'h118=| '[
+'2847898592 &word32 '0 '8604: '8656@ &arm_step_bits &recur_arm_call
+'3107980258 &word32 '3103785952 &word32 '64 '8604: '8660@ &arm_step_bits &recur_arm_call
+'2831252449 &word32 '8652@T
+'t141= '[ '721420320 &word32 '1409286146 '1409286147 &arm_overflow ']
+'8652@141=0= '[ '32 &arm_op_bits '] '3596551104 &word32 '1) ']
+'83 &byte8 '50057 &word16 '0 '8608:
+'0X '3Y '8656@ &x_signed_step 'Z &x_lea &recur_x_call
+'147 &byte8 '0X '0Y '8660@ &x_signed_step 'Z &x_lea &recur_x_call
+'8652@T
+'t141= '[ '49923 &word16 '71 '2 &x_trap >recur_pair_ret ']
+'t45= '[ '55339 &word16 '50059 &word16 >recur_pair_ret ']
+'t42= '[ '0X '3Y '175 &x_reg_pair >recur_pair_ret ']
+'t5= 't6=| '[ '51339 &word16 '50059 &word16 't5-2048*57555+ &word16 >recur_pair_ret ']
+'0X '3Y &x_operation '2- &x_reg_pair
+:recur_pair_ret
+'50011 &word16 '1)
+:save_argument
+'9 '8484:
+'h109= 'h97=| 'h118=| '[ '2847898612 &word32 '704644084 >word32 ']
+'83 &byte8 '50057 >word16
+# Once parsing ends, reuse the scanner classes for byte opcodes.
+# Bit zero is arm_reg_operator, bit one is x_alu.
+:operator_table
+'128I '{ '0 'i: 'i4+I 'i384< '}
+'2 '129; '2 '130; '2 '131; '2 '132; '3 '133; '3 '134;
+'2 '165; '3 '166; '3 '170; '3 '171; '3 '173; '2 '175;
+'2 '188; '2 '190; '3 '222; '3 '252;
+'2 '269; '2 '270; '2 '271; '2 '272; '2 '273; '2 '274; ')
+# The 1,966,080-byte maximum JIR map ends at 2,031,616. After
+# parsing, cache all 256 first handlers above it and below the image.
+# A handler either returns or jumps to the target's normal lowering.
+:native_dispatch
+@x_spill @x_lower 'h109= 'h97=| 'h118=| '[ ',, @arm_spill @arm_lower '] '2036736: '2036740:
+'2035712X '{ '2036736@ 'x: 'x4+X 'x2036736< '}
+@skip_op '2035712: @frame_op '2035992: @reg_op '2035996:
+@jump_op '2036008: @unpack_op '2036012: @call_op '2036108:
+@drop_values '2036112: @load_op '2036124: @literal_op '2036132:
+@index_op '2036196: @select_native '2036200: @status_op '2036216:
+@receiver_range '2036224: @receiver_range '2036228: ')
+:skip_op
+')
+:jump_op
+'a 'i5+= '[ ') ']
+'492@ '8484@0>& '8484@9<& '[ 'a 'i &ec_flowInvariantTarget 'A '74T ']
+'2036736@_
+:call_op
+'460@4= '492@& 'h109= 'h97=| 'h118=|& '65540 'a+.1>& '[
+'a '0 &ec_pairAddLeaf '[ '2 '460: ') '] '99T 'i4194305+@A ']
+'65540 'a+.1> '[ &register_args '] &tail_self '[ ') '] '2036736@_
+:status_op
+'h109= 'h97=| 'h118=| '[ >arm_status '] >x_status
+:index_op
+# Reuse the index in W3 or EAX after the fixed-owner loop guard.
+'1 '460: ')
+:unpack_op
+&unpack_stores '[ 'h109= 'h97=| 'h118=| '[ >arm_unpack '] >x_unpack ']
+'2036736@_
+:frame_op
+# Only development frames need independent non-returning trap sites.
+'492@0= '[ '0 '468: '0 '472: ']
+'i '8472: '0 '8480: '0 '8696: '0 '8708: '0 '8484:
+'65540 'i+.1=12*4+ '8700: '0 '8705; '0 '8707; '492@0= '[ '0 '8688: ']
+'a771= '492@& '65540 'i+.2=& 'h109= 'h97=| 'h118=|& '[
+'i &ec_armPinProbe '[ ') '] '70T 'i4194305+@A ']
+'a770= '492@& '65540 'i+.2=& 'h109= 'h97=| 'h118=|& '[
+'i &ec_scanEqual '[ ') '] '70T 'i4194305+@A ']
+'a66561= '492@& '65540 'i+.2=& 'h109= 'h97=| 'h118=|& '[
+'i '1 &ec_pairAddLeaf '[ ') '] '70T 'i4194305+@A ']
+'h109= 'h97=| 'h118=| '492@& '65540 'i+.0=& '[ 'i 'a &ec_roleArmLeaf '[ ') '] 'i 'i4194305+@ &ec_fpLeaf '[ ') '] 'i 'i4194305+@ &ec_scanLeaf '[ ') '] '70T 'i4194305+@A ']
+'h109= 'h97=| 'h118=| 'i4194309+.139=& '[ &arm_law_body '[ ') '] ']
+'65540 'i+.9= '[ >save_argument ']
+'65540 'i+.10= '[ '10 '8484: ') ']
+'65540 'i+.2= '[ 'a8~255&1+ '8484: ') ']
+'2036736@_
+:load_op
+'492@[460@0=8484@0=&[ih109=h97=|h118=| &ec_affineInputs '[)]]]
+'65540 'i+.1= '460@0=& '[
+'8484@9< '[ 'i 'a 'h109= 'h97=| 'h118=| 'h119= &ec_flowWordMap '[ ') '] '103T '4194305 'i+@A ']
+'492@ '[ >load_loop '] ']
+:load_arg
+&offset_argument '[ ') ']
+'460@0= '[ &following 'Z 'z103= 'z105= '| '[ 'i 'a 'z 'h109= 'h97=| 'h118=| &ec_nativeModify '[ ') '] '103T '4194305 'i+@A '] ']
+:reg_op
+'8484@ '[ '460@0= '[
+'t103= '8484@9<& 'h109= 'h97=| 'h118=|& '[ 'i 'a &ec_armDivTest '[ ') '] '103T 'i4194305+@A ']
+&reg_expression '[ ') '] '4194304 'i+.T '4194305 'i+@A
+'t103= '[ &following '115= '[ >register_copy '] '] '] ']
+'2036736@_
+:load_loop
+'8484@9< '[ 'i 'a 'h109= 'h97=| 'h118=| &ec_scanClear '[ ') '] '103T '4194305 'i+@A ']
+'8484@9< 'h109= 'h97=| 'h118=|& '[ 'i 'a &ec_scanFold '[ ') '] '103T '4194305 'i+@A ']
+&byte_sum '[ ') '] '103T '4194305 'i+@A
+'8484@0= '[ 'h109= 'h97=| 'h118=| '[ 'i 'a &ec_fpRange '[ ') '] '103T '4194305 'i+@A 'i 'a &ec_armPinLineLoop '[ ') '] '103T '4194305 'i+@A 'i 'a &ec_armPinGather '[ ') '] '103T '4194305 'i+@A 'i 'a &ec_scanLoop '[ ') '] '103T '4194305 'i+@A ']
+&scalar_each '[ ') '] '103T '4194305 'i+@A
+'i 'a 'h109= 'h97=| 'h118=| &ec_flowLoop '[ ') '] '103T '4194305 'i+@A ']
+'h109= 'h97=| 'h118=| '[ 'i 'a &ec_armPinWindow '[ ') '] '103T '4194305 'i+@A ']
+>load_arg
+:literal_op
+'492@[460@0=8484@0=&[
+'i 'h109= 'h97=| 'h118=| &ec_fixedArgs '? '[
+'8488: 'i 'i '8488@5*+I 'i4194305+@A '99T
+'h109= 'h97=| 'h118=| '[ &arm_call &direct_args_end ',) ']
+&x_lower &direct_args_end ',) ']
+', '105T 'i4194305+@A ']]
+'8484@[460@0=[ &following '115=[ >register_copy ']]]
+'460@0=8484@0=&[h109=h97=|h118=|[
+'i &ec_armChain '[)]105Ti4194305+@A
+'492@[ia &ec_armPinPair '[)]105Ti4194305+@A]]]
+&direct_store '[)]492@[ &literal_range '[)]] &constant_prefix '[)]
+'105Ti4194305+@A2036736@_
+:native_one
+'p4194176> '[ &tooLarge ']
+'464@ '[ '464@1- '464: 'p '65536 'i+: ') ']
+'65540 'i+.1= '[ '460@ '[ '2036740@( '] ']
+'p '65536 'i+:
+'8484@10= '[ 'i4194304+.70=0= 'i '8472@35+<0=& '[ 'i '8472@ &ec_treeSumGuard '0= '[ &recur_pair '[ ') '] &save_argument '] '] ']
+# Shift and guard fusion only run in release builds. Test the common
+# negative case before decoding the target and the register depth.
+'492@[i4194304+.103=[460@0=8484@9<&[h109=h97=|h118=|[
+'i '4194305 'i+@ &ec_armPinShiftCall '[)]i '4194305 'i+@ &ec_armPinShift '[)]i '4194305 'i+@ &ec_armPinGuard '[)]i '4194305 'i+@ &ec_armPinChecked '[)]]]]]
+'492@[i4194304+.103=[i4194309+.99=[h109=h97=|h118=|[i '4194305 'i+@ &ec_armPinCallRun '[)]]]]]
+'65540 'i+.3-6< '[ &direct_args '[ ') '] ']
+'4194304 'i+.T '4194305 'i+@A
+'t4*2035712+@_
+# Pruned I/O sites first hold counts, then the helper addresses.
+:io_slot
+'t73= '[ '8448) '] 't79= '[ '8452) '] 't114= '[ '8456) '] 't113= '[ '8464) '] '8460)
+:shared_io
+'492@0= '[ 't113= '1064@0> '&) ']
+'t113= 't79= '8464@0> '& '| '[ &io_slot '@0>) ']
+&io_slot '@1>)
+:io_helper
+&shared_io '0= '[ ') ']
+'p &io_slot ':
+'h109= 'h97= '| 'h118= '| '[
+'t113= '[ >arm_format ']
+'h118= 't79=0= '& '[ '2854093816 &word32 '] &arm_io_body
+'h118= '[ '3596550912 &word32 ') ']
+'3596551104 &word32 ') ']
+'t113= '[ >x_format ']
+'t119= '[ '80 &byte8 ']
+&x_transfer_body
+'195 &byte8 ')
+# A is the constant index, Y the owner, Z the load or store code.
+:known_address
+'y255&31> 'y31& &is_list '| '[ '4294967295) ']
+'a 'y &region_size 'z111= 'z112= '| 'y &stride '1= '& '[ '3- '] '<0= '[ '4294967295) ']
+'y32767& &region_base 'a 'y &stride '*+)
+# Scan at most 64 equal constants. Every store must be valid and
+# physically contiguous on its own. Never absorb a native branch target.
+:count_words
+'a 'y 'yG '1N 'i15+W &word_scan 'YA ')
+:word_scan
+'n64= 'w10+ 'r<0= '| '[ ') ']
+'w4194304+.105=0= 'w4194309+.105=0=| 'w4194314+.112=0=| '[ ') ']
+'w4194310+@ 'i4194310+@=0= '[ ') ']
+'416@98=0= '[ 'w65540+.1= 'w65545+.1=| 'w65550+.1=| '[ ') '] ']
+'w4194315+@Y 'y255& 'i4194315+@255&=0= '[ ') ']
+'w4194305+@A &known_address 'g 'n4*+=0= '[ ') ']
+'n1+N 'w15+W >word_scan
+:write_run
+'n3*1- &combine
+'h109= 'h97= '| 'h118= '| '[
+'11X &arm_address '31X 'a '[ '0X 'aY &arm_reg_lit ']
+'0W '{ 'x1025*687866208+ 'w65536*+ &word32 'w1+W 'w 'n2/< '}
+'n1& '[ 'x3103785312+ 'n1-1024*+ &word32 '] '1) ']
+'36169 &word16 '191 &byte8 'y &word32 '185 &byte8 'n &word32
+'a0= '[ '49201 &word16 '] 'a '[ '184 &byte8 'a &word32 ']
+'44019 &word16 '1)
+:direct_store
+&following 'X 'x103= 'x105= '|0= '[ '0) ']
+&after_two 'Z 'z118= 'z112= '|0= '[
+'460@ '[ '0) ']
+'a 'i 'a 'x 'z 'h109= 'h97=| 'h118=| &ec_nativeUpdate '\A ') ']
+'4194315 'i+@Y &known_address 'Y 'y4294967295= '[ '0) ']
+'2 &combine '4194310 'i+@A
+'492@ 'x105=& 'z112=& '[
+'460@0= 'h109=| 'h97=| 'h118=| '[ &count_words 'n4> '[ >write_run '] '] ']
+'h109= 'h97= '| 'h118= '| '[
+'y 'z
+'x103= '[ 'a &ec_armPinned '[ 'a &arm_entry_reg 'X 'ZY &arm_fixed '1) '] '103T '0X &arm_local ']
+'x105= '[ '31X 'a '[ '0X 'aY &arm_reg_lit '] ']
+'ZY &arm_fixed '1) ']
+&x_fixed_store '1)
+:extent_size
+'i '4194310 'i+@ '4194315 'i+@ &region_size &ec_extentLimit ')
+:local_range
+&after_two 'Z 'z73= 'z79= '|0= '[ '0) ']
+'4194315 'i+@32> '[ '0) ']
+'2 &combine
+'h109= 'h97= '| 'h118= '| '[
+&arm_spill
+&after_two 'T 'h118=0= &shared_io '0=& '[
+'i 't '4194315 'i+@ &region_base '4194310 'i+@ &extent_size '1 'h109= &ec_armPinRange '460: '1) ']
+'4194310 'i+@ &ec_armPinned &shared_io '0=& '[
+'t73= '[ '1 '460: ']
+'t '4194315 'i+@ &region_base '4194310 'i+@ &extent_size &ec_armPinWin ',1) ']
+'103T '4194310 'i+@A '10X &arm_local
+'4194315 'i+@A '10X &extent_size &arm_upper
+'9X 'a &region_base 'Y &arm_reg_lit
+&after_two 'T &arm_io '1) ']
+&x_spill
+&after_two 'T '4194310 'i+@1- '8707.< &shared_io '0=& '[
+'h119= '[
+'i 't '4194315 'i+@ &region_base '4194310 'i+@ &extent_size &ec_xPinWin '460: '1) ']
+'i 't '4194315 'i+@ &region_base '4194310 'i+@ &extent_size '1 'h100= &ec_xPinSpan '460: '1) ']
+'68 &byte8 '139 '1 '4194310 'i+@ &x_local
+&extent_size '?4294967295=0= '[ '33089 &word16 '249 &byte8 '? &word32 '118 &x_valid_range '] ',
+'4194315 'i+@ &region_base 'A
+&after_two 'T &shared_io '0= '[ &x_inline_span '1) ']
+'a0= '[ '12613 &word16 '192 &byte8 ']
+'a '[ '47169 &word16 'a &word32 ']
+&after_two 'T &x_transfer '1)
+:literal_range
+&following '105=0= '[ &following '103= 'a0= '& '8484@0=& '[ >local_range '] '0) ']
+&after_two 'Z 'z73= 'z79= '|0= '[ '0) ']
+'4194315 'i+@Y '4194310 'i+@X
+'y32> 'a 'x> '| 'x 'y &region_size '> '| '[ '0) ']
+'2 &combine 'zT 'y &region_base 'Y 'x 'a-Z 'a 'y+A
+'h109= 'h97= '| 'h118= '| '[
+&arm_spill 'h118=0= &shared_io '0=& '[
+'i 't 'a 'z '0 '0 'h109= &ec_armPinRange '460: '1) ']
+'9X 'aY &arm_reg_lit '10X 'zY &arm_reg_lit &arm_io '1) ']
+&x_spill &shared_io '0= '[
+'h119=0= '[ 'i 't 'a 'z '0 '0 'h100= &ec_xPinSpan '460: '1) ']
+'47425 &word16 'z &word32 &x_inline_span '1) ']
+'a0= '[ '12613 &word16 '192 &byte8 ']
+'a '[ '47169 &word16 'a &word32 ']
+'47425 &word16 'z &word32 &x_transfer '1)
+# Every store of this record must be contiguous and have no other edge.
+:unpack_stores
+'a &record_width 'Y
+'y5* 'i+ 'r<0= '[ '0) ']
+'0X '1Z '{
+'x1+X
+'4194304 'i+ 'x5*+.115=0= '65540 'i+ 'x5*+.1= '| '[ '0Z ']
+'x 'y< 'z& '}
+'z '[ 'y &combine '] 'z)
+:fixed_copy_bytes
+'?8~ &is_list '[ '31& &copy_width ') ']
+'8~
+:copy_width
+'? &region_size '\ &stride '*)
+:word32
+'p: 'p4+P ')
+:byte8
+'p; 'p1+P ')
+:word16
+'? &byte8 '8~ &byte8 ')
+:destination
+'j0= '[ '492@ '[ '4194304 'a+.70= '65536 'a+@0=& '[ '1 '65536 'a+: '] '] 'p) ']
+'a 'r<0= 'a5%0> '| '[ '70! ']
+'65536 'a+@)
+
+
+# A zero-fill segment reserves the fixed buffer without storing zeroes in the
+# image. 452 holds the buffer RVA. Machine entry initializes X19 or R15.
+:data_offset
+'k512= '[ '420@ 'b-512-8192+ '452: ') ']
+'424@X 'k256= '[ '65536X ']
+'p 'b- 'x+1- 'x/ 'x* '452: ')
+:data_pointer
+'kX 'k512= '[ '4096X ']
+'452@Z '8388@ '[ 'z4096+Z ']
+'h109= 'h97= '| 'h118= '| '[
+'z12~ 'x12~-Y
+'y3&29` 'y2~5`| '2415919123| &word32
+&arm_word_limit '? '[ 'Y '28X >arm_reg_lit '] ',)
+']
+'36172 &word16 '61 &byte8 'z 'x-7- &word32 ')
+
+# Release linking after validation. At a frame offset the label word is
+# initially zero, then the stack link of a live frame, then its new offset.
+# Sentinel 1 cannot be the start of a five-byte JIR instruction.
+# Native short-circuit lowering. Track the only branch to each slot.
+# A shared destination is marked with 1. Fall-through is implicit.
+# Project sparse immutable fields only inside a fixed-owner loop.
+# H end, P body, A owner, Z field count, Q first local, N reads.
+:project_fields
+'4194299 'i+.90=0= '4194309 'i+.75=0= '| '[ ') ']
+'4194300 'i+@H '4194310 'i+@A 'a &record_width 'Z
+'i10+ 'z5*+P 'z2< 'p 'h<0= '| '[ ') ']
+'4194300 'p+@Q '0N 'pX
+:project_visit
+'4194304 'x+.103= '4194305 'x+@ 'q- 'z< '& '[ 'n1+N 'n 'z<0= '[ ') '] ']
+'x5+X 'x 'h< '[ >project_visit ']
+'pX '{
+'4194304 'x+.103= '4194305 'x+@ 'q- 'z< '& '[
+'4194305 'i+@65536* '4194305 'x+@ 'q-256*+ 'a+ '4194305 'x+:
+'123 '4194304 'x+; ']
+'x5+X 'x 'h< '}
+'i5+X '{ '0 '4194304 'x+; 'x5+X 'x 'p< '}
+'4194304 'p+.123=0= '4194305 'p+@16~ '4194305 'i+@=0= '| '65540 'p+.| '[ '0 '4194304 'i+; '] ')
+:native_guards
+'10I '{ '0 '65536 'i+: 'i5+I 'i 'r< '}
+'10I '{
+'4194304 'i+.T
+'t74= 't90= '| '[ '4194305 'i+@A '65536 'a+@K 'i 'k '[
+',1 'k1> 'k2147483648<& '[ ', 'k2147483648| '] '] '65536 'a+: ']
+'i5+I 'i 'r< '}
+'rI '{ 'i5-I '4194304 'i+.90= '[ 'i '65536 &ec_nativeGuard ', '] 'i10> '}
+&arm_targets
+'0K '10I '{
+'4194304 'i+.T
+'t70= '65540 'i+.1= '| '[ '0K ']
+'k0= 't121= '& '[ &project_fields ']
+'k '[ '0 '4194304 'i+; ']
+'t74= 't82= '| 't120= '| '[ '1K ']
+'i5+I 'i 'r< '} ')
+# Retain every application body and all transitive package dependencies.
+# Only clear the opcodes, leaving frame and call offsets in place.
+:std_reachable
+'r1966080> '[ &tooLarge ']
+&std_plan '12+@Q
+'q10>0= 'q 'y>| '[ ') ']
+'1H '10I '{
+'4194304 'i+.70= '[
+'i 'q< '[ '0 '65536 'i+: ']
+'i 'q<0= '[ 'h '65536 'i+: 'iH ']
+']
+'i5+I 'i 'r< '}
+&mark_frames
+'10I '0K '{
+'4194304 'i+.70= '[ '65536 'i+@K ']
+'k0= '[ '0 '4194304 'i+; ']
+'i5+I 'i 'q< '} ')
+:mark_frames
+'{
+'h5+I '65536 'h+@H
+'{
+'4194304 'i+.99= '[
+'4194305 'i+@A '65536 'a+@0= '[ 'h '65536 'a+: 'aH ']
+']
+'i5+I 'i 'r< '4194304 'i+.70=0= '& '}
+'h1=0= '} ')
+:release
+'0 '8448: '0 '8452: '0 '8456: '0 '8460: '0 '8464:
+'0 '8388: '0 '23140:
+'0I '496@ '[ '{ '0 'i16*1292+: 'i1+I 'i '496@< '} ']
+'r1966080> '[ &tooLarge ']
+'416@98=0= '[ &native_guards ']
+'10I '{ '4194304 'i+.70= '[ '0 '65536 'i+: '] 'i5+I 'i 'r< '}
+'1 '65536 'y+: 'yH
+&mark_frames
+# Assign every live frame a destination before fixing forward calls.
+'10I '10P '0K
+'{
+'4194304 'i+.70= '[ '65536 'i+@K 'k '[ 'p '65536 'i+: '] ']
+'k '[ '416@98=0= '[ 'p '65536 'i+: '] '4194304 'i+. '[ 'p5+P '] '] 'i5+I 'i 'r< '}
+'65536 'y+@Y 'y '4194305:
+'10I '10P '0K
+'{
+'4194304 'i+.T 't70= '[ '65536 'i+@K ']
+'k0> 't0> '& '[
+'t110= '[ '4194305 'i+@ &note_host ', ']
+'t73= 't79= '| 't114= '| 't119= '| 't113= '| '[ &io_slot '?@1+ '\: ']
+# Bit 31 marks the extra newline allocated for a live direct print.
+'t109= '[ '4194305 'i+@X 'x@2147483648| 'x: ']
+'t67= '[ '4194305 'i+@A 'a8~32< '[ '1 'a8~16*1292+: '] 'a255&32=0= '[ '1 'a31&16*1292+: '] ']
+'t86= 't88= '| 't123= '| 't75= '| 't68= '| 't73= '| 't79= '| 't108= '| 't118= '| 't111= '| 't112= '| '[ '4194305 'i+@255&32< '[ '1 '4194305 'i+@255&16*1292+: '] ']
+'4194305 'i+@A 't99= '[ '65536 'a+@A ']
+'t74= 't90= '| '[ '416@98= '[ 'a 'i- 'p+A '] '416@98=0= '[ '65536 'a+@A '] ']
+'t '4194304 'p+; 'a '4194305 'p+: 'p5+P
+']
+'i5+I 'i 'r< '}
+'pR '0 '432: '0I '496@ '[ '{
+'i16*1280+X 'x12+@ '[
+'i &is_list '[ '432@ 'i4*1920+: '432@4+ '432: ']
+'i &automatic '0= '[ '432@ 'x: '432@ 'x4+@ 'i &stride '*+ '432: '] ']
+'i1+I 'i '496@< '} ']
+'432@ '1148: '0N '0I '496@ '[ '{
+'i16*1280+X 'x12+@ 'i &automatic '0=0=& '[ '432@ 'x: '432@ 'x4+@ 'i &stride '*+ '432:
+'1 'i` 'n|N ']
+'i1+I 'i '496@< '} '] 'n '1144: ')
+
+# Assign offsets on first reference after release pruning. Replace each
+# address relocation with an ordinary integer before target lowering.
+:place_texts
+'8392@8388608= '[ ') ']
+'r1966080> '[ &tooLarge ']
+'432@ '1144@ '[ ', '1148@ '] '8256:
+'10I
+'{
+'i4194304+.T 't106-4< '[ 't108=0= '[ &place_reference '] ']
+'i5+I 'i 'r< '}
+
+'8396@N 'n0= '[ ') ']
+'0I '496@ '[
+'{ '1144@ '1 'i`& '[ 'i16*1280+X 'x@ 'n+ 'x: ']
+'i1+I 'i '496@< '} ']
+'1148@ 'n+ '1148: '432@ 'n+ '432: ')
+:place_reference
+'i4194305+@A
+'a8+@0= '[
+'8396@1+ 'a8+: '8396@ 'a@2147483647&+ 'a@31~+ '8396:
+'8400@ 'a4+: 'a '8400:
+']
+'105 'i4194304+; '8256@ 'a8+@+1- 't107= 't109= '| '[ 'a@2147483647&+ 't109=+ '] 'i4194305+: ')
+:put_texts
+'p '8396@+4194176> '[ &tooLarge ']
+'8400@O
+:put_next
+'o0= '[ 'p '8396@+P ') ']
+'o@2147483647&N 'p 'o8+@+1-Q
+'n '[ 'o11+ 'n+X '0Y
+'{ 'x 'y-. 'q 'y+; 'y1+Y 'y 'n< '} ']
+'o@31~ '[ '10 'q 'n+; ']
+'o4+@O >put_next
+:native_texts
+'8396@0= '[ ') ']
+'h109= 'h97= '| 'h118= '| '[
+'8396@3+4/2483027969+ &word32
+&put_texts
+'p3& '[ '{ '0 &byte8 'p3& '} ']
+'2854093803 &word32
+'9X '8256@Y &arm_address '8396@ >arm_known_copy
+']
+'8256@0= '[ '35148 &word16 '255 &byte8 ']
+'8256@ '[ '36169 &word16 '191 &byte8 '8256@ &word32 ']
+'36168 &word16 '53 &byte8 '12 &word32
+'185 &byte8 '8396@ &word32 '42227 &word16
+'233 &byte8 '8396@ &word32 &put_texts ')
+
+# JIR 110. The private page and call offsets match self/74-tcp.jal.
+:arm_tcp_call
+'4165011426 &word32 '4165011425 &word32 &arm_pop
+'3X 'aY &arm_reg_lit
+'8388@ 'p-2~67108863&2483027968+ &word32 >arm_push
+:x_tcp_call
+'3110035034 &word32 'a &word32 '232 &byte8 '8388@ 'p-4- &word32 '80 &byte8 ')
+:tcp_runtime
+'h109= 'h97= '| 'h118= '| '[
+'0 &word32 'p '8388:
+'h118= '[
+'420@ 'b-512-12~ 'p 'b-512-12~-X
+'x3&29` 'x2~5`| '2415919108| &word32 '2432843908 &word32
+'23140@4& '[ &arm64WinConnect '] '23140@2& '[ &arm64WinHost '] '23140@1& '[ &arm_win_sockets '] ']
+'h97= '[ '23140@4& '[ &arm64LinuxConnect '] '23140@2& '[ &arm64LinuxHost '] '23140@1& '[ &arm_linux_sockets '] '] 'h109= '[ '23140@4& '[ &arm64MacConnect '] '23140@2& '[ &arm64MacHost '] '23140@1& '[ &arm_mac_sockets '] ']
+'p '8388@-4+2~335544320+ '8388@4-: ')
+']
+'233 &byte8 '0 &word32 'p '8388:
+'h119= '[ '36172 &word16 '5 &byte8 '420@144+ 'p-4- &word32 '23140@4& '[ &x64WinConnect '] '23140@2& '[ &x64WinHost '] '23140@1& '[ &x_win_sockets '] ']
+'h108= '[ '23140@4& '[ &x64LinuxConnect '] '23140@2& '[ &x64LinuxHost '] '23140@1& '[ &x_linux_sockets '] '] 'h100= '[ '23140@4& '[ &x64MacConnect '] '23140@2& '[ &x64MacHost '] '23140@1& '[ &x_mac_sockets '] ']
+'p '8388@- '8388@4-: ')
+
+:arm_mac_sockets
+# +000  Save caller registers and the three arguments, operation and private page.
+'3506553855 &word32 '2835503092 &word32 '2835570678 &word32 '2835638264 &word32 '2835705850 &word32
+'4177540094 &word32 '704644085 &word32 '704709622 &word32 '704775159 &word32 '704840696 &word32
+'3510634105 &word32 '1895827231 &word32 '1409288704 &word32
+# +034  Check slot 1..128, generation and live descriptor before touching the OS.
+'1392516777 &word32 '1358955818 &word32 '1895956831 &word32 '1409290434 &word32 '2332627764 &word32
+'3107981962 &word32 '1796538719 &word32 '1409290305 &word32 '4181721749 &word32 '4043309759 &word32
+'1409290208 &word32 '3506439861 &word32 '2853503968 &word32 '1895828255 &word32 '1409286944 &word32
+'1895829279 &word32 '1409287200 &word32 '1895830303 &word32 '1409287360 &word32 '1895831327 &word32
+'1409287456 &word32
+# +088  recv / send with a checked span. Empty spans return zero without a call.
+'1796604642 &word32 '1409289827 &word32 '1409289920 &word32 '2333475425 &word32 '1384120323 &word32
+'1384120324 &word32 '1384120325 &word32 '1895833375 &word32 '1409286304 &word32 '1384121264 &word32
+'3556773889 &word32 '1409289378 &word32 '335544429 &word32 '1386217731 &word32 '1384124592 &word32
+'3556773889 &word32 '1409289218 &word32 '335544424 &word32
+# +0d0  getsockname. Convert the network port to host order.
+'1384120841 &word32 '3103790057 &word32 '2432697313 &word32 '2432713698 &word32 '1384121360 &word32
+'3556773889 &word32 '1409289090 &word32 '2034239465 &word32 '1522533664 &word32 '335544414 &word32
+# +0f8  Accept without polling or blocking. A new handle gets its own generation.
+'1384120321 &word32 '1384120322 &word32 '1384121296 &word32 '3556773889 &word32 '1409288706 &word32
+'2852127733 &word32 '335544371 &word32
+# +114  Invalidate the slot before close so a retry never closes a different peer.
+'4177527455 &word32 '1384120528 &word32 '3556773889 &word32 '1409288642 &word32 '335544401 &word32
+# +128  One pollfd, readable or writable. Reject invalid events and negative timeouts.
+'1358956233 &word32 '1895827775 &word32 '1409288514 &word32 '1895826175 &word32 '1409288452 &word32
+'1384120361 &word32 '1895827167 &word32 '1409286208 &word32 '1384120457 &word32 '3103785973 &word32
+'3103786985 &word32 '2432697312 &word32 '1384120353 &word32 '706151394 &word32 '1384127696 &word32
+'3556773889 &word32 '1409287938 &word32 '335544384 &word32
+# +170  Bind an IPv4 stream. Convert the caller IP and port to network byte order.
+'1393589961 &word32 '1895825727 &word32 '1409287937 &word32 '1384137225 &word32 '2030044137 &word32
+'1522534089 &word32 '2030045161 &word32 '1522535081 &word32 '3103786985 &word32 '4177528831 &word32
+'1384120384 &word32 '1384120353 &word32 '1384120322 &word32 '1384123440 &word32 '3556773889 &word32
+'1409287522 &word32 '2852127733 &word32 '2432697313 &word32 '1384120834 &word32 '1384123664 &word32
+'3556773889 &word32 '1409287074 &word32 '2853503968 &word32 '1384124417 &word32 '1384123728 &word32
+'3556773889 &word32 '1409286914 &word32
+# +1dc  Switch both listeners and accepted streams to nonblocking mode.
+'2853503968 &word32 '1384120449 &word32 '1384120450 &word32 '1384123280 &word32 '3556773889 &word32
+'1409286722 &word32
+# +1f4  Find a free slot. Retire it permanently if the 24-bit generation is exhausted.
+'1384120361 &word32 '2332627764 &word32 '4181721738 &word32 '4043309407 &word32 '1409286465 &word32
+'3107981962 &word32 '822346079 &word32 '1409286370 &word32 '285475146 &word32 '705233216 &word32
+'3103787648 &word32 '2432698037 &word32 '4177527445 &word32 '335544337 &word32 '285213993 &word32
+'1895956799 &word32 '1426062889 &word32
+# +238  Close a newly acquired descriptor on any setup failure.
+'2853503968 &word32 '1384120528 &word32 '3556773889 &word32 '335544325 &word32
+# +248  Map interrupted or would-block I/O to tcp.again. Other errors return tcp.error.
+'1895829535 &word32 '1409286304 &word32 '1895861279 &word32 '1409286240 &word32 '310378496 &word32
+'335544324 &word32 '310378528 &word32 '335544322 &word32 '1384120320 &word32
+# +26c  Restore the caller and return one unsigned word.
+'704644064 &word32 '4181734398 &word32 '2839697396 &word32 '2839764982 &word32 '2839832568 &word32
+'2839900154 &word32 '2432812031 &word32 '3596551104 &word32
+')
+
+:arm_linux_sockets
+# +000  Save caller registers and the three arguments, operation and private page.
+'3506553855 &word32 '2835503092 &word32 '2835570678 &word32 '2835638264 &word32 '2835705850 &word32
+'4177540094 &word32 '704644085 &word32 '704709622 &word32 '704775159 &word32 '704840696 &word32
+'3510634105 &word32 '1895827231 &word32 '1409289216 &word32
+# +034  Check slot 1..128, generation and live descriptor before touching the OS.
+'1392516777 &word32 '1358955818 &word32 '1895956831 &word32 '1409291074 &word32 '2332627764 &word32
+'3107981962 &word32 '1796538719 &word32 '1409290945 &word32 '4181721749 &word32 '4043309759 &word32
+'1409290848 &word32 '3506439861 &word32 '2853503968 &word32 '1895828255 &word32 '1409287008 &word32
+'1895829279 &word32 '1409287296 &word32 '1895830303 &word32 '1409287488 &word32 '1895831327 &word32
+'1409287616 &word32
+# +088  recv / send with a checked span. Empty spans return zero without a call.
+'1796604642 &word32 '1409290467 &word32 '1409290560 &word32 '2333475425 &word32 '1384120323 &word32
+'1384120324 &word32 '1384120325 &word32 '1895833375 &word32 '1409286336 &word32 '1384126952 &word32
+'3556769793 &word32 '4043309087 &word32 '1409289995 &word32 '335544448 &word32 '1384644611 &word32
+'1384126920 &word32 '3556769793 &word32 '4043309087 &word32 '1409289803 &word32 '335544442 &word32
+# +0d8  getsockname. Convert the network port to host order.
+'1384120841 &word32 '3103790057 &word32 '2432697313 &word32 '2432713698 &word32 '1384126856 &word32
+'3556769793 &word32 '4043309087 &word32 '1409289643 &word32 '2034239465 &word32 '1522533664 &word32
+'335544431 &word32
+# +104  Accept without polling or blocking. A new handle gets its own generation.
+'1384120321 &word32 '1384120322 &word32 '1384126792 &word32 '3556769793 &word32 '4043309087 &word32
+'1409289227 &word32 '2852127733 &word32 '335544386 &word32
+# +124  Invalidate the slot before close so a retry never closes a different peer.
+'4177527455 &word32 '1384122152 &word32 '3556769793 &word32 '4043309087 &word32 '1409289131 &word32
+'335544416 &word32
+# +13c  One pollfd, readable or writable. Reject invalid events and negative timeouts.
+'1358956233 &word32 '1895827775 &word32 '1409288994 &word32 '1895826175 &word32 '1409288932 &word32
+'1384120361 &word32 '1895827167 &word32 '1409286208 &word32 '1384120457 &word32 '3103785973 &word32
+'3103786985 &word32 '2432697312 &word32 '1384120353 &word32
+# +170  ppoll takes a timespec. Split signed milliseconds without overflowing.
+'1384152329 &word32 '449383146 &word32 '453631307 &word32 '1384663049 &word32 '1923088873 &word32
+'453606763 &word32 '4177529834 &word32 '4177530859 &word32 '2432713698 &word32 '1384120323 &word32
+'1384120324 &word32 '1384122664 &word32 '3556769793 &word32 '4043309087 &word32 '1409288075 &word32
+'335544388 &word32
+# +1b0  Bind an IPv4 stream. Convert the caller IP and port to network byte order.
+'1393589961 &word32 '1895825727 &word32 '1409288065 &word32 '1384120393 &word32 '2030044137 &word32
+'1522534089 &word32 '2030045161 &word32 '1522535081 &word32 '3103786985 &word32 '4177528831 &word32
+'1384120384 &word32 '1384120353 &word32 '1384120322 &word32 '1384126664 &word32 '3556769793 &word32
+'4043309087 &word32 '1409287627 &word32 '2852127733 &word32 '2432697313 &word32 '1384120834 &word32
+'1384126728 &word32 '3556769793 &word32 '4043309087 &word32 '1409287147 &word32 '2853503968 &word32
+'1384124417 &word32 '1384126760 &word32 '3556769793 &word32 '4043309087 &word32 '1409286955 &word32
+# +228  Switch both listeners and accepted streams to nonblocking mode.
+'2853503968 &word32 '1384120449 &word32 '1384185858 &word32 '1384121128 &word32 '3556769793 &word32
+'4043309087 &word32 '1409286731 &word32
+# +244  Find a free slot. Retire it permanently if the 24-bit generation is exhausted.
+'1384120361 &word32 '2332627764 &word32 '4181721738 &word32 '4043309407 &word32 '1409286465 &word32
+'3107981962 &word32 '822346079 &word32 '1409286370 &word32 '285475146 &word32 '705233216 &word32
+'3103787648 &word32 '2432698037 &word32 '4177527445 &word32 '335544337 &word32 '285213993 &word32
+'1895956799 &word32 '1426062889 &word32
+# +288  Close a newly acquired descriptor on any setup failure.
+'2853503968 &word32 '1384122152 &word32 '3556769793 &word32 '335544325 &word32
+# +298  Map interrupted or would-block I/O to tcp.again. Other errors return tcp.error.
+'822087711 &word32 '1409286304 &word32 '822094879 &word32 '1409286240 &word32 '310378496 &word32
+'335544324 &word32 '310378528 &word32 '335544322 &word32 '1384120320 &word32
+# +2bc  Restore the caller and return one unsigned word.
+'704644064 &word32 '4181734398 &word32 '2839697396 &word32 '2839764982 &word32 '2839832568 &word32
+'2839900154 &word32 '2432812031 &word32 '3596551104 &word32
+')
+
+:arm_win_sockets
+# +000  Save caller registers and the three arguments, operation and private page.
+'3506553855 &word32 '2835503092 &word32 '2835570678 &word32 '2835638264 &word32 '2835705850 &word32
+'4177540094 &word32 '704644085 &word32 '704709622 &word32 '704775159 &word32 '704840696 &word32
+'3510634105 &word32 '2852389882 &word32 '1895827231 &word32 '1409288800 &word32
+# +038  Check slot 1..128, generation and live descriptor before touching the OS.
+'1392516777 &word32 '1358955818 &word32 '1895956831 &word32 '1409291234 &word32 '2332627764 &word32
+'3107981962 &word32 '1796538719 &word32 '1409291105 &word32 '4181721749 &word32 '4043309759 &word32
+'1409291008 &word32 '3506439861 &word32 '2853503968 &word32 '1895828255 &word32 '1409286912 &word32
+'1895829279 &word32 '1409287200 &word32 '1895830303 &word32 '1409287392 &word32 '1895831327 &word32
+'1409287520 &word32
+# +08c  recv / send with a checked span. Empty spans return zero without a call.
+'1796604642 &word32 '1409290627 &word32 '1409290720 &word32 '2333475425 &word32 '1384120323 &word32
+'1895833375 &word32 '1409286336 &word32 '4181731152 &word32 '3594453504 &word32 '822084639 &word32
+'1409290080 &word32 '335544455 &word32 '4181732176 &word32 '3594453504 &word32 '822084639 &word32
+'1409289920 &word32 '335544450 &word32
+# +0d0  getsockname. Convert the network port to host order.
+'1384120841 &word32 '3103790057 &word32 '2432697313 &word32 '2432713698 &word32 '4181727056 &word32
+'3594453504 &word32 '822084639 &word32 '1409289888 &word32 '2034239465 &word32 '1522533664 &word32
+'335544439 &word32
+# +0fc  Accept without polling or blocking. A new handle gets its own generation.
+'1384120321 &word32 '1384120322 &word32 '4181728080 &word32 '3594453504 &word32 '2969568287 &word32
+'1409289344 &word32 '2852127733 &word32 '335544387 &word32
+# +11c  Invalidate the slot before close so a retry never closes a different peer.
+'4177527455 &word32 '4181729104 &word32 '3594453504 &word32 '822084639 &word32 '1409289376 &word32
+'335544424 &word32
+# +134  One pollfd, readable or writable. Reject invalid events and negative timeouts.
+'1358956233 &word32 '1895827775 &word32 '1409289250 &word32 '1895826175 &word32 '1409289188 &word32
+'1384144905 &word32 '1895827167 &word32 '1409286208 &word32 '1384120841 &word32 '4177527797 &word32
+'3103788009 &word32 '2432697312 &word32 '1384120353 &word32 '706151394 &word32 '4181730128 &word32
+'3594453504 &word32 '822084639 &word32 '1409288512 &word32 '335544406 &word32
+# +180  Bind an IPv4 stream. Convert the caller IP and port to network byte order.
+'1393589961 &word32 '1895825727 &word32 '1409288641 &word32 '3107980073 &word32 '1895825727 &word32
+'1409286433 &word32 '1384136768 &word32 '2434859809 &word32 '4181721936 &word32 '3594453504 &word32
+'1895825439 &word32 '1409288353 &word32 '1384120361 &word32 '3103785769 &word32 '1384120393 &word32
+'2030044137 &word32 '1522534089 &word32 '2030045161 &word32 '1522535081 &word32 '3103786985 &word32
+'4177528831 &word32 '1384120384 &word32 '1384120353 &word32 '1384120322 &word32 '4181722960 &word32
+'3594453504 &word32 '2969568287 &word32 '1409287840 &word32 '2852127733 &word32 '2432697313 &word32
+'1384120834 &word32 '4181725008 &word32 '3594453504 &word32 '822084639 &word32 '1409287232 &word32
+'2853503968 &word32 '1384124417 &word32 '4181726032 &word32 '3594453504 &word32 '822084639 &word32
+'1409287040 &word32
+# +224  Switch both listeners and accepted streams to nonblocking mode.
+'2853503968 &word32 '1384120361 &word32 '3103790057 &word32 '1384959937 &word32 '1924137089 &word32
+'2432713698 &word32 '4181723984 &word32 '3594453504 &word32 '822084639 &word32 '1409286720 &word32
+# +24c  Find a free slot. Retire it permanently if the 24-bit generation is exhausted.
+'1384120361 &word32 '2332627764 &word32 '4181721738 &word32 '4043309407 &word32 '1409286465 &word32
+'3107981962 &word32 '822346079 &word32 '1409286370 &word32 '285475146 &word32 '705233216 &word32
+'3103787648 &word32 '2432698037 &word32 '4177527445 &word32 '335544341 &word32 '285213993 &word32
+'1895956799 &word32 '1426062889 &word32
+# +290  Close a newly acquired descriptor on any setup failure.
+'2853503968 &word32 '4181729104 &word32 '3594453504 &word32 '335544329 &word32
+# +2a0  Map interrupted or would-block I/O to tcp.again. Other errors return tcp.error.
+'4181733200 &word32 '3594453504 &word32 '1384440457 &word32 '1795751967 &word32 '1409286336 &word32
+'1384441449 &word32 '1795751967 &word32 '1409286240 &word32 '310378496 &word32 '335544324 &word32
+'310378528 &word32 '335544322 &word32 '1384120320 &word32
+# +2d4  Restore the caller and return one unsigned word.
+'704644064 &word32 '4181734398 &word32 '2839697396 &word32 '2839764982 &word32 '2839832568 &word32
+'2839900154 &word32 '2432812031 &word32 '3596551104 &word32
+')
+
+:x_mac_sockets
+# +000  Preserve the frame and align a 32-byte call area, sockaddr and stack link.
+'1413567317 &word32 '1447122241 &word32 '1222674760 &word32 '1223746691 &word32 '1213262979 &word32
+'1076118665 &word32 '2302802825 &word32 '3582542324 &word32 '1104054593 &word32 '251788931 &word32
+'100484 &word32 '0 &byte8
+# +02d  Validate the slot and generation. R10 is the slot, RBX the stream.
+'1104775489 &word32 '16769409 &word32 '2202075136 &word32 '2215575801 &word32 '648 &word32
+'2163835201 &word32 '251658240 &word32 '162695 &word32 '3397993728 &word32 '81969481 &word32
+'1241121101 &word32 '268495489 &word32 '2336292864 &word32 '3627616322 &word32 '39748879 &word32
+'2336817152 &word32 '2202533978 &word32 '2215575803 &word32 '592 &word32 '32211784 &word32
+'1105168712 &word32 '251854467 &word32 '29572 &word32 '4270014720 &word32 '2542014211 &word32
+'1090519040 &word32 '251985539 &word32 '42628 &word32 '4270014720 &word32 '3028553477 &word32
+'0 &word16 '0 &byte8
+# +0a8  Checked receive or send. The private page is outside the span address space.
+'1156221252 &word32 '2182079017 &word32 '533 &word32 '35881999 &word32 '2302935040 &word32
+'4261498086 &word32 '1171403077 &word32 '826654769 &word32 '4270014921 &word32 '310644487 &word32
+'3087007744 &word32 '33554461 &word32 '2182022415 &word32 '471 &word32 '129769 &word32
+'12206336 &word32 '3087009792 &word32 '33554565 &word32 '2182022415 &word32 '447 &word32
+'123625 &word32 '0 &byte8
+# +0fd  getsockname reads the network port from sockaddr bytes 2 and 3.
+'4280 &word32 '608471296 &word32 '1955416112 &word32 '2370314276 &word32 '3090162772 &word32
+'33554464 &word32 '2182022415 &word32 '428 &word32 '2338766897 &word32 '2250384452 &word32
+'28633540 &word32 '0 &word16
+# +12b  Accepted handles use the same nonblocking setup as the listener.
+'3526489649 &word32 '7864 &word32 '251989762 &word32 '97154 &word32 '3280553984 &word32
+'60137 &word32 '0 &byte8
+# +144  Invalidate the slot before attempting to close.
+'2303311921 &word32 '112721986 &word32 '251789312 &word32 '1921126149 &word32 '3909091329 &word32
+'385 &word32
+# +15c  One pollfd. A hangup is ready and is reported by the next receive.
+'33325889 &word32 '23298575 &word32 '2202075136 &word32 '2265907964 &word32 '345 &word32
+'16614209 &word32 '21989391 &word32 '28835840 &word32 '1090519040 &word32 '251788419 &word32
+'1412 &word32 '309248 &word32 '1552482304 &word32 '1149837348 &word32 '2370315300 &word32
+'3189777532 &word32 '1 &word32 '3102378308 &word32 '33554662 &word32 '2182022415 &word32
+'263 &word32 '76521 &word32 '0 &byte8
+# +1b5  Check the port before opening the descriptor. Fill all 16 address bytes.
+'4294738241 &word32 '251658495 &word32 '67463 &word32 '34650112 &word32 '2305163264 &word32
+'1142957124 &word32 '3297173641 &word32 '608471398 &word32 '2311786274 &word32 '824452188 &word32
+'1149847744 &word32 '46082084 &word32 '3187671040 &word32 '1 &word32 '1639502385 &word32
+'251789312 &word32 '3447852805 &word32 '1207959552 &word32 '2303247241 &word32 '1955416287 &word32
+'280633380 &word32 '3087007744 &word32 '33554536 &word32 '2182022415 &word32 '143 &word32
+'3202320712 &word32 '128 &word32 '27320 &word32 '251989762 &word32 '31362 &word32
+'0 &byte8
+# +22e  Apply nonblocking mode and find an unused slot.
+'3202320712 &word32 '4 &word32 '1210 &word32 '6076416 &word32 '84869632 &word32
+'6324751 &word32 '3108044800 &word32 '1 &word32
+# +24e  A slot at generation 0xffffff is retired instead of wrapping.
+'1238010181 &word32 '1292165825 &word32 '2169108993 &word32 '1048810 &word32 '1116424448 &word32
+'4169353216 &word32 '713363200 &word32 '1090519040 &word32 '2164802187 &word32 '4294902008 &word32
+'444796927 &word32 '2164260864 &word32 '65728 &word32 '3356050432 &word32 '138578241 &word32
+'29590344 &word32 '5933385 &word32 '18665 &word32 '3246604544 &word32 '4185997569 &word32
+'128 &word32 '4289103375 &word32 '65535 &word16
+# +2a8  Discard a partially initialized socket.
+'3101657416 &word32 '33554438 &word32 '317261071 &word32 '0 &word16 '0 &byte8
+# +2b7  Interrupted or would-block returns tcp.again. Other failures return tcp.error.
+'251984003 &word32 '4996 &word32 '603489024 &word32 '689167 &word32 '4290248704 &word32
+'3925868543 &word32 '12 &word32 '4294966968 &word32 '190975 &word32 '3224436736 &word32
+# +2df  Restore the caller and return one unsigned word.
+'2336800905 &word32 '1094722660 &word32 '1096630622 &word32 '3277675356 &word32
+')
+
+:x_linux_sockets
+# +000  Preserve the frame and align a 32-byte call area, sockaddr and stack link.
+'1413567317 &word32 '1447122241 &word32 '1222674760 &word32 '1223746691 &word32 '1213262979 &word32
+'1076118665 &word32 '2302802825 &word32 '3582542324 &word32 '1104054593 &word32 '251788931 &word32
+'106628 &word32 '0 &byte8
+# +02d  Validate the slot and generation. R10 is the slot, RBX the stream.
+'1104775489 &word32 '16769409 &word32 '2202075136 &word32 '2215575801 &word32 '688 &word32
+'2163835201 &word32 '251658240 &word32 '172935 &word32 '3397993728 &word32 '81969481 &word32
+'1241121101 &word32 '268495489 &word32 '2336292864 &word32 '3627616322 &word32 '42370319 &word32
+'2336817152 &word32 '2202533978 &word32 '2215575803 &word32 '632 &word32 '32211784 &word32
+'1105168712 &word32 '251854467 &word32 '31620 &word32 '4270014720 &word32 '2743340803 &word32
+'1090519040 &word32 '251985539 &word32 '46724 &word32 '4270014720 &word32 '3364097797 &word32
+'0 &word16 '0 &byte8
+# +0a8  Checked receive or send. The private page is outside the span address space.
+'1156221252 &word32 '2182079017 &word32 '573 &word32 '38503439 &word32 '2302935040 &word32
+'4261498086 &word32 '1171403077 &word32 '826654769 &word32 '4270014921 &word32 '377753351 &word32
+'3087007744 &word32 '45 &word32 '2202535183 &word32 '2349793528 &word32 '507 &word32
+'138985 &word32 '12206336 &word32 '3087007808 &word32 '44 &word32 '2202535183 &word32
+'2349793528 &word32 '479 &word32 '131817 &word32 '0 &byte8
+# +105  getsockname reads the network port from sockaddr bytes 2 and 3.
+'4280 &word32 '608471296 &word32 '1955416112 &word32 '2370314276 &word32 '3090162772 &word32
+'51 &word32 '2202535183 &word32 '2349793528 &word32 '456 &word32 '2338766897 &word32
+'2250384452 &word32 '30468548 &word32 '0 &word16
+# +137  Accepted handles use the same nonblocking setup as the listener.
+'3526489649 &word32 '11192 &word32 '1208291072 &word32 '251721859 &word32 '103308 &word32
+'3280553984 &word32 '65257 &word32 '0 &byte8
+# +154  Invalidate the slot before attempting to close.
+'2303311921 &word32 '62390338 &word32 '251658240 &word32 '4169353221 &word32 '2257325824 &word32
+'3909091329 &word32 '405 &word32
+# +170  One pollfd. A hangup is ready and is reported by the next receive.
+'33325889 &word32 '24609295 &word32 '2202075136 &word32 '2265907964 &word32 '365 &word32
+'16614209 &word32 '23300111 &word32 '28835840 &word32 '1090519040 &word32 '251788419 &word32
+'1412 &word32 '309248 &word32 '1552482304 &word32 '1149837348 &word32 '2370315300 &word32
+'3189777532 &word32 '1 &word32 '3102378308 &word32 '7 &word32 '2202535183 &word32
+'2349793528 &word32 '279 &word32 '80617 &word32 '0 &byte8
+# +1cd  Check the port before opening the descriptor. Fill all 16 address bytes.
+'4294738241 &word32 '251658495 &word32 '71559 &word32 '178176 &word32 '2305163264 &word32
+'1142957124 &word32 '3297173641 &word32 '608471398 &word32 '2311786274 &word32 '824452188 &word32
+'1149847744 &word32 '46082084 &word32 '3187671040 &word32 '1 &word32 '699978289 &word32
+'251658240 &word32 '4169353221 &word32 '3649834752 &word32 '1207959552 &word32 '2303247241 &word32
+'1955416287 &word32 '280633380 &word32 '3087007744 &word32 '49 &word32 '2202535183 &word32
+'2349793528 &word32 '151 &word32 '3202320712 &word32 '128 &word32 '12984 &word32
+'1208291072 &word32 '251721859 &word32 '32396 &word32 '0 &byte8
+# +252  Apply nonblocking mode and find an unused slot.
+'3202320712 &word32 '4 &word32 '524474 &word32 '4765696 &word32 '84869120 &word32
+'16286536 &word32 '6327311 &word32 '3108044800 &word32 '1 &word32
+# +276  A slot at generation 0xffffff is retired instead of wrapping.
+'1238010181 &word32 '1292165825 &word32 '2169108993 &word32 '1048810 &word32 '1116424448 &word32
+'4169353216 &word32 '713363200 &word32 '1090519040 &word32 '2164802187 &word32 '4294902008 &word32
+'444796927 &word32 '2164260864 &word32 '65728 &word32 '3356050432 &word32 '138578241 &word32
+'29590344 &word32 '5933385 &word32 '18665 &word32 '3246604544 &word32 '4185997569 &word32
+'128 &word32 '4289103375 &word32 '65535 &word16
+# +2d0  Discard a partially initialized socket.
+'3101657416 &word32 '3 &word32 '317261071 &word32 '0 &word16 '0 &byte8
+# +2df  Interrupted or would-block returns tcp.again. Other failures return tcp.error.
+'268236931 &word32 '4996 &word32 '4126704384 &word32 '689167 &word32 '4290248704 &word32
+'3925868543 &word32 '12 &word32 '4294966968 &word32 '190975 &word32 '3224436736 &word32
+# +307  Restore the caller and return one unsigned word.
+'2336800905 &word32 '1094722660 &word32 '1096630622 &word32 '3277675356 &word32
+')
+
+:x_win_sockets
+# +000  Preserve the frame and align a 32-byte call area, sockaddr and stack link.
+'1413567317 &word32 '1447122241 &word32 '1222674760 &word32 '1223746691 &word32 '1213262979 &word32
+'1076118665 &word32 '2302802825 &word32 '3582542324 &word32 '1288603969 &word32 '2202125705 &word32
+'2215576062 &word32 '377 &word32
+# +030  Validate the slot and generation. R10 is the slot, RBX the stream.
+'1104775489 &word32 '16769409 &word32 '2202075136 &word32 '2215575801 &word32 '698 &word32
+'2163835201 &word32 '251658240 &word32 '175495 &word32 '3397993728 &word32 '81969481 &word32
+'1241121101 &word32 '268495489 &word32 '2336292864 &word32 '3627616322 &word32 '43025679 &word32
+'2336817152 &word32 '2202533978 &word32 '2215575803 &word32 '642 &word32 '32211784 &word32
+'1104775496 &word32 '251854467 &word32 '25988 &word32 '4270014720 &word32 '2290355971 &word32
+'1090519040 &word32 '251985539 &word32 '39044 &word32 '4270014720 &word32 '2776895237 &word32
+'0 &word16 '0 &byte8
+# +0ab  Checked receive or send. The private page is outside the span address space.
+'1172867397 &word32 '2182078505 &word32 '583 &word32 '39158799 &word32 '2302935040 &word32
+'4194389218 &word32 '1103704389 &word32 '252182147 &word32 '4484 &word32 '1213595392 &word32
+'268433539 &word32 '132996 &word32 '36956416 &word32 '1442775040 &word32 '4294476624 &word32
+'32932879 &word32 '585695232 &word32 '2 &word16 '0 &byte8
+# +0f2  getsockname reads the network port from sockaddr bytes 2 and 3.
+'4280 &word32 '608471296 &word32 '1418545200 &word32 '2370576420 &word32 '4281345092 &word32
+'4169345109 &word32 '3984855039 &word32 '822083585 &word32 '1149986496 &word32 '3297124900 &word32
+'128489 &word32 '0 &byte8
+# +11f  Accepted handles use the same nonblocking setup as the listener.
+'826659377 &word32 '810942400 &word32 '4294476616 &word32 '28476431 &word32 '2303197184 &word32
+'18737603 &word32 '0 &word16
+# +139  Invalidate the slot before attempting to close.
+'2303311921 &word32 '1442775106 &word32 '4294476600 &word32 '28541967 &word32 '3270049792 &word32
+'1 &word16 '0 &byte8
+# +150  One pollfd. A hangup is ready and is reported by the next receive.
+'33325889 &word32 '27558415 &word32 '2202075136 &word32 '2265907964 &word32 '410 &word32
+'16614209 &word32 '26249231 &word32 '12058624 &word32 '1090519043 &word32 '251788419 &word32
+'1412 &word32 '1095680 &word32 '2303197184 &word32 '2300585052 &word32 '1210590276 &word32
+'539249805 &word32 '442 &word32 '3901310208 &word32 '2202031615 &word32 '2215641080 &word32
+'319 &word32 '93161 &word32 '0 &byte8
+# +1a9  Check the port before opening the descriptor. Fill all 16 address bytes.
+'4294738241 &word32 '251658495 &word32 '84103 &word32 '2274050304 &word32 '4294963200 &word32
+'251721859 &word32 '9349 &word32 '33732864 &word32 '2370371584 &word32 '4294459543 &word32
+'5636095 &word32 '251721859 &word32 '73861 &word32 '112640 &word32 '2302738432 &word32
+'4293918855 &word32 '178431 &word32 '2305163264 &word32 '1142957124 &word32 '3297173641 &word32
+'608471398 &word32 '2311786274 &word32 '824452188 &word32 '1149847744 &word32 '45688868 &word32
+'3120562176 &word32 '1 &word32 '4290785605 &word32 '2202536021 &word32 '2215641080 &word32
+'217 &word32 '1220774216 &word32 '2370361737 &word32 '1092625492 &word32 '4280 &word32
+'408289024 &word32 '268433539 &word32 '38532 &word32 '3649652736 &word32 '32954 &word32
+'542506752 &word32 '268433539 &word32 '33412 &word32 '0 &byte8
+# +256  Apply nonblocking mode and find an unused slot.
+'3101264200 &word32 '1 &word32 '807683209 &word32 '73825978 &word32 '1150110848 &word32
+'1442787364 &word32 '4294476560 &word32 '6325263 &word32 '3108044800 &word32 '1 &word32
+# +27e  A slot at generation 0xffffff is retired instead of wrapping.
+'1238010181 &word32 '1292165825 &word32 '2169108993 &word32 '1048810 &word32 '1116424448 &word32
+'4169353216 &word32 '713363200 &word32 '1090519040 &word32 '2164802187 &word32 '4294902008 &word32
+'444796927 &word32 '2164260864 &word32 '65728 &word32 '3356050432 &word32 '138578241 &word32
+'29590344 &word32 '5933385 &word32 '19945 &word32 '3246604544 &word32 '4185997569 &word32
+'128 &word32 '4289103375 &word32 '65535 &word16
+# +2d8  Discard a partially initialized socket.
+'4292446536 &word32 '468269141 &word32 '0 &word16 '0 &byte8
+# +2e3  Interrupted or would-block returns tcp.again. Other failures return tcp.error.
+'2170050047 &word32 '2561272 &word32 '377753344 &word32 '2164260864 &word32 '2569208 &word32
+'176426752 &word32 '3087007744 &word32 '4294967295 &word32 '3305 &word32 '4294883328 &word32
+'48889855 &word32 '822083584 &word32 '192 &byte8
+# +314  Restore the caller and return one unsigned word.
+'2336800905 &word32 '1094722660 &word32 '1096630622 &word32 '3277675356 &word32
+')
+
+# Generated by tools/host/encode.py
+:arm64MacStart
+'3507503721 &word32 '2835351841 &word32
+')
+:arm64MacHost
+'1895841919 &word32 '1409293763 &word32 '3508667391 &word32 '2835634164 &word32 '2835708918 &word32
+'2852389878 &word32 '1258356802 &word32 '2334212705 &word32 '1895852159 &word32 '1409286530 &word32
+'1895844991 &word32 '1409290368 &word32 '1895846015 &word32 '1409291872 &word32 '1895847039 &word32
+'1409292448 &word32 '1895851135 &word32 '1409291296 &word32 '1895848063 &word32 '1409291232 &word32
+'1409290344 &word32 '1895856255 &word32 '1409287072 &word32 '3507487348 &word32 '1895841919 &word32
+'1409288256 &word32 '301997065 &word32 '1896022313 &word32 '1409292547 &word32 '2332627604 &word32
+'3107981962 &word32 '1795162463 &word32 '1409292417 &word32 '4181721728 &word32 '3019905088 &word32
+'3506439168 &word32 '1895843967 &word32 '1409287712 &word32 '1895853183 &word32 '1409287136 &word32
+'1895854207 &word32 '1409287264 &word32 '1895855231 &word32 '1409287360 &word32 '3531604080 &word32
+'1895852159 &word32 '1409286209 &word32 '3531604112 &word32 '3556773889 &word32 '1409291746 &word32
+'335544505 &word32 '1897922591 &word32 '1409291912 &word32 '1895827487 &word32 '1409291843 &word32
+'285214729 &word32 '1795752031 &word32 '1409291747 &word32 '2334146601 &word32 '2334277674 &word32
+'945811755 &word32 '945811788 &word32 '889197899 &word32 '889197868 &word32 '2852193248 &word32
+'2852717537 &word32 '3531608080 &word32 '3556773889 &word32 '1409291138 &word32 '335544330 &word32
+'704775137 &word32 '3531603970 &word32 '3531610352 &word32 '3556773889 &word32 '1409290946 &word32
+'335544324 &word32 '3531607024 &word32 '3556773889 &word32 '1409290818 &word32 '1384120320 &word32
+'335544475 &word32 '2432812003 &word32 '3531614992 &word32 '3556773889 &word32 '1409290626 &word32
+'335544470 &word32 '4177527455 &word32 '3531604176 &word32 '3556773889 &word32 '1409290466 &word32
+'335544465 &word32 '872419746 &word32 '1896873055 &word32 '1409290600 &word32 '1384126485 &word32
+'4181721737 &word32 '3036676329 &word32 '3107981961 &word32 '1393065258 &word32 '285214026 &word32
+'934805610 &word32 '705307317 &word32 '335544326 &word32 '2432713364 &word32 '285214389 &word32
+'1896088255 &word32 '1426063011 &word32 '335544447 &word32 '3103812576 &word32 '1384120329 &word32
+'2432828394 &word32 '946432043 &word32 '872419083 &word32 '942238027 &word32 '285213993 &word32
+'1795293503 &word32 '1426063203 &word32 '942238047 &word32 '3108006889 &word32 '1384120331 &word32
+'872415625 &word32 '1384120395 &word32 '1895829823 &word32 '1409286432 &word32 '1895828799 &word32
+'1409286241 &word32 '1386217995 &word32 '335544325 &word32 '1895826751 &word32 '1384202315 &word32
+'1409286208 &word32 '1384169547 &word32 '2852783072 &word32 '2852848609 &word32 '3531616258 &word32
+'3531604144 &word32 '3556773889 &word32 '1409288930 &word32 '2432697344 &word32 '4177527424 &word32
+'3103787669 &word32 '706020320 &word32 '335544413 &word32 '872415424 &word32 '1895826463 &word32
+'1384120352 &word32 '1409288993 &word32 '1384120352 &word32 '335544407 &word32 '1384251360 &word32
+'335544405 &word32 '3507503721 &word32 '1895849087 &word32 '1409286305 &word32 '4181721385 &word32
+'4164977962 &word32 '3019901258 &word32 '335544322 &word32 '4181722409 &word32 '4164977962 &word32
+'3019901130 &word32 '872415328 &word32 '1358955520 &word32 '402653180 &word32 '3531603968 &word32
+'945842505 &word32 '872415401 &word32 '1795293215 &word32 '1409288258 &word32 '2432697344 &word32
+'402653179 &word32 '2852127723 &word32 '3019900907 &word32 '3506439531 &word32 '946563401 &word32
+'942368809 &word32 '3053453227 &word32 '335544378 &word32 '939001536 &word32 '704644066 &word32
+'4177527807 &word32 '1384120361 &word32 '3103786985 &word32 '2432697312 &word32 '1895851135 &word32
+'446633953 &word32 '3531611344 &word32 '3556773889 &word32 '1409287298 &word32 '2034241513 &word32
+'925369673 &word32 '335544364 &word32 '2432697312 &word32 '2457864976 &word32 '3556773889 &word32
+'889193440 &word32 '3531603968 &word32 '3531603969 &word32 '2432713698 &word32 '3531607696 &word32
+'3556773889 &word32 '1409286882 &word32 '692071401 &word32 '4181724128 &word32 '872415946 &word32
+'2596931584 &word32 '2601090048 &word32 '3531635977 &word32 '2601090345 &word32 '2596866048 &word32
+'302020608 &word32 '335544344 &word32 '2432697312 &word32 '3531603969 &word32 '3531603970 &word32
+'3531607696 &word32 '3556773889 &word32 '1409286306 &word32 '4181722080 &word32 '310386665 &word32
+'3943235615 &word32 '1409286595 &word32 '310378688 &word32 '335544332 &word32 '838926336 &word32
+'335544330 &word32 '310378496 &word32 '335544328 &word32 '310378560 &word32 '335544326 &word32
+'310378592 &word32 '335544324 &word32 '310378720 &word32 '335544322 &word32 '310378752 &word32
+'2839828468 &word32 '2839903222 &word32 '2434925567 &word32 '3596551104 &word32
+')
+:arm64MacConnect
+'1895833727 &word32 '1409289123 &word32 '1895835775 &word32 '1409289064 &word32 '3506603007 &word32
+'2835634164 &word32 '2835708918 &word32 '2852389878 &word32 '3510634100 &word32 '1895833727 &word32
+'1409287136 &word32 '301997065 &word32 '1358955818 &word32 '1895956831 &word32 '1409288546 &word32
+'2332627604 &word32 '3107981962 &word32 '1795162463 &word32 '1409288417 &word32 '4181721728 &word32
+'3019901088 &word32 '3506439168 &word32 '1895835775 &word32 '1409286560 &word32 '1384120457 &word32
+'3103814633 &word32 '2432812004 &word32 '2432816099 &word32 '1386217441 &word32 '1384251618 &word32
+'3531607760 &word32 '3556773889 &word32 '3036677920 &word32 '3108009952 &word32 '889194208 &word32
+'335544375 &word32 '1384120353 &word32 '3531608272 &word32 '3556773889 &word32 '889194048 &word32
+'335544370 &word32 '1393589289 &word32 '889193961 &word32 '1522534400 &word32 '1522533409 &word32
+'1384137225 &word32 '2030093289 &word32 '2030094305 &word32 '3103811552 &word32 '4177541119 &word32
+'1384120384 &word32 '1384120353 &word32 '1384120322 &word32 '3531607088 &word32 '3556773889 &word32
+'1409287234 &word32 '2852127733 &word32 '1384120449 &word32 '1384120450 &word32 '3531606928 &word32
+'3556773889 &word32 '889193248 &word32 '2853503968 &word32 '2432795617 &word32 '1384120834 &word32
+'3531607120 &word32 '3556773889 &word32 '1409286243 &word32 '1895862303 &word32 '1409286689 &word32
+'1384120361 &word32 '2432713364 &word32 '4181721738 &word32 '3036676426 &word32 '3107981962 &word32
+'822346079 &word32 '1409286370 &word32 '285475146 &word32 '705233216 &word32 '3103787648 &word32
+'2432698037 &word32 '4177527445 &word32 '335544328 &word32 '285213993 &word32 '1895956799 &word32
+'1426062921 &word32 '2853503968 &word32 '3531604176 &word32 '3556773889 &word32 '310378496 &word32
+'2839828468 &word32 '2839903222 &word32 '2432861183 &word32 '3596551104 &word32
+')
+:arm64LinuxStart
+'4181722090 &word32 '2432705515 &word32 '2332691820 &word32 '2432704908 &word32 '3507503721 &word32
+'2835362091 &word32
+')
+:arm64LinuxHost
+'1895841919 &word32 '1409294019 &word32 '3508667391 &word32 '2835634164 &word32 '2835708918 &word32
+'2852389878 &word32 '1258356802 &word32 '2334212705 &word32 '1895852159 &word32 '1409286530 &word32
+'1895844991 &word32 '1409290400 &word32 '1895846015 &word32 '1409292384 &word32 '1895847039 &word32
+'1409292704 &word32 '1895851135 &word32 '1409291328 &word32 '1895848063 &word32 '1409291264 &word32
+'1409290376 &word32 '1895856255 &word32 '1409287072 &word32 '3507487348 &word32 '1895841919 &word32
+'1409288256 &word32 '301997065 &word32 '1896022313 &word32 '1409292803 &word32 '2332627604 &word32
+'3107981962 &word32 '1795162463 &word32 '1409292673 &word32 '4181721728 &word32 '3019905344 &word32
+'3506439168 &word32 '1895843967 &word32 '1409287712 &word32 '1895853183 &word32 '1409287168 &word32
+'1895854207 &word32 '1409287296 &word32 '1895855231 &word32 '1409287392 &word32 '3531605992 &word32
+'1895852159 &word32 '1409286209 &word32 '3531606024 &word32 '3556769793 &word32 '3086489280 &word32
+'335544513 &word32 '1897922591 &word32 '1409292168 &word32 '1895827487 &word32 '1409292099 &word32
+'285214729 &word32 '1795752031 &word32 '1409292003 &word32 '2334146601 &word32 '2334277674 &word32
+'945811755 &word32 '945811788 &word32 '889198155 &word32 '889198124 &word32 '2457865312 &word32
+'2457865314 &word32 '2852717539 &word32 '3531605192 &word32 '3556769793 &word32 '3086488640 &word32
+'335544330 &word32 '704775137 &word32 '3531603970 &word32 '3531605960 &word32 '3556769793 &word32
+'3086488448 &word32 '335544324 &word32 '3531606600 &word32 '3556769793 &word32 '3086488320 &word32
+'1384120320 &word32 '335544482 &word32 '3531605928 &word32 '3556769793 &word32 '3086488160 &word32
+'335544478 &word32 '4177527455 &word32 '3531605800 &word32 '3556769793 &word32 '3086488000 &word32
+'335544473 &word32 '872420002 &word32 '1896873055 &word32 '1409290856 &word32 '1384126485 &word32
+'4181721737 &word32 '3036676329 &word32 '3107981961 &word32 '1393065258 &word32 '285214026 &word32
+'934805610 &word32 '705307317 &word32 '335544326 &word32 '2432713364 &word32 '285214389 &word32
+'1896088255 &word32 '1426063011 &word32 '335544455 &word32 '3103812576 &word32 '1384120329 &word32
+'2432828394 &word32 '946432043 &word32 '872419339 &word32 '942238027 &word32 '285213993 &word32
+'1795293503 &word32 '1426063203 &word32 '942238047 &word32 '3108006889 &word32 '1384120331 &word32
+'872415625 &word32 '1384120395 &word32 '1895829823 &word32 '1409286432 &word32 '1895828799 &word32
+'1409286241 &word32 '1384644619 &word32 '335544325 &word32 '1895826751 &word32 '1384126539 &word32
+'1409286208 &word32 '1384138827 &word32 '2457865312 &word32 '2852783073 &word32 '2852848610 &word32
+'3531616259 &word32 '3531605768 &word32 '3556769793 &word32 '3086486432 &word32 '2432697344 &word32
+'4177527424 &word32 '3103787669 &word32 '706020320 &word32 '335544420 &word32 '872415424 &word32
+'1895826463 &word32 '1384120352 &word32 '1409289217 &word32 '1384120384 &word32 '335544414 &word32
+'1384251360 &word32 '335544412 &word32 '3507503721 &word32 '1895849087 &word32 '1409286305 &word32
+'4181721385 &word32 '4164977962 &word32 '3019901482 &word32 '335544322 &word32 '4181722409 &word32
+'4164977962 &word32 '3019901354 &word32 '872415328 &word32 '1358955520 &word32 '402653180 &word32
+'3531603968 &word32 '945842505 &word32 '872415401 &word32 '1795293215 &word32 '1409288482 &word32
+'2432697344 &word32 '402653179 &word32 '2852127723 &word32 '3019901131 &word32 '3506439531 &word32
+'946563401 &word32 '942368809 &word32 '3053453227 &word32 '335544385 &word32 '939001760 &word32
+'1384152329 &word32 '449382410 &word32 '453607755 &word32 '1384152329 &word32 '453606697 &word32
+'453606763 &word32 '2835361770 &word32 '1895848063 &word32 '1409286592 &word32 '2432713696 &word32
+'4177526815 &word32 '1384120353 &word32 '3103785985 &word32 '2432697314 &word32 '3531603971 &word32
+'3531604228 &word32 '3531606312 &word32 '3556769793 &word32 '3086484512 &word32 '2034249705 &word32
+'925369609 &word32 '335544362 &word32 '2432697312 &word32 '3531603969 &word32 '3531607208 &word32
+'3556769793 &word32 '3086484256 &word32 '335544356 &word32 '1384120352 &word32 '2432697313 &word32
+'3531607592 &word32 '3556769793 &word32 '3086484064 &word32 '2839545824 &word32 '3531635977 &word32
+'2601090346 &word32 '2596931617 &word32 '2601059328 &word32 '302020608 &word32 '335544344 &word32
+'1384120320 &word32 '2432697313 &word32 '3531607592 &word32 '3556769793 &word32 '3086483616 &word32
+'4181722080 &word32 '310386665 &word32 '3943235615 &word32 '1409286627 &word32 '310378688 &word32
+'335544333 &word32 '1258292192 &word32 '838926336 &word32 '335544330 &word32 '310378496 &word32
+'335544328 &word32 '310378560 &word32 '335544326 &word32 '310378592 &word32 '335544324 &word32
+'310378720 &word32 '335544322 &word32 '310378752 &word32 '2839828468 &word32 '2839903222 &word32
+'2434925567 &word32 '3596551104 &word32
+')
+:arm64LinuxConnect
+'1895833727 &word32 '1409289123 &word32 '1895835775 &word32 '1409289064 &word32 '3506603007 &word32
+'2835634164 &word32 '2835708918 &word32 '2852389878 &word32 '3510634100 &word32 '1895833727 &word32
+'1409287136 &word32 '301997065 &word32 '1358955818 &word32 '1895956831 &word32 '1409288546 &word32
+'2332627604 &word32 '3107981962 &word32 '1795162463 &word32 '1409288417 &word32 '4181721728 &word32
+'3019901088 &word32 '3506439168 &word32 '1895835775 &word32 '1409286560 &word32 '1384120457 &word32
+'3103814633 &word32 '2432812004 &word32 '2432816099 &word32 '1384120353 &word32 '1384120450 &word32
+'3531610664 &word32 '3556769793 &word32 '3036677920 &word32 '3108009952 &word32 '889194208 &word32
+'335544375 &word32 '1384120353 &word32 '3531610696 &word32 '3556769793 &word32 '889194048 &word32
+'335544370 &word32 '1393589289 &word32 '889193961 &word32 '1522534400 &word32 '1522533409 &word32
+'1384120393 &word32 '2030093289 &word32 '2030094305 &word32 '3103811552 &word32 '4177541119 &word32
+'1384120384 &word32 '1384120353 &word32 '1384120322 &word32 '3531610312 &word32 '3556769793 &word32
+'3086484544 &word32 '2852127733 &word32 '1384120449 &word32 '1384185858 &word32 '3531604776 &word32
+'3556769793 &word32 '889193248 &word32 '2853503968 &word32 '2432795617 &word32 '1384120834 &word32
+'3531610472 &word32 '3556769793 &word32 '3019898976 &word32 '2969685023 &word32 '1409286689 &word32
+'1384120361 &word32 '2432713364 &word32 '4181721738 &word32 '3036676426 &word32 '3107981962 &word32
+'822346079 &word32 '1409286370 &word32 '285475146 &word32 '705233216 &word32 '3103787648 &word32
+'2432698037 &word32 '4177527445 &word32 '335544328 &word32 '285213993 &word32 '1895956799 &word32
+'1426062921 &word32 '2853503968 &word32 '3531605800 &word32 '3556769793 &word32 '310378496 &word32
+'2839828468 &word32 '2839903222 &word32 '2432861183 &word32 '3596551104 &word32
+')
+:arm64WinHost
+'1895841919 &word32 '1409293795 &word32 '3508667391 &word32 '2835634164 &word32 '2835708918 &word32
+'2852389878 &word32 '1258356802 &word32 '2334212705 &word32 '1895852159 &word32 '1409286530 &word32
+'1895844991 &word32 '1409291328 &word32 '1895846015 &word32 '1409292224 &word32 '1895847039 &word32
+'1409292288 &word32 '1895851135 &word32 '1409291424 &word32 '1895848063 &word32 '1409291360 &word32
+'1409291304 &word32 '1895856255 &word32 '1409287200 &word32 '3507487348 &word32 '1895841919 &word32
+'1409288864 &word32 '301997065 &word32 '1896022313 &word32 '1409292579 &word32 '2332627604 &word32
+'3107981962 &word32 '1795162463 &word32 '1409292449 &word32 '4181721728 &word32 '3019905120 &word32
+'3506439168 &word32 '1895843967 &word32 '1409288288 &word32 '1895853183 &word32 '1409287360 &word32
+'1895854207 &word32 '1409287520 &word32 '1895855231 &word32 '1409287616 &word32 '1895852159 &word32
+'1409286240 &word32 '4166877904 &word32 '335544322 &word32 '4166910672 &word32 '2432812003 &word32
+'3531603972 &word32 '3594453504 &word32 '872420704 &word32 '3108008928 &word32 '335544502 &word32
+'1897922591 &word32 '1409291816 &word32 '1895827487 &word32 '1409291747 &word32 '285214729 &word32
+'1795752031 &word32 '1409291651 &word32 '2334146601 &word32 '2334277674 &word32 '922752288 &word32
+'922752258 &word32 '2019549483 &word32 '2019549516 &word32 '889197739 &word32 '889197708 &word32
+'2852193248 &word32 '2852717537 &word32 '1384120354 &word32 '4181814992 &word32 '3594453504 &word32
+'872419968 &word32 '335544331 &word32 '704775137 &word32 '3531603970 &word32 '3531603971 &word32
+'4181812944 &word32 '3594453504 &word32 '872419744 &word32 '335544324 &word32 '4181811920 &word32
+'3594453504 &word32 '872419616 &word32 '1384120320 &word32 '335544468 &word32 '704775157 &word32
+'704775139 &word32 '2852193250 &word32 '1384120641 &word32 '4181813968 &word32 '3594453504 &word32
+'872415328 &word32 '706020320 &word32 '335544459 &word32 '4166976208 &word32 '3594453504 &word32
+'1895843871 &word32 '1426062912 &word32 '838926336 &word32 '335544453 &word32 '4177527455 &word32
+'4181807824 &word32 '3594453504 &word32 '872418944 &word32 '1384120320 &word32 '335544447 &word32
+'872419170 &word32 '1896873055 &word32 '1409290024 &word32 '1384126485 &word32 '4181721737 &word32
+'3036676329 &word32 '3107981961 &word32 '1393065258 &word32 '285214026 &word32 '934805610 &word32
+'705307317 &word32 '335544326 &word32 '2432713364 &word32 '285214389 &word32 '1896088255 &word32
+'1426063011 &word32 '335544429 &word32 '3103812576 &word32 '1384120329 &word32 '2432828394 &word32
+'946432043 &word32 '872418507 &word32 '942238027 &word32 '285213993 &word32 '1795293503 &word32
+'1426063203 &word32 '2852258787 &word32 '2852193250 &word32 '1386200352 &word32 '1384120577 &word32
+'2852783076 &word32 '1384153061 &word32 '4181805776 &word32 '3594453504 &word32 '872417760 &word32
+'2432828393 &word32 '2015394111 &word32 '2852717536 &word32 '1387266049 &word32 '1384120546 &word32
+'3531603971 &word32 '1384120420 &word32 '1384124421 &word32 '3531603974 &word32 '3108006889 &word32
+'872415529 &word32 '1895828799 &word32 '1409286241 &word32 '1386233861 &word32 '335544325 &word32
+'1387790337 &word32 '1895829823 &word32 '1409286208 &word32 '705233892 &word32 '4181806800 &word32
+'3594453504 &word32 '2969568287 &word32 '1409287936 &word32 '2432697344 &word32 '4177527424 &word32
+'3103787669 &word32 '706020320 &word32 '335544384 &word32 '872415424 &word32 '1895826463 &word32
+'1384120352 &word32 '1409288065 &word32 '1384120416 &word32 '335544378 &word32 '1384249824 &word32
+'335544376 &word32 '335544366 &word32 '939001440 &word32 '704644085 &word32 '2457862144 &word32
+'1895848063 &word32 '1409286368 &word32 '310378784 &word32 '4166845136 &word32 '3594453504 &word32
+'3019900064 &word32 '2969568287 &word32 '1409287136 &word32 '706020321 &word32 '4181810896 &word32
+'3594453504 &word32 '872415392 &word32 '1896089631 &word32 '1409286945 &word32 '1384120320 &word32
+'335544356 &word32 '1384120352 &word32 '335544354 &word32 '4181808848 &word32 '3594453504 &word32
+'302020608 &word32 '335544350 &word32 '2432812000 &word32 '4181809872 &word32 '3594453504 &word32
+'4181736416 &word32 '3532836873 &word32 '4070576905 &word32 '2596866048 &word32 '3532791817 &word32
+'4072063497 &word32 '4072669257 &word32 '3406364672 &word32 '310386665 &word32 '3943235615 &word32
+'1409286659 &word32 '310378688 &word32 '335544334 &word32 '4166976208 &word32 '3594453504 &word32
+'838926336 &word32 '335544330 &word32 '310378496 &word32 '335544328 &word32 '310378560 &word32
+'335544326 &word32 '310378592 &word32 '335544324 &word32 '310378720 &word32 '335544322 &word32
+'310378752 &word32 '2839828468 &word32 '2839903222 &word32 '2434925567 &word32 '3596551104 &word32
+')
+:arm64WinConnect
+'1895833727 &word32 '1409289635 &word32 '1895835775 &word32 '1409289576 &word32 '3506603007 &word32
+'2835634164 &word32 '2835708918 &word32 '2852389878 &word32 '3510634100 &word32 '1895833727 &word32
+'1409287136 &word32 '301997065 &word32 '1358955818 &word32 '1895956831 &word32 '1409289058 &word32
+'2332627604 &word32 '3107981962 &word32 '1795162463 &word32 '1409288929 &word32 '4181721728 &word32
+'3019901600 &word32 '3506439168 &word32 '1895835775 &word32 '1409286560 &word32 '1384120457 &word32
+'3103814633 &word32 '2432812004 &word32 '2432816099 &word32 '1386217441 &word32 '1384251618 &word32
+'4181735120 &word32 '3594453504 &word32 '3036678432 &word32 '3108009952 &word32 '889194720 &word32
+'335544391 &word32 '1384120353 &word32 '4181736144 &word32 '3594453504 &word32 '889194560 &word32
+'335544386 &word32 '1393589289 &word32 '889194473 &word32 '1522534400 &word32 '1522533409 &word32
+'1384120393 &word32 '2030093289 &word32 '2030094305 &word32 '3103811552 &word32 '4177541119 &word32
+'3107979913 &word32 '889192713 &word32 '1384136768 &word32 '2434859649 &word32 '4181721808 &word32
+'3594453504 &word32 '889194016 &word32 '1384120361 &word32 '3103785609 &word32 '1384120384 &word32
+'1384120353 &word32 '1384120322 &word32 '4181722832 &word32 '3594453504 &word32 '2969568287 &word32
+'1409287424 &word32 '2852127733 &word32 '1384959937 &word32 '1924137089 &word32 '1384120361 &word32
+'3103814633 &word32 '2432812002 &word32 '4181723856 &word32 '3594453504 &word32 '889193344 &word32
+'2853503968 &word32 '2432795617 &word32 '1384120834 &word32 '4181734096 &word32 '3594453504 &word32
+'872415424 &word32 '4181733072 &word32 '3594453504 &word32 '1384441449 &word32 '1795751967 &word32
+'1409286689 &word32 '1384120361 &word32 '2432713364 &word32 '4181721738 &word32 '3036676426 &word32
+'3107981962 &word32 '822346079 &word32 '1409286370 &word32 '285475146 &word32 '705233216 &word32
+'3103787648 &word32 '2432698037 &word32 '4177527445 &word32 '335544328 &word32 '285213993 &word32
+'1895956799 &word32 '1426062921 &word32 '2853503968 &word32 '4181728976 &word32 '3594453504 &word32
+'310378496 &word32 '2839828468 &word32 '2839903222 &word32 '2432861183 &word32 '3596551104 &word32
+')
+:x64MacStart
+'4038560073 &word32 '1241513979 &word32 '4227372937 &word32 '255 &byte8 '255 &byte8
+')
+:x64MacHost
+'252770691 &word32 '235394 &word32 '1095980288 &word32 '1213546836 &word32 '2202592649 &word32
+'2169041124 &word32 '557292 &word32 '3297332480 &word32 '4136235561 &word32 '2214461772 &word32
+'863181561 &word32 '252967299 &word32 '129156 &word32 '351896320 &word32 '46236687 &word32
+'4186112000 &word32 '42209045 &word32 '2197815299 &word32 '2215582201 &word32 '609 &word32
+'253163907 &word32 '153732 &word32 '4085714688 &word32 '2197815297 &word32 '1970544377 &word32
+'10456393 &word32 '2214592508 &word32 '2215579897 &word32 '239 &word32 '3350597440 &word32
+'49197 &word32 '4186050304 &word32 '3238002690 &word32 '21497056 &word32 '142293443 &word32
+'48923919 &word32 '2336751616 &word32 '4286924859 &word32 '48137231 &word32 '4282908672 &word32
+'318342095 &word32 '11043855 &word32 '4186112000 &word32 '2205316123 &word32 '2215582969 &word32
+'129 &word32 '253622659 &word32 '33412 &word32 '452559616 &word32 '952 &word32
+'663031554 &word32 '3087007746 &word32 '33554436 &word32 '138729 &word32 '16744704 &word32
+'251658248 &word32 '173447 &word32 '50299648 &word32 '43811343 &word32 '3610836992 &word32
+'43287311 &word32 '4287168512 &word32 '1040485704 &word32 '16742528 &word32 '42239247 &word32
+'2088763392 &word32 '251723542 &word32 '162181 &word32 '4152969216 &word32 '3100019016 &word32
+'33554560 &word32 '120297 &word32 '836143360 &word32 '13088978 &word32 '84869632 &word32
+'37519887 &word32 '3224436736 &word32 '155113 &word32 '6273024 &word32 '3018392064 &word32
+'1275068417 &word32 '1344558221 &word32 '88248 &word32 '27584770 &word32 '3343384576 &word32
+'3 &word32 '440320 &word32 '2481521152 &word32 '2231369729 &word32 '528748498 &word32
+'2164260866 &word32 '262138 &word32 '327618304 &word32 '1090519042 &word32 '49341 &word32
+'998459392 &word32 '2333373696 &word32 '2426947 &word32 '100663295 &word32 '256 &word32
+'155256184 &word32 '1209396165 &word32 '1091617667 &word32 '2168571391 &word32 '65789 &word32
+'3923145216 &word32 '485 &word32 '1747221641 &word32 '76204337 &word32 '264274958 &word32
+'118148 &word32 '210012160 &word32 '128 &word32 '3510223359 &word32 '2227628146 &word32
+'32780 &word32 '2370306048 &word32 '8398012 &word32 '4130406400 &word32 '98490 &word32
+'608471808 &word32 '1958774120 &word32 '179749 &word32 '4169334784 &word32 '2199614468 &word32
+'125109240 &word32 '268435646 &word32 '2198858496 &word32 '46006776 &word32 '1946157066 &word32
+'100843013 &word32 '95944704 &word32 '251789312 &word32 '1401032453 &word32 '1207959553 &word32
+'2303246591 &word32 '1804157955 &word32 '3901309960 &word32 '92649 &word32 '268417024 &word32
+'4286906368 &word32 '22840335 &word32 '28835840 &word32 '2197815296 &word32 '2215576063 &word32
+'334 &word32 '696 &word32 '21293312 &word32 '2303262720 &word32 '3079358965 &word32
+'4294966256 &word32 '1964505475 &word32 '1048791056 &word32 '411307776 &word32 '1207959553 &word32
+'3943220867 &word32 '3079358727 &word32 '4294966264 &word32 '1208388428 &word32 '1292420739 &word32
+'2215624837 &word32 '251 &word32 '1929506691 &word32 '1103114731 &word32 '15488 &word32
+'3493399668 &word32 '15958799 &word32 '3237937152 &word32 '3247042027 &word32 '1290766668 &word32
+'2767439497 &word32 '58857 &word32 '268403968 &word32 '53640 &word32 '3355085056 &word32
+'9220 &word32 '1153892352 &word32 '66596 &word32 '2303197184 &word32 '2213949927 &word32
+'41228793 &word32 '3870869247 &word32 '251789312 &word32 '2340556549 &word32 '251658240 &word32
+'103042230 &word32 '253813123 &word32 '39301 &word32 '10545408 &word32 '84869120 &word32
+'2548659314 &word32 '1207959552 &word32 '1505290121 &word32 '251723776 &word32 '1975551237 &word32
+'838807912 &word32 '1418545398 &word32 '1958219812 &word32 '251789312 &word32 '1213166085 &word32
+'270812299 &word32 '69487755 &word32 '1232390533 &word32 '4148744753 &word32 '604802033 &word32
+'3249475400 &word32 '1085919793 &word32 '1207963458 &word32 '4280676855 &word32 '3951034367 &word32
+'3884533837 &word32 '3526489649 &word32 '29880 &word32 '1912934146 &word32 '76236814 &word32
+'4278237476 &word32 '961085439 &word32 '3090117320 &word32 '4294967289 &word32 '862443 &word32
+'3951034368 &word32 '4294948897 &word32 '451674111 &word32 '4294966712 &word32 '3088313343 &word32
+'4294967292 &word32 '4172811499 &word32 '3959422975 &word32 '4294424581 &word32 '2303262719 &word32
+'1096630764 &word32 '3277675356 &word32
+')
+:x64MacConnect
+'252246403 &word32 '99714 &word32 '184124160 &word32 '24938255 &word32 '1398079488 &word32
+'1430344769 &word32 '1223002440 &word32 '1223746691 &word32 '1298197635 &word32 '2370684041 &word32
+'4293918895 &word32 '150569983 &word32 '9536527 &word32 '255852544 &word32 '3229992886 &word32
+'20808719 &word32 '2151481344 &word32 '251658240 &word32 '78471 &word32 '81838336 &word32
+'1103429961 &word32 '252214585 &word32 '74373 &word32 '2106280192 &word32 '4286924800 &word32
+'18187279 &word32 '4282908672 &word32 '184124367 &word32 '1153907828 &word32 '278564 &word32
+'2370568192 &word32 '1279272004 &word32 '1143231629 &word32 '16777150 &word32 '268941824 &word32
+'1991770112 &word32 '251789312 &word32 '264275205 &word32 '57989 &word32 '608471808 &word32
+'264275268 &word32 '54917 &word32 '14084352 &word32 '29229056 &word32 '3087007744 &word32
+'33554566 &word32 '3229943055 &word32 '12420367 &word32 '3186163712 &word32 '2164260864 &word32
+'16777214 &word32 '2894532352 &word32 '251658240 &word32 '2177765327 &word32 '135374 &word32
+'611617024 &word32 '612141360 &word32 '1220555060 &word32 '941900937 &word32 '703 &word32
+'114176 &word32 '3526426624 &word32 '25016 &word32 '1912934146 &word32 '3280554110 &word32
+'3202320712 &word32 '4 &word32 '1210 &word32 '6076416 &word32 '84869632 &word32
+'1500889221 &word32 '1222609224 &word32 '807695501 &word32 '4282 &word32 '6469632 &word32
+'84869632 &word32 '4169336179 &word32 '1094612260 &word32 '441 &word32 '3313715456 &word32
+'2105755920 &word32 '544538624 &word32 '138775361 &word32 '4294901821 &word32 '85292031 &word32
+'256 &word32 '1103628612 &word32 '1208501641 &word32 '2303312895 &word32 '485163101 &word32
+'29459265 &word32 '2163835201 &word32 '1979711488 &word32 '3750316232 &word32 '1720 &word32
+'3087339266 &word32 '4294967295 &word32 '1106020680 &word32 '1532772701 &word32 '93 &byte8 '195 &byte8
+')
+:x64LinuxStart
+'604277576 &word32 '611618120 &word32 '1418545160 &word32 '2303267012 &word32 '4294701239 &word32
+'2542356991 &word32 '4294966264 &word32
+')
+:x64LinuxHost
+'252770691 &word32 '229762 &word32 '1095980288 &word32 '1213546836 &word32 '2202592649 &word32
+'2169041124 &word32 '557292 &word32 '3297332480 &word32 '4136235561 &word32 '2214461772 &word32
+'863181561 &word32 '252967299 &word32 '128644 &word32 '351896320 &word32 '46236687 &word32
+'4186112000 &word32 '3917745941 &word32 '2197815298 &word32 '2215582201 &word32 '607 &word32
+'253163907 &word32 '153220 &word32 '4052160256 &word32 '2197815297 &word32 '1920212729 &word32
+'10456393 &word32 '2214592508 &word32 '2215579897 &word32 '234 &word32 '3350597440 &word32
+'49197 &word32 '3816951552 &word32 '3238002690 &word32 '21497056 &word32 '142293443 &word32
+'47482127 &word32 '2336751616 &word32 '4286924859 &word32 '46695439 &word32 '4282908672 &word32
+'318342095 &word32 '10716175 &word32 '4186112000 &word32 '2205119515 &word32 '2215582969 &word32
+'129 &word32 '253622659 &word32 '33412 &word32 '2210410752 &word32 '2232359673 &word32
+'551 &word32 '440 &word32 '35514624 &word32 '4286644224 &word32 '2048 &word32
+'43157263 &word32 '4286775296 &word32 '2307002114 &word32 '956301314 &word32 '2172850135 &word32
+'2298478594 &word32 '76368127 &word32 '4286087230 &word32 '1904545536 &word32 '2147483650 &word32
+'16717436 &word32 '40273167 &word32 '2303197184 &word32 '3330885879 &word32 '21176 &word32
+'30796032 &word32 '3599302656 &word32 '146330161 &word32 '251658240 &word32 '3229960197 &word32
+'35948559 &word32 '3224436736 &word32 '149481 &word32 '4896768 &word32 '2968059904 &word32
+'3087007745 &word32 '217 &word32 '108265 &word32 '63391744 &word32 '0 &word32
+'952 &word32 '26601728 &word32 '3531931648 &word32 '34505743 &word32 '4202758144 &word32
+'1023 &word32 '33720079 &word32 '3175153664 &word32 '192 &word32 '3900232 &word32
+'1133188213 &word32 '4278199560 &word32 '393215 &word32 '2013265921 &word32 '3305718021 &word32
+'2202539499 &word32 '4282454211 &word32 '4253106629 &word32 '256 &word32 '3572094578 &word32
+'2298478593 &word32 '828908668 &word32 '235178697 &word32 '2215624836 &word32 '444 &word32
+'2148304008 &word32 '4278190080 &word32 '1926314433 &word32 '210028264 &word32 '128 &word32
+'3163375616 &word32 '32804 &word32 '3136696576 &word32 '384 &word32 '1747207307 &word32
+'628408453 &word32 '702 &word32 '83395328 &word32 '4169341812 &word32 '3188159747 &word32
+'65536 &word32 '4169338859 &word32 '12762625 &word32 '91488256 &word32 '148158 &word32
+'178176 &word32 '84869120 &word32 '264275272 &word32 '81288 &word32 '3237955584 &word32
+'1141082440 &word32 '1141402505 &word32 '1441392777 &word32 '3087007745 &word32 '4095 &word32
+'2215640965 &word32 '328 &word32 '696 &word32 '33522432 &word32 '20612111 &word32
+'45613056 &word32 '3909091328 &word32 '304 &word32 '1240828233 &word32 '4226856843 &word32
+'4186177535 &word32 '1209038103 &word32 '251674243 &word32 '66692 &word32 '3330492416 &word32
+'1225255688 &word32 '4227381131 &word32 '2337079295 &word32 '3330492422 &word32 '3229961480 &word32
+'15172623 &word32 '4018339840 &word32 '837513985 &word32 '1015038400 &word32 '208928768 &word32
+'2198851641 &word32 '223 &word32 '3991650559 &word32 '2303508873 &word32 '3330886895 &word32
+'3521750259 &word32 '2231369728 &word32 '3179810815 &word32 '2298478592 &word32 '604293114 &word32
+'0 &word32 '69485767 &word32 '1 &word32 '837257544 &word32 '435782646 &word32
+'3338601077 &word32 '1976 &word32 '1208291072 &word32 '1987625093 &word32 '609007119 &word32
+'551650054 &word32 '8815887 &word32 '2380857344 &word32 '251658240 &word32 '3229960197 &word32
+'2179554424 &word32 '3204448256 &word32 '1 &word32 '3102116168 &word32 '228 &word32
+'2236089615 &word32 '2336454848 &word32 '822617156 &word32 '1111538130 &word32 '4059496463 &word32
+'3894676585 &word32 '16777219 &word32 '4294911432 &word32 '1357611007 &word32 '2303262513 &word32
+'14989542 &word32 '84869120 &word32 '2025882952 &word32 '76236814 &word32 '4278237476 &word32
+'961085439 &word32 '3090248392 &word32 '4294967289 &word32 '3640077035 &word32 '13 &word32
+'3089230720 &word32 '4294967295 &word32 '4256701163 &word32 '3959422975 &word32 '4294752275 &word32
+'216793087 &word32 '4294965432 &word32 '3087395839 &word32 '4294967287 &word32 '1106020680 &word32
+'1532772701 &word32 '93 &byte8 '195 &byte8
+')
+:x64LinuxConnect
+'252246403 &word32 '100994 &word32 '184124160 &word32 '25265935 &word32 '1398079488 &word32
+'1430344769 &word32 '1223002440 &word32 '1223746691 &word32 '1298197635 &word32 '2370684041 &word32
+'4293918895 &word32 '150569983 &word32 '9536527 &word32 '255852544 &word32 '3229992886 &word32
+'21136399 &word32 '2151481344 &word32 '251658240 &word32 '79751 &word32 '81838336 &word32
+'1103429961 &word32 '252214585 &word32 '75653 &word32 '2106280192 &word32 '4286924800 &word32
+'18514959 &word32 '4282908672 &word32 '184124367 &word32 '1153907828 &word32 '278564 &word32
+'2370568192 &word32 '1279272004 &word32 '1143231629 &word32 '446 &word32 '309760 &word32
+'934805504 &word32 '251658240 &word32 '264275205 &word32 '59269 &word32 '608471808 &word32
+'264275268 &word32 '56197 &word32 '14412032 &word32 '29229056 &word32 '3087007744 &word32
+'48 &word32 '3229943055 &word32 '12748047 &word32 '3270049792 &word32 '2164260864 &word32
+'16777214 &word32 '2978418432 &word32 '251658240 &word32 '2211319759 &word32 '1955136206 &word32
+'2089365540 &word32 '3224450084 &word32 '608471368 &word32 '180024 &word32 '29229056 &word32
+'822083584 &word32 '2734290 &word32 '84869120 &word32 '2282733701 &word32 '128 &word32
+'1220774216 &word32 '79617929 &word32 '3120562176 &word32 '2048 &word32 '18616 &word32
+'2231701248 &word32 '1213953472 &word32 '2370363273 &word32 '3123717236 &word32 '16 &word32
+'10936 &word32 '2231701248 &word32 '2198172864 &word32 '1047891448 &word32 '112961 &word32
+'2202599424 &word32 '2202603717 &word32 '1962934397 &word32 '1166754080 &word32 '4278205704 &word32
+'359923711 &word32 '65541 &word32 '3356050432 &word32 '138774849 &word32 '1237581640 &word32
+'3942669705 &word32 '3246604572 &word32 '4185997569 &word32 '128 &word32 '2303248502 &word32
+'243935 &word32 '84869120 &word32 '4294967224 &word32 '3968420095 &word32 '1547787585 &word32
+'91 &byte8 '93 &byte8 '195 &byte8
+')
+:x64WinHost
+'252770691 &word32 '268930 &word32 '1095980288 &word32 '1213546836 &word32 '2202592649 &word32
+'2169041124 &word32 '557292 &word32 '3297332480 &word32 '4136235561 &word32 '2214461772 &word32
+'863181561 &word32 '252967299 &word32 '192900 &word32 '351896320 &word32 '56984591 &word32
+'4186112000 &word32 '1803816725 &word32 '2197815299 &word32 '2215582201 &word32 '771 &word32
+'253163907 &word32 '195204 &word32 '3968274176 &word32 '2197815298 &word32 '2215583481 &word32
+'158 &word32 '10456393 &word32 '2214592508 &word32 '2215579897 &word32 '399 &word32
+'3350597440 &word32 '49197 &word32 '2021789440 &word32 '3238002691 &word32 '21497056 &word32
+'142293443 &word32 '57246991 &word32 '2336751616 &word32 '4286924859 &word32 '56460303 &word32
+'4282908672 &word32 '318342095 &word32 '20481039 &word32 '4186112000 &word32 '3213102875 &word32
+'2197815296 &word32 '2215582969 &word32 '216 &word32 '253622659 &word32 '58500 &word32
+'3448324352 &word32 '1106872648 &word32 '2303250569 &word32 '1284328690 &word32 '3343405092 &word32
+'2106436 &word32 '1090519040 &word32 '1947925891 &word32 '1426014471 &word32 '99342372 &word32
+'609550145 &word32 '264275424 &word32 '192388 &word32 '608471808 &word32 '51636560 &word32
+'4286644224 &word32 '2048 &word32 '50038543 &word32 '4286775296 &word32 '4068609794 &word32
+'956301314 &word32 '3934457815 &word32 '2298478594 &word32 '76368127 &word32 '29882174 &word32
+'251658240 &word32 '186501 &word32 '29554432 &word32 '251658240 &word32 '183429 &word32
+'2021877248 &word32 '2232353022 &word32 '705 &word32 '377258854 &word32 '2232353022 &word32
+'693 &word32 '1223788872 &word32 '3091317385 &word32 '1 &word32 '613744449 &word32
+'728 &word32 '2215624837 &word32 '632 &word32 '2303204331 &word32 '1171425785 &word32
+'826654769 &word32 '2499756489 &word32 '182308 &word32 '264275200 &word32 '154500 &word32
+'3921686784 &word32 '641 &word32 '1106872648 &word32 '3223622911 &word32 '2231369730 &word32
+'1099173824 &word32 '3942645762 &word32 '3582542308 &word32 '1106872648 &word32 '2303316361 &word32
+'703216 &word32 '4282449920 &word32 '47195284 &word32 '3229941760 &word32 '2302937204 &word32
+'38267368 &word32 '4282449920 &word32 '2213553236 &word32 '3044283128 &word32 '13 &word32
+'36956544 &word32 '3343384576 &word32 '3 &word32 '4186523648 &word32 '613744449 &word32
+'672 &word32 '2215624837 &word32 '492 &word32 '317308977 &word32 '2231369730 &word32
+'4270067666 &word32 '2164260865 &word32 '262138 &word32 '4068937472 &word32 '1090519041 &word32
+'49341 &word32 '998459392 &word32 '2333373696 &word32 '2426947 &word32 '100663295 &word32
+'256 &word32 '155256184 &word32 '1209396165 &word32 '1091617667 &word32 '2168571391 &word32
+'65789 &word32 '3923145216 &word32 '452 &word32 '1747221641 &word32 '76204337 &word32
+'264274958 &word32 '109700 &word32 '210012160 &word32 '128 &word32 '3510223359 &word32
+'2302797938 &word32 '4035529169 &word32 '2234 &word32 '4259952896 &word32 '2370306048 &word32
+'8397956 &word32 '2303197184 &word32 '1210065988 &word32 '673465543 &word32 '1023 &word32
+'613744449 &word32 '656 &word32 '2215624837 &word32 '328 &word32 '613190984 &word32
+'128 &word32 '1090832230 &word32 '12189696 &word32 '1098907648 &word32 '1976 &word32
+'3375449344 &word32 '608487240 &word32 '800 &word32 '1153910784 &word32 '8398884 &word32
+'3343384576 &word32 '3155012 &word32 '2332033024 &word32 '2238194756 &word32 '2199876800 &word32
+'192218104 &word32 '608487240 &word32 '40 &word32 '3121605378 &word32 '3221225472 &word32
+'1946482819 &word32 '1149847557 &word32 '4282458148 &word32 '43525268 &word32 '2202533888 &word32
+'2215641080 &word32 '216 &word32 '1220607816 &word32 '2302935945 &word32 '2302937195 &word32
+'15985128 &word32 '3484942336 &word32 '2231369743 &word32 '3867414527 &word32 '3087007744 &word32
+'3 &word32 '251789187 &word32 '55428 &word32 '178176 &word32 '3471376384 &word32
+'1224736768 &word32 '2783573385 &word32 '2231369728 &word32 '2995261439 &word32 '1090519040 &word32
+'4186176905 &word32 '3251062806 &word32 '4294967295 &word32 '4139325556 &word32 '1107296255 &word32
+'3492041983 &word32 '1958774088 &word32 '4169353343 &word32 '1215132927 &word32 '2302984585 &word32
+'2499756522 &word32 '178212 &word32 '1958774016 &word32 '16923915 &word32 '1416953856 &word32
+'2112602161 &word32 '440 &word32 '1098312448 &word32 '2820969727 &word32 '620756994 &word32
+'2147483647 &word32 '2370332651 &word32 '1095771212 &word32 '2955187455 &word32 '1207959554 &word32
+'1344554123 &word32 '2159661617 &word32 '1207998614 &word32 '3108565495 &word32 '3054539008 &word32
+'2 &word32 '3116902728 &word32 '4294967040 &word32 '1925724488 &word32 '4294555700 &word32
+'770441215 &word32 '609550145 &word32 '3568 &word32 '569081856 &word32 '4294967224 &word32
+'3088772095 &word32 '4294967293 &word32 '4239922155 &word32 '3959422975 &word32 '4294490124 &word32
+'99352575 &word32 '4294965176 &word32 '3968420095 &word32 '1547787585 &word32 '91 &byte8 '93 &byte8 '195 &byte8
+')
+:x64WinConnect
+'252246403 &word32 '115586 &word32 '184124160 &word32 '29001487 &word32 '1398079488 &word32
+'1430344769 &word32 '1223002440 &word32 '1223746691 &word32 '1298197635 &word32 '2370684041 &word32
+'4293918895 &word32 '150569983 &word32 '10060815 &word32 '255852544 &word32 '3229992886 &word32
+'24871951 &word32 '2151481344 &word32 '251658240 &word32 '94343 &word32 '81838336 &word32
+'1103429961 &word32 '252214585 &word32 '90245 &word32 '2106280192 &word32 '4286924800 &word32
+'22250511 &word32 '4282908672 &word32 '184124367 &word32 '1153909620 &word32 '278564 &word32
+'2303197184 &word32 '4294949625 &word32 '3091267584 &word32 '4103 &word32 '608996684 &word32
+'1150109764 &word32 '2303213604 &word32 '1092625476 &word32 '1747211519 &word32 '2232402053 &word32
+'281 &word32 '1143227531 &word32 '2232402053 &word32 '269 &word32 '69097 &word32
+'4186523648 &word32 '442 &word32 '1426014464 &word32 '3229970468 &word32 '15959311 &word32
+'4092133376 &word32 '2164260864 &word32 '16777214 &word32 '3800502016 &word32 '251658240 &word32
+'2211319759 &word32 '1955136206 &word32 '2089365540 &word32 '3224450084 &word32 '608471368 &word32
+'1161380152 &word32 '3105912064 &word32 '514 &word32 '1083542857 &word32 '1090519048 &word32
+'2233734399 &word32 '2927955904 &word32 '1090519040 &word32 '16795079 &word32 '3103784960 &word32
+'2 &word32 '442 &word32 '3224454400 &word32 '609550145 &word32 '4169353224 &word32
+'2323910655 &word32 '1207959552 &word32 '2303247241 &word32 '1719581401 &word32 '1153925124 &word32
+'81956 &word32 '2370568192 &word32 '1094722628 &word32 '270816511 &word32 '1635106949 &word32
+'1222216008 &word32 '807687309 &word32 '1095745 &word32 '4282449920 &word32 '2237670484 &word32
+'1091335360 &word32 '1478776063 &word32 '2569021 &word32 '1094612224 &word32 '441 &word32
+'3313715456 &word32 '2105755920 &word32 '544538624 &word32 '138775361 &word32 '4294901821 &word32
+'85292031 &word32 '256 &word32 '1103628612 &word32 '1208501641 &word32 '2303312895 &word32
+'451608669 &word32 '29459265 &word32 '2163835201 &word32 '1979711488 &word32 '3649652936 &word32
+'609550145 &word32 '4294948920 &word32 '2303262719 &word32 '1096630764 &word32 '3277675356 &word32
+')

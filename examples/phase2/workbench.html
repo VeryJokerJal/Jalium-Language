@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Jalium · 编辑工作台</title>
+<style>
+*{box-sizing:border-box}
+:root{font:15px/1.6 system-ui,sans-serif;color:#162e38;background:#f1f4f5;--teal:#086759;--line:#d6e0e2}
+body,h1,h2,p{margin:0}
+header{background:#142f37;color:white}
+header>div,main{max-width:1190px;margin:auto;padding:0 clamp(14px,4vw,52px)}
+header>div,.row,nav,.brand,.tabs{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header>div{min-height:70px;gap:40px}
+.brand{font-size:22px;font-weight:700;letter-spacing:-.6px}
+svg{width:22px;color:#8ce0c5}
+nav{gap:4px}
+header small{margin-left:auto;color:#c3ded9}
+button,input,select{font:inherit;color:inherit;min-height:44px;border:1px solid #b6c7cb;border-radius:8px;padding:8px 13px;background:white;min-width:0}
+button{cursor:pointer;font-weight:560;white-space:nowrap}
+button:hover{background:#eff9f6}
+button:disabled{color:#68777d;background:#f4f6f6;cursor:default}
+button[aria-current]{color:#fff;background:#30515a}
+nav button{background:none;border:0;color:#c0d3d7}
+nav button:hover{background:#294852;color:white}
+button.primary{background:var(--teal);color:white;border-color:transparent}
+button.primary:hover{background:#064e46}
+button:active:not(:disabled){transform:translateY(1px)}
+button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #cf6919;outline-offset:2px}
+main{padding-bottom:38px}
+h1{font-size:30px;letter-spacing:-.6px;line-height:1.2}
+.heading{justify-content:space-between;margin:36px 0 22px}
+h2{font-size:16px}
+.sheet{background:white;border:1px solid var(--line);border-radius:14px;box-shadow:0 4px 9px #192e3405}
+.bar{padding:20px 24px;border-bottom:1px solid var(--line)}
+.find{display:flex;gap:14px;align-items:end;flex-wrap:wrap}
+.find label{flex:1;min-width:130px;font-weight:600;font-size:14px}
+.find input{display:block;margin-top:6px;width:100%;font-size:16px;font-weight:400}
+#hits{color:var(--teal);padding:9px 5px;font-variant-numeric:tabular-nums}
+.split{display:grid;grid-template-columns:230px 1fr}
+aside{background:#f6f9f9;padding:22px 14px;border-right:1px solid var(--line)}
+aside h2{font-size:14px;padding:0 8px 14px}
+.tab{display:flex;align-items:center;border-radius:8px;padding:2px 6px;margin-bottom:6px;gap:4px}
+.tab.active{background:#d7eee7;color:#07584c}
+.tab button{background:none;border:none;text-align:left;flex:1;padding:7px}
+.tab label{display:flex;width:32px;justify-content:center;align-items:center;min-height:44px}
+input[type=checkbox]{accent-color:var(--teal);width:18px;height:18px;margin:0;cursor:pointer}
+article{min-width:0;padding:26px 32px}
+small,.sub{font-size:14px;color:#52676e}
+.between{justify-content:space-between}
+#editor{font:500 clamp(24px,3vw,34px)/1.6 "Songti SC", "Noto Serif CJK SC",serif;width:100%;letter-spacing:.035em;background:#fff;padding:14px 0;border:0;border-bottom:1px solid var(--line);border-radius:0;margin:14px 0 27px}
+#preview{margin-top:12px;font-size:20px;min-height:66px;overflow-wrap:anywhere}
+mark{color:#084f46;background:#cbf0df;border-bottom:2px solid #46a789}
+#feedback{padding:12px 0;color:#365b63;min-height:52px}
+#feedback[data-error]{color:#922e23}
+.foot{padding:14px 22px;border-top:1px solid var(--line)}
+#narrow,#compactDocs{display:none}
+#narrow button[aria-pressed=true]{color:white;background:var(--teal)}
+#nativeDocs{width:100%;height:165px}#nativeDocs option{padding:10px}
+#lane button:focus-visible{outline-color:#a94813}
+#hex:focus-visible{outline:3px solid #bf5900}
+nav button:focus-visible{outline-color:#f8bd68}
+#tracks{overflow:auto;overscroll-behavior:contain}
+#lane{height:364px;position:relative;touch-action:none;user-select:none}
+canvas,#clips{position:absolute;inset:0}
+#clips button{position:absolute;border:0;color:white;background:transparent;text-align:left;overflow:hidden;padding:4px 9px;min-height:0;line-height:1.3}
+#clips button.dragging{background:#086759dd;z-index:1;box-shadow:0 3px 9px #062c3955}
+#clips button[aria-pressed=true]{box-shadow:inset 0 0 0 3px #f9b853}
+#selection{position:absolute;border:2px solid #087e75;background:#109e8e22;pointer-events:none}
+#clock{font-variant-numeric:tabular-nums;color:#07584c}
+#tick{width:85px}
+#frames label,#binary{max-width:100%;min-width:0}#binary{display:block}
+#hex{width:100%;font:16px/1.7 ui-monospace,monospace;padding:12px;border:1px solid #aec1c5;border-radius:8px}
+pre{white-space:pre-wrap;word-break:break-word}
+[hidden]{display:none!important}
+@media(max-width:750px){
+header>div{gap:6px;padding-block:12px}header small{order:1}nav{order:2;width:100%;justify-content:space-between}nav button{flex:1;padding:6px}
+h1{font-size:25px}.heading{margin:20px 0 14px;gap:14px}
+.bar,article,.foot{padding:15px}.split{display:block}aside{display:none}#narrow,#compactDocs{display:flex}
+#compactDocs{min-width:106px;padding-inline:6px}.tabs{gap:5px}.find{gap:9px}.find label{min-width:110px}.find button{flex:1}
+#editor{margin:7px 0 16px}#preview{min-height:52px}
+}
+</style>
+<header><div><span class="brand"><svg viewBox="0 0 22 30" aria-hidden="true"><path d="M3 10v10m8-17v24m8-20v16" stroke="currentColor" stroke-width="5" stroke-linecap="round"/></svg>Jalium</span>
+<nav aria-label="工作区"><button data-panel="docs" aria-current="page">多文档</button><button data-panel="timeline">时间线</button><button data-panel="frames">数据帧</button></nav>
+<small>离线工作台　·　<span id="mode"></span></small></div></header>
+<main>
+<div class="heading row"><h1>查找与替换</h1><div class="row" id="actions"><button id="undo">撤销</button><button id="redo">重做</button><button id="save">保存到本机</button></div></div>
+<section class="sheet" id="docs">
+<div class="bar find"><label>查找<input id="needle" value="北京北"></label><label>替换为<input id="replacement" value="·北京北"></label>
+<select id="scope" aria-label="替换范围"><option value="AB">文档 A、B</option><option value="ABC">全部文档</option><option value="one">当前文档</option><option value="custom" hidden>自选文档</option></select>
+<span id="hits" role="status"></span><button class="primary" id="apply">全部替换</button></div>
+<div class="split"><aside><h2>文档与替换范围</h2><div id="list"></div><select id="nativeDocs" size="3" aria-label="当前文档" hidden></select></aside>
+<article><div class="row between"><h2 id="docname"></h2><div id="narrow" class="tabs"></div><select id="compactDocs" aria-label="切换文档" hidden></select><small id="dirty"></small></div>
+<input id="editor" autocomplete="off" aria-label="文档正文" spellcheck="false">
+<h2>替换预览</h2><div id="preview"></div><small id="bytecount"></small>
+</article></div>
+<div class="row foot between"><span class="sub" id="summary"></span><button id="reopen">重新打开</button></div></section>
+<section class="sheet" id="timeline" hidden>
+<div class="row bar"><button id="minus" aria-label="缩小时间线">−</button><output id="clock"></output><input id="zoom" type="range" aria-label="时间线缩放" min="4" max="24" step="1" value="7" hidden><button id="plus" aria-label="放大时间线">+</button>
+<label>切分位置 <input id="tick" type="number" value="30" min="1" max="112"></label><button id="split" class="primary">拆分片段</button><button id="reloadClips">重新打开</button></div>
+<div id="tracks"><div id="lane"><canvas aria-hidden="true"></canvas><div id="clips"></div><div id="selection" hidden></div></div></div>
+<div class="foot"><p id="clipinfo" role="status"></p><p class="sub">拖动片段可吸附到相邻边缘，拖动空白处可框选。方向键微调，Esc 取消。</p></div></section>
+<section class="sheet" id="frames" hidden><article>
+<h2>二进制帧解析</h2><p class="sub">帧头 A5 · 长度 · 序号 · 载荷 · 校验和</p>
+<p><label>十六进制输入<textarea rows="4" id="hex">A5 01 02 03 06 FF A5 00 08 08</textarea></label></p>
+<div class="row"><button class="primary" id="parse">解析</button><label>或打开二进制文件 <input id="binary" type="file"></label></div>
+<pre id="decoded" role="status"></pre></article></section>
+<div id="feedback" role="status" aria-live="polite"></div>
+</main>
+<script type="module">/*SCRIPT*/</script>
+</html>

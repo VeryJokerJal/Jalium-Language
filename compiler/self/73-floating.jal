@@ -1,0 +1,172 @@
+// JIR 149. Bit 8 selects binary64, otherwise binary32. The low byte
+// is a binary operator or 8/9 for a conversion from u32/i32. The ABI
+// still carries an f64 as two consecutive u32s, least significant first.
+// Each arithmetic operation rounds once. Never fuse multiply and add.
+fpCompare(op) = op <= 4 or op == 60 or op == 62;
+fpArmFalse(op) = {
+    // FCMP unordered sets C and V. Invert the actual ordered test so
+    // a NaN makes only != true, including both >= and >.
+    op == 1 => 1;
+    op == 2 => 0;
+    op == 3 => 8;
+    op == 4 => 11;
+    op == 60 => 2;
+    13;
+}
+fpArmOp(op) = {
+    op == 42 => 0x1e20_0800;
+    op == 47 => 0x1e20_1800;
+    op == 43 => 0x1e20_2800;
+    0x1e20_3800;
+}
+fpArm(arg) = {
+    op = arg & 255;
+    wide = arg >> 8;
+    precision = wide << 22;
+    cast = op == 8 or op == 9;
+    count = { cast => 1; 2 + wide * 2; };
+    do armPackArgs(count);
+    when cast { do word32(0x1e22_0060 + precision + ((9 - op) << 16)); }
+    when !cast {
+        do word32(0x1e27_0060);
+        do word32(0x1e27_0081 + wide * 32);
+        when wide != 0 { do word32(0x4e0c_1c80); do word32(0x4e0c_1cc1); }
+        fpCompare(op) => {
+            do word32(0x1e21_2000 + precision);
+            do word32(0x1a9f_07e3 + fpArmFalse(op) * 4096);
+            1;
+        }
+        do word32(fpArmOp(op) + precision + 65536);
+    }
+    do word32(0x1e26_0003);
+    when wide != 0 { do word32(0x0e0c_3c04); }
+    // Normalize only arithmetic NaNs. Bit transfers preserve payloads
+    // and integer conversions can never produce an unordered result.
+    when !cast {
+        do word32(0x1e20_2000 + precision);
+        do word32(0x5400_0047 + wide * 32);
+        when wide != 0 { do word32(0x2a1f_03e3); do word32(0x52af_ff04); }
+        when wide == 0 { do word32(0x52af_f803); }
+    }
+    1 + wide;
+}
+
+// x86-64 SSE2. Only XMM0..2, RAX and RCX are temporary. A stack word
+// can contain stale high bits. MOVD and PUNPCKLDQ read just the low u32.
+fpXLoad(dst, wide) = {
+    when wide != 0 { do byte8(0x59); }
+    do byte8(0x58);
+    do word32(0xc06e_0f66 + (dst << 27));
+    when wide != 0 {
+        do word32(0xd16e_0f66);
+        do word32(0xc262_0f66 + (dst << 27));
+    }
+    0;
+}
+fpX(arg) = {
+    op = arg & 255;
+    wide = arg >> 8;
+    prefix = 0xf3 - wide;
+    cast = op == 8 or op == 9;
+    when cast {
+        do byte8(0x58);
+        when op == 8 { do word16(0xc089); }
+        do byte8(prefix);
+        when op == 8 { do byte8(0x48); }
+        do word16(0x2a0f); do byte8(0xc0);
+    }
+    when !cast {
+        do fpXLoad(1,wide); do fpXLoad(0,wide);
+        fpCompare(op) => {
+            // SSE2 predicates 0/4 are equal and unordered-or-not-equal.
+            // Reverse the operands for ordered greater-than comparisons.
+            reverse = op == 4 or op == 62;
+            dst = { reverse => 8; 0; };
+            mode = { op == 1 => 0; op == 2 => 4; op == 3 or op == 4 => 2; 1; };
+            do byte8(prefix); do word16(0xc20f);
+            do byte8(0xc1 + dst - (dst >> 3)); do byte8(mode);
+            do word16(0x0f66); do byte8(0x7e); do byte8(0xc0 + dst);
+            do word16(0xe083); do byte8(1);
+            0;
+        }
+        alu = { op == 43 => 0x58; op == 45 => 0x5c; op == 42 => 0x59; 0x5e; };
+        do byte8(prefix); do byte8(15); do byte8(alu); do byte8(0xc1);
+    }
+    do word32(0xc07e_0f66);
+    when wide != 0 {
+        do byte8(0x50);
+        do word32(0xc070_0f66); do byte8(1);
+        do word32(0xc07e_0f66);
+    }
+    when !cast {
+        // Check NaN by the integer encoding, without raising further
+        // FP exceptions. For f64 the upper fraction can be zero, but
+        // every arithmetic NaN is quiet and therefore has its top bit set.
+        do word16(0xc189); do word16(0xc901);
+        do word16(0xf981);
+        when wide == 0 { do word32(0xff00_0000); }
+        when wide != 0 { do word32(0xffe0_0000); }
+        do word16(0x0576 + wide * 1792);
+        when wide != 0 { do word32(0x0024_04c7); do word16(0); do byte8(0); }
+        do byte8(0xb8);
+        when wide == 0 { do word32(0x7fc0_0000); }
+        when wide != 0 { do word32(0x7ff8_0000); }
+    }
+    0;
+}
+
+// WebAssembly keeps the public i32-word signature. Only frames with
+// double operations need an i64 scratch to split a returned bit pattern.
+fpWLocal(code,id) = { do byte8(code); uleb(id); }
+fpWJoin(hi) = {
+    do byte8(173);
+    do fpWLocal(32,hi); do byte8(173);
+    do byte8(66); do byte8(32); do byte8(134); do byte8(132); byte8(191);
+}
+fpWasm(arg,temp,pair) = {
+    op = arg & 255;
+    wide = arg >> 8;
+    cast = op == 8 or op == 9;
+    when cast { do byte8(179 + wide * 5 - (op - 8)); }
+    when !cast {
+        when wide == 0 {
+            do fpWLocal(33,temp);
+            do byte8(190); do fpWLocal(32,temp); do byte8(190);
+        }
+        when wide != 0 {
+            do fpWLocal(33,temp + 2); do fpWLocal(33,temp + 1);
+            do fpWLocal(33,temp); do fpWJoin(temp);
+            do fpWLocal(32,temp + 1); do fpWJoin(temp + 2);
+        }
+        fpCompare(op) => {
+            cmp = { op == 1 => 91; op == 2 => 92; op == 60 => 93;
+                    op == 62 => 94; op == 3 => 95; 96; };
+            byte8(cmp + wide * 6);
+        }
+        alu = { op == 43 => 146; op == 45 => 147; op == 42 => 148; 149; };
+        do byte8(alu + wide * 14);
+    }
+    wide == 0 => {
+        do byte8(188);
+        when !cast {
+            do fpWLocal(34,temp);
+            do byte8(65); do sleb(0x7fc0_0000);
+            do fpWLocal(32,temp); do byte8(190);
+            do fpWLocal(32,temp); do byte8(190);
+            do byte8(91); do byte8(27);
+        }
+        0;
+    }
+    do byte8(189);
+    when !cast {
+        do fpWLocal(34,pair);
+        do byte8(65); do sleb(0x7ff8_0000); do byte8(173);
+        do byte8(66); do byte8(32); do byte8(134);
+        do fpWLocal(32,pair); do byte8(191);
+        do fpWLocal(32,pair); do byte8(191);
+        do byte8(97); do byte8(27);
+    }
+    do fpWLocal(34,pair); do byte8(167);
+    do fpWLocal(32,pair); do byte8(66); do byte8(32); do byte8(136);
+    byte8(167);
+}

@@ -1,0 +1,91 @@
+module UI.Surfaces {
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Presenters;
+    use UI.Panels;
+    use System;
+    use Text;
+    use Memory;
+    // Map coordinates are local unsigned world units, projected by the data
+    // provider. The viewport is a square world box, with pan and zoom.
+    record View(x,y,span);
+    view(cx,cy,zoom)? noalloc = {
+        zoom>8 or cx>65535 or cy>65535 => fail System.invalid;
+        span=65535>>zoom;
+        x={cx<=span/2=>0;Layout.constrain(cx-span/2,0,65535-span)?;};
+        y={cy<=span/2=>0;Layout.constrain(cy-span/2,0,65535-span)?;};
+        View(x,y,span);
+    }
+    coordinate(px,origin,length,offset,span)? noalloc = {
+        length==0 or length>65535 or origin>65535 or offset>65535 or span>65535-offset=>fail System.invalid;
+        offset+(Layout.constrain(px,origin,origin+length)?-origin)*span/length;
+    }
+    _px(v,start,span,origin,length) noalloc = origin+(v-start)*length/span;
+    mapLayer(edit dst:[u8],b:Layout.Box,v:View,points:[u32],radius,color)? noalloc = {
+        v.span==0 or v.span>65535 or v.x>65535-v.span or v.y>65535-v.span or points.size%2!=0 => fail System.invalid;
+        radius==0 or radius>64 or b.width>4096 or b.height>4096 or b.width<2*radius or b.height<2*radius => fail System.invalid;
+        count:=0;
+        each i<points.size/2 {
+            x=points[2*i];y=points[2*i+1];
+            when x>=v.x and x-v.x<=v.span and y>=v.y and y-v.y<=v.span {
+                px=_px(x,v.x,v.span,b.x,b.width-2*radius);
+                py=_px(y,v.y,v.span,b.y,b.height-2*radius);
+                do Drawing.rounded(edit dst,px,py,radius*2,radius*2,radius,color)?;
+                count -> count+1;
+            }
+        }
+        count;
+    }
+    // ARGB frames are supplied by the caller, including live capture frames.
+    // Rendering and transport never launch an external player.
+    video(edit dst:[u8],b:Layout.Box,pixels:[u32],width,height,index,stretch:bool)? noalloc = {
+        width==0 or height==0 or width>4096 or height>4096 => fail System.invalid;
+        stride=width*height;
+        pixels.size%stride!=0 or index>=pixels.size/stride => fail System.invalid;
+        region=Panels.fit(b,width,height,stretch)?;
+        Presenters.bitmap(edit dst,region,width,pixels[index*stride..(index+1)*stride])?;
+    }
+    // Render text from a local fragment. Tags are inert and no script, network
+    // resource or host callback can be executed by this reader.
+    plainText(edit dst:[u8],html:[u8])? noalloc = {
+        !Text.validateUtf8(html)=>fail System.invalid;
+        tag:=0;at:=0;start:=0;
+        each i,c in html {
+            c==0=>fail System.invalid;
+            when c==60 and tag==0 {tag -> 1;start -> i;}
+            when tag==0 {
+                at>=dst.size=>fail System.exhausted;
+                dst[at] -> c;at -> at+1;
+            }
+            when c==62 and tag==1 {
+                name=html[start..i+1];
+                when name=="<br>" or name=="</p>" or name=="</h1>" {
+                    at>=dst.size=>fail System.exhausted;
+                    dst[at] -> 10;at -> at+1;
+                }
+                tag -> 0;
+            }
+        }
+        tag!=0=>fail System.invalid;
+        at;
+    }
+    // Substitute an item value into a caller-defined template, no managed runtime.
+    itemText(edit dst:[u8],pattern:[u8],item:[u8])? noalloc = {
+        !Text.validateUtf8(pattern) or !Text.validateUtf8(item)=>fail System.invalid;
+        pos:=0;used:=0;
+        each i<pattern.size {
+            when i==pos {
+                when i+2<=pattern.size and pattern[i..i+2]=="{}" {
+                    item.size>dst.size-used=>fail System.exhausted;
+                    do Memory.copy(edit dst[used..dst.size],item)?;
+                    pos -> i+2;used -> used+item.size;
+                }
+                when pos==i {
+                    used==dst.size=>fail System.exhausted;
+                    dst[used] -> pattern[i];used -> used+1;pos -> i+1;
+                }
+            }
+        }
+        used;
+    }
+}

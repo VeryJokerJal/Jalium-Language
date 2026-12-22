@@ -1,0 +1,94 @@
+// A failed read must not evaluate a later argument, emit output or
+// increase the length of the destination list.
+record Pair(left, right);
+list pairs[2]:Pair;
+buffer calls[2];
+
+take()? = {
+    value = read;
+    value == 256 => fail 65;
+    value == 0 => fail 66;
+    value;
+}
+
+pair()? = Pair(take()?, take()?);
+
+fallback(code) = {
+    calls[0] -> calls[0] + 1;
+    Pair(code, read);
+}
+
+scaled(p:Pair)? = {
+    p.right == 255 => fail 67;
+    Pair(p.left, p.right * 2);
+}
+
+append()? noalloc = {
+    pairs[] -> scaled(pair()?)? else fail 75;
+    pairs.size;
+}
+
+nested(n)? = {
+    n == 0 => take()?;
+    1 + nested(n - 1)?;
+}
+
+even()? = (take()? & 1) == 0;
+
+stopper(x)? = {
+    x == 11 => stop 78;
+    x == 0 => fail 67;
+    Pair(x, x + 1);
+}
+
+main noalloc = {
+    mode = read;
+    mode == 99 => { write pairs.size; write read; 0; }
+    pairs.size -> 0;
+    calls[0] -> 0;
+    mode == 0 => {
+        p = pair()?;
+        write p.left; write p.right;
+        0;
+    }
+    mode == 1 => {
+        p = pair() catch code => fallback(code);
+        write p.left; write p.right; write calls[0]; write read;
+        0;
+    }
+    mode == 2 => {
+        do append()?;
+        do append()?;
+        do append()?;
+        70;
+    }
+    mode == 3 => {
+        p = scaled(pair()?) catch code => fallback(code);
+        write p.left; write p.right; write calls[0]; write read;
+        0;
+    }
+    mode == 4 => { print nested(32)?; 0; }
+    mode == 5 => { even()? => 42; 41; }
+    mode == 6 => {
+        p = stopper(read) catch code => fallback(code);
+        write p.left; write p.right;
+        0;
+    }
+    mode == 7 => {
+        a = pair() catch code => Pair(code, take()?);
+        write a.left; write a.right;
+        0;
+    }
+    mode == 8 => {
+        a = append() catch code => code;
+        write a; write pairs.size; write read;
+        0;
+    }
+    mode == 9 => {
+        each i < 9 {
+            do take()?;
+        }
+        0;
+    }
+    65;
+}

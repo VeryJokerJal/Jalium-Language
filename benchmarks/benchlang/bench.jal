@@ -1,0 +1,245 @@
+use Std.Convert;
+use Std.Text;
+record Wide(hi,lo);
+record Node(item,left,right);
+record Entry(key,count);
+object AddOp(p) { apply(a) = a+%p; }
+object XorOp(p) { apply(a) = a ^ p; }
+object MulOp(p) { apply(a) = a*%p; }
+object ShiftOp(p) { apply(a) = (a ^ (a >> 5))+%p; }
+object RotateOp(p) { apply(a) = ((a << 3) | (a >> 29)) ^ p; }
+object NotOp(p) { apply(a) = (a ^ 0xffffffff)+%p; }
+role Op = AddOp | XorOp | MulOp | ShiftOp | RotateOp | NotOp;
+buffer total[1]:Wide;
+buffer line[49152];
+buffer tokens[4096]:Text.Range;
+buffer dna[3000018];
+buffer slots[4194304]:Entry;
+list nodes[2228224]:Node;
+list ops[64]:Op;
+// No fused operations. Each pixel starts at the origin.
+escape(cx:f64,cy:f64) [x=0.0,y=0.0,i=0] = {
+    i == 256 => i;
+    xx = x*x; yy = y*y;
+    xx+yy > 4.0 => i;
+    next xx-yy+cx, 2.0*x*y+cy, i+1;
+}
+mandelbrot(rows) = {
+    sum := 0;
+    each py < rows {
+        cy = f64.cast(py) / 2048.0 * 3.0 - 1.5;
+        each px < 2048 {
+            cx = f64.cast(px) / 2048.0 * 3.0 - 2.0;
+            it = escape(cx,cy);
+            sum -> sum+it;
+        }
+    }
+    sum;
+}
+
+addWide(a:Wide,h,l) = {
+    carry = { a.lo+%l < l => 1; 0; };
+    Wide(a.hi+%h+%carry,a.lo+%l);
+}
+decimal(h,l) = {
+    first = (h%10 << 16) | (l >> 16);
+    last = (first%10 << 16) | (l & 65535);
+    when h != 0 or l >= 10 {
+        do decimal(h/10, (first/10 << 16) | (last/10));
+    }
+    write '0'+last%10;
+    0;
+}
+report(n:Wide) = { do decimal(n.hi,n.lo); write '\n'; 0; }
+random(x) = {
+    y = x ^ (x << 13);
+    z = y ^ (y >> 17);
+    z ^ (z << 5);
+}
+prime(n) [i=5] = {
+    n < 4 => true;
+    n%2 == 0 or n%3 == 0 => false;
+    i*i > n => true;
+    n%i == 0 or n%(i+2) == 0 => false;
+    next i+6;
+}
+primes() = {
+    count := 0;
+    each i in 2..8000000 { when prime(i) { count -> count+1; } }
+    count;
+}
+fib(n) = { n < 2 => n; fib(n-1)+fib(n-2); }
+
+tree(item,depth) = {
+    depth == 0 => {
+        nodes[] -> Node(item,0,0);
+        nodes.size;
+    }
+    a = tree(item*2+1,depth-1);
+    b = tree(item*2+2,depth-1);
+    nodes[] -> Node(item,a,b);
+    nodes.size;
+}
+accumulate(h,l) = {
+    result = addWide(total[0],h,l);
+    total[0] -> result;
+    0;
+}
+visit(root) = {
+    node = nodes[root-1];
+    do accumulate(0,node.item);
+    when node.left != 0 {
+        do visit(node.left);
+        do visit(node.right);
+    }
+    0;
+}
+trees() = {
+    total[0] -> Wide(0,0);
+    persistent = tree(0,20);
+    each stage < 7 {
+        depth = 4+2*stage;
+        each i < (1 << (20-depth)) {
+            do visit(tree(i+1,depth));
+            nodes.size -> persistent;
+        }
+        do visit(persistent);
+    }
+    nodes.size -> 0;
+    total[0];
+}
+
+makeOp(k,p) = {
+    k == 0 => Op(AddOp(p));
+    k == 1 => Op(XorOp(p));
+    k == 2 => Op(MulOp(p));
+    k == 3 => Op(ShiftOp(p));
+    k == 4 => Op(RotateOp(p));
+    Op(NotOp(p));
+}
+dispatch() = {
+    x := 88675123;
+    each i < 64 {
+        y = random(x);
+        x -> y;
+        ops[] -> makeOp(i%6,(x >> 16) | 1);
+    }
+    sum := Wide(0,0);
+    each j < 64000000 {
+        op = ops[((x >> 16) ^ x ^ j) & 63];
+        value = op.apply(x);
+        x -> value;
+        added = addWide(sum,0,x & 255);
+        sum -> added;
+    }
+    addWide(sum,0,x);
+}
+
+textBench()? = {
+    x := 521288629;
+    length := 0;
+    sum := Wide(0,0);
+    each round < 2000 {
+        pos := 0;
+        each i < 4096 {
+            y = random(x);
+            x -> y;
+            value = (x >> 4) >> ((x & 7)*4);
+            when i != 0 { line[pos] -> ' '; pos -> pos+1; }
+            when (x & 8) != 0 and value != 0 { line[pos] -> '-'; pos -> pos+1; }
+            n = Convert.formatInto(edit line[pos..line.size],value)?;
+            pos -> pos+n;
+        }
+        length -> length+pos;
+        count = Text.splitInto(edit tokens,line[0..pos]," ")?;
+        count != 4096 => fail 65;
+        each j < count {
+            token = tokens[j];
+            sign = { line[token.start] == '-' => 1; 0; };
+            v = Convert.parseU32(line[token.start+sign..token.end])?;
+            amount = { sign == 1 => 0-%v; v; };
+            result = addWide(sum,0-%sign,amount);
+            sum -> result;
+        }
+    }
+    sum.hi >= 0x80000000 => addWide(Wide(0xffffffff-sum.hi,0xffffffff-sum.lo),0,length+1);
+    addWide(sum,0,length);
+}
+
+equalKey(i,j,k) = {
+    each p < k { dna[i+p] != dna[j+p] => false; }
+    true;
+}
+probe(i,k,mask) = {
+    hash := 2166136261;
+    each p < k { hash -> (hash ^ dna[i+p])*%16777619; }
+    found [j=hash & mask] = {
+        key = slots[j].key;
+        key == 0 or equalKey(key-1,i,k) => j;
+        next (j+1) & mask;
+    };
+    found;
+}
+// Bounded counts are below 2^22. Split before squaring.
+square(n) = {
+    a = n >> 16; b = n & 65535;
+    cross = 2*a*b + ((b*b) >> 16);
+    do accumulate(a*a+(cross >> 16),n*%n);
+    0;
+}
+countK(k,capacity) = {
+    mask = capacity-1;
+    each i < 3000001-k {
+        j = probe(i,k,mask);
+        slots[j] -> Entry(i+1,slots[j].count+1);
+    }
+    each p < 1024 {
+        at = probe(p*((3000000-18)/1023),k,mask);
+        do accumulate(0,(p+1)*slots[at].count);
+    }
+    query = probe(3000000,k,mask);
+    do accumulate(0,slots[query].count);
+    used := 0;
+    each index < capacity {
+        n = slots[index].count;
+        when n != 0 {
+            used -> used+1;
+            do square(n);
+            slots[index] -> Entry(0,0);
+        }
+    }
+    accumulate(0,used);
+}
+knucleotide() = {
+    total[0] -> Wide(0,0);
+    x := 123456789;
+    each i < 3000000 {
+        y = random(x);
+        x -> y;
+        r = x >> 24;
+        base = { r < 77 => 'A'; r < 128 => 'C'; r < 179 => 'G'; 'T'; };
+        dna[i] -> base;
+    }
+    copy "GGTATTTTAATTTATAGT" into dna[3000000];
+    do countK(1,16);
+    do countK(2,32);
+    do countK(3,128);
+    do countK(4,512);
+    do countK(6,8192);
+    do countK(12,4194304);
+    do countK(18,4194304);
+    total[0];
+}
+
+// One newline per workload lets the parent time this single native process.
+main = {
+    print "ready";
+    print primes();
+    print fib(43);
+    print mandelbrot(2048);
+    do report(trees());
+    do report(knucleotide());
+    do report(textBench()?);
+    do report(dispatch());
+    0;
+}

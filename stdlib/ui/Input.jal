@@ -1,0 +1,64 @@
+module UI.Input {
+    use UI.Controls;
+    use System;
+    // State words: focused id, captured id, pointer, modal return id, down x/y.
+    init(edit state:[u32])? noalloc = {
+        state.size<6 => fail System.exhausted;
+        each i<6 { state[i] -> 0; }
+        0;
+    }
+    focus(edit state:[u32],tree:[u32],id)? noalloc = {
+        state.size<6 or id!=0 and !Controls.accepts(tree,id)? => fail System.invalid;
+        state[0] -> id;
+        id;
+    }
+    tab(edit state:[u32],tree:[u32],reverse:bool)? noalloc = {
+        state.size<6 => fail System.invalid;
+        id=Controls.traverse(tree,state[0],reverse)?;
+        focus(edit state,tree,id)?;
+    }
+    down(edit state:[u32],tree:[u32],pointer,x,y)? noalloc = {
+        state.size<6 or state[1]!=0 => fail System.invalid;
+        id=Controls.hit(tree,x,y)?;
+        state[0] -> id;
+        state[1] -> id;
+        state[2] -> pointer;
+        state[4] -> x;
+        state[5] -> y;
+        id;
+    }
+    cancel(edit state:[u32])? noalloc = {
+        state.size<6 => fail System.invalid;
+        id=state[1];
+        state[1] -> 0;
+        state[2] -> 0;
+        id;
+    }
+    _distance(a,b) noalloc = {a>b=>a-b;b-a;}
+    drag(state:[u32],pointer,x,y,threshold)? noalloc = {
+        state.size<6 => fail System.invalid;
+        state[1]!=0 and pointer==state[2] and (_distance(x,state[4])>=threshold or _distance(y,state[5])>=threshold);
+    }
+    up(edit state:[u32],tree:[u32],pointer,x,y)? noalloc = {
+        state.size<6 => fail System.invalid;
+        pointer!=state[2] => 0;
+        id=cancel(edit state)?;
+        id==Controls.hit(tree,x,y)? => id;
+        0;
+    }
+    openPopup(edit state:[u32],tree:[u32],id)? noalloc = {
+        state.size<6 or state[3]!=0 => fail System.invalid;
+        old=state[0];
+        do focus(edit state,tree,id)?;
+        state[3] -> old;
+        id;
+    }
+    dismiss(edit state:[u32],tree:[u32])? noalloc = {
+        state.size<6 => fail System.invalid;
+        old=state[3];
+        state[3] -> 0;
+        Controls.accepts(tree,old)? => focus(edit state,tree,old)?;
+        focus(edit state,tree,Controls.traverse(tree,0,false)?)?;
+    }
+    shortcut(key,modifiers,expected,required) noalloc = key==expected and (modifiers&15)==required;
+}

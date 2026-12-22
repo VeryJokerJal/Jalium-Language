@@ -1,0 +1,73 @@
+// Literal storage, two independent growing owners and typed comparisons.
+module Labels {
+    title = "Jalium";
+    greeting = "你好";
+    binary = "\x00\xff;{}//\n";
+    empty = "";
+}
+
+sample = "Jalium";
+buffer input[1024];
+list first;
+snapshot saved;
+
+say(data:[u8]) noalloc = {
+    print data;
+    0;
+}
+
+same(a:[u8], b:[u8]) noalloc = {
+    a != b => 1;
+    0;
+}
+
+main = {
+    mode = read;
+    mode == 0 => {
+        defer say(Labels.greeting);
+        print Labels.title;
+        print Labels.greeting.size;
+        write Labels.binary;
+        write Labels.empty;
+        same(Labels.title, sample);
+    }
+    mode == 1 => {
+        n = read into input[0..input.size];
+        n == input.size and read != 256 => 75;
+        bytes = input[0..n];
+        bytes == Labels.greeting => 42;
+        bytes == sample => 43;
+        bytes == Labels.binary => 44;
+        bytes == "" => 45;
+        bytes != Labels.title[0..3] => 0;
+        46;
+    }
+    mode == 2 => {
+        first -> copy Labels.greeting;
+        saved -> copy first;
+        each i < 70000 { first[] -> i; }
+        write saved;
+        saved == Labels.greeting and saved != first => 42;
+        1;
+    }
+    mode == 3 => {
+        start = read;
+        end = read;
+        write Labels.title[start..end];
+        0;
+    }
+    mode == 4 => {
+        n = read;
+        read into input[0..n + n] != n + n => 65;
+        same(input[0..n], input[n..n + n]);
+    }
+    mode == 5 => {
+        copy "a*b"[0..3] into input[5];
+        v = input[5..8];
+        each i, ch in v {
+            when i != 1 { write ch; }
+        }
+        v[1];
+    }
+    65;
+}

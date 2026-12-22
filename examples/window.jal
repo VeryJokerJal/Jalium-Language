@@ -1,0 +1,21 @@
+// Output one byte for each complete window, rounding the mean down.
+// Change shift to select a power-of-two width.
+module Window {
+    shift = 3;
+    width = 1 << shift;
+    mask = width - 1;
+}
+use Window;
+buffer ring[width];
+
+main noalloc [at = 0, count = 0, total = 0] = {
+    byte = read;
+    byte == 256 => 0;
+    old = { count == width => ring[at]; 0; };
+    sum = total - old + byte;
+    ring[at] -> byte;
+    index = (at + 1) & mask;
+    filled = { count < width => count + 1; count; };
+    when filled == width { write sum >> shift; }
+    next index, filled, sum;
+}

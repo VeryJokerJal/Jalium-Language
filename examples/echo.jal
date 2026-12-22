@@ -1,0 +1,40 @@
+// One loopback connection, one ephemeral port. Send until EOF or timeout.
+buffer block[4096];
+close(handle) = tcp.close(handle);
+
+sendAll(client, bytes:[u8]) = {
+    bytes.size == 0 => 0;
+    ready = tcp.poll(client, tcp.writable, 5000);
+    ready == tcp.again => next client, bytes;
+    ready != 1 => 74;
+    sent = tcp.send(client, bytes);
+    sent == tcp.again => next client, bytes;
+    sent == tcp.error or sent == 0 => 74;
+    next client, bytes[sent..bytes.size];
+}
+
+echo(client) = {
+    ready = tcp.poll(client, tcp.readable, 5000);
+    ready == tcp.again => next client;
+    ready != 1 => 74;
+    count = tcp.recv(client, edit block);
+    count == 0 => 0;
+    count == tcp.again => next client;
+    count == tcp.error => 74;
+    sendAll(client, block[0..count]) != 0 => 74;
+    next client;
+}
+
+main = {
+    server = tcp.listen(tcp.loopback, 0);
+    server == tcp.error => 69;
+    defer close(server);
+    port = tcp.port(server);
+    port == tcp.error => 69;
+    print port;
+    tcp.poll(server, tcp.readable, 30000) != 1 => 75;
+    client = tcp.accept(server);
+    client == tcp.error or client == tcp.again => 74;
+    defer close(client);
+    echo(client);
+}

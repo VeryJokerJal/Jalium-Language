@@ -1,0 +1,962 @@
+// A straight chain of fallible unary functions may forward its input
+// first, then consume adjacent slices of the same fixed byte buffer.
+// Verify each body and run the shared update loop in return order. A
+// caller with any other reachable callee keeps the normal code path.
+// The symbolic evaluator has finished. Its scratch, high in the unused
+// image, is disjoint from the emitted entry point and the label map.
+module ByteRun {
+    work = Residue.scratch;
+    count = work;
+    length = work + 4;
+    first = work + 8;
+    fields = work + 12;
+    mask = work + 16;
+    shift = work + 20;
+    left = work + 24;
+    right = work + 28;
+    size = work + 32;
+    add = work + 36;
+    period = work + 40;
+    stored = work + 44;
+    flagsSize = work + 48;
+    root = work + 52;
+    encoded = work + 56;
+    constants = work + 64;
+    stack = work + 256;
+    links = work + 1024;
+    groupFlags = links + 8192 * 4;
+    terms = groupFlags + 8192 * 2;
+}
+
+// The optional prefix is a pure scalar addition to the incoming
+// argument. Only the first and last operation may touch the argument.
+// Evaluate the constant subtree with the exact u32 rules of the body.
+byteRunPrefix(start,call,row) = {
+    frame = operand(call);
+    inputs = 1 + (call - start) / 5;
+    frame < 10 or frame >= start or opcode(frame) != 70 or operand(frame) != inputs * 256
+        or opcode(frame + 5) != 103 or operand(frame + 5) != 128 + inputs => false;
+    last [p = frame + 10,depth = 0] = {
+        p >= start or p - frame > 640 => 0;
+        op = opcode(p);
+        op == 43 and depth == 1 => p;
+        op == 103 => {
+            i = operand(p);
+            i < 129 or i >= 128 + inputs or depth == 32 => 0;
+            mem[ByteRun.stack + 4 * depth:le32] -> operand(start + 5 * (127 + inputs - i));
+            next p + 5,depth + 1;
+        }
+        op == 105 => {
+            depth == 32 => 0;
+            mem[ByteRun.stack + 4 * depth:le32] -> operand(p);
+            next p + 5,depth + 1;
+        }
+        depth < 2 or !simpleOperator(op) or op == 47 or op == 37 => 0;
+        cell = ByteRun.stack + 4 * (depth - 2);
+        value = constantOp(op,mem[cell:le32],mem[cell + 4:le32]);
+        mem[cell:le32] -> value;
+        next p + 5,depth - 1;
+    };
+    last == 0 or opcode(last + 5) != 82 or operand(last + 5) != inputs => false;
+    addition = mem[ByteRun.stack:le32];
+    addition == 0 => true;
+    mem[ByteRun.add:le32] != 0 and mem[ByteRun.add:le32] != addition => false;
+    mem[ByteRun.add:le32] -> addition;
+    mem[ByteRun.groupFlags + 2 * row] -> 1;
+    true;
+}
+byteRunInit(frame,prior,row) = {
+    web = isWasm();
+    web and opcode(frame + 5) != 78 => 0;
+    p0 = { web => frame + 5; frame; };
+    opcode(p0 + 5) != 103 or operand(p0 + 5) != 129 => 0;
+    when prior != 0 {
+        opcode(p0 + 10) != 99 or operand(p0 + 10) != prior or opcode(p0 + 15) != 126 => 0;
+    }
+    start = { prior == 0 => p0 + 10; p0 + 20; };
+    mem[ByteRun.groupFlags + 2 * row] -> 0;
+    mem[ByteRun.groupFlags + 2 * row + 1] -> 0;
+    store [p = start] = {
+        p >= here() or p - start > 155 => 0;
+        opcode(p) == 105 => next p + 5;
+        p == start => p;
+        opcode(p) != 99 or !byteRunPrefix(start,p,row) => 0;
+        p + 5;
+    };
+    store == 0 or store + 70 >= here() or opcode(store) != 115 => 0;
+    slotNo = operand(store);
+    slotNo == 0 or slotNo > (operand(frame) & 255) => 0;
+    store;
+}
+byteRunShape(row,width,n) = {
+    when row == 0 {
+        mem[ByteRun.first:le32] -> mem[Chain.start:le32];
+        mem[ByteRun.length:le32] -> n;
+        mem[ByteRun.fields:le32] -> width;
+        mem[ByteRun.left:le32] -> mem[Chain.start + 4:le32];
+        mem[ByteRun.right:le32] -> mem[Chain.start + 8:le32];
+        mem[ByteRun.mask:le32] -> mem[Chain.mask:le32];
+        mem[ByteRun.shift:le32] -> mem[Chain.offset:le32];
+        each i < width {
+            mem[ByteRun.constants + 8 * i:le32] -> mem[Chain.slopes + 4 * i:le32];
+            mem[ByteRun.constants + 8 * i + 4:le32] -> mem[Chain.intercepts + 4 * i:le32];
+        }
+    }
+    when row != 0 {
+        mem[ByteRun.fields:le32] != width or mem[ByteRun.length:le32] != n
+            or mem[ByteRun.first:le32] + n * row != mem[Chain.start:le32]
+            or mem[ByteRun.left:le32] != mem[Chain.start + 4:le32]
+            or mem[ByteRun.right:le32] != mem[Chain.start + 8:le32]
+            or mem[ByteRun.mask:le32] != mem[Chain.mask:le32]
+            or mem[ByteRun.shift:le32] != mem[Chain.offset:le32] => false;
+        each i < width {
+            mem[ByteRun.constants + 8 * i:le32] != mem[Chain.slopes + 4 * i:le32]
+                or mem[ByteRun.constants + 8 * i + 4:le32] != mem[Chain.intercepts + 4 * i:le32] => false;
+        }
+    }
+    true;
+}
+byteRunBody(frame,prior,row) = {
+    store = byteRunInit(frame,prior,row);
+    store == 0 => false;
+    init = store + 5;
+    width [i = 0] = {
+        i > 5 => 0;
+        opcode(init + 5 * i) != 105 => i;
+        next i + 1;
+    };
+    width < 2 => false;
+    head = init + width * 10;
+    extra = { isWasm() => 1; 0; };
+    loadAt = head + extra * 5;
+    opcode(loadAt) != 128 => false;
+    arg = operand(loadAt);
+    first = (arg & 255) -% extra;
+    first == 0 or first > 128 or first + width - 1 > (operand(frame) & 255)
+        or ((arg >> 8) & 255) + extra != width => false;
+    each i < width {
+        at = head - 5 - 5 * i;
+        opcode(at) != 115 or operand(at) != first + i => false;
+    }
+    mem[8472:le32] -> frame;
+    do chainInitial(init,width);
+    mem[Chain.rows:le32] -> 0;
+    stopAt [p = head,ptr = Chain.start] = {
+        at = p + extra * 5;
+        ptr == Chain.limit or at >= here() or opcode(at) != 128 => p;
+        extra != 0 and (opcode(p) != 103 or operand(p) != first) => 0;
+        q = chainByteItem(at,arg,ptr,first,width,false);
+        q == 0 => 0;
+        mem[Chain.rows:le32] -> mem[Chain.rows:le32] + 1;
+        next q,ptr + Chain.rowSize;
+    };
+    n = mem[Chain.rows:le32];
+    slotNo = operand(store);
+    stopAt == 0 or stopAt + 10 >= here() or n < 3 or slotNo != mem[Chain.slot:le32]
+        or !byteRunShape(row,width,n) => false;
+    pos = mem[ByteRun.size:le32];
+    each i < n { mem[ByteRun.terms + pos + i] -> mem[Chain.start + i * Chain.rowSize + 12]; }
+    mem[ByteRun.size:le32] -> pos + n;
+    // A trailing scalar XOR/add pair uses its own literal, never an
+    // extra input byte. Reject any other use of the receiver or state.
+    ret = {
+        opcode(stopAt) != 71 => stopAt;
+        stopAt + 25 >= here() or operand(stopAt) != slotNo or opcode(stopAt + 5) != 80
+            or opcode(stopAt + 10) != 83 or operand(stopAt + 10) != slotNo => 0;
+        pair = operand(stopAt + 5);
+        (pair & 0xff00_ff00) != 0xa000 or (pair & 255) == 0 => 0;
+        mem[ByteRun.groupFlags + 2 * row + 1] -> pair & 255;
+        mem[ByteRun.terms + pos + n] -> pair >> 16;
+        mem[ByteRun.size:le32] -> pos + n + 1;
+        stopAt + 15;
+    };
+    when extra != 0 {
+        ret == 0 or ret + 20 >= here() or opcode(ret + 15) != 69 or opcode(ret + 20) != 85
+            or mem[Chain.status:le32] > (operand(frame) & 255) => false;
+    }
+    ret != 0 and opcode(ret) == 103 and operand(ret) == slotNo
+        and opcode(ret + 5) == 105 and operand(ret + 5) == 0
+        and opcode(ret + 10) == 82 and operand(ret + 10) == 257;
+}
+// Shared frames hold only operand deltas. Materialize one frame
+// in its original template and undo the changes before following a
+// call or returning to the regular emitter, including on fallback.
+byteRunPrevious(base) = {
+    call = { isWasm() => base + 15; base + 10; };
+    opcode(call) != 99 or opcode(call + 5) != 126 => 0;
+    operand(call);
+}
+byteRunPreviousFrame(frame) = {
+    opcode(frame + 5) != 131 => byteRunPrevious(frame);
+    bits = operand(frame + 5);
+    item = bodyEntry(bits & 65535);
+    do toggleBody(frame + 5,item,bits >> 16);
+    prior = byteRunPrevious(bodyStart(item));
+    do toggleBody(frame + 5,item,bits >> 16);
+    prior;
+}
+byteRunFrame(frame,prior,row) = {
+    mem[Chain.caller:le32] -> 0;
+    opcode(frame + 5) != 131 => byteRunBody(frame,prior,row);
+    bits = operand(frame + 5);
+    item = bodyEntry(bits & 65535);
+    do toggleBody(frame + 5,item,bits >> 16);
+    ok = byteRunBody(bodyStart(item),prior,row);
+    do toggleBody(frame + 5,item,bits >> 16);
+    ok;
+}
+byteRunPlan(root) = {
+    count [frame = root,n = 0] = {
+        n >= 8192 or frame < 10 or frame + 20 >= here() or opcode(frame) != 70
+            or operand(frame) >> 8 != 257 => 0;
+        mem[ByteRun.links + n * 4:le32] -> frame;
+        prior = byteRunPreviousFrame(frame);
+        prior == 0 => n + 1;
+        prior >= frame => 0;
+        next prior,n + 1;
+    };
+    count < 3 => false;
+    mem[ByteRun.count:le32] -> count;
+    mem[ByteRun.size:le32] -> 0;
+    mem[ByteRun.add:le32] -> 0;
+    prior := 0;
+    each i < count {
+        frame = mem[ByteRun.links + (count - i - 1) * 4:le32];
+        !byteRunFrame(frame,prior,i) => false;
+        prior -> frame;
+    }
+    chainByteReady(mem[ByteRun.fields:le32]);
+}
+// Look for repetition only in the literal column. Bound the total
+// comparisons even for nearly periodic columns. Include one group's
+// lookahead so wrapping never splits a load in the inner loop.
+byteRunPeriod(size,n) [step = n + 1,fuel = size * 3] = {
+    step > size / 2 or fuel < 4 => size;
+    mem[ByteRun.terms:le32] != mem[ByteRun.terms + step:le32] => next step + 1,fuel - 1;
+    equal [i = 4] = {
+        i + step >= size or i == fuel => i;
+        mem[ByteRun.terms + i] != mem[ByteRun.terms + step + i] => i;
+        next i + 1;
+    };
+    equal + step == size => step;
+    next step + 1,fuel - equal;
+}
+// Some literal columns consist of interleaved modular progressions,
+// possibly with a few edited values. Find a candidate from a bounded
+// sample. Only the byte-for-byte replay below can authorize emission.
+// This scratch follows the input column and is used only up to 64 KiB.
+module BytePattern {
+    table = ByteRun.terms + 65536;
+    seed = table + 1024;
+    changes = seed + 64;
+    step = changes + 512;
+    lo = step + 4;
+    modulus = lo + 4;
+    count = modulus + 4;
+    frequencies = changes + 544;
+    end = frequencies + 511 * 4;
+}
+patternDelta(a,b,modulus) = {
+    b >= a => b - a;
+    b + modulus - a;
+}
+// For a valid lane width, all differences are either the step or
+// the step minus the modulus, except at explicit corrections. Pick
+// the best pair of modes, including the all-zero step. The vote only
+// selects a model, it never authorizes an unverified result.
+// Allow sparse scalar tails to interrupt an otherwise regular column.
+// The final replay and change limit still decide whether to encode it.
+patternWidth() [w = 1,best = 512,selected = 0] = {
+    w > 64 or best == 640 => selected;
+    table = BytePattern.frequencies;
+    each i < 511 { mem[table + 4 * i:le32] -> 0; }
+    each i < 640 {
+        a = mem[ByteRun.terms + i];
+        b = mem[ByteRun.terms + i + w];
+        cell = table + 4 * (255 + b - a);
+        mem[cell:le32] -> mem[cell:le32] + 1;
+    }
+    up := 1;
+    down := 1;
+    center = table + 1020;
+    each i in 2..256 {
+        when mem[center + 4 * i:le32] > mem[center + 4 * up:le32] { up -> i; }
+        when mem[center - 4 * i:le32] > mem[center - 4 * down:le32] { down -> i; }
+    }
+    mem[center:le32] > best => {
+        mem[BytePattern.step:le32] -> 0;
+        mem[BytePattern.modulus:le32] -> 256;
+        next w + 1,mem[center:le32],w;
+    }
+    up + down > 256 => next w + 1,best,selected;
+    score = mem[center + 4 * up:le32] + mem[center - 4 * down:le32];
+    score <= best => next w + 1,best,selected;
+    mem[BytePattern.step:le32] -> up;
+    mem[BytePattern.modulus:le32] -> up + down;
+    next w + 1,score,w;
+}
+patternLow(modulus) = {
+    first := 0;
+    each i < modulus { first -> first + mem[BytePattern.table + 4 * i:le32]; }
+    best [at = 0,count = first,most = first,index = 0] = {
+        at + modulus == 256 => index;
+        n = count - mem[BytePattern.table + at * 4:le32] + mem[BytePattern.table + (at + modulus) * 4:le32];
+        n > most => next at + 1,n,n,at + 1;
+        next at + 1,n,most,index;
+    };
+    best;
+}
+patternSeeds(width,size,lo,modulus,step) = {
+    each i < width {
+        vote := 0;
+        count := 0;
+        done [at = i,shift = 0] = {
+            at >= size => 0;
+            value = mem[ByteRun.terms + at] -% lo;
+            when value < modulus {
+                offset = patternDelta(shift,value,modulus);
+                when count == 0 { vote -> offset; }
+                when vote == offset { count -> count + 1; }
+                when vote != offset { count -> count - 1; }
+            }
+            k = shift + step;
+            k >= modulus => next at + width,k - modulus;
+            next at + width,k;
+        };
+        mem[BytePattern.seed + i] -> lo + vote;
+    }
+    0;
+}
+patternCheck(width,size,lo,modulus,step) [at = 0,lane = 0,shift = 0,count = 0] = {
+    at == size => count;
+    base = mem[BytePattern.seed + lane] + shift;
+    value = { base >= lo + modulus => base - modulus; base; };
+    actual = mem[ByteRun.terms + at];
+    n = {
+        value == actual => count;
+        count == 128 => 129;
+        mem[BytePattern.changes + count * 4:le32] -> at | (actual << 16);
+        count + 1;
+    };
+    n > 128 => n;
+    lane + 1 != width => next at + 1,lane + 1,shift,n;
+    k = shift + step;
+    k >= modulus => next at + 1,0,k - modulus,n;
+    next at + 1,0,k,n;
+}
+// Return the number of literal bytes to include. On failure keep the
+// ordinary periodic column and do not reserve any writable storage.
+patternPlan(stored) = {
+    stored < 1024 or mem[ByteRun.size:le32] > 65535 => stored;
+    when !isWasm() {
+        capacity() == 0 or capacity() + stored + 1 > Layout.addressSpace
+            or textBytes() != 0 or mem[1144:le32] != 0 or tcpUsed() != 0 => stored;
+    }
+    each i < 256 { mem[BytePattern.table + i * 4:le32] -> 0; }
+    each i < stored {
+        cell = BytePattern.table + 4 * mem[ByteRun.terms + i];
+        mem[cell:le32] -> mem[cell:le32] + 1;
+    }
+    width = patternWidth();
+    width == 0 => stored;
+    modulus = mem[BytePattern.modulus:le32];
+    lo = patternLow(modulus);
+    step = mem[BytePattern.step:le32];
+    do patternSeeds(width,stored,lo,modulus,step);
+    count = patternCheck(width,stored,lo,modulus,step);
+    count > 128 or width + count * 12 + 192 >= stored => stored;
+    mem[BytePattern.count:le32] -> count;
+    mem[BytePattern.lo:le32] -> lo;
+    width;
+}
+byteLiterals(stored,encoded) = {
+    start = { stored == encoded => ByteRun.terms; BytePattern.seed; };
+    each i < encoded { do byte8(mem[start + i]); }
+    0;
+}
+// A masked recurrence needs only the low part of the previous state
+// to select the next affine fields. For masks below 16, u32 wrapping
+// operations commute with reduction modulo 16. Pack all sixteen next
+// nibbles into one word for each pair of low input and literal digits.
+// The full u32 recurrence still consumes the actual bytes in order.
+byteRunColumn(column,axis) = mem[ByteRun.constants + column * 8 + 4:le32]
+    +% axis *% mem[ByteRun.constants + column * 8:le32];
+armByteMap(width) = {
+    mask = mem[ByteRun.mask:le32];
+    digits = mask + 1;
+    do word32(0x10000086);
+    do word32(0x910000c7 + digits * digits * 8192);
+    do word32(0x910000eb + (mask + 1) * 4096);
+    do word32(0x14000001 + 2 * digits * (digits + 1));
+    offset = mem[ByteRun.shift:le32];
+    left = mem[ByteRun.left:le32];
+    right = mem[ByteRun.right:le32];
+    each i < mask + 1 {
+        axis = offset + i;
+        mem[Chain.mixes + i * 8:le32] -> byteRunColumn(left,axis);
+        value := 0;
+        each j < width {
+            when (right & (1 << j)) != 0 {
+                field = byteRunColumn(j,axis);
+                value -> value ^ field;
+            }
+        }
+        mem[Chain.mixes + i * 8 + 4:le32] -> value;
+    }
+    each delta < digits {
+        each input < digits {
+            each half < 2 {
+                bits := 0;
+                each k < 8 {
+                    v = k + half * 8;
+                    pair = Chain.mixes + 8 * ((v + input) & mask);
+                    result = ((v ^ mem[pair:le32]) +% input +% delta) ^ mem[pair + 4:le32];
+                    bits -> bits | ((result & 15) << (4 * k));
+                }
+                do word32(bits);
+            }
+        }
+    }
+    each i < mask + 1 { do word32(mem[Chain.mixes + i * 8:le32]); }
+    each i < mask + 1 { do word32(mem[Chain.mixes + i * 8 + 4:le32]); }
+    0;
+}
+armByteLookahead(i) = {
+    do word32(0x39400002 + i * 1024); do word32(0x3940002a + i * 1024);
+    // Select a packed column by the low bits of input and literal.
+    // Only the low six bits of W8 select a nibble. Smaller masks
+    // ignore the extra bits of each predicted state.
+    bits = armBitIndex(mem[ByteRun.mask:le32] + 1);
+    do word32(0x12000045 + (bits - 1) * 1024);
+    do word32(0x33000145 + (32 - bits) * 65536 + (bits - 1) * 1024);
+    do word32(0x0b480849);
+    do word32(0xf86578c5); do word32(0x9ac824a8);
+    do word32(0x531e7508);
+    do word32(0x0b0a0042);
+    do word32(0x12000129 + (bits - 1) * 1024);
+    // The preceding XOR and the left field commute. Keep them off
+    // the critical path and finish the last XOR after the group.
+    do word32(0xb86978ec);
+    do word32(0x4a0f018c);
+    do word32(0xb869796f);
+    do word32(0x4a0c0063); word32(0x0b020063);
+}
+// The flags are byte pairs (prefix present, trailing XOR literal).
+// Use run lengths only when their exact saving exceeds the decoder.
+byteRunSpans(count,writeFlags:bool) [i = 0,size = 0] = {
+    i == count => size;
+    flag = ByteRun.groupFlags + 2 * i;
+    length [n = 1] = {
+        n == 255 or i + n == count => n;
+        mem[flag] != mem[flag + 2 * n] or mem[flag + 1] != mem[flag + 2 * n + 1] => n;
+        next n + 1;
+    };
+    when writeFlags {
+        do byte8(length);
+        do byte8(mem[flag]); do byte8(mem[flag + 1]);
+    }
+    next i + length,size + 3;
+}
+// The decoder runs on first use. The one-byte marker immediately
+// before the private column is initially zero in the BSS segment.
+// X1 points to the seed on entry, to the reconstructed terms on exit.
+// Keep W3, the original argument, intact through initialization.
+armBytePattern(stored,width) = {
+    mem[348:le32] -> stored + 1;
+    do armAddress(2,capacity() + 1);
+    do word32(0x385f_f04a);
+    branch = position();
+    do word32(0);
+    do armByteDecode(stored,width);
+    do word32(0x5280_002a); do word32(0x381f_f04a);
+    do image32(branch,0x3500_000a + (position() - branch) * 8);
+    word32(0xaa02_03e1);
+}
+armByteDecode(stored,width) = {
+    do word32(0xaa02_03e9);
+    do armLiteral(16,width);
+    do word32(0x3840_142a); do word32(0x3800_152a);
+    do word32(0x7100_0610); do word32(0x54ff_ffa1);
+    do armLiteral(16,stored - width);
+    modulus = mem[BytePattern.modulus:le32];
+    // new = old + step. Subtract the modulus on crossing the top.
+    do word32(0x3840_012a + (512 - width) * 4096);
+    do word32(0x1100_014a + mem[BytePattern.step:le32] * 1024);
+    do word32(0x5100_014b + modulus * 1024);
+    do word32(0x7100_015f + (mem[BytePattern.lo:le32] + modulus) * 1024);
+    do word32(0x1a8a_216a);
+    do word32(0x3800_152a);
+    do word32(0x7100_0610); do word32(0x54ff_ff21);
+    each i < mem[BytePattern.count:le32] {
+        change = mem[BytePattern.changes + 4 * i:le32];
+        offset = change & 65535;
+        do armLiteral(10,change >> 16);
+        when offset < 4096 { do word32(0x3900_004a + offset * 1024); }
+        when offset >= 4096 {
+            do armLiteral(11,offset); do word32(0x382b_684a);
+        }
+    }
+    0;
+}
+armByteRunBody() = {
+    planeStart() != 0 => 0;
+    count = mem[ByteRun.count:le32];
+    n = mem[ByteRun.length:le32];
+    size = mem[ByteRun.size:le32];
+    width = mem[ByteRun.fields:le32];
+    period = byteRunPeriod(size,n);
+    stored = { period == size => size; period + n; };
+    digits = mem[ByteRun.mask:le32] + 1;
+    table = 8 * digits * (digits + 1);
+    // Keep setup bounded for short chains. Each removed body has
+    // its own frame, argument forwarding and per-byte field updates.
+    look = size >= 512 and digits <= 16 and table <= (count - 1) * 144;
+    spans = { look => byteRunSpans(count,false); 2 * count; };
+    packed = spans + 24 < 2 * count;
+    flagSize = { packed => spans; 2 * count; };
+    encoded = patternPlan(stored);
+    bytes = flagSize + encoded;
+    // The sole argument arrives in W3. Save four nonvolatile registers.
+    // X20 walks the group flags. X21 counts groups. X22 is the end
+    // of the period and W23 holds the optional prefix increment.
+    do word32(0xa9be57f4); do word32(0xa9015ff6);
+    do armAddress(0,mem[ByteRun.first:le32]);
+    do word32(0x10000054);
+    do word32(0x14000001 + (bytes + 3) / 4);
+    when packed { do byteRunSpans(count,true); }
+    when !packed { each i < flagSize { do byte8(mem[ByteRun.groupFlags + i]); } }
+    do byteLiterals(stored,encoded);
+    each i < ((0 -% bytes) & 3) { do byte8(0); }
+    do armLiteral(16,flagSize);
+    do word32(0x8b100281);
+    when encoded != stored { do armBytePattern(stored,encoded); }
+    when period != size {
+        do armLiteral(16,period);
+        do word32(0x8b100036);
+    }
+    do armLiteral(21,count);
+    do armLiteral(23,mem[ByteRun.add:le32]);
+    when look { do armByteMap(width); }
+    when !look { do armChainByteSetup(width); }
+    // Each packed record supplies W17 repetitions and W14/W13
+    // prefix and tail flags. W15 carries the delayed field XOR.
+    when packed { do word32(0x52800031); }
+    // Track the masked state through optional prefix and tail work too.
+    // Resetting it from W3 at each group would serialize the two paths.
+    when look { do word32(0x531e7468); }
+    group = position();
+    when packed {
+        do word32(0x71000631); do word32(0x54000081);
+        do word32(0x38401691); do word32(0x3840168e); do word32(0x3840168d);
+        do word32(0x3400006e);
+    }
+    when !packed {
+        do word32(0x3840168a);
+        skipPrefix = { look => 0x3400006a; 0x3400004a; };
+        do word32(skipPrefix);
+    }
+    do word32(0x0b170063);
+    when look { do word32(0x0b170908); do word32(0x5280000f); }
+    chunk = { n % 4 == 0 => 4; n % 3 == 0 => 3; n < 8 => n; 1; };
+    when n != chunk { do armLiteral(16,n / chunk); }
+    loop = position();
+    each i < chunk {
+        when look { do armByteLookahead(i); }
+        when !look { do armChainByteStep(width,i); }
+    }
+    do word32(0x91000000 + chunk * 1024);
+    do word32(0x91000021 + chunk * 1024);
+    when n != chunk {
+        do word32(0x71000610);
+        do word32(0x54000001 + (((loop -% position()) >> 2) & 0x7ffff) * 32);
+    }
+    when look { do word32(0x4a0f0063); }
+    when !packed { do word32(0x3840168a); }
+    extraReg = { packed => 13; 10; };
+    skipTail = { look => 6; 4; };
+    do word32(0x34000000 + skipTail * 32 + extraReg);
+    do word32(0x4a000063 + extraReg * 65536);
+    do word32(0x38401422); do word32(0x0b020063);
+    when look {
+        do word32(0x4a000908 + extraReg * 65536);
+        do word32(0x0b020908);
+    }
+    when period != size {
+        do word32(0xeb16003f);
+        skip = position();
+        do word32(0);
+        do armLiteral(16,period); do word32(0xcb100021);
+        do image32(skip,0x54000003 + (position() - skip) * 8);
+    }
+    do word32(0x710006b5);
+    do word32(0x54000001 + (((group -% position()) >> 2) & 0x7ffff) * 32);
+    do word32(0xa9415ff6); do word32(0xa8c257f4);
+    do word32(0x52800004); word32(0xd65f03c0);
+}
+// x86-64 uses the same verified column plan. R15 is the buffer
+// base. RSI walks the input, RDI walks literal terms, R9 walks the
+// flags and R10 points to pairs of (left, right) field values. EAX
+// carries the entire untruncated state through every iteration.
+xByteRunStep(i,mask,hasRight:bool) = {
+    // ECX = input[i]. EDX = (state + ECX) & mask.
+    do word32(0x004e_b60f + i * 0x100_0000);
+    do word16(0x148d); do byte8(0x08);
+    do word16(0xe283); do byte8(mask);
+    // Combine this byte and its literal before the dependent addition.
+    do word32(0x77b6_0f44); do byte8(i);
+    do word16(0x0144); do byte8(0xf1);
+    do word32(0xd204_3341);
+    do word16(0xc801);
+    when hasRight { do word32(0xd244_3341); do byte8(4); }
+    0;
+}
+xByteRunBack(goal) = {
+    position() - goal <= 126 => xPinBack(0x75,goal);
+    do word16(0x850f);
+    word32(goal -% position() -% 4);
+}
+byteRunData(digits,width,packed:bool,flagsSize,stored,encoded) = {
+    count = mem[ByteRun.count:le32];
+    each i < digits {
+        axis = mem[ByteRun.shift:le32] + i;
+        do word32(byteRunColumn(mem[ByteRun.left:le32],axis));
+        value := 0;
+        each j < width {
+            when (mem[ByteRun.right:le32] & (1 << j)) != 0 {
+                field = byteRunColumn(j,axis);
+                value -> value ^ field;
+            }
+        }
+        do word32(value);
+    }
+    when packed { do byteRunSpans(count,true); }
+    when !packed { each i < flagsSize { do byte8(mem[ByteRun.groupFlags + i]); } }
+    do byteLiterals(stored,encoded);
+    0;
+}
+// R9/R10 keep their flag/table bases and EAX keeps the argument.
+// RDI points at the seed on entry. Return the BSS column in RDI.
+xBytePattern(stored,width) = {
+    mem[348:le32] -> stored + 1;
+    do word16(0x8d49); do byte8(0x97); do word32(capacity() + 1);
+    do word32(0x00ff_7a80);
+    do word16(0x850f); branch = position(); do word32(0);
+    do word16(0x8948); do byte8(0xfe);
+    do word16(0x8948); do byte8(0xd7);
+    do byte8(0xb9); do word32(width); do word16(0xa4f3);
+    do byte8(0xb9); do word32(stored - width);
+    modulus = mem[BytePattern.modulus:le32];
+    loop = position();
+    do word32(0x0077_b60f + (256 - width) * 0x100_0000);
+    do word16(0xc681); do word32(mem[BytePattern.step:le32]);
+    do word16(0x8d44); do byte8(0x86); do word32(0 -% modulus);
+    do word16(0xfe81); do word32(mem[BytePattern.lo:le32] + modulus - 1);
+    do word32(0xf047_0f41);
+    do word16(0x8840); do byte8(0x37);
+    do word16(0xff48); do byte8(0xc7);
+    do word16(0xc9ff); do xByteRunBack(loop);
+    each i < mem[BytePattern.count:le32] {
+        change = mem[BytePattern.changes + 4 * i:le32];
+        do word16(0x82c6); do word32(change & 65535); do byte8(change >> 16);
+    }
+    do word32(0x01ff_42c6);
+    do image32(branch,position() - branch - 4);
+    do word16(0x8948); byte8(0xd7);
+}
+xByteRunBody() = {
+    count = mem[ByteRun.count:le32];
+    n = mem[ByteRun.length:le32];
+    size = mem[ByteRun.size:le32];
+    width = mem[ByteRun.fields:le32];
+    mask = mem[ByteRun.mask:le32];
+    period = byteRunPeriod(size,n);
+    stored = { period == size => size; period + n; };
+    spans = byteRunSpans(count,false);
+    packed = spans + 24 < 2 * count;
+    flagsSize = { packed => spans; 2 * count; };
+    digits = mask + 1;
+    hasRight = mem[ByteRun.right:le32] != 0;
+    encoded = patternPlan(stored);
+    // One stack word enters, a value and zero status leave in EAX/EDX.
+    // R14 and (for runs) R12 are restored before consuming the argument.
+    do word32(0x0824_448b);
+    do word16(0x5641);
+    when packed { do word16(0x5441); do word16(0xbc41); do word32(1); }
+    do word16(0x8d4c); do byte8(0x15);
+    table = position();
+    do word32(0);
+    do word16(0x8d4d); do byte8(0x8a); do word32(8 * digits);
+    do word16(0x8d49); do byte8(0xb9); do word32(flagsSize);
+    when encoded != stored { do xBytePattern(stored,encoded); }
+    do word16(0x8d49); do byte8(0xb7); do word32(mem[ByteRun.first:le32]);
+    do word16(0xb841); do word32(count);
+    group = position();
+    when packed {
+        do word16(0xff41); do byte8(0xcc); do word16(0x0875);
+        do word32(0x21b6_0f45); do word32(0x03c1_8349);
+        do word32(0xfe79_8041); do byte8(0);
+    }
+    when !packed { do word32(0x0039_8041); }
+    do word16(0x0574);
+    do byte8(0x05); do word32(mem[ByteRun.add:le32]);
+    chunk = { n % 4 == 0 => 4; n % 3 == 0 => 3; n % 2 == 0 => 2; 1; };
+    when n != chunk { do word16(0xbb41); do word32(n / chunk); }
+    loop = position();
+    each i < chunk { do xByteRunStep(i,mask,hasRight); }
+    do word32(0x00c6_8348 + chunk * 0x100_0000);
+    do word32(0x00c7_8348 + chunk * 0x100_0000);
+    when n != chunk {
+        do word16(0xff41); do byte8(0xcb);
+        do xByteRunBack(loop);
+    }
+    do word32(0x49b6_0f41);
+    when packed { do byte8(255); }
+    when !packed { do byte8(1); do word32(0x02c1_8349); }
+    do word16(0xc985); do word16(0x0a74);
+    do word16(0xc831);
+    do word16(0xb60f); do byte8(0x0f);
+    do word16(0xff48); do byte8(0xc7);
+    do word16(0xc801);
+    when period != size {
+        when encoded == stored {
+            do word16(0x8d49); do byte8(0x8a); do word32(8 * digits + flagsSize + period);
+        }
+        when encoded != stored {
+            do word16(0x8d49); do byte8(0x8f); do word32(capacity() + 1 + period);
+        }
+        do word16(0x3948); do byte8(0xcf); do word16(0x0772);
+        do word16(0x8148); do byte8(0xef); do word32(period);
+    }
+    do word16(0xff41); do byte8(0xc8); do xByteRunBack(group);
+    when packed { do word16(0x5c41); }
+    do word16(0x5e41);
+    do word16(0xd231); do byte8(0xc2); do word16(8);
+    do image32(table,position() - table - 4);
+    byteRunData(digits,width,packed,flagsSize,stored,encoded);
+}
+byteRunRoot(end,boundary) [at = entry() + 5,callee = 0] = {
+    at >= end => callee;
+    opcode(at) == 131 => 0;
+    opcode(at) != 99 or operand(at) >= boundary => next at + 5,callee;
+    dest = operand(at);
+    callee != 0 and dest != callee => 0;
+    next at + 5,dest;
+}
+byteRunCheck(root) = {
+    do chainReset();
+    saved = mem[8472:le32];
+    ok = byteRunPlan(root);
+    mem[8472:le32] -> saved;
+    do chainReset();
+    ok;
+}
+nativeByteBody(root,arm:bool) = {
+    when mem[283] == 1 { do resolveLabel(labelBase() + root,arm); }
+    do setLabel(root,position());
+    when arm { do armByteRunBody(); }
+    when !arm { do xByteRunBody(); }
+    0;
+}
+nativeByteRuns(end,arm:bool) = {
+    planned = previewByteRoot();
+    planned != 0 => { do nativeByteBody(planned,arm); true; }
+    position() >= 4 * Layout.MiB or mem[300:le32] != 0 or mem[296:le32] != 0 => false;
+    root = byteRunRoot(end,here());
+    root == 0 or root == entry() or registerCallee(root) or arm and armFrameWords(operand(root)) != 1 => false;
+    !byteRunCheck(root) => false;
+    do nativeByteBody(root,arm);
+    true;
+}
+// Wasm keeps one receiver word outside the packed get/set. Verify
+// the separate status local as well. Plan before wasmScan reuses the
+// rule scratch for its signature index, even on a failed proof.
+byteImagePlan() = {
+    capacity() == 0
+        or mem[1144:le32] != 0 or tcpUsed() != 0 or textBytes() != 0 => 0;
+    // Keep main and any generated helpers following it, including
+    // recursive output routines. All their calls into the replaced
+    // prefix must agree on the same proven root.
+    here() - entry() > 8192 => 0;
+    root = byteRunRoot(here(),entry());
+    root == 0 or !byteRunCheck(root) => 0;
+    !isWasm() => root;
+    count = mem[ByteRun.count:le32];
+    n = mem[ByteRun.length:le32];
+    size = mem[ByteRun.size:le32];
+    period = byteRunPeriod(size,n);
+    stored = { period == size => size; period + n; };
+    spans = byteRunSpans(count,false);
+    flagsSize = { spans + 24 < 2 * count => spans; 2 * count; };
+    // This memory is private and fixed. Only use the unused suffix
+    // of its final page. Never increase the application's page count.
+    length = 8 * (1 + mem[ByteRun.mask:le32]) + flagsSize + stored;
+    room = (0 -% capacity()) & 65535;
+    length > room => 0;
+    encoded = { length < room => patternPlan(stored); stored; };
+    mem[ByteRun.encoded:le32] -> encoded;
+    mem[ByteRun.period:le32] -> period;
+    mem[ByteRun.stored:le32] -> stored;
+    mem[ByteRun.flagsSize:le32] -> flagsSize;
+    root;
+}
+// A proved byte chain consumes no code labels from the original
+// function bodies. Link the small entry directly, without allocating
+// an address map over the discarded prefix.
+// Restrict this path to complete images with no unused owners, literals
+// or external effects. Preserve the ordinary release linker on failure.
+releaseByteImage() = {
+    mem[204] != 0 or directory() == 0 and entry() < Layout.MiB or here()-entry() > 8192
+        or textCursor() != Layout.image or bufferCount() == 0 or bufferCount() > 31
+        or mem[1144:le32] != 0 or tcpUsed() != 0 or systemUsed() != 0 => 0;
+    owners := 0;
+    web = isWasm();
+    each i in entry()/5+1..here()/5 {
+        p = i*5;
+        op = opcode(p);
+        arg = operand(p);
+        op == 110 or op == 109 or op == 131 or !web and (op == 70 or op == 99 and arg >= entry()) => 0;
+        when op == 67 {
+            pair = (1 << (arg & 31)) | (1 << ((arg >> 8) & 31));
+            (arg & 255) >= 32 or (arg >> 8) >= 32 => 0;
+            owners -> owners | pair;
+        }
+        when op == 73 or op == 79 or op == 108 or op == 118 or op == 111 or op == 112 {
+            (arg & 255) >= 32 => 0;
+            owners -> owners | (1 << (arg & 31));
+        }
+    }
+    owners != (1 << bufferCount()) - 1 => 0;
+    each i < bufferCount() { isList(i) => 0; }
+    root = byteImagePlan();
+    root == 0 => 0;
+    // Keep the plan in ByteRun, as for the shared development image.
+    // A fallible unary cannot be an exit leaf or a register callee.
+    mem[345] -> 3;
+    mem[ByteRun.root:le32] -> root;
+    mem[8388:le32] -> 0;
+    mem[23140:le32] -> 0;
+    each i < 5 { mem[8448 + 4*i:le32] -> 0; }
+    each i in entry()/5..here()/5 { do noteLive(opcode(5*i),5*i); }
+    1;
+}
+previewByteRoot() = { mem[345] == 3 => mem[ByteRun.root:le32]; 0; }
+wasmBytePlan() = {
+    !isRelease() or previewByteRoot() != 0 => previewByteRoot();
+    mem[204] != 0 or directory() != 0 => 0;
+    byteImagePlan();
+}
+wasmByteConst(value) = { do byte8(65); sleb(value); }
+wasmByteGet(slotNo) = word16(32 + slotNo * 256);
+wasmByteSet(slotNo) = word16(33 + slotNo * 256);
+wasmByteAdvance(slotNo,amount) = {
+    do wasmByteGet(slotNo); do wasmByteConst(amount); do byte8(106);
+    wasmByteSet(slotNo);
+}
+wasmByteLoad(slotNo,offset) = {
+    do wasmByteGet(slotNo); do word16(45); uleb(offset);
+}
+wasmByteBack(slotNo) = {
+    do wasmByteGet(slotNo); do wasmByteConst(1); do byte8(107);
+    do word16(34 + slotNo * 256); word16(13);
+}
+// The seed already occupies the beginning of the private suffix.
+// Expand it in place only once, then apply every recorded exception.
+// Locals 4 and 6 are free until the outer group loop is initialized.
+wasmBytePattern(base,stored,width) = {
+    do wasmByteConst(0); do word16(45); do uleb(base + stored);
+    do byte8(69); do word16(0x4004);
+    do wasmByteConst(width); do wasmByteSet(4);
+    modulus = mem[BytePattern.modulus:le32];
+    do word16(0x4003);
+    do wasmByteGet(4);
+    do wasmByteGet(4); do wasmByteConst(width); do byte8(107);
+    do word16(45); do uleb(base);
+    do wasmByteConst(mem[BytePattern.step:le32]); do byte8(106);
+    do word16(0x0622); do wasmByteConst(modulus); do byte8(107);
+    do wasmByteGet(6); do wasmByteGet(6);
+    do wasmByteConst(mem[BytePattern.lo:le32] + modulus); do byte8(79);
+    do byte8(27); do word16(58); do uleb(base);
+    do wasmByteAdvance(4,1);
+    do wasmByteGet(4); do wasmByteConst(stored); do byte8(73); do word16(13); do byte8(11);
+    each i < mem[BytePattern.count:le32] {
+        change = mem[BytePattern.changes + 4 * i:le32];
+        do wasmByteConst(0); do wasmByteConst(change >> 16);
+        do word16(58); do uleb(base + (change & 65535));
+    }
+    do wasmByteConst(0); do wasmByteConst(1);
+    do word16(58); do uleb(base + stored);
+    byte8(11);
+}
+// Local 0 carries the state. Locals 1..3 walk the input, terms
+// and flags. Locals 4 and 5 count the groups and bytes respectively.
+// 6 holds the input byte, 7 the field offset, 8 the optional tail,
+// 9 the remaining repetitions of the current packed flag record.
+wasmByteBody() = {
+    count = mem[ByteRun.count:le32];
+    mask = mem[ByteRun.mask:le32];
+    period = mem[ByteRun.period:le32];
+    flagsSize = mem[ByteRun.flagsSize:le32];
+    packed = flagsSize < 2 * count;
+    extra = { packed => 1; 0; };
+    flagsAt = capacity() + 8 * (mask + 1);
+    termsAt = flagsAt + flagsSize;
+    start = reserveLength();
+    do byte8(1); do byte8(8 + extra); do byte8(127);
+    stored = mem[ByteRun.stored:le32];
+    encoded = mem[ByteRun.encoded:le32];
+    when encoded != stored { do wasmBytePattern(termsAt,stored,encoded); }
+    do wasmByteConst(mem[ByteRun.first:le32]); do wasmByteSet(1);
+    do wasmByteConst(termsAt); do wasmByteSet(2);
+    do wasmByteConst(flagsAt); do wasmByteSet(3);
+    do wasmByteConst(count); do wasmByteSet(4);
+    do word16(0x4003);
+    when packed {
+        do wasmByteGet(9); do byte8(69); do word16(0x4004);
+        do wasmByteLoad(3,0); do wasmByteSet(9); do byte8(11);
+    }
+    when mem[ByteRun.add:le32] != 0 {
+        do wasmByteLoad(3,extra); do word16(0x4004);
+        do wasmByteAdvance(0,mem[ByteRun.add:le32]); do byte8(11);
+    }
+    do wasmByteConst(mem[ByteRun.length:le32]); do wasmByteSet(5);
+    do word16(0x4003);
+    do wasmByteGet(0); do wasmByteGet(0); do wasmByteLoad(1,0);
+    do word16(0x0622); do byte8(106); do wasmByteConst(mask); do byte8(113);
+    do wasmByteConst(3); do byte8(116); do word16(0x0722);
+    do word16(40); do uleb(capacity()); do byte8(115);
+    do wasmByteGet(6); do wasmByteLoad(2,0); do byte8(106); do byte8(106);
+    when mem[ByteRun.right:le32] != 0 {
+        do wasmByteGet(7); do word16(40); do uleb(capacity() + 4); do byte8(115);
+    }
+    do wasmByteSet(0);
+    do wasmByteAdvance(1,1); do wasmByteAdvance(2,1);
+    do wasmByteBack(5); do byte8(11);
+    do wasmByteLoad(3,1 + extra); do word16(0x0822); do word16(0x4004);
+    do wasmByteGet(0); do wasmByteGet(8); do byte8(115);
+    do wasmByteLoad(2,0); do byte8(106); do wasmByteSet(0);
+    do wasmByteAdvance(2,1); do byte8(11);
+    when period != mem[ByteRun.size:le32] {
+        do wasmByteGet(2); do wasmByteConst(termsAt + period); do byte8(79); do word16(0x4004);
+        do wasmByteAdvance(2,0 -% period); do byte8(11);
+    }
+    when packed {
+        do wasmByteAdvance(9,0xffff_ffff); do wasmByteGet(9); do byte8(69); do word16(0x4004);
+        do wasmByteAdvance(3,3); do byte8(11);
+    }
+    when !packed { do wasmByteAdvance(3,2); }
+    do wasmByteBack(4); do byte8(11);
+    do wasmByteGet(0); do wasmByteConst(0); do byte8(11);
+    finishLength(start);
+}
+wasmByteData() = {
+    digits = 1 + mem[ByteRun.mask:le32];
+    flagsSize = mem[ByteRun.flagsSize:le32];
+    packed = flagsSize < 2 * mem[ByteRun.count:le32];
+    stored = mem[ByteRun.stored:le32];
+    data = section(11);
+    do byte8(1); do byte8(0); do wasmByteConst(capacity()); do byte8(11);
+    encoded = mem[ByteRun.encoded:le32];
+    do uleb(8 * digits + flagsSize + encoded);
+    do byteRunData(digits,mem[ByteRun.fields:le32],packed,flagsSize,stored,encoded);
+    finishLength(data);
+}

@@ -1,0 +1,53 @@
+// The debtor, shop and payment processor use different storage layouts.
+// Only the public balance matters for conservation.
+object Cash(coins) {
+    balance() = coins;
+    pay(n)? -> {
+        n > coins => fail 41;
+        coins -> coins - n;
+    }
+    accept(n)? -> {
+        n > 0xffff_ffff - coins => fail 42;
+        coins -> coins + n;
+    }
+}
+
+object Escrow(free, held) {
+    balance() = free + held;
+    pay(n)? -> {
+        n > free => fail 41;
+        free -> free - n;
+    }
+    accept(n)? -> {
+        held > 0xffff_ffff - free or n > 0xffff_ffff - self.balance() => fail 42;
+        held -> held + n;
+    }
+}
+
+role Wallet = Cash | Escrow;
+list books[3]:Wallet;
+
+settle(edit rows:[Wallet], debit, credit, fee)? = {
+    edit rows[0].pay(debit),
+         rows[1].accept(credit),
+         rows[2].accept(fee) as broker {
+        keep sum(.balance()) else fail 43;
+        broker.balance() > 10 => fail 44;
+    }?;
+    0;
+}
+
+report(code) = {
+    print code;
+    each wallet in books { print wallet.balance(); }
+    0;
+}
+
+main noalloc = {
+    books[] -> Wallet(Cash(60));
+    books[] -> Wallet(Escrow(25, 5));
+    books[] -> Wallet(Cash(9));
+    do report(settle(edit books, 10, 10, 1) catch e => e);
+    do report(settle(edit books, 10, 8, 2) catch e => e);
+    report(settle(edit books, 10, 9, 1) catch e => e);
+}

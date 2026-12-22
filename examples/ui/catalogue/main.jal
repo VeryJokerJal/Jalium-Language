@@ -1,0 +1,241 @@
+renderType(b:L.Box,s:W.Style)? noalloc = {
+    g=category();
+    isType("Window") or isType("TitleBar") or isType("FontDialogWindow") or isType("TitleBarButton")=>windowPart(b,s)?;
+    isType("SplashScreenPresenter")=>splash(b,s)?;
+    isType("FlexPanel") or isType("ColumnDefinition") or isType("RowDefinition")=>weightedPanel(b,s)?;
+    g==familyLayout and !isType("Expander") and !isType("Canvas") and !isType("DockPanel") and !isType("StackPanel") and !isType("WrapPanel") and !isType("Grid") and !isType("UniformGrid")=>panelContent(b,s)?;
+    swipe()=>swipeRow(b,s)?;
+    g==familyChart=>chart(b,s)?;
+    isType("MermaidDiagram")=>markup(b,s)?;
+    mapType()=>mapView(b,s)?;
+    g==familyDiagram=>network(b,s)?;
+    partCommand()=>barButton(b,s)?;
+    inputPart()=>embeddedInput(b,s)?;
+    isType("CalendarDayButton") or isType("CalendarButton") or isType("CalendarItem")=>datePart(b,s)?;
+    g==familyCheck or g==familyCommand=>commands(b,s)?;
+    g==familyRange=>ranges(b,s)?;
+    g==familyInput=>inputs(b,s)?;
+    g==familyDate=>dates(b,s)?;
+    g==familyColor=>colors(b,s)?;
+    rowOnly() or headerOnly()=>smallGrid(b,s)?;
+    isType("TreeViewItem") or isType("JsonTreeNodePresenter")=>soloTree(b,s)?;
+    isType("ListBoxItem") or isType("ListViewItem") or isType("ListItem") or isType("TreeSelectorItem") or isType("TreeSelectorSelectionItem")=>singleList(b,s)?;
+    isType("ScrollContentPresenter") or isType("ScrollViewerLayoutPanel") or isType("ScrollBarLayoutPanel") or isType("SelectiveScrollingGrid")=>scrollPart(b,s)?;
+    g==familyTable and !isType("DataGrid") and !isType("TreeDataGrid") or gridEdit()=>gridPart(b,s)?;
+    g==familyTable=>table(b,s)?;
+    treeChoice()=>selector(b,s)?;
+    listGroup()=>itemList(b,s)?;
+    soloMenu()=>specialMenu(b,s)?;
+    isType("NavigationViewItem") or isType("NavigationViewItemHeader") or isType("NavigationViewItemSeparator") or isType("TabItem") or isType("DockTabChrome") => navPart(b,s)?;
+    galleryMenu()=>galleryView(b,s)?;
+    flyout()=>popupView(b,s)?;
+    g==familyTree=>treeView(b,s)?;
+    g==familyList=>listView(b,s)?;
+    hasJournal()=>navJournal(b,s)?;
+    dockTabs()=>dockStrip(b,s)?;
+    dockPoint()=>dockView(b,s)?;
+    splitGrip()=>splitView(b,s)?;
+    g==familyNavigation=>tabs(b,s)?;
+    g==familyMenu=>menuParts(b,s)?;
+    g==familyStatus=>notice(b,s)?;
+    g==familyLayout or g==familyDock=>layouts(b,s)?;
+    g==familyTypography or g==familyEffects=>typography(b,s)?;
+    g==familyDocument or g==familyMarkdown=>documents(b,s)?;
+    g==familyShapes=>shapes(b,s)?;
+    isType("HexEditor") or isType("HexEditorTextView")=>hexView(b,s)?;
+    isType("PasswordBox") or isType("PasswordBoxView")=>accessCode(b,s)?;
+    isType("Terminal") or isType("TerminalView")=>terminal(b,s)?;
+    g==familyEditors=>editors(b,s)?;
+    g==familyQr=>codes(b,s)?;
+    g==familyInk=> {
+        when isType("InkPresenter") {do P.grid(edit frame,b,6,10,s.track)?;}
+        when isType("InkCanvas") and strokes[0]==0 {do caption(122,center(b,b.width,34),15,s.secondary,"按住并拖动以书写")?;}
+        // Keep room for the footer and the clip pop even on a long stroke.
+        before=frame[0:le32];
+        n=G.inkView(edit frame[0..250000],b,strokes,3,s.accent) catch err=>2048;
+        when n==2048 and frame[0:le32]>before {do D.restore(edit frame)?;}
+        n==2048 or n==2046 => B.infoBar(edit tree,edit frame,121,1,L.Box(b.x,b.y,b.width,44),s,"画布已满，请撤销","")?;
+        0;
+    }
+    g==familyInspector=>inspect(b,s)?;
+    services(b,s)?;
+}
+sidebar(b:L.Box,s:W.Style)? noalloc = {
+    x=b.x;y=b.y;w=b.width;h=b.height;
+    do pill(b,16,s.control)?;
+    width=w-24;
+    do W.textBox(edit tree,edit frame,5,1,0,L.Box(x+12,y+12,width-46,38),s,"搜索控件",query[0..indexState[5]])?;
+    when indexState[5]==0 and indexState[7]!=5 {do label(16,L.Box(x+24,y+12,width-68,38),14,s.secondary,"搜索控件…")?;}
+    do W.button(edit tree,edit frame,6,1,0,L.Box(x+w-52,y+12,40,38),s,false,"×","清空搜索")?;
+    count=indexState[2];start=indexState[3];rows=indexState[9];
+    list=L.Box(x+10,y+60,w-20,h-118);
+    each i<rows {
+        when start+i<count {
+            at=filtered[start+i];
+            selected=at==indexState[4];
+            cell=L.column(list,rows,i,3)?;
+            ink=pick(selected,s.onAccent,s.text);
+            when selected {do pill(cell,8,s.accent)?;}
+            code=family[at];
+            color=pick(selected,s.onAccent,s.accent);
+            ix=cell.x+10;iy=cell.y+cell.height/2;
+            do mark(code,ix,iy,color,pick(selected,s.accent,s.control))?;
+            flags=A.selectable|pick(selected,A.selected|A.bold,0);
+            do node(30+i,A.button,flags,L.Box(cell.x+32,cell.y,cell.width-36,cell.height),14,ink,names[offsets[at]..offsets[at]+lengths[at]],"")?;
+        }
+    }
+    when count==0 {do caption(18,list,14,s.secondary,"没有匹配的控件")?;}
+    do W.button(edit tree,edit frame,20,1,pick(start==0,A.disabled,0),L.Box(x+12,y+h-46,40,34),s,false,"‹","上一页")?;
+    do W.button(edit tree,edit frame,21,1,pick(start+rows>=count,A.disabled,0),L.Box(x+w-52,y+h-46,40,34),s,false,"›","下一页")?;
+    n=Convert.formatInto(edit digits,pick(count==0,0,start/rows+1))?;
+    digits[n] -> 32;digits[n+1] -> 47;digits[n+2] -> 32;
+    m=Convert.formatInto(edit digits[n+3..64],(count+rows-1)/rows)?;
+    caption(19,L.Box(x+54,y+h-46,w-108,34),14,s.secondary,digits[0..n+3+m])?;
+}
+footer(bar:L.Box,s:W.Style)? noalloc = {
+    g=category();
+    simple=g==familyCommand or g==familyCheck or g==familyInput or g==familyDate or g==familyTable or g==familyTree or g==familyMenu or g==familyQr or g==familyStatus or g==familyEditors or g==familyService or g==familyInspector;
+    x=bar.x;y=bar.y;w=bar.width;h=bar.height;
+    isType("RepeatButton") => button(120,L.Box(x,y,114,h),s,true,"执行一次")?;
+    do button(90,L.Box(x+w-66,y,66,h),s,false,"重置")?;
+    g==familyInspector => {
+        do button(202,L.Box(x,y,66,h),s,true,"捕获")?;
+        button(203,L.Box(x+70,y,72,h),s,model[20]!=0,"暂停")?;
+    }
+    simple or mapType() or dockTabs() or swipe() or dockPoint() => 0;
+    isType("AccessText") or isType("BulletDecorator") or isType("BlockUIContainer") or isType("InlineUIContainer") or isType("Expander") => 0;
+    isType("ListItem") or isType("ListBoxItem") or isType("ListViewItem") or isType("NavigationViewItem") or isType("NavigationViewItemHeader") or isType("NavigationViewItemSeparator") => 0;
+    isType("MermaidDiagram") or g==familyMarkdown and !isType("MarkdownFootnotePresenter")=>0;
+    g==familyDocument and !isType("Figure") and !isType("Floater") => {
+        options[15]<=1=>0;
+        do W.button(edit tree,edit frame,91,1,pick(options[1]==0,A.disabled,0),L.Box(x,y,64,h),s,false,"上一页","")?;
+        W.button(edit tree,edit frame,92,1,pick(options[1]+1>=options[15],A.disabled,0),L.Box(x+70,y,64,h),s,false,"下一页","")?;
+    }
+    g==familyList => {
+        bound={isType("ScrollContentPresenter") or isType("ScrollViewerLayoutPanel") or isType("ScrollBarLayoutPanel") or isType("SelectiveScrollingGrid")=>80;model[67];};
+        bound==0=>0;
+        do W.button(edit tree,edit frame,91,1,pick(options[11]==0,A.disabled,0),L.Box(x,y,64,h),s,false,"上移","")?;
+        W.button(edit tree,edit frame,92,1,pick(options[11]>=bound,A.disabled,0),L.Box(x+70,y,64,h),s,false,"下移","")?;
+    }
+    hasJournal() => {
+        do W.button(edit tree,edit frame,91,1,pick(model[48]==0,A.disabled,0),L.Box(x,y,64,h),s,false,"后退","")?;
+        W.button(edit tree,edit frame,92,1,pick(model[48]+1>=model[49],A.disabled,0),L.Box(x+70,y,64,h),s,false,"前进","")?;
+    }
+    g==familyEffects => button(91,L.Box(x,y,108,h),s,true,"重新播放")?;
+    g==familyInk => button(91,L.Box(x,y,108,h),s,true,"撤销笔画")?;
+    when g==familyChart {do button(93,L.Box(x,y,86,h),s,true,"下一点")?;}
+    offset=pick(g==familyChart,92,0);
+    back=g==familyNavigation or g==familyMarkdown or g==familyDiagram;
+    when back {
+        do button(91,L.Box(x,y,64,h),s,false,"上一项")?;
+        do button(92,L.Box(x+70,y,64,h),s,false,"下一项")?;
+    }
+    when !back {
+        do W.button(edit tree,edit frame,91,1,0,L.Box(x+offset,y,34,h),s,false,"−","减小")?;
+        do W.button(edit tree,edit frame,92,1,0,L.Box(x+offset+38,y,34,h),s,false,"+","增大")?;
+    }
+    0;
+}
+update(e:Window.Event,body:L.Box,wide:bool,rows)? noalloc = {
+    when e.state==0 {
+        do register()?;
+        do filter();
+        do reset(e.flags)?;
+    }
+    when indexState[9]!=rows {indexState[3] -> indexState[3]/rows*rows;}
+    indexState[9] -> rows;
+    when e.kind==Window.focusIn {indexState[7] -> e.x;options[30] -> 0;}
+    when e.kind==Window.focusOut and indexState[7]==e.x {indexState[7] -> 0;}
+    when e.kind==Window.changed {
+        when e.x==5 {
+            n=Window.readText(e,edit query)?;
+            indexState[5] -> n;
+            do filter();
+        }
+        when e.x!=5 {
+            n=Window.readText(e,edit value)?;
+            indexState[10] -> n;
+        }
+    }
+    when e.kind==Window.keyDown and e.x==83 and indexState[7]!=5 and indexState[7]!=120 and isType("AccessText") {model[0] -> model[0]^1;}
+    when e.kind==Window.keyDown and e.x==13 and indexState[7]==5 {do selectRow(0,e.flags)?;}
+    when e.kind==Window.keyDown and e.x==27 {
+        options[12] -> 0;
+        when isType("CommandBarFlyout") {model[0] -> 1;}
+        options[30] -> 1;
+        when !wide {indexState[8] -> 0;}
+    }
+    when e.kind==Window.scroll and e.y!=0 {
+        up=e.y>2147483647;
+        local=indexState[8]==0 and (category()==familyList or isType("FlowDocumentScrollViewer"));
+        when local {do adjust(up)?;}
+        when !local {do page(up);}
+    }
+    when e.kind==Window.action and C.accepts(tree,e.x)? {do action(e.x,e.flags)?;}
+    when Theme.reduced(e.flags) {do Anim.advance(edit clock,0,true)?;}
+    when e.kind==Window.tick {do Anim.advance(edit clock,e.x,Theme.reduced(e.flags))?;}
+    when wide or indexState[8]==0 {do pointer(e,body)?;}
+    0;
+}
+paint(e:Window.Event)? noalloc = {
+    width=min(1180,e.width);height=min(790,e.height);
+    wide=width>=660 or height<480;
+    pad=pick(width>=780 and height>=480,22,10);
+    x=(e.width-width)/2+pad;top=(e.height-height)/2;
+    w=width-pad*2;head=pick(height<425,46,66);
+    h=height-head-pad;
+    side=pick(wide,min(278,w*35/100),w);
+    rows=min(12,(h-118)/35);
+    right=pick(wide,side+pad,0);
+    panel=L.Box(x+right,top+head,w-right,h);
+    inset=pick(panel.width>=408 and height>=460,24,12);
+    short=height<420;
+    titleH=pick(short,38,72);
+    body=L.Box(panel.x+inset,panel.y+titleH,panel.width-2*inset,panel.height-titleH-pick(short,54,82));
+    do update(e,body,wide,rows)?;
+    s=W.style(indexState[6],e.flags)?;
+    options[24] -> e.width;options[25] -> e.height;options[26] -> indexState[7];options[27] -> e.kind;options[28] -> frame[0:le32];
+    when category()==familyInspector {do captureView(e)?;}
+    history[indexState[11]] -> min(65535,frame[0:le32]);
+    indexState[11] -> (indexState[11]+1)%32;
+    do D.beginFrame(edit frame,1,s.base)?;
+    do C.begin(edit tree)?;
+    do C.add(edit tree,1,0,A.group,0,L.Box(0,0,e.width,e.height))?;
+    do C.emit(tree,edit frame,1,16,s.text,"Jalium 控件库","")?;
+    cy=top+head/2;
+    each j<4 {
+        ink=pick(j==1,s.border,s.accent);
+        do D.rounded(edit frame,x+(j%2)*14,cy-13+j/2*14,11,11,3,ink)?;
+    }
+    when wide {
+        do node(2,A.heading,A.bold,L.Box(x+36,cy-19,170,38),21,s.text,"Jalium 控件库","")?;
+        do num(7,L.Box(x+198,cy-16,52,32),15,s.accent,indexState[2])?;
+    }
+    when !wide {
+        when indexState[8]==0 {do button(3,L.Box(x+36,cy-18,82,36),s,false,"控件目录")?;}
+        when indexState[8]!=0 {do button(3,L.Box(x+36,cy-18,82,36),s,false,"返回预览")?;}
+    }
+    do F.choice(edit tree,edit frame,4,1,0,L.Box(x+w-120,cy-19,120,38),s,F.toggleSwitch,Theme.isDark(indexState[6],e.flags),"深色模式")?;
+    when wide or indexState[8]!=0 {do sidebar(L.Box(x,top+head,side,h),s)?;}
+    when wide or indexState[8]==0 {
+        do pill(panel,16,s.control)?;
+        idx=indexState[4];
+        pt=min(pick(short or body.width<310,18,24),max(11,body.width*10/(7*lengths[idx])));
+        do node(9,A.heading,A.bold,L.Box(body.x,panel.y+pick(short,0,6),body.width,38),pt,s.text,names[offsets[idx]..offsets[idx]+lengths[idx]],"")?;
+        when !short {
+            do categoryText(L.Box(body.x,panel.y+40,body.width-98,23),s)?;
+            do levelText(L.Box(body.x+body.width-96,panel.y+40,96,23),s)?;
+        }
+        do renderType(body,s)?;
+        do footer(L.Box(body.x,panel.y+panel.height-pick(short,44,60),body.width,36),s)?;
+    }
+    Window.present(frame)?;
+}
+main noalloc [running=0] = {
+    e=Window.receive()?;
+    e.kind==0 and running==0 => 69;
+    e.kind==0 or e.kind==Window.closing => 0;
+    e.width<280 or e.height<306 or e.width<520 and e.height<480 => 65;
+    do paint(e)?;
+    next 1;
+}

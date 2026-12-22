@@ -1,0 +1,312 @@
+
+// Modules occupy ordinary symbol slots. A nonzero tag distinguishes a
+// qualified pair from an unqualified spelling, even on a hash collision.
+currentModule() = mem[348:le32];
+moduleMember(prefix, raw) = {
+    scope = { prefix == 0 => 16384; (prefix - 65536) / 16; };
+    name = (raw - 65536) / 16;
+    tag = scope * 16384 + name + 1;
+    hash = scope * 31 + name;
+    each i < 16384 {
+        bucket = (hash + i) & 16383;
+        id = 65536 + bucket * 16;
+        address = 327680 + bucket * 4;
+        mem[id:le32] == 0 => {
+            // Replaying raw spellings cannot recreate a new qualified name.
+            when methodOwner() != 0 and mem[216] != 0 { mem[1160] -> 1; }
+            mem[id:le32] -> mem[raw:le32];
+            mem[address:le32] -> tag;
+            id;
+        }
+        mem[address:le32] == tag => id;
+    }
+    failTooLarge();
+}
+// Each declaration contributes one link to its module's export list.
+// Calls, method names and imported names are never re-exported. Opening a
+// library costs one pass over its public members, not the whole symbol table.
+declarationName(raw) = {
+    owner = currentModule();
+    owner == 0 => raw;
+    when mem[8556] != 0 and word3(owner, le"Std") {
+        standard = stdPublic(raw);
+        kind(standard) == 12 and (flags(standard) & 4) != 0 => stdConflict();
+    }
+    // Build the same export list for direct and aliased package opens.
+    // Private helpers keep their canonical symbol for calls in the body.
+    mem[8560] != 0 and mem[mem[raw:le32]] == '_' => moduleMember(owner, raw);
+    item = ruleEnd();
+    do appendPair(raw, slot(owner));
+    mem[owner + 8:le32] -> item;
+    moduleMember(owner, raw);
+}
+useTarget(raw) = {
+    when currentModule() != 0 and (kind(raw) == 20 or (flags(currentModule()) & 2) != 0 and kind(raw) == 0) {
+        scoped = moduleMember(currentModule(), raw);
+        kind(scoped) == 20 => slot(scoped);
+        kind(raw) == 20 and kind(scoped) != 0 => scoped;
+    }
+    kind(raw) == 20 => slot(raw);
+    raw;
+}
+// Retain the canonical symbol, including its effects, type identity,
+// record layout, private methods and fallibility. No copy of its code.
+bindImport(raw, targetId) = {
+    kind(raw) != 0 => failDuplicate();
+    id = {
+        currentModule() == 0 => raw;
+        mem[currentModule() + 12:le32] -> flags(currentModule()) | 2;
+        moduleMember(currentModule(), raw);
+    };
+    kind(id) != 0 => failDuplicate();
+    mem[id + 4:le32] -> 20;
+    mem[id + 8:le32] -> targetId;
+    mem[id + 12:le32] -> 0;
+    0;
+}
+importAll(owner) [node = slot(owner)] = {
+    node == 0 => 0;
+    raw = mem[node:le32];
+    do bindImport(raw, moduleMember(owner, raw));
+    next mem[node + 4:le32];
+}
+declareNamespace(id) = {
+    kind(id) != 0 and (kind(id) != 12 or flags(id) != 0) => failDuplicate();
+    mem[id + 4:le32] -> 12;
+    mem[id + 8:le32] -> 0;
+    mem[id + 12:le32] -> 1;
+    0;
+}
+// A declared local type takes precedence over a top-level record.
+memberOrRecord(id) = {
+    member = moduleMember(currentModule(), id);
+    kind(member) == 20 => slot(member);
+    kind(member) == 0 and kind(id) == 20 => slot(id);
+    kind(member) == 0 and valueLayout(id) => id;
+    member;
+}
+moduleKeyword(id) = {
+    at = mem[id:le32];
+    mem[at:le32] == le"modu" and mem[at + 4] == 'l' and mem[at + 5] == 'e'
+        and !isWord(mem[at + 6]);
+}
+moduleStart(id) = moduleKeyword(id) and isLetter(mem[gap(cursor(), false)]);
+// A generic module stores the cursor and line at the opening brace,
+// then one pair (name, concrete type) for each parameter. Replay the
+// source in the instance namespace. No source copy or runtime tag.
+activeTemplate() = mem[1256:le32];
+templateParam(id, i) = slot(id) + 8 + i * 8;
+skipTemplate() [level = 1] = {
+    token() == 256 => failCloseBrace();
+    token() == '"' => { do quoted(false); next level; }
+    token() == '{' => { do advance(); next level + 1; }
+    token() == '}' => {
+        do advance();
+        level > 1 => next level - 1;
+        when token() == ';' { do advance(); }
+        0;
+    }
+    do advance();
+    next level;
+}
+genericModule(id) = {
+    kind(id) != 0 => failDuplicate();
+    mem[id + 4:le32] -> 14;
+    mem[id + 8:le32] -> ruleEnd();
+    do appendPair(0, 0);
+    do advance();
+    count [n = 0] = {
+        n == 127 => failTooLarge();
+        name = identifier();
+        kind(name) != 0 or word2(name, le"u8") or word3(name, le"u32") or word4(name, le"bool") => failDuplicate();
+        each i < n { mem[templateParam(id, i):le32] == name => failDuplicate(); }
+        do appendPair(name, 0);
+        do advance();
+        token() != ',' => n + 1;
+        do advance();
+        next n + 1;
+    };
+    mem[id + 12:le32] -> count;
+    do need(']');
+    token() != '{' => failOpenBrace();
+    mem[slot(id):le32] -> cursor();
+    mem[slot(id) + 4:le32] -> lineNumber();
+    mem[1212:le32] -> mem[1212:le32] + 1;
+    do advance();
+    skipTemplate();
+}
+instantiate(id) = {
+    kind(id) != 14 => failGeneric();
+    do need('[');
+    each i < flags(id) {
+        when i > 0 {
+            token() != ',' => failGenericArgs();
+            do advance();
+        }
+        token() == ']' => failGenericArgs();
+        actual = parameterElement();
+        mem[templateParam(id, i) + 4:le32] -> actual;
+    }
+    token() != ']' => failGenericArgs();
+    do advance();
+    !word2(token(), le"as") => failUseAlias();
+    do advance();
+    namespace = identifier();
+    do declareNamespace(namespace);
+    do advance();
+    token() != ';' => failSemi();
+    each i < flags(id) {
+        pair = templateParam(id, i);
+        name = mem[pair:le32];
+        kind(name) != 0 => failDuplicate();
+        mem[name + 4:le32] -> 15;
+        mem[name + 8:le32] -> mem[pair + 4:le32];
+    }
+    // Instantiated functions share source ranges. Only ordinary
+    // declarations participate in the ordered session directory.
+    when mem[204] != 0 and (editIndex() < cacheIndex() or editIndex() == 0xffff_fffe) {
+        do invalidateTail();
+    }
+    mem[1256:le32] -> id;
+    mem[1260:le32] -> cursor();
+    mem[1264:le32] -> lineNumber();
+    mem[128:le32] -> mem[slot(id):le32];
+    line = mem[slot(id) + 4:le32];
+    when line < 0x80000000 {
+        mem[1212:le32] -> mem[1212:le32] - 1;
+        mem[slot(id) + 4:le32] -> line | 0x80000000;
+    }
+    mem[136:le32] -> line & 0x7fffffff;
+    mem[348:le32] -> namespace;
+    advance();
+}
+// Imports are contextual declarations. The host supplies the source
+// units. Neither library resolution nor instantiation performs file I/O.
+useStart(id) = word3(id, le"use") and isLetter(mem[gap(cursor(), false)]);
+importWord(id) = {
+    p = mem[id:le32];
+    mem[p:le32] == le"impo" and mem[p + 4] == 'r' and mem[p + 5] == 't'
+        and !isWord(mem[p + 6]) and isLetter(mem[gap(cursor(), false)]);
+}
+useLibrary() = {
+    do advance();
+    qHole() => qComplete(0);
+    owner = useTarget(identifier());
+    do advance();
+    token() == '[' => {
+        currentModule() != 0 => failModuleInside();
+        instantiate(owner);
+    }
+    kind(owner) == 14 => failGeneric();
+    kind(owner) != 12 or flags(owner) == 0 or owner == currentModule() => failLibrary();
+    token() == '.' => {
+        do advance();
+        qHole() => qComplete(owner);
+        token() == '*' => {
+            do advance();
+            token() != ';' => failSemi();
+            do importAll(owner);
+            advance();
+        }
+        raw = identifier();
+        targetId = moduleMember(owner, raw);
+        kind(targetId) == 0 or kind(targetId) == 11 or kind(targetId) == 20 => failImportMember();
+        do advance();
+        name = { word2(token(), le"as") => { do advance(); takeName(); } raw; };
+        do bindImport(name, targetId);
+        terminator();
+    }
+    word2(token(), le"as") => {
+        do advance();
+        do bindImport(identifier(), owner);
+        do advance();
+        terminator();
+    }
+    token() != ';' => failSemi();
+    do importAll(owner);
+    advance();
+}
+// Every template in an executable must pass the ordinary parser and
+// type checker for a real binding, including otherwise unused bodies.
+checkTemplates() = {
+    mem[1212:le32] == 0 => 0;
+    each i < 16384 {
+        id = 65536 + i * 16;
+        when kind(id) == 14 {
+            line = mem[slot(id) + 4:le32];
+            when line < lineNumber() { mem[136:le32] -> line; }
+        }
+    }
+    failGenericBody();
+}
+openModule() = {
+    currentModule() != 0 => failModuleInside();
+    do advance();
+    id = identifier();
+    kind(id) != 0 and (kind(id) != 12 or flags(id) != 0) => failDuplicate();
+    do advance();
+    token() == '[' => genericModule(id);
+    token() == '=' => failGeneric();
+    do declareNamespace(id);
+    mem[348:le32] -> id;
+    token() != '{' => failOpenBrace();
+    advance();
+}
+closeModule() = {
+    mem[348:le32] -> 0;
+    id = activeTemplate();
+    id != 0 => {
+        each i < flags(id) {
+            name = mem[templateParam(id, i):le32];
+            mem[name + 4:le32] -> 0;
+        }
+        mem[1256:le32] -> 0;
+        mem[128:le32] -> mem[1260:le32];
+        mem[136:le32] -> mem[1264:le32];
+        advance();
+    }
+    do advance();
+    when token() == ';' { do advance(); }
+    0;
+}
+moduleValue(id) = {
+    currentModule() == 0 => id;
+    kind(id) != 0 and kind(id) != 16 and kind(id) != 17 and kind(id) != 21 and kind(id) != 4 and !isText(id) => id;
+    member = moduleMember(currentModule(), id);
+    kind(member) == 20 and isText(slot(member)) => slot(member);
+    kind(member) == 16 or kind(member) == 17 or kind(member) == 21 or isText(member) or valueLayout(member) => member;
+    id;
+}
+referenceName() = publicStorage(resolveName());
+resolveName() = {
+    qHole() => qComplete(0);
+    raw = identifier();
+    id = useTarget(raw);
+    id != raw and kind(id) != 12 => id;
+    kind(id) == 14 => failGeneric();
+    kind(id) == 15 => { slot(id) < 65536 => failRecordType(); slot(id); }
+    when currentModule() != 0 and mem[gap(cursor(), false)] != '(' {
+        value = moduleValue(id);
+        value != id => value;
+    }
+    kind(id) >= 65536 or kind(id) == 4 or kind(id) == 5 => id;
+    at = gap(cursor(), false);
+    c = mem[at];
+    c == '.' and mem[at + 1] != '.' => {
+        when kind(id) == 0 {
+            mem[id + 4:le32] -> 12;
+            mem[id + 12:le32] -> 0;
+        }
+        kind(id) != 12 => failModuleField();
+        do advance();
+        do need('.');
+        qHole() => qComplete(id);
+        targetId = moduleMember(id, identifier());
+        kind(targetId) == 20 => failImportMember();
+        targetId;
+    }
+    id != raw => failModuleUse();
+    currentModule() != 0 and c == '(' => memberOrRecord(id);
+    kind(id) == 12 => failModuleUse();
+    id;
+}

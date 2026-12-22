@@ -1,0 +1,1231 @@
+
+// A large, straight-line function can share an earlier instruction
+// sequence. Directory byte 23 is 1 for a candidate, 2 for a referenced
+// body, 3 for a delta, or 3+n for a reference with n corrections.
+// F stays at its own address. Sessions and large full builds expand
+// a matched body only while emitting that function.
+bodyEntry(index) = directory() + index * 44;
+bodyStart(item) = mem[item + 12:le32];
+bodyEnd(item) = mem[item + 16:le32];
+bodyCandidate(frame) = {
+    here() - frame < 640 => false;
+    // A small frame that calls a different function also uses the
+    // stack ABI. A delta must never change a register calling convention.
+    !stackShape(operand(frame)) and registerKind(frame) != 0 => false;
+    // Wasm may surround the same body with LOOP, END and UNREACHABLE.
+    wrapped = isWasm() and opcode(frame + 5) == 78 and opcode(here() - 5) == 85
+        and opcode(here() - 10) == 69;
+    last = { wrapped => here() - 15; here() - 5; };
+    first = { wrapped => 2; 1; };
+    opcode(last) != 82 => false;
+    // No branches, text references, imports or dynamic memory. Calls
+    // must be resolved backwards. Every frame here uses stack slots.
+    // Checked arithmetic has no local targets. Its failure exits are
+    // regenerated for each frame and the frame shape is identical.
+    each i in first..(last - frame) / 5 {
+        at = frame + 5 * i;
+        op = opcode(at);
+        when op == 99 {
+            dest = operand(at);
+            dest < 10 or dest >= frame or opcode(dest) != 70 => false;
+        }
+        // Only share direct loads of bytes belonging to a fixed
+        // buffer. The owner and opcodes must still match exactly.
+        when op == 108 {
+            // A release delta can also describe a checked fixed byte
+            // load. The full frame is expanded before owner compaction,
+            // or the entry proves that every owner keeps its position.
+            when isRelease() {
+                key = operand(at);
+                operand(frame) >> 8 != 257 or key >= bufferCount() or automatic(key)
+                    or stride(key) != 1 => false;
+            }
+            opcode(at - 5) != 105 or knownAddress(operand(at),108,operand(at - 5)) == 0xffff_ffff => false;
+        }
+        op != 108 and op != 103 and op != 105 and op != 115 and op != 99 and op != 126
+            and op != 128 and op != 129 and op != 130 and op != 97
+            and op != 71 and op != 80 and op != 83 and op != 65
+            and op != 89 and op != 100 and !(op >= 141 and op <= 146) and !simpleOperator(op) => false;
+    }
+    true;
+}
+// Each change fits a word: distance in instructions, then 24 bits
+// of XOR. A mixed slot step often varies only in its second operation.
+// Keep the low half intact in that case. Up to 252 words fit in the
+// directory byte for edits to a referenced function. A new delta
+// may use the larger scratch area shared with output, up to 3072
+// words at 49152..61440. The scanner keeps the next 4096 bytes.
+bodyChanges(base, frame) = {
+    last := 0;
+    count := 0;
+    each i < (here() - frame) / 5 {
+        at = frame +% 5 *% i;
+        prior = base +% 5 *% i;
+        op = opcode(at);
+        op != mem[prior] => 0xffff_ffff;
+        bits = operand(at) ^ mem[prior +% 1:le32];
+        when bits != 0 {
+            when op == 105 and i + 1 < (here() - frame) / 5 and opcode(at + 5) == 108 {
+                knownAddress(operand(at + 5),108,operand(at)) == 0xffff_ffff => 0xffff_ffff;
+            }
+            when op == 99 {
+                dest = operand(at);
+                dest < 10 or dest >= frame or opcode(dest) != 70 => 0xffff_ffff;
+                shape = operand(dest);
+                oldDest = mem[prior + 1:le32];
+                shape != operand(oldDest) => 0xffff_ffff;
+                !stackShape(shape) and (registerKind(dest) != 0 or registerKind(oldDest) != 0)
+                    => 0xffff_ffff;
+            }
+            op != 99 and op != 105 and op != 130 and op != 80 and op != 97 and op != 65 => 0xffff_ffff;
+            op == 130 and (bits & 65535) != 0 => 0xffff_ffff;
+            word = { op == 130 => bits >> 16; bits; };
+            word > 0x00ff_ffff or count == 3072 => 0xffff_ffff;
+            // A sparse edit can be many hundreds of instructions into a
+            // shared body. Advance in 255-instruction steps with a zero
+            // XOR mask. These steps work identically in both directions.
+            when i - last > 255 {
+                extra = (i - last - 1) / 255;
+                count + extra >= 3072 => 0xffff_ffff;
+                each j < extra { mem[49152 + (count + j) * 4:le32] -> 255; }
+                last -> last + 255 * extra;
+                count -> count + extra;
+            }
+            // At most 3072 entries. The high 24 bits and the byte
+            // distance are disjoint even at the largest legal mask.
+            mem[49152 +% (count << 2):le32] -> (word << 8) | (i -% last);
+            last -> i;
+            count -> count +% 1;
+        }
+    }
+    count;
+}
+// An edit to the reference must leave all dependent functions unchanged.
+// A bounded list after the spelling offsets maps the current body back
+// to the original shared sequence. It is never replayed as source names.
+isReference(item) = mem[item + 23] == 2 or mem[item + 23] >= 4;
+corrections(dir, item) = dir + 720940 + (mem[item + 32:le32] + mem[item + 36:le32]) * 4;
+// Both the saved copy and the instruction stream use byte addresses.
+// A directory change advances by <=255 instructions in a validated
+// body in the 64 MiB arena. These offsets cannot overflow a u32.
+toggleWord(prev, gapSize, bits) = {
+    pos = prev +% gapSize *% 5;
+    // A normal mask covers the three low operand bytes. Read those
+    // with the opcode and leave the opcode byte unchanged. A mixed
+    // slot change includes the fourth byte and uses the whole operand.
+    word = mem[pos:le32];
+    (word & 255) == 130 => {
+        arg = pos +% 1;
+        mem[arg:le32] -> mem[arg:le32] ^ (bits << 16);
+        pos;
+    }
+    mem[pos:le32] -> word ^ (bits << 8);
+    pos;
+}
+toggleReference(dir, item, addr) = {
+    tag = mem[item + 23];
+    tag < 4 => 0;
+    start = corrections(dir, item);
+    pos := addr;
+    each i < tag - 3 {
+        diff = mem[start + i * 4:le32];
+        updated = toggleWord(pos, diff & 255, diff >> 8);
+        pos -> updated;
+    }
+    0;
+}
+referenceChanges(dir, item, addr, frame) = {
+    do toggleReference(dir, item, addr);
+    n = bodyChanges(addr, frame);
+    do toggleReference(dir, item, addr);
+    n;
+}
+// The distance is always positive. Two small changes (5 bits of
+// distance and 11 bits of XOR each) fit in one operand.
+shortChange(delta) = (delta & 255) < 32 and delta < 524288;
+packChange(delta) = (delta >> 8) * 32 + (delta & 31);
+saveChanges(n) [i = 0] = {
+    i == n => 0;
+    a = mem[49152 + 4 * i:le32];
+    when i + 1 < n and shortChange(a) {
+        b = mem[49156 + 4 * i:le32];
+        shortChange(b) => {
+            do emit(132, packChange(a) + (packChange(b) << 16));
+            next i + 2;
+        }
+    }
+    do emit(0, a);
+    next i + 1;
+}
+// Each adjacent pair of short changes costs one JIR word instead of
+// two. Count only as many pairs as needed for a twofold reduction.
+// Dense literal expressions can change half their operands yet occupy
+// barely a quarter of the space after packing.
+bodyFits(n,bytes) = {
+    n > 3072 => false;
+    limit = bytes / 10;
+    n+2 <= limit => true;
+    n+4 > 2*limit => false;
+    matched [i=0, pairsLeft=n+2-limit] = {
+        pairsLeft == 0 => true;
+        i + 2*pairsLeft > n => false;
+        shortChange(mem[49152+i*4:le32]) and shortChange(mem[49156+i*4:le32]) =>
+            next i+2, pairsLeft-1;
+        next i+1, pairsLeft;
+    };
+    matched;
+}
+shareBody(frame, index) = {
+    here() - frame < 640 => 0;
+    !stackShape(operand(frame)) and registerKind(frame) != 0 => 0;
+    // A validated base supplies the entire opcode sequence. Every
+    // differing call is checked below, so a shared match does not
+    // require a second scan of the same body.
+    each back < 4 {
+        back >= index => { bodyCandidate(frame) => 1; 0; }
+        prior = bodyEntry(index - back - 1);
+        kindByte = mem[prior + 23];
+        when kindByte != 0 {
+            ref = { kindByte == 3 => operand(bodyStart(prior) + 5) & 65535; index - back - 1; };
+            base = bodyEntry(ref);
+            start = bodyStart(base);
+            when bodyEnd(base) - start == here() - frame {
+                n = referenceChanges(directory(), base, Layout.instructions + start, frame);
+                bodyFits(n,here()-frame) => {
+                    when mem[base + 23] == 1 { mem[base + 23] -> 2; }
+                    mem[152:le32] -> frame + 5;
+                    header = simple(131);
+                    do saveChanges(n);
+                    do fix(header, (((here() - header - 5) / 5) << 16) + ref);
+                    3;
+                }
+            }
+        }
+    }
+    bodyCandidate(frame) => 1;
+    0;
+}
+// The compiler owns one buffer per session. Apply and undo the same
+// differences before moving to the next body. The original frame has
+// no incoming labels except F, which is never overwritten.
+toggleDeltas(at, base, stopAt) [cur = at +% 5, pos = base] = {
+    cur == stopAt => 0;
+    pair = mem[cur +% 1:le32];
+    mem[cur] == 132 => {
+        middle = toggleWord(pos, pair & 31, (pair >> 5) & 2047);
+        next cur +% 5, toggleWord(middle, (pair >> 16) & 31, pair >> 21);
+    }
+    next cur +% 5, toggleWord(pos, pair & 255, pair >> 8);
+}
+toggleBody(at, item, count) = {
+    addr = Layout.instructions + bodyStart(item);
+    do toggleReference(directory(), item, addr);
+    start = Layout.instructions + at;
+    toggleDeltas(start, addr, start +% 5 +% count *% 5);
+}
+nativeBodyDelta(at, arg) = {
+    arm = isArm();
+    item = bodyEntry(arg & 65535);
+    base = bodyStart(item);
+    count = arg >> 16;
+    do toggleBody(at, item, count);
+    each i in 1..(bodyEnd(item) - base) / 5 { do nativeInstruction(base + 5 * i, arm); }
+    do toggleBody(at, item, count);
+    combine(count);
+}
+wasmBodyDelta(at, arg) = {
+    item = bodyEntry(arg & 65535);
+    base = bodyStart(item);
+    count = arg >> 16;
+    do toggleBody(at, item, count);
+    do wasmBody(base + 5, bodyEnd(item));
+    do toggleBody(at, item, count);
+    (count + 1) * 5;
+}
+
+// A session accepts a full source, then byte range replacements. Directories
+// alternate, so a change in the number of names cannot overwrite a later entry.
+// Each entry stores source bounds, line count, instruction bounds, result kind,
+// arity, reuse eligibility, a slice of spelling offsets and a write mask.
+cacheIndex() = mem[228:le32];
+editIndex() = mem[236:le32];
+cachedNames() = mem[248:le32];
+oldEntry(i) = oldDirectory() + i * 44;
+invalidateTail() = { mem[232:le32] -> 0; 0; }
+
+replayFunction(id, prior, shift) = {
+    mem[effectSlot(id):le32] -> mem[prior + 40:le32];
+    mem[id + 4:le32] -> mem[prior + 20:le32] & 65535;
+    mem[readSlot(id):le32] -> mem[prior + 28:le32];
+    mem[id + 8:le32] -> here();
+    mem[id + 12:le32] -> mem[prior + 24:le32];
+    names = oldDirectory() + 720940 + mem[prior + 32:le32] * 4;
+    each i < mem[prior + 36:le32] {
+        do nameToken(mem[names + i * 4:le32] +% shift);
+    }
+    mem[152:le32] -> mem[prior + 16:le32];
+    mem[128:le32] -> mem[prior + 4:le32] +% shift;
+    mem[136:le32] -> lineNumber() + mem[prior + 8:le32];
+    mem[320:le32] -> mem[320:le32] + 1;
+    advance();
+}
+
+// On a record edit keep only functions whose instructions have changed.
+// The scratch area is shared with ordinary single-function patches. There
+// is no second image. If a body will not fit, fall back to full emission.
+saveCandidate(start, end) = {
+    at = mem[508:le32];
+    at == 0 => 0;
+    at + 8 + end - start > textState() => { mem[508:le32] -> 0; 0; }
+    mem[at:le32] -> start;
+    mem[at + 4:le32] -> end;
+    copy mem[Layout.instructions + start..Layout.instructions + end] into mem[at + 8];
+    0;
+}
+keepCandidate(start) = {
+    at = mem[508:le32];
+    at == 0 => 0;
+    each i < (here() - start) / 5 {
+        pos = start + 5 * i;
+        old = at + 8 + 5 * i;
+        opcode(pos) != mem[old] or operand(pos) != mem[old + 1:le32] => {
+            mem[508:le32] -> at + 8 + here() - start;
+            0;
+        }
+    }
+    0;
+}
+
+// An object edit block is outside the cached method source ranges. Its
+// instructions immediately precede the first method. A new record layout
+// can change a private check without changing either method body.
+saveLawFrame(frame) = {
+    editIndex() != 0xffff_fffe or cacheIndex() >= mem[232:le32] => 0;
+    end = mem[oldEntry(cacheIndex()) + 12:le32];
+    end <= frame => { do invalidateTail(); 0; }
+    do saveCandidate(frame, end);
+    end;
+}
+finishLawFrame(frame, end) = {
+    here() != end => invalidateTail();
+    keepCandidate(frame);
+}
+
+// One status bit adds no signature entry. A plain fallible function
+// is neither inlined in development nor dependent on a signature table.
+// A changed status contract is still caught by the full flags comparison.
+simpleSessionShape(id) = (flags(id) & 0xefff_ff00) == 0;
+
+// Keep corrections out of the spelling count. When the directory is
+// full we can drop them and rebuild the remaining functions instead.
+saveReference(item, prior, reuse:bool) = {
+    count = mem[item + 23] - 3;
+    cachedNames() + count > 49151 => {
+        mem[item + 23] -> 1;
+        invalidateTail();
+    }
+    src = { reuse => corrections(oldDirectory(), prior); 49152; };
+    copy mem[src..src + 4 * count] into mem[corrections(directory(), item)];
+    mem[248:le32] -> cachedNames() + count;
+    0;
+}
+
+
+// A one-shot build needs the same body proof, but has no edits to
+// replay. Keep only the frame boundaries and the reference kind.
+// Never retain spelling offsets, callbacks or an old image.
+briefFunction(id) = {
+    index = cacheIndex();
+    index >= 16384 or methodOwner() != 0 or mem[1144:le32] != 0
+        or mem[180:le32] != 0 => parseFunction(id);
+    frame = here();
+    mem[1160] -> 0;
+    mem[368] -> 0;
+    do parseFunction(id);
+    here() - frame < 640 or mem[180:le32] != 0 or mem[1160] != 0
+        or mem[368] != 0 or !simpleSessionShape(id) or pureFunction(id) => 0;
+    shared = shareBody(frame, index);
+    shared == 0 => 0;
+    item = bodyEntry(index);
+    mem[item + 12:le32] -> frame;
+    mem[item + 16:le32] -> here();
+    mem[item + 23] -> shared;
+    mem[228:le32] -> index + 1;
+    0;
+}
+
+sessionFunction(id) = {
+    index = cacheIndex();
+    index > 16384 => failTooLarge();
+    item = directory() + index * 44;
+    prior = oldEntry(index);
+    start = mem[220:le32];
+    frame = here();
+    firstLine = lineNumber();
+    firstName = cachedNames();
+    firstRule = ruleEnd();
+    pendingBefore = mem[180:le32];
+    printedBefore = mem[200:le32];
+    layout = editIndex() == 0xffff_fffe;
+    shift = {
+        index > editIndex() or layout and mem[prior:le32] >= mem[244:le32] => mem[240:le32];
+        0;
+    };
+
+    // Edits to names, rules, the buffer, or the inter-declaration gap
+    // invalidate all following declarations. Never assume a symbol is free.
+    when index < mem[232:le32] {
+        when start != mem[prior:le32] +% shift or frame != mem[prior + 12:le32]
+            or index == editIndex() and mem[244:le32] <= cursor() {
+            do invalidateTail();
+        }
+    }
+    reuse = index < mem[232:le32] and index != editIndex()
+        and pendingBefore == 0 and kind(id) == 0 and mem[prior + 22] != 0
+        and (!layout or mem[prior + 22] == 1)
+        and (mem[prior + 22] != 3 or methodOwner() != 0 and index < editIndex()
+            and ((mem[prior + 20:le32] & 65535) < 4096
+                or (mem[prior + 20:le32] & 65535) == methodOwner() / 16));
+    // Only the current function needs its set of interned names.
+    // Reuse one byte per symbol across both directories. Serial zero
+    // means inactive, and no live marks survive the 255-function wrap.
+    serial = index % 255 + 1;
+    when serial == 1 {
+        each i < 4096 { mem[directoryStart() + 983040 + i * 4:le32] -> 0; }
+    }
+    mem[216] -> serial;
+    mem[368] -> 0;
+    mem[1160] -> 0;
+    shared := 0;
+    when reuse {
+        shared -> mem[prior + 23];
+        mem[368] -> mem[prior + 22] - 1;
+        do replayFunction(id, prior, shift);
+    }
+    when !reuse {
+        // Changing a reader can affect the IR of any later caller.
+        // Check both versions, including a change into or out of this shape.
+        reader = index < mem[232:le32] and !isReference(prior)
+            and readShape(frame, bodyEnd(prior)) != 0;
+        referenced = index < mem[232:le32] and isReference(prior);
+        when referenced and index != editIndex() { do invalidateTail(); }
+        when index < mem[232:le32] {
+            savedEnd = mem[prior + 16:le32];
+            when layout { do saveCandidate(frame, savedEnd); }
+            mem[212:le32] -> savedEnd;
+            mem[208:le32] -> savedEnd;
+        }
+        do parseFunction(id);
+        when target() != 63 and mem[1144:le32] == 0 and mem[368] == 0
+            and methodOwner() == 0 and pendingBefore == 0 and mem[180:le32] == 0
+            and simpleSessionShape(id) and mem[1160] == 0 and !pureFunction(id) {
+            when referenced and index < mem[232:le32] and here() == bodyEnd(prior)
+                and here() - frame <= Layout.patchLimit and bodyCandidate(frame) {
+                n = referenceChanges(oldDirectory(), prior, directory() + Layout.patchStart, frame);
+                when n <= 252 {
+                    tag = { n == 0 => 2; n + 3; };
+                    shared -> tag;
+                }
+            }
+            when shared == 0 {
+                choice = shareBody(frame, index);
+                shared -> choice;
+            }
+        }
+        when referenced and (shared < 2 or shared == 3) { do invalidateTail(); }
+        protectedEnd = mem[208:le32];
+        mem[208:le32] -> 0;
+        when index < mem[232:le32] {
+            delta = { index == editIndex() => mem[240:le32]; shift; };
+            when protectedEnd == 0 or here() != mem[prior + 16:le32]
+                or mem[224:le32] != mem[prior + 4:le32] +% delta
+                or kind(id) != (mem[prior + 20:le32] & 65535) or flags(id) != mem[prior + 24:le32]
+                or mem[readSlot(id):le32] != mem[prior + 28:le32]
+                or mem[effectSlot(id):le32] != mem[prior + 40:le32]
+                or reader or readShape(frame, here()) != 0
+                or index == editIndex() and !simpleSessionShape(id) {
+                do invalidateTail();
+            }
+            when index < mem[232:le32] {
+                when layout {
+                    saved = mem[508:le32];
+                    do keepCandidate(frame);
+                    // An inlined callee can affect callers whose own source
+                    // has no record accesses. Require identical code.
+                    when pureFunction(id) and (saved == 0 or saved != mem[508:le32]) {
+                        do invalidateTail();
+                    }
+                }
+                when protectedEnd > here() {
+                    copy mem[tailBackup()..tailBackup() + protectedEnd - here()]
+                        into mem[Layout.instructions + here()];
+                }
+            }
+        }
+    }
+    mem[216] -> 0;
+
+    // The token immediately after the function belongs to the next one.
+    end = mem[224:le32];
+    when cachedNames() > firstName and cachedNames() <= 49151
+        and mem[directory() + 720936 + 4 * cachedNames():le32] >= end {
+        mem[248:le32] -> cachedNames() - 1;
+    }
+    mem[item:le32] -> start;
+    mem[item + 4:le32] -> end;
+    mem[item + 8:le32] -> mem[140:le32] - firstLine;
+    mem[item + 12:le32] -> frame;
+    mem[item + 16:le32] -> here();
+    mem[item + 20:le32] -> kind(id);
+    mem[item + 23] -> shared;
+    mem[item + 24:le32] -> flags(id);
+    // Reparse all unresolved forward edges and decimal helper fixups.
+    mem[item + 28:le32] -> mem[readSlot(id):le32];
+    when pendingBefore == 0 and mem[180:le32] == 0 and printedBefore == mem[200:le32]
+        and mem[1160] == 0 and cachedNames() <= 49151 {
+        when simpleSessionShape(id) and firstRule == ruleEnd() {
+            when kind(id) >= 4096 { mem[368] -> 1; }
+            mem[item + 22] -> 1 + mem[368];
+        }
+        // A method can have effect and result flags even when its inputs
+        // need no signature table. Reuse only the unchanged source prefix,
+        // never past an edit or across a record layout change.
+        when methodOwner() != 0 and (flags(id) & 0x0fff_ff00) == 0 and firstRule == ruleEnd()
+            and (kind(id) < 4096 or kind(id) == methodOwner() / 16) {
+            mem[item + 22] -> 3;
+        }
+    }
+    mem[item + 32:le32] -> firstName;
+    mem[item + 36:le32] -> cachedNames() - firstName;
+    mem[item + 40:le32] -> mem[effectSlot(id):le32];
+    when shared >= 4 { do saveReference(item, prior, reuse); }
+    mem[228:le32] -> index + 1;
+    0;
+}
+
+// Use the high end of the instruction area when it holds both arrays.
+// Preserve 128 bytes for temporary optimizer writes and frame lookahead.
+// With larger instruction streams use the free tail of the source area.
+// Duplicate literals can touch scratch below the final descriptor.
+sessionLabels() = {
+    roof = { mem[316:le32] < textCursor() => mem[316:le32]; textCursor(); };
+    bytes = here() - codeOrigin();
+    bytes <= Layout.splitLimit and Layout.instructions + here() + bytes + 128 <= roof
+        => roof - here();
+    sourceEnd() + 8 + bytes > directoryStart() => failTooLarge();
+    directoryStart() - here();
+}
+sessionInvalid() = { print "Jalium: invalid session frame"; stop 64; }
+frameNumber() = {
+    read into mem[1792..1796] != 4 => sessionInvalid();
+    mem[1792:le32];
+}
+readSourcePart(start, n) = {
+    read into mem[start..start + n] != n => sessionInvalid();
+    checkSourceBytes(start, n);
+}
+// A field-list edit cannot add declarations or comment out later text.
+// Recheck all signatures, constructors and field reads on any such change.
+// Complex edits take the ordinary full path.
+plainFields(start, n) = {
+    each i < n {
+        c = mem[start + i];
+        c > 32 and c != ',' and c != ':' and !isWord(c) => false;
+    }
+    true;
+}
+editedFunction(at, removed) = {
+    each i < mem[372:le32] {
+        left = mem[7200 + i * 8:le32];
+        right = mem[7204 + i * 8:le32];
+        at >= left and at + removed <= right and plainFields(left, right - left) => 0xffff_fffe;
+    }
+    each i < cacheIndex() {
+        item = directory() + 44 * i;
+        at > mem[item:le32] and at + removed <= mem[item + 4:le32]
+            and at < mem[item + 4:le32] => i;
+    }
+    0xffff_ffff;
+}
+
+// Use the gap between the name list and its marks for a single saved body.
+// Larger functions still participate in front-end reuse.
+saveInstructions(index, dest) = {
+    item = directory() + 44 * index;
+    start = mem[item + 12:le32];
+    n = mem[item + 16:le32] - start;
+    n > Layout.patchLimit => 0;
+    copy mem[Layout.instructions + start..Layout.instructions + start + n] into mem[dest + Layout.patchStart];
+    0;
+}
+
+resetSession(kindByte, size, edit, at, delta) = {
+    oldCount = cacheIndex();
+    originDelta = sourceOrigin(size);
+    start = Layout.directoryA + originDelta;
+    newBase = { directory() == start => start + Layout.MiB; start; };
+    previous = { position() > mem[324:le32] => position(); mem[324:le32]; };
+    oldSize = position();
+    // Byte 345 distinguishes ordinary, compact, partitioned and byte-run images.
+    // Neither compact form retains patchable backend labels. Byte 346
+    // carries the previous form across the session-state reset.
+    oldCode = { mem[345] != 0 => 0; here(); };
+    preview = { edit < oldCount or edit == 0xffff_fffe => mem[345]; 0; };
+    oldTexts = textCursor();
+    imports = mem[260:le32];
+    shifted = mem[360];
+    socketEntry = tcpUsed();
+    when edit < oldCount { do saveInstructions(edit, newBase); }
+    each i < 128 { mem[i * 4:le32] -> 0; }
+    each i < 1024 { mem[8192 + i * 4:le32] -> 0; }
+    each i < 16384 {
+        mem[65536 + i * 16:le32] -> 0;
+        mem[65540 + i * 16:le32] -> 0;
+    }
+    mem[324:le32] -> previous;
+    mem[328:le32] -> oldSize;
+    mem[332:le32] -> oldCode;
+    mem[346] -> preview;
+    mem[8404:le32] -> oldTexts;
+    mem[336:le32] -> imports;
+    mem[340] -> shifted;
+    mem[8228:le32] -> socketEntry;
+    mem[196:le32] -> kindByte;
+    mem[136:le32] -> 1;
+    mem[128:le32] -> Layout.source;
+    mem[132:le32] -> Layout.source + size;
+    mem[sourceEnd():le32] -> 0;
+    mem[sourceEnd() + 4:le32] -> 0;
+    mem[204] -> 1;
+    when edit < oldCount or edit == 0xffff_fffe { mem[232:le32] -> oldCount; }
+    mem[236:le32] -> edit;
+    mem[240:le32] -> delta;
+    mem[244:le32] -> at;
+    mem[252:le32] -> newBase;
+    when edit == 0xffff_fffe { mem[508:le32] -> newBase + Layout.patchStart; }
+    0;
+}
+
+fieldSeparators(start, n) = {
+    count := 0;
+    each i < n { when mem[start + i] == ',' { count -> count + 1; } }
+    count;
+}
+sessionEdit() = {
+    mem[204] == 0 => sessionInvalid();
+    offset = frameNumber();
+    removed = frameNumber();
+    n = frameNumber();
+    size = sourceEnd() - Layout.source;
+    offset > size or removed > size - offset => sessionInvalid();
+    n > Layout.sessionMax - sourceEnd() + removed => failTooLarge();
+    at = Layout.source + offset;
+    edit = editedFunction(at, removed);
+    commas = { edit == 0xffff_fffe => fieldSeparators(at, removed); 0; };
+    when n != removed { copy mem[at + removed..sourceEnd()] into mem[at + n]; }
+    mem[136:le32] -> 1;
+    do readSourcePart(at, n);
+    // Changing the field count also changes the element stride and the
+    // bases of later owners, even when no instruction operands change.
+    selected = {
+        sourceOrigin(size - removed + n) != codeOrigin() => 0xffff_ffff;
+        edit == 0xffff_fffe and (!plainFields(at, n) or fieldSeparators(at, n) != commas) => 0xffff_ffff;
+        edit;
+    };
+    resetSession(target(), size - removed + n, selected, at, n -% removed);
+}
+sessionSource(cmd) = {
+    cmd == '+' => sessionEdit();
+    n = frameNumber();
+    mem[136:le32] -> 1;
+    n > Layout.sessionMax - Layout.source => failTooLarge();
+    do readSourcePart(Layout.source, n);
+    resetSession(cmd, n, 0xffff_ffff, 0, 0);
+}
+// A reference consists of the instruction offset and its relocated value.
+// Compare every pair, including duplicates. Equal payload lengths alone
+// cannot prove that a different deduplication left other functions intact.
+textState() = directory() + Layout.textState;
+cacheTextAddress(at, address) = {
+    state = textState();
+    end = mem[state:le32];
+    end == 0 => 0;
+    cachedNames() >= 49151 or 720940 + cachedNames() * 4 + 8 > end => {
+        mem[state:le32] -> 0;
+        0;
+    }
+    mem[state:le32] -> end - 8;
+    mem[directory() + end - 8:le32] -> at;
+    mem[directory() + end - 4:le32] -> address;
+    0;
+}
+sessionTexts() = {
+    state = textState();
+    mem[state:le32] -> Layout.patchStart;
+    do placeTexts();
+    mem[state + 12:le32] -> labelBase();
+    mem[state + 16:le32] -> textBase();
+    mem[state + 20:le32] -> textBytes();
+    0;
+}
+sameTextLayout() = {
+    textCursor() == Layout.image => mem[8404:le32] == Layout.image;
+    mem[8404:le32] == Layout.image => false;
+    state = textState();
+    prior = oldDirectory() + Layout.textState;
+    start = mem[state:le32];
+    start == 0 or start != mem[prior:le32] => false;
+    each i in 3..6 {
+        mem[state + i * 4:le32] != mem[prior + i * 4:le32] => false;
+    }
+    each i < (Layout.patchStart - start) / 4 {
+        at = start + i * 4;
+        mem[directory() + at:le32] != mem[oldDirectory() + at:le32] => false;
+    }
+    mem[state + 4:le32] -> mem[prior + 4:le32];
+    mem[state + 8:le32] -> mem[prior + 8:le32];
+    true;
+}
+
+// Only after the code patch succeeds, update the affected bytes and
+// re-sign changed pages. Data-only edits must report a patch as well.
+patchTexts(mode) = {
+    textBytes() == 0 => mode;
+    start = mem[textState() + 4:le32];
+    first := Layout.imageBytes;
+    last := 0;
+    done [node = textHead()] = {
+        node == 0 => 0;
+        n = mem[node:le32];
+        dest = start + mem[node + 8:le32] - 1;
+        each i < n {
+            c = mem[node + 11 + n - i];
+            when mem[Layout.image + dest + i] != c {
+                mem[Layout.image + dest + i] -> c;
+                when dest + i < first { first -> dest + i; }
+                when dest + i > last { last -> dest + i; }
+            }
+        }
+        next mem[node + 4:le32];
+    };
+    first > last => mode;
+    when isDarwin() { do signPages(first / 4096, last / 4096, 0); }
+    1;
+}
+
+// A literal or a folded delta can change without changing control flow,
+// calls, imports or the frame shape. Recheck all operands after backpatching.
+
+// Instructions may now share one machine operation. Re-emit just the
+// function when a literal or local changes, checking all incoming labels
+// against the previous image. A changed layout takes the full route.
+nativeCodeEnd() = {
+    // A shared decimal formatter follows the last development frame.
+    !isRelease() and mem[200:le32] != 0 => mem[8464:le32];
+    isLinux() => read32(96);
+    isDarwin() => read32(224) + read32(216);
+    finish = 512 + read32(400);
+    isArm() and finish > 1044992 => finish - 40;
+    finish;
+}
+patchFunction(start, end) = {
+    constantProgram() => {
+        do seek(label(codeOrigin() + 15));
+        do constantValueCode(operand(codeOrigin() + 15));
+        position() == label(codeOrigin() + 20);
+    }
+    when isWindows() {
+        mem[284:le32] -> read32(444) - 4096 + 512;
+        mem[292:le32] -> 512 + read32(400) - 40;
+    }
+    mem[280] -> 1;
+    mem[296:le32] -> 0;
+    mem[300:le32] -> 0;
+    arm = isArm();
+    when arm { do chainReset(); }
+    finish = { end == here() => nativeCodeEnd(); label(end); };
+    do seek(label(start));
+    each i < (end - start) / 5 {
+        at = start + i * 5;
+        saved = label(at);
+        do nativeInstruction(at, arm);
+        // REX prefixes can move between two local accesses when fields
+        // change order. Only incoming edges and the frame boundaries
+        // require stable addresses. All other labels were re-emitted.
+        label(at) != saved and (at == start or mem[labelBase() + 4 + at] == 1) => false;
+    }
+    position() == finish;
+}
+patchBody(start, end, backup) = {
+    n = end - start;
+    n > Layout.patchLimit => 0;
+    changed := 0;
+    // A counter step in a register loop may set flags for its backedge.
+    // Replaying a delta also visits the reference's interior labels.
+    // Use its frame boundaries for the next patch to the reference.
+    whole := !isWasm() and (registerCallee(start)
+        // A promoted add/sub is a single register instruction. Replay
+        // the prologue to recover the mapping before patching this body.
+        or isArm() and operand(start) < 65536 and (operand(start) & 255) >= 4
+        or editIndex() < cacheIndex() and isReference(bodyEntry(editIndex())));
+    // An immediate may cross the range of the leading register guard.
+    whole and mem[labelBase() + 4 + start] >= 9 and registerKind(start) != mem[labelBase() + 4 + start] => 0;
+    // The same delta header can describe an odd or even number of
+    // corrections. A one-word tail may turn into a pair or vice versa.
+    // These are payload records, never instructions or branch targets.
+    delta = n >= 10 and opcode(start + 5) == 131 and mem[backup + 5] == 131
+        and operand(start + 5) == mem[backup + 6:le32];
+    each i < n / 5 {
+        at = start + i * 5;
+        op = opcode(at);
+        prior = mem[backup + 5 * i];
+        when op != prior {
+            !delta or i < 2 or op != 0 and op != 132 or prior != 0 and prior != 132 => 0;
+            changed -> 1;
+            whole -> true;
+        }
+        when operand(at) != mem[backup + 5 * i + 1:le32] {
+            op != 105 and op != 65 and op != 80 and op != 97 and op != 103 and op != 115 and op != 130
+                and !((op == 0 or op == 132) and delta and i >= 2) => 0;
+            changed -> 1;
+            when op != 65 and op != 80 { whole -> true; }
+        }
+    }
+    changed == 0 => 2;
+    isWasm() => {
+        shift = mem[340];
+        startPos = label(start + 5);
+        finish = {
+            end != here() => label(end + 5) +% shift;
+            textBytes() != 0 => mem[textState() + 8:le32];
+            mem[328:le32];
+        };
+        do seek(startPos +% shift);
+        mem[268:le32] -> 0;
+        mem[260:le32] -> mem[336:le32];
+        do preparePool();
+        do wasmBody(start, end);
+        do wasmEndFrame();
+        // wasmFrame recorded the physical offset during rewriting. Keep
+        // the original coordinate for later edits to this and prior frames.
+        do setLabel(start + 5, startPos);
+        finish != position() => 0;
+        1;
+    }
+    // Whether a checked leaf preserves W17 affects later callers.
+    isArm() and opcode(start + 5) == 139 => 0;
+    // A zero-arity load may have been inlined at several call sites.
+    isArm() and n == 20 and operand(start) == 0 and opcode(start + 5) == 105 => 0;
+    first := 0xffff_ffff;
+    last := 0;
+    when whole {
+        low = { constantProgram() => label(codeOrigin() + 15); label(start); };
+        first -> low / 4096;
+        !patchFunction(start, end) => 0;
+        high = position();
+        last -> (high - 1) / 4096;
+    }
+    when !whole {
+        do startFrame(start);
+        each i < n / 5 {
+            at = start + i * 5;
+            when operand(at) != mem[backup + 5 * i + 1:le32] {
+                address = seek(label(at));
+                when first == 0xffff_ffff { first -> address / 4096; }
+                when isArm() { do armInstruction(opcode(at), operand(at)); }
+                when !isArm() { do xInstruction(opcode(at), operand(at)); }
+                position() != label(at + 5) => 0;
+                after = position();
+                last -> (after - 1) / 4096;
+            }
+        }
+    }
+    when isDarwin() {
+        when editIndex() != 0xffff_fffe { do signPages(first, last, 0); }
+        when editIndex() == 0xffff_fffe {
+            each page in first..last + 1 { mem[49152 + page] -> 1; }
+        }
+    }
+    1;
+}
+patchLayout() = {
+    limit = mem[508:le32];
+    limit == 0 => 0;
+    when isDarwin() {
+        each i < read32(136) / 4096 + 1 { mem[49152 + i] -> 0; }
+    }
+    mode [at = directory() + Layout.patchStart, result = 2] = {
+        at == limit => result;
+        start = mem[at:le32];
+        end = mem[at + 4:le32];
+        state = patchBody(start, end, at + 8);
+        state == 0 => 0;
+        state == 1 => next at + 8 + end - start, 1;
+        next at + 8 + end - start, result;
+    };
+    // Signing reuses the parser's owner descriptors, so wait until all
+    // patches have succeeded and a full rebuild is no longer possible.
+    when mode == 1 and isDarwin() { do signPages(0, read32(136) / 4096, 1); }
+    mode;
+}
+tryImage() = {
+    target() == 63 or cacheIndex() != mem[232:le32] or here() != mem[332:le32] => 0;
+    !sameTextLayout() => 0;
+    editIndex() == 0xffff_fffe => patchLayout();
+    editIndex() >= cacheIndex() => 0;
+    item = oldEntry(editIndex());
+    patchBody(mem[item + 12:le32], mem[item + 16:le32], directory() + Layout.patchStart);
+}
+// A session retains the original source, directories and JIR. The
+// compact program and its labels temporarily occupy two 68 KiB spans
+// (64 KiB plus at most eight 165-byte bodies and one cycle helper).
+// Preserve both spans and the original entry below the new literals.
+module Preview {
+    prefix = 2 * 68 * 1024;
+    backup = Layout.image - 256 * 1024;
+    savedEntry = backup + prefix;
+}
+devKeep(start, end) = {
+    copy mem[Layout.instructions..Layout.instructions + Preview.prefix] into mem[Preview.backup];
+    copy mem[Layout.instructions + start..Layout.instructions + end] into mem[Preview.savedEntry];
+    0;
+}
+// Summarize one unary word update. Some functions explicitly bind
+// the argument to a local before updating and returning that same
+// local. Check the whole path up to the return, including its ABI.
+devStep(frame,limit) = {
+    frame + 25 > limit or opcode(frame) != 70 => 0;
+    shape = operand(frame);
+    shape != 256 and shape != 257 => 0;
+    a = { opcode(frame+5) == 78 => frame+10; frame+5; };
+    !scanOp(a,0,103,129) => 0;
+    p = { shape == 256 => a+5; a+15; };
+    p+15 > limit or opcode(p) != 105 => 0;
+    op = opcode(p+5);
+    !(op >= 141 and op <= 143 or op == 43 or op == 45 or op == 42
+        or op == 38 or op == 94 or op == 124) => 0;
+    shape == 256 => { scanOp(p,2,82,1) => p; 0; }
+    p+25 > limit or !scanOp(a,1,115,1) or !scanOp(a,2,103,1)
+        or !scanOp(p,2,115,1) or !scanOp(p,3,103,1) or !scanOp(p,4,82,1) => 0;
+    p;
+}
+// The same monotonicity rule as foldMonotone. Combining checked
+// subtractions adds their magnitudes. A zero multiplier must never
+// hide an earlier trap. The unchecked operations are associative
+// (subtraction is again a sum of magnitudes).
+devJoin(op,prior,amount) = {
+    op == 143 => { amount != 0 and prior <= 0xffff_ffff/amount; }
+    op == 141 or op == 142 => prior <= 0xffff_ffff-amount;
+    true;
+}
+devAmount(op,a,b) = {
+    op == 42 or op == 143 => a*%b;
+    op == 38 => a & b;
+    op == 94 => a ^ b;
+    op == 124 => a | b;
+    a+%b;
+}
+// Keep the parsed entry and its callees intact. A new, straight-line
+// entry is staged after the original JIR. Only literal-true single
+// assignment guards may disappear. Even a temporary that could be
+// read after the run receives the same final value.
+devLinear(start,end,limit) = {
+    do emit(70,operand(start));
+    result [at=start+5,previous=0,last=0,joins=0] = {
+        at == end => joins;
+        at > end or here()-limit > 65000 => 0;
+        op = opcode(at);
+        guarded = op == 105 and operand(at) == 1 and at+25 <= end and opcode(at+5) == 90;
+        body = { guarded => at+10; at; };
+        when body+15 <= end and opcode(body) == 103 and opcode(body+5) == 99 and opcode(body+10) == 115 {
+            slotNo = operand(body);
+            temp = operand(body+10);
+            relay = temp != slotNo;
+            after = { relay => body+25; body+15; };
+            when slotNo > 0 and slotNo <= 128 and temp > 0 and temp <= 128 and after <= end
+                and (!relay or scanOp(body,3,103,temp) and scanOp(body,4,115,slotNo))
+                and (!guarded or operand(at+5) == after and (!isWasm() or after < end and opcode(after) == 69)) {
+                step = devStep(operand(body+5),limit);
+                step != 0 => {
+                    nextAt = { guarded and isWasm() => after+5; after; };
+                    kindOp = opcode(step+5);
+                    amount = operand(step);
+                    tag = kindOp*65536+slotNo*256+temp;
+                    previous == tag and devJoin(kindOp,operand(last),amount) => {
+                        do fix(last,devAmount(kindOp,operand(last),amount));
+                        next nextAt,tag,last,joins+1;
+                    }
+                    do emit(103,slotNo);
+                    arg = emit(105,amount);
+                    do simple(kindOp);
+                    when relay { do emit(115,temp); do emit(103,temp); }
+                    do emit(115,slotNo);
+                    next nextAt,tag,arg,joins;
+                }
+            }
+        }
+        guarded or op == 90 or op == 74 or op == 131 => 0;
+        do emit(op,operand(at));
+        next at+5,0,0,joins;
+    };
+    result;
+}
+devSteps(start,end) = {
+    original = here();
+    // This summary is for large scalar projects only. Leave the
+    // ownership and relocation of buffers to the regular linker.
+    end-start < 640 or bufferCount() != 0 or mem[1144:le32] != 0 or mem[208:le32] != 0
+        or original+65536 > mem[8408:le32] or Layout.instructions+original+65536 > Preview.backup => false;
+    // Do not stage in a previous session's patchable label window.
+    mem[204] != 0 and labelBase() >= Layout.instructions
+        and Layout.instructions+original+65536 > labelBase()+codeOrigin() => false;
+    joined = devLinear(start,end,original);
+    joined == 0 => { mem[152:le32] -> original; false; }
+    // Frame collection borrows the image tail even on failure.
+    // Rebuild a previous output that extended into that scratch.
+    when mem[204] != 0 and mem[328:le32] > Residue.scratch - Layout.image {
+        mem[332:le32] -> 0;
+    }
+    mem[168:le32] -> original;
+    count = resCollectFrames(0);
+    count == 0 => {
+        mem[152:le32] -> original;
+        mem[168:le32] -> start;
+        false;
+    }
+    mem[Pieces.usable] -> 0;
+    mem[8706] -> 0;
+    when mem[204] != 0 { do devKeep(start,start); }
+    mem[Layout.instructions] -> 99;
+    mem[Layout.instructions+5] -> 120;
+    do fix(5,0);
+    // resCollectFrames caps the compact graph at 64 KiB. Its
+    // labels share the same protected two spans as resShared.
+    mem[504:le32] -> Layout.image + 10*Layout.MiB;
+    mem[252:le32] -> 0;
+    do resCompactFrames(count);
+    mem[504:le32] -> Layout.instructions + 68*1024;
+    true;
+}
+// A delta can redirect a call without changing the number of JIR
+// instructions. Patching just that caller is unsafe when the surviving
+// package frames differ. Append their exact offsets and a zero sentinel
+// after the ordered package records, in the existing session directory.
+devLibrarySite(offset,at) = {
+    offset == 0 or offset+4 > Layout.MiB => offset;
+    when mem[332:le32] != 0 and mem[oldDirectory()+offset:le32] != at {
+        mem[332:le32] -> 0;
+    }
+    mem[directory()+offset:le32] -> at;
+    offset+4;
+}
+// The package is parsed afresh before every source edit. Leave application
+// offsets and saved machine labels alone, including user functions which
+// are not called from main. Follow all of their actual calls, including
+// restored delta operands, through the same worklist as the release linker.
+devStandard() = {
+    mem[8556] == 0 or mem[8564:le32] == 0 => 0;
+    origin = codeOrigin();
+    cutoff = mem[stdPlan()+12:le32];
+    cutoff <= origin+10 or cutoff > entry() or opcode(cutoff) != 70 => 0;
+    end = here();
+    saved = labelBase();
+    when mem[204] != 0 and mem[332:le32] != 0 {
+        when mem[328:le32] > Residue.scratch - Layout.image { mem[332:le32] -> 0; }
+        mem[504:le32] -> Residue.scratch - origin;
+    }
+    do clearLabels(labelBase()+origin,end-origin);
+    tail := 1;
+    each i in cutoff/5..end/5 {
+        at = i*5;
+        when opcode(at) == 70 { do setLabel(at,tail); tail -> at; }
+    }
+    do markFrames(tail,end);
+    // No user frame can begin or jump inside any of these gaps.
+    start = { mem[204] == 0 => 0; stdOrder+4+mem[directory()+stdOrder:le32]; };
+    limit [at = origin+10,offset = start] = {
+        at >= cutoff => offset;
+        after = frameEnd(at);
+        label(at) != 0 => next after,devLibrarySite(offset,at);
+        do clearLabels(Layout.instructions+at,after-at);
+        next after,offset;
+    };
+    when limit+4 <= Layout.MiB { do devLibrarySite(limit,0); }
+    when limit+4 > Layout.MiB {
+        // No room for a complete map. Reject patches in both directions.
+        when start+4 <= Layout.MiB { mem[directory()+start:le32] -> 0xffff_ffff; }
+        mem[332:le32] -> 0;
+    }
+    mem[504:le32] -> saved;
+    0;
+}
+devCompact() = {
+    // Keep the saved prefix (136 KiB), entry (at most 64 KiB),
+    // eight tables (at most 2316 bytes apiece) and an optional
+    // 3084-byte cycle table below the original literal pool.
+    directory() == 0 or sourceEnd() <= Layout.source + Layout.MiB
+        or Layout.instructions + here() > Preview.backup
+        or tcpUsed() != 0 or textCursor() < Layout.image - 32*1024 => false;
+    start = entry();
+    end = frameEnd(start);
+    saved = directory();
+    old = here();
+    session = mem[204];
+    linear = devSteps(start,end);
+    !linear and !resShared() => {
+        // Keep the original frame stream and names for subsequent
+        // edits. Recheck every group before a new compact image. Mark
+        // it as unpatchable so edits can also leave this layout safely.
+        textCursor() != Layout.image => false;
+        root = byteImagePlan();
+        root == 0 => false;
+        mem[345] -> 3;
+        mem[ByteRun.root:le32] -> root;
+        when !isWasm() {
+            when mem[324:le32] != 0 { do clearLabels(Layout.image,1024); }
+            mem[324:le32] -> 0;
+        }
+        do makeImage();
+        true;
+    }
+    cache = mem[Pieces.usable];
+    mem[204] -> 0;
+    mem[281] -> 1;
+    do linkRelease();
+    do placeTexts();
+    when !isWasm() {
+        // Encoders write continuous code and clear their trailing holes.
+        // Wipe only the sparse header, preserving the analysis snapshot.
+        when mem[324:le32] != 0 { do clearLabels(Layout.image, 1024); }
+        mem[324:le32] -> 0;
+    }
+    do makeImage();
+    when session != 0 {
+        copy mem[Preview.backup..Preview.backup + Preview.prefix] into mem[Layout.instructions];
+        when !linear { copy mem[Preview.savedEntry..Preview.savedEntry + end - start] into mem[Layout.instructions + start]; }
+        mem[152:le32] -> old;
+        mem[168:le32] -> start;
+        mem[252:le32] -> saved;
+        mem[204] -> session;
+        mem[281] -> 0;
+        mem[345] -> 1;
+        when position() <= Pieces.snapshot - Layout.image { mem[345] -> 1 + cache; }
+    }
+    true;
+}
+
+developmentImage() = {
+    target() == 63 => false;
+    devCompact() => true;
+    do devStandard();
+    false;
+}
+sessionImage() = {
+    developmentImage() => 0;
+    when target() != 63 and textCursor() != Layout.image { do sessionTexts(); }
+    when !isWasm() and tcpUsed() != 0 and mem[8228:le32] != 0 {
+        mem[8388:le32] -> mem[8228:le32];
+    }
+    mode = tryImage();
+    mode != 0 => {
+        mem[344] -> patchTexts(mode);
+        mem[260:le32] -> mem[336:le32];
+        mem[360] -> mem[340];
+        seek(mem[328:le32]);
+    }
+    // Clear header holes and alignment padding after changing the layout.
+    when !isWasm() and target() != 63 {
+        each i < (mem[324:le32] + 3) / 4 { mem[Layout.image + i * 4:le32] -> 0; }
+        mem[324:le32] -> 0;
+    }
+    do seek(0);
+    each i < 5 { mem[260 + 4 * i:le32] -> 0; }
+    mem[360] -> 0;
+    makeImage();
+}
+sessionReply(reused, mode) = {
+    mem[1792] -> 64;
+    mem[1793:le32] -> systemSize();
+    mem[1797:le32] -> cacheIndex();
+    mem[1801:le32] -> reused;
+    mem[1805] -> mode;
+    write from mem[1792..1806];
+    flushImage();
+}
+// The last 48 KiB of each directory follow the 16 KiB spelling marks.
+// Package bodies precede every application function in the instruction
+// stream. A different selection can have exactly the same frame sizes.
+// Compare their ordered byte offsets and canonical owners, not just sizes.
+sessionStdLoad(node,owner) = {
+    !stdIndexed() => invalidateTail();
+    state = directory() + stdOrder;
+    size = mem[state:le32];
+    offset = stdOrder + 4 + size;
+    offset + 8 > Layout.MiB => invalidateTail();
+    old = oldDirectory() + offset;
+    start = slot(node);
+    when mem[232:le32] != 0 and (mem[old:le32] != start or mem[old+4:le32] != owner) {
+        do invalidateTail();
+    }
+    mem[directory()+offset:le32] -> start;
+    mem[directory()+offset+4:le32] -> owner;
+    mem[state:le32] -> size+8;
+    0;
+}
+// A raw session can replace its package even on a one-byte edit. Compare
+// the actual bytes, including the tail, before overwriting the old copy.
+// The inactive directory's saved-body buffer is idle until sessionSource.
+sameStandard(count) [at=0] = {
+    at == count => true;
+    block = tailBackup();
+    n = { count-at > 4096 => 4096; count-at; };
+    when read into mem[block..block+n] != n { do stdBad(); }
+    dest = stdBase+at;
+    same = {
+        each i < n/4 {
+            mem[dest+i*4:le32] != mem[block+i*4:le32] => false;
+        }
+        each i in (n & 0xffff_fffc)..n { mem[dest+i] != mem[block+i] => false; }
+        true;
+    };
+    !same => {
+        copy mem[block..block+n] into mem[dest];
+        end = stdBase+count;
+        when read into mem[dest+n..end] != count-at-n { do stdBad(); }
+        false;
+    }
+    next at+n;
+}
+// A Wasm transport re-enters main for each packet. Preserve the marker
+// just past the 14-byte reply, which survives repeats. The parser's
+// package fields at 8552..8576 are register-planner scratch after parsing.
+sessionLoop() [prior = mem[1808:le32]] = {
+    cmd = read;
+    cmd == 256 or cmd == 'Q' => 0;
+    cmd == '=' => {
+        mem[204] == 0 => sessionInvalid();
+        do sessionReply(cacheIndex(), 3);
+        next prior;
+    }
+    packageSize = { cmd == 'S' => standardLength(); 0; };
+    // Include the presence of the S frame even for a missing package.
+    marker = { cmd == 'S' => packageSize+1; 0; };
+    same = {
+        marker == 0 => prior == 0;
+        prior != marker => { do standardBody(packageSize); false; }
+        sameStandard(packageSize);
+    };
+    action = { cmd == 'S' => read; cmd; };
+    do sessionSource(action);
+    when !same { do invalidateTail(); }
+    when cmd == 'S' {
+        mem[8552:le32] -> packageSize;
+        mem[8556] -> 1;
+    }
+    do parseSource();
+    when target() != 63 { mem[504:le32] -> sessionLabels(); }
+    do sessionImage();
+    mem[1808:le32] -> marker;
+    do sessionReply(mem[320:le32], mem[344]);
+    next marker;
+}

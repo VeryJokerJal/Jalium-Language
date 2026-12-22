@@ -1,0 +1,312 @@
+// Lists keep their live length in a separate four-byte header. Explicit
+// limits reserve fixed storage. Unbounded declarations share the remaining
+// virtual address space, so growth never moves a neighboring list's data.
+listStart(id) = word4(id, le"list") and isLetter(mem[gap(cursor(), false)]);
+
+defineList() = {
+    currentModule() != 0 or !storageOpen() => failBufferOrder();
+    do advance();
+    id = takeName();
+    size = {
+        token() != '[' => 0;
+        do advance();
+        n = fixedExtent();
+        do need(']');
+        n;
+    };
+    type = { token() == ':' => parameterKind(); 0; };
+    index = bufferCount();
+    index >= 32 or capacity() > 67108860 => failTooLarge();
+    mem[1140:le32] -> mem[1140:le32] | (1 << index);
+    mem[1920 + 4 * index:le32] -> capacity();
+    head = capacity() + 4;
+    mem[192:le32] -> head;
+    when size != 0 { do addBuffer(id, size, type); }
+    when size == 0 {
+        do addBuffer(id, 1, type);
+        mem[192:le32] -> head;
+        mem[1144:le32] -> mem[1144:le32] | (1 << index);
+    }
+    terminator();
+}
+placeLists() = {
+    mem[1144:le32] == 0 or mem[1152] != 0 => 0;
+    mem[1152] -> 1;
+    mem[1148:le32] -> capacity();
+    count := 0;
+    each i < bufferCount() { when automatic(i) { count -> count + 1; } }
+    budget = (Layout.addressSpace - capacity()) / count;
+    each i < bufferCount() {
+        when automatic(i) {
+            width = stride(i);
+            n = budget / width;
+            n == 0 => failTooLarge();
+            mem[1280 + 16 * i:le32] -> capacity();
+            mem[1284 + 16 * i:le32] -> n;
+            mem[192:le32] -> capacity() + n * width;
+        }
+    }
+    0;
+}
+
+listHeader(index) = emit(86, 65536 + index);
+listLength(index) = {
+    do listHeader(index);
+    emit(111, 32);
+}
+wholeSize(index) = {
+    isList(index) => listLength(index);
+    emit(105, bufferSize(index));
+}
+needsRange(id) = viewSlot(id) != 0 or isList(bufferOwner(id));
+limitName(id) = {
+    id < 65536 => false;
+    at = mem[id:le32];
+    mem[at:le32] == le"limi" and mem[at + 4] == 't' and !isWord(mem[at + 5]);
+}
+sizeValue(id, name) = {
+    do checkView(id);
+    word4(name, le"size") => viewSize(id);
+    kind(id) == 4 and isList(bufferOwner(id)) and limitName(name) => emit(105, bufferSize(bufferOwner(id)));
+    failBufferSize();
+}
+// Shrinking only changes the logical length. No later read can expose
+// a removed value, even after growing the list again.
+sizeLine(ctx, depth) = {
+    id = takeName();
+    do need('.');
+    qHole() => qComplete(id);
+    name = takeName();
+    token() != 7 => {
+        do sizeValue(id, name);
+        lineValue(ctx, depth, continuedExpression(1));
+    }
+    index = bufferOwner(id);
+    kind(id) != 4 => failReadonly();
+    !isList(index) or !word4(name, le"size") => failListSize();
+    do advance();
+    mem[8192:le32] -> 1;
+    do requireInt(expression());
+    mem[8192:le32] -> 0;
+    temp = localCount() + 1;
+    do remember(temp);
+    do emit(115, temp);
+    do emit(103, temp);
+    do listLength(index);
+    do simple(62);
+    do simple(72);
+    do listHeader(index);
+    do emit(103, temp);
+    do emit(112, 32);
+    do mutateOwner(index);
+    do endStatement();
+    0;
+}
+listRoom(index) = {
+    do listLength(index);
+    do emit(105, bufferSize(index));
+    do simple(60);
+    !isWasm() or !automatic(index) => 0;
+    branch = simple(81);
+    do listLength(index);
+    do emit(105, 1);
+    do simple(43);
+    do scaleOffset(stride(index));
+    do emit(88, index);
+    jump = simple(74);
+    do patch(branch);
+    do emit(105, 0);
+    do patch(jump);
+    simple(69);
+}
+elementKey(index) = {
+    type = elementType(index);
+    type == 0 or type == 2 => index;
+    type == 1 => index + 65536;
+    index + 131072;
+}
+appendList(id, ctx, depth) = {
+    index = bufferOwner(id);
+    kind(id) != 4 or !isList(index) => failListOnly();
+    do need('[');
+    do need(']');
+    do need(7);
+    do listRoom(index);
+    branch = simple(90);
+    do listLength(index);
+    // Evaluate the value only when there is room. Hold the owner while
+    // evaluating it, including any call nested in the new element.
+    held = mem[496:le32];
+    mem[496:le32] -> held | (1 << index);
+    actual = expression();
+    mem[496:le32] -> held;
+    do storeElement(elementKey(index), actual);
+    // The high operand tag identifies a possible growth site in the
+    // call graph. Both tags resolve to the same private length header.
+    when automatic(index) { do emit(86, 131072 + index); }
+    when !automatic(index) { do listHeader(index); }
+    do listLength(index);
+    do emit(105, 1);
+    do simple(43);
+    do emit(112, 32);
+    jump = simple(74);
+    do patch(branch);
+    token() != 'E' => {
+        do emit(105, 1);
+        do simple(72);
+        do endStatement();
+        do closeArm(jump);
+        do mutateOwner(index);
+        0;
+    }
+    do parseTail(ctx, depth + 1);
+    do closeArm(jump);
+    do mutateOwner(index);
+    0;
+}
+
+// A copy destination is checked against its live length. A borrowed
+// function parameter supplies byte offsets, so scale the limit as well.
+checkListDest(dst, width) = {
+    first = localCount() + 1;
+    do remember(first + 2);
+    do emit(115, first + 2);
+    do emit(115, first + 1);
+    do emit(115, first);
+    do emit(103, first + 2);
+    do listLength(dst);
+    do scaleOffset(width);
+    do simple(62);
+    do emit(103, first + 1);
+    do emit(103, first);
+    do simple(45);
+    do listLength(dst);
+    do scaleOffset(width);
+    do emit(103, first + 2);
+    do simple(45);
+    do simple(62);
+    do simple(124);
+    do simple(72);
+    each i < 3 { do emit(103, first + i); }
+    0;
+}
+
+// noalloc forbids growth of dynamic lists anywhere on a reachable call
+// path. Checking the final calls also covers recursion and forward edges.
+allocationContract(id) = {
+    token() < 65536 => 0;
+    word = mem[token():le32];
+    mem[word:le32] != le"noal" or (mem[word + 4:le32] & 0xffffff) != le"loc" or isWord(mem[word + 7]) => 0;
+    root = ruleEnd();
+    do appendPair(id, lineNumber());
+    do appendPair(mem[1156:le32], 0);
+    mem[1156:le32] -> root;
+    mem[1160] -> 1;
+    advance();
+}
+// Keep package spellings below 720896 intact for diagnostics. After parsing,
+// the signature and read-effect tables hold the frame map and BFS queue.
+// Frame zero is not a function. Predecessor 1 denotes a checked root.
+allocationNode(frame) [index = (frame / 5) & 32767] = {
+    at = 720896 + index * 8;
+    id = mem[at:le32];
+    id == 0 or slot(id) == frame => at;
+    next (index + 1) & 32767;
+}
+enqueueFrame(node, parent) = {
+    mem[node + 4:le32] != 0 => 0;
+    mem[node + 4:le32] -> parent;
+    mem[mem[1164:le32]:le32] -> node;
+    mem[1164:le32] -> mem[1164:le32] + 4;
+    0;
+}
+registerFrame(id) = {
+    node = allocationNode(slot(id));
+    mem[node:le32] -> id;
+    mem[node + 4:le32] -> 0;
+    when (flags(id) & 0x80000000) != 0 { do enqueueFrame(node, 1); }
+    0;
+}
+writeName(id) [at = mem[id:le32]] = {
+    !isWord(mem[at]) => 0;
+    write mem[at];
+    next at + 1;
+}
+writeFullName(id) = {
+    id == 384 => { write "main"; 0; }
+    scope = mem[327680 + (id - 65536) / 4:le32];
+    when scope != 0 {
+        do writeName(65536 + ((scope - 1) >> 14) * 16);
+        write '.';
+    }
+    writeName(id);
+}
+allocationError(node, key) = {
+    owner = key & 31;
+    // Reuse the queue to reverse the path without recursive diagnostics.
+    count [at = node, n = 0] = {
+        at == 1 => n;
+        mem[983040 + 4 * n:le32] -> mem[at:le32];
+        next mem[at + 4:le32], n + 1;
+    };
+    root = mem[983040 + 4 * (count - 1):le32];
+    mem[136:le32] -> mem[effectSlot(root):le32];
+    do location();
+    write "noalloc path ";
+    each i < count {
+        when i == 6 and count > 12 { write "... -> "; }
+        when i < 6 or count - i <= 6 {
+            do writeFullName(mem[983040 + 4 * (count - 1 - i):le32]);
+            write " -> ";
+        }
+    }
+    key == 0 => { print "managed storage may allocate"; stop 65; }
+    each i < 16384 {
+        id = 65536 + i * 16;
+        kind(id) == 4 and bufferOwner(id) == owner => {
+            do writeName(id);
+            when key >= 262144 { write " -> copy"; }
+            when key < 262144 { write "[]"; }
+            print " may allocate";
+            stop 65;
+        }
+    }
+    stop 70;
+}
+checkAllocation() = {
+    mem[1156:le32] == 0 or mem[1144:le32] == 0 and mem[23028:le32] == 0 => 0;
+    // The effects and flags have already been recorded in the session
+    // directory. Reuse the root's effect slot for the annotation line.
+    roots [at = mem[1156:le32]] = {
+        at == 0 => 0;
+        id = mem[at:le32];
+        mem[id + 12:le32] -> flags(id) | 0x80000000;
+        mem[effectSlot(id):le32] -> mem[at + 4:le32];
+        next mem[at + 8:le32];
+    };
+    each i < 32768 { mem[720896 + 8 * i:le32] -> 0; }
+    mem[1164:le32] -> 983040;
+    do registerFrame(384);
+    each i < 16384 {
+        id = 65536 + i * 16;
+        type = kind(id);
+        when type == 3 or type == 9 or type >= 4096 and type < 65536 { do registerFrame(id); }
+    }
+    result [pos = 983040] = {
+        pos == mem[1164:le32] => 0;
+        node = mem[pos:le32];
+        mem[node:le32] == mem[23028:le32] => allocationError(node, 0);
+        edges [at = slot(mem[node:le32]) + 5] = {
+            at == here() or opcode(at) == 70 => 0;
+            opcode(at) == 86 and operand(at) >= 131072 => allocationError(node, operand(at));
+            when opcode(at) == 99 {
+                child = allocationNode(operand(at));
+                // The internal decimal writer has no source symbol.
+                when mem[child:le32] != 0 { do enqueueFrame(child, node); }
+            }
+            next at + 5;
+        };
+        next pos + 4;
+    };
+    result;
+}

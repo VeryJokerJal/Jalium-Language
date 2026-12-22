@@ -1,0 +1,105 @@
+// Fixed-width values reuse the existing word ABI. The low byte is the
+// width in bits. Bit 8 denotes signed, bit 9 a binary float bit pattern.
+// Each spelling gets a separate, compiler-private type symbol. Its four
+// unnamed fields cannot be assigned through ordinary record syntax.
+numericShape(id) = {
+    id < 65536 or kind(id) != 0 => 0;
+    c = mem[mem[id:le32]];
+    c != 'u' and c != 'i' and c != 'f' => 0;
+    word2(id, le"u8") => 8;
+    word2(id, le"i8") => 264;
+    word3(id, le"u16") => 16;
+    word3(id, le"i16") => 272;
+    word3(id, le"i32") => 288;
+    word3(id, le"u64") => 64;
+    word3(id, le"i64") => 320;
+    word4(id, le"u128") => 128;
+    word4(id, le"i128") => 384;
+    word3(id, le"f16") => 528;
+    word3(id, le"f32") => 544;
+    word3(id, le"f64") => 576;
+    0;
+}
+// A floating literal requires the qualified fromBits form. In particular
+// f16(x) can still be a forward call to an ordinary user function.
+castShape(id) = {
+    id < 65536 or kind(id) != 0 => 0;
+    at = cursor();
+    mem[at] != '.' or mem[at + 1:le32] != le"cast" or isWord(mem[at + 5]) => 0;
+    word3(id,le"u32") => 32;
+    numericShape(id);
+}
+castOpen(dst) = {
+    mem[8692:le32] -> 0;
+    do advance(); do need('.'); do advance(); do need('(');
+    // Bit 10 opts an explicit floating conversion into rounding.
+    hint = { dst >= 512 => dst + 1024; 1; };
+    mem[8676:le32] -> hint;
+    0;
+}
+literalShape(id) = {
+    shape = numericShape(id);
+    shape == 0 => 0;
+    at = gap(cursor(), false);
+    shape >= 512 => { mem[at] == '.' => shape; 0; }
+    mem[at] != '(' => 0;
+    c = mem[gap(at + 1, false)];
+    c == '-' or isDigit(c) => shape;
+    0;
+}
+numericType(shape) = { do advance(); nmType(shape); }
+numericWord(i) = mem[8640 + 8 * i:le32] | (mem[8644 + 8 * i:le32] << 16);
+numericLiteral(shape) = {
+    id = numericType(shape);
+    when shape >= 512 {
+        do need('.');
+        at = mem[identifier():le32];
+        mem[at:le32] != le"from" or mem[at + 4:le32] != le"Bits" or isWord(mem[at + 8]) => failType();
+        do advance();
+    }
+    do need('(');
+    negative = token() == '-';
+    when negative {
+        (shape & 256) == 0 => failNumericRange();
+        do advance();
+    }
+    token() != 'N' and token() != 'W' => failType();
+    when token() == 'N' {
+        mem[8640:le32] -> numberValue() & 65535;
+        mem[8644:le32] -> numberValue() >> 16;
+        each i < 6 { mem[8648 + 4 * i:le32] -> 0; }
+    }
+    width = shape & 255;
+    n = (width + 15) / 16;
+    each i in n..8 { mem[8640 + i * 4:le32] != 0 => failNumericRange(); }
+    top = mem[8636 + 4 * n:le32];
+    sign = { width == 8 => 128; 32768; };
+    top >= sign * 2 => failNumericRange();
+    when (shape & 256) != 0 {
+        top > sign or top == sign and !negative => failNumericRange();
+        when top == sign {
+            each i < n - 1 { mem[8640 + 4 * i:le32] != 0 => failNumericRange(); }
+        }
+    }
+    when negative {
+        carry := 1;
+        each i < n {
+            pos = 8640 + i * 4;
+            value = (65535 ^ mem[pos:le32]) + carry;
+            mem[pos:le32] -> value & 65535;
+            carry -> value >> 16;
+        }
+        when width == 8 { mem[8640:le32] -> mem[8640:le32] & 255; }
+    }
+    do advance();
+    token() != ')' => failBadArgs();
+    id;
+}
+emitNumeric(type, data) = {
+    each i < flags(type) {
+        word = { data == 0 => numericWord(i); mem[data + i * 4:le32]; };
+        do emit(105, word);
+    }
+    do advance();
+    type;
+}

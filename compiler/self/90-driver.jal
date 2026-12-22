@@ -1,0 +1,128 @@
+// After a wide, one-shot release parse the source pages are free.
+// Return the stream to zero before reachability and code motion. Only
+// calls and the two target-bearing branch operations store JIR offsets.
+moveInstructions() = {
+    originDelta = codeOrigin();
+    end = here() - originDelta;
+    copy mem[Layout.instructions + originDelta..Layout.instructions + here()] into mem[Layout.instructions];
+    mem[152:le32] -> end;
+    mem[168:le32] -> entry() - originDelta;
+    each i < end / 5 {
+        at = i * 5;
+        op = opcode(at);
+        when (op == 99 or op == 74 or op == 90) and operand(at) >= originDelta {
+            do fix(at, operand(at) - originDelta);
+        }
+    }
+    0;
+}
+
+hasDeltas() = {
+    each i < cacheIndex() {
+        mem[directory() + 44 * i + 23] == 3 => true;
+    }
+    false;
+}
+
+// External launchers can supply the installed Std package without
+// reading every source twice. The package itself never imports names.
+// Look for the three spellings and a run of 32 potential hex digits.
+// A complete run must include one byte at an offset congruent to 31.
+wideDigit(c) = c == '_' or c -% '0' < 10 or (c | 32) -% 'a' < 6;
+wideRun(start, last, p) = {
+    !wideDigit(mem[p]) => false;
+    begin [q = p] = {
+        q == start or p - q == 31 or !wideDigit(mem[q - 1]) => q;
+        next q - 1;
+    };
+    begin + 32 > last => false;
+    each i in p + 1..begin + 32 { !wideDigit(mem[i]) => false; }
+    true;
+}
+stdHint(start, size) = {
+    end = start + size;
+    each i < size >> 5 {
+        wideRun(start, end, start + (i << 5) + 31) => true;
+    }
+    each i < size >> 2 {
+        at = start +% (i << 2);
+        word = mem[at:le32];
+        // Uppercase ASCII has bit 6 set and bit 5 clear. Only load
+        // three-byte spellings in groups that may contain a capital.
+        when (word & ((word << 1) ^ 0x4040_4040) & 0x4040_4040) != 0 {
+            each j < 4 {
+                prefix = mem[at + j:le32] & 0xff_ffff;
+                prefix == le"Std" or prefix == le"Big" or prefix == le"Dec" => true;
+            }
+        }
+    }
+    tail = size & 0xffff_fffc;
+    size - tail == 3 => {
+        prefix = mem[start + tail:le32] & 0xff_ffff;
+        prefix == le"Std" or prefix == le"Big" or prefix == le"Dec";
+    }
+    false;
+}
+
+// Read the complete source into its final address. Reserve eight bytes of
+// zero lookahead. A full window needs one extra read to distinguish EOF.
+frontEnd(kindByte) = {
+    mem[196:le32] -> kindByte;
+    mem[136:le32] -> 1;
+    mem[504:le32] -> Layout.singleLabels;
+    start = Layout.source;
+    limit = Layout.singleMax;
+    size = read into mem[start..limit];
+    size == limit - start and read != 256 => failTooLarge();
+    do checkSourceBytes(start, size);
+    when mem[8556] != 0 and !stdHint(start, size) {
+        mem[8556] -> 0;
+        mem[8552:le32] -> 0;
+    }
+    mem[128:le32] -> start;
+    mem[132:le32] -> start + size;
+    // Share only large parses. Release builds also need the directory
+    // while proving or restoring references to compressed bodies.
+    when size > Layout.MiB {
+        firstDirectory = Layout.directoryA + sourceOrigin(size);
+        mem[252:le32] -> firstDirectory;
+        mem[504:le32] -> firstDirectory - Layout.instructionBytes;
+    }
+    do parseSource();
+    when isRelease() and kindByte != 63 and directory() != 0 and !hasDeltas() {
+        when codeOrigin() != 0 { do moveInstructions(); }
+        mem[252:le32] -> 0;
+        mem[504:le32] -> Layout.singleLabels;
+    }
+    0;
+}
+
+makeImage() = {
+    target() == 63 => 0;
+    isWasm() => wasmImage();
+    !isDarwin() and !isLinux() and !isWindows() => stop 64;
+    nativeImage();
+}
+
+main = {
+    first = read;
+    selector = {
+        first != 'S' => first;
+        mem[136:le32] -> 1;
+        mem[8552:le32] -> readStandard();
+        mem[8556] -> 1;
+        read;
+    };
+    selector == 'D' => {do frontEnd('D');stop 0;}
+    selector == 'Q' => completionQuery();
+    selector == '@' => sessionLoop();
+    goal = { selector == 'R' => read; selector; };
+    mem[281] -> 0;
+    when selector == 'R' { mem[281] -> 1; }
+    do frontEnd(goal);
+    !isRelease() and developmentImage() => flushImage();
+    when isRelease() and goal != 63 { do releaseImage(); }
+    when goal != 63 { do placeTexts(); }
+    do makeImage();
+    flushImage();
+}

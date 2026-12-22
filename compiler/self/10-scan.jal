@@ -1,0 +1,468 @@
+
+// Source offsets remain valid for the whole compilation. An interned name
+// keeps its location in that source, even if its local binding has expired.
+isDigit(c) = c -% '0' < 10;
+isLetter(c) = (c | 32) -% 'a' < 26 or c == '_';
+isWord(c) = (c | 32) -% 'a' < 26 or c -% '0' < 10 or c == '_';
+
+sameName(a, b, size) = {
+    // A mismatching word stops at the first different chunk, even
+    // if a colliding saved name is shorter and ends at EOF.
+    size > 4 => {
+        each i < ((size -% 1) >> 2) {
+            at = i << 2;
+            mem[a +% at:le32] != mem[b +% at:le32] => false;
+        }
+        mem[40960 +% mem[b +% size]] > 1 => false;
+        tail = size -% 4;
+        mem[a +% tail:le32] == mem[b +% tail:le32];
+    }
+    mem[40960 +% mem[b +% size]] > 1 => false;
+    ((mem[a:le32] ^ mem[b:le32]) << ((4 -% size) << 3)) == 0;
+}
+// Record the first spelling of each name in a function. Re-interning
+// these offsets on reuse preserves both keyword lookup and the name limit.
+recordName(id, start) = {
+    mark = directoryStart() + 983040 + (id - 65536) / 16;
+    serial = mem[216];
+    mem[mark] == serial => id;
+    mem[mark] -> serial;
+    n = mem[248:le32];
+    when n < 49151 { mem[mem[252:le32] + 720940 + n * 4:le32] -> start; }
+    mem[248:le32] -> n + 1;
+    id;
+}
+intern(start, size, hash) = {
+    each i < 16384 {
+        id = 65536 + ((hash +% i) & 16383) * 16;
+        saved = mem[id:le32];
+        when saved == 0 {
+            mem[id:le32] -> start;
+            mem[327680 + (id - 65536) / 4:le32] -> 0;
+        }
+        saved == 0 or mem[327680 + (id - 65536) / 4:le32] == 0 and sameName(start, saved, size) => {
+            mem[216] != 0 => recordName(id, start);
+            id;
+        }
+    }
+    failTooLarge();
+}
+
+// Single-byte punctuation has its ASCII code. Named tokens use 1..13,
+// 'B' false, 'T' true, 'D' read, 'P' write, 'E' else, 'N' integer,
+// 'M' main, 'U' buffer and 256 EOF. Interned names start at 65536.
+keyword(start, size, hash) = {
+    word = mem[start:le32];
+    size == 2 and (word & 65535) == le"or" => 10;
+    size == 3 and (word & 16777215) == le"and" => 9;
+    when size == 4 {
+        word == le"else" => 'E';
+        word == le"true" => 'T';
+        word == le"read" => 'D';
+        word == le"main" => 'M';
+    }
+    when size == 5 {
+        word == le"fals" and mem[start + 4] == 'e' => 'B';
+        // Qualified Console.write and its package declaration are names.
+        // An unqualified write statement retains its original token.
+        word == le"writ" and mem[start + 4] == 'e' and token() != '.'
+            and (start >= Layout.source or mem[start + 5] != '(') => 'P';
+    }
+    size == 6 and word == le"buff" and mem[start + 4] == 'e' and mem[start + 5] == 'r' => 'U';
+    intern(start, size, hash);
+}
+
+gap(start, countLines:bool) [at = start] = {
+    c = mem[at];
+    c == 0 => at;
+    c <= 32 => {
+        when c == 10 and countLines { mem[136:le32] -> lineNumber() + 1; }
+        next at + 1;
+    }
+    c == '/' and mem[at + 1] == '/' => {
+        end [i = at + 2] = {
+            mem[i] == 10 or mem[i] == 0 => i;
+            next i + 1;
+        };
+        next end;
+    }
+    at;
+}
+
+scanName(start) [at = start +% 1, hash = mem[start]] = {
+    c = mem[at];
+    mem[40960 +% c] > 1 => next at +% 1, hash *% 31 +% c;
+    at - start > 127 => failNoname();
+    mem[128:le32] -> at;
+    at == start + 1 => intern(start, 1, hash);
+    keyword(start, at - start, hash);
+}
+// The first two bytes choose a row. A hit requires the entire spelling
+// and a non-identifier delimiter. Never cache the contextual word write.
+// Names are stable for just one parse, including a session rebuild.
+// The eight-byte sentinel permits the delimiter check even for a hash
+// collision on the last byte. It does not extend the identifier itself.
+nameToken(start) = {
+    word = mem[start:le32];
+    index = ((word & 65535) *% 0x9e37_79b1) >> 22;
+    row = Layout.shortNames +% (index << 2);
+    tag = mem[row:le32];
+    // A row packs an 8-bit length, a 5-bit shift and a 19-bit raw name id.
+    when tag != 0 {
+        size = tag >> 24;
+        id = tag & 0x0007_ffff;
+        stopAt = start +% size;
+        when mem[40960 +% mem[stopAt]] < 2 {
+            saved = mem[id:le32];
+            same = ((word ^ mem[saved:le32]) << ((tag >> 19) & 31)) == 0;
+            same and (size <= 4 or mem[start +% size -% 4:le32] == mem[saved +% size -% 4:le32]) => {
+                mem[128:le32] -> stopAt;
+                mem[216] != 0 => recordName(id, start);
+                id;
+            }
+        }
+    }
+    id = scanName(start);
+    length = mem[128:le32] -% start;
+    when id >= 65536 and length <= 8 and word != le"writ" {
+        shift = { length >= 4 => 0; (4 -% length) << 3; };
+        mem[row:le32] -> (length << 24) | (shift << 19) | id;
+    }
+    id;
+}
+literalDigit(c) = {
+    isDigit(c) => c - '0';
+    (c | 32) >= 'a' and (c | 32) <= 'f' => (c | 32) - 'a' + 10;
+    16;
+}
+// A literal becomes the same integer token as a decimal byte. The input
+// cursor skips one printable ASCII byte, a short escape or exactly two hex
+// digits. UTF-8 strings keep their original bytes.
+decodeEscape(at) = {
+    c = mem[at];
+    c == 'n' => 10;
+    c == 'r' => 13;
+    c == 't' => 9;
+    c == '0' => 0;
+    c == '"' or c == '\'' or c == '\\' => c;
+    c != 'x' => 256;
+    hi = literalDigit(mem[at + 1]);
+    lo = literalDigit(mem[at + 2]);
+    hi >= 16 or lo >= 16 => 256;
+    hi * 16 + lo;
+}
+escapeWidth(at) = { mem[at] == 'x' => 4; 2; }
+byteToken(start) = {
+    c = mem[start + 1];
+    c < ' ' or c > '~' or c == '\'' => failByteLiteral();
+    n = { c == '\\' => decodeEscape(start + 2); c; };
+    width = { c == '\\' => escapeWidth(start + 2); 1; };
+    n >= 256 or mem[start + 1 + width] != '\'' => failByteLiteral();
+    mem[148:le32] -> n;
+    mem[128:le32] -> start + width + 2;
+    'N';
+}
+packedToken(start) [at = start + 3, count = 0, value = 0] = {
+    c = mem[at];
+    c == '"' and count != 0 => {
+        mem[148:le32] -> value;
+        mem[128:le32] -> at + 1;
+        78;
+    }
+    count >= 4 or c == '"' or c == 10 or c == 13 or c == 0 => failPacked();
+    byte = { c == '\\' => decodeEscape(at + 1); c; };
+    byte >= 256 => failPacked();
+    width = { c == '\\' => escapeWidth(at + 1); 1; };
+    result = {
+        mem[start] == 'l' => value | (byte << (8 * count));
+        (value << 8) | byte;
+    };
+    next at + width, count + 1, result;
+}
+// The slow path continues at the first digit that would overflow u32.
+// Eight base-65536 limbs retain the entire unsigned magnitude through
+// scanning. This storage is live only until the next numeric token.
+wideToken(start, radix, low) = {
+    mem[23080] -> 0;
+    mem[8640:le32] -> low & 65535;
+    mem[8644:le32] -> low >> 16;
+    each i < 6 { mem[8648 + i * 4:le32] -> 0; }
+    end [at = start] = {
+        digit = literalDigit(mem[at]);
+        digit >= radix => failBadDigit();
+        carry := digit;
+        each i < 8 {
+            pos = 8640 + i * 4;
+            value = mem[pos:le32] * radix + carry;
+            mem[pos:le32] -> value & 65535;
+            carry -> value >> 16;
+        }
+        when carry != 0 {
+            stdSize()==0 => failNumericRange();
+            mem[23080] -> 1;
+        }
+        c = mem[at + 1];
+        c == '_' => next at + 2;
+        literalDigit(c) < radix => next at + 1;
+        isWord(c) => failBadDigit();
+        at + 1;
+    };
+    mem[128:le32] -> end;
+    'W';
+}
+decimalToken(start) = {
+    end = nmDecimalEnd(start);
+    end == 0 or isWord(mem[end]) => failBadDigit();
+    mem[8688:le32] -> start;
+    mem[128:le32] -> end;
+    'F';
+}
+integerToken(start) = {
+    mem[23076:le32] -> start;
+    // Up to nine decimal digits always fit u32. Separators, prefixes,
+    // invalid suffixes and longer numbers take the checked path below.
+    quick [at = start + 1, value = mem[start] - '0'] = {
+        c = mem[at];
+        digit = c -% '0';
+        digit < 10 and at -% start < 9 => next at +% 1, value *% 10 +% digit;
+        c == '.' and isDigit(mem[at + 1]) or (c | 32) == 'e' => decimalToken(start);
+        mem[40960 +% c] > 1 => 0;
+        mem[148:le32] -> value;
+        mem[128:le32] -> at;
+        'N';
+    };
+    quick != 0 => quick;
+    suffix = mem[start + 1] | 32;
+    radix = {
+        mem[start] != '0' => 10;
+        suffix == 'x' => 16;
+        suffix == 'b' => 2;
+        10;
+    };
+    when radix == 10 {
+        lastDigit [i=start] = { isDigit(mem[i]) or mem[i] == '_' => next i + 1; i; };
+        c = mem[lastDigit];
+        (c | 32) == 'e' or c == '.' and isDigit(mem[lastDigit + 1]) => decimalToken(start);
+    }
+    first = { radix == 10 => start; start + 2; };
+    maximum = 4294967295 / radix;
+    last = 4294967295 % radix;
+    end [at = first, n = 0] = {
+        digit = literalDigit(mem[at]);
+        digit >= radix => failBadDigit();
+        n > maximum or n == maximum and digit > last => { do wideToken(at, radix, n); 0; }
+        value = n * radix + digit;
+        c = mem[at + 1];
+        c == '_' => next at + 2, value;
+        literalDigit(c) < radix => next at + 1, value;
+        isWord(c) => failBadDigit();
+        mem[148:le32] -> value;
+        at + 1;
+    };
+    end == 0 and mem[23080]!=0 => 'H';
+    end == 0 => 'W';
+    mem[128:le32] -> end;
+    'N';
+}
+// Wrapping operators stay distinct through parsing. In particular they
+// cannot enter a relation, where every intermediate must be checked.
+scalarOperator(op) = {
+    op == 11 => '+';
+    op == 12 => '-';
+    op == 13 => '*';
+    op;
+}
+pairToken(c, suffix) = {
+    when suffix == '%' {
+        c == '+' => 11;
+        c == '-' => 12;
+        c == '*' => 13;
+    }
+    when suffix == '=' {
+        c == '=' => 1;
+        c == '!' => 2;
+        c == '<' => 3;
+        c == '>' => 4;
+    }
+    c == '<' and suffix == '<' => 5;
+    c == '>' and suffix == '>' => 6;
+    c == '-' and suffix == '>' => 7;
+    c == '=' and suffix == '>' => 8;
+    0;
+}
+scan(start, c, group) = {
+    group == 4 => {
+        mem[start + 1] == 'e' and mem[start + 2] == '"' => packedToken(start);
+        nameToken(start);
+    }
+    c == 0 => { mem[128:le32] -> start; 256; }
+    c == '\'' => byteToken(start);
+    c > 126 => failBadByte();
+    op = pairToken(c, mem[start + 1]);
+    op != 0 => { mem[128:le32] -> start + 2; op; }
+    mem[128:le32] -> start + 1;
+    c;
+}
+advance() = {
+    old = mem[144:le32];
+    at := mem[128:le32];
+    mem[140:le32] -> mem[136:le32];
+    mem[224:le32] -> at;
+    // Most gaps are empty or a single space. Keep the byte already
+    // read and only enter gap() for a possible comment or control.
+    c := mem[at];
+    when c == 32 {
+        at -> at +% 1;
+        c -> mem[at];
+    }
+    when c <= 32 or c == '/' {
+        start = gap(at, true);
+        at -> start;
+        c -> mem[at];
+    }
+    mem[220:le32] -> at;
+    group = mem[c +% 40960];
+    group == 1 => {
+        mem[128:le32] -> at +% 1;
+        mem[144:le32] -> c;
+        old;
+    }
+    id = {
+        group == 2 => nameToken(at);
+        group == 3 => integerToken(at);
+        scan(at, c, group);
+    };
+    when target()=='D' and id>=65536 and id<327680 and kind(id)!=0 {mem[qNamed(id):le32] -> 0;}
+    mem[144:le32] -> id;
+    old;
+}
+need(expected) = { token() != expected => failSyntax(); advance(); }
+identifier() = { token() < 65536 => failBadName(); token(); }
+takeName() = { do identifier(); advance(); }
+terminator() = { token() != ';' => failSemi(); advance(); }
+endStatement() = {
+    token() == '}' => 0;
+    token() == 256 => failCloseBrace();
+    terminator();
+}
+
+word4(id, packed) = {
+    id < 65536 => false;
+    at = mem[id:le32];
+    mem[at:le32] == packed and !isWord(mem[at + 4]);
+}
+word3(id, packed) = {
+    id < 65536 => false;
+    at = mem[id:le32];
+    (mem[at:le32] & 16777215) == packed and !isWord(mem[at + 3]);
+}
+word2(id, packed) = {
+    id < 65536 => false;
+    at = mem[id:le32];
+    (mem[at:le32] & 65535) == packed and !isWord(mem[at + 2]);
+}
+
+// This 256-byte table is private to the scanner, between decimal
+// scratch and the image page map. Class 0 needs more decoding, 1 is a
+// single token, 2 is an identifier, 3 a digit, 4 a possible le/be literal.
+// Values above 1 are precisely the ASCII identifier continuation bytes.
+scanTable() = {
+    each i < 64 { mem[40960 + 4 * i:le32] -> 0; }
+    each c in 33..127 {
+        kindByte = {
+            c == 'b' or c == 'l' => 4;
+            isLetter(c) => 2;
+            isDigit(c) => 3;
+            c == '!' or c == '\'' or c == '<' or c == '=' or c == '>'
+                or c == '+' or c == '-' or c == '*' => 0;
+            1;
+        };
+        mem[40960 + c] -> kindByte;
+    }
+    0;
+}
+// 41248..41503 lie after the lexer and dev-mode safety flag, before
+// the per-function guard analysis. 1 is always forbidden, 2 requires
+// a proposal and 3 also admits a read of an immutable input.
+effectClasses() = {
+    each i < 64 { mem[Layout.pureEffects +% (i << 2):le32] -> 0; }
+    mem[Layout.pureEffects + 67] -> 1;
+    mem[Layout.pureEffects + 68] -> 1;
+    mem[Layout.pureEffects + 73] -> 1;
+    mem[Layout.pureEffects + 79] -> 1;
+    mem[Layout.pureEffects + 88] -> 1;
+    mem[Layout.pureEffects + 110] -> 1;
+    mem[Layout.pureEffects + 112] -> 1;
+    mem[Layout.pureEffects + 113] -> 1;
+    mem[Layout.pureEffects + 114] -> 1;
+    mem[Layout.pureEffects + 118] -> 1;
+    mem[Layout.pureEffects + 119] -> 1;
+    mem[Layout.pureEffects + 120] -> 1;
+    mem[Layout.pureEffects + 75] -> 2;
+    mem[Layout.pureEffects + 86] -> 2;
+    mem[Layout.pureEffects + 108] -> 3;
+    mem[Layout.pureEffects + 111] -> 3;
+    0;
+}
+precedenceTable() = {
+    do effectClasses();
+    do scanTable();
+    each i < 1024 { mem[Layout.shortNames +% (i << 2):le32] -> 0; }
+    mem[11] -> 9;
+    mem[12] -> 9;
+    mem[13] -> 10;
+    mem[10] -> 1;
+    mem[9] -> 2;
+    mem[124] -> 3;
+    mem[94] -> 4;
+    mem[38] -> 5;
+    mem[1] -> 6;
+    mem[2] -> 6;
+    mem[3] -> 7;
+    mem[4] -> 7;
+    mem[60] -> 7;
+    mem[62] -> 7;
+    mem[5] -> 8;
+    mem[6] -> 8;
+    mem[43] -> 9;
+    mem[45] -> 9;
+    mem[42] -> 10;
+    mem[47] -> 10;
+    mem[37] -> 10;
+    0;
+}
+
+quoted(output:bool) [at = cursor()] = {
+    c = mem[at];
+    c == 0 or c == 10 or c == 13 => failBadString();
+    c == '"' => { mem[128:le32] -> at + 1; advance(); }
+    byte = { c == '\\' => decodeEscape(at + 1); c; };
+    byte == 256 => failBadString();
+    when output { do emit(105, byte); do simple(119); }
+    c == '\\' => next at + escapeWidth(at + 1);
+    next at + 1;
+}
+
+wordBoundary(at) = { isWord(mem[at]) => 0; 1; }
+
+// Reject embedded zeros even after a complete program. The first
+// zero in a word borrows from the following byte, setting its high bit.
+// Values in the other three bytes cannot hide that match. The high
+// bit test is shared by four words. Never read beyond the edited span.
+checkSourceBytes(start, size) = {
+    bulk = size & 0xffff_fff0;
+    each i < bulk >> 4 {
+        at = start +% (i << 4);
+        a = mem[at:le32];
+        b = mem[at +% 4:le32];
+        c = mem[at +% 8:le32];
+        d = mem[at +% 12:le32];
+        bits = ((a -% 0x0101_0101) & (a ^ 0x8080_8080))
+             | ((b -% 0x0101_0101) & (b ^ 0x8080_8080))
+             | ((c -% 0x0101_0101) & (c ^ 0x8080_8080))
+             | ((d -% 0x0101_0101) & (d ^ 0x8080_8080));
+        (bits & 0x8080_8080) != 0 => failBadByte();
+    }
+    each i in bulk..size { mem[start + i] == 0 => failBadByte(); }
+    0;
+}

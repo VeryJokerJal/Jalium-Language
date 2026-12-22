@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Byte transport only. J0 reads its own program up to NUL, then the assembly.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bootstrap/seed.sh "$@"
+parts=(compiler/{frontend,answers,relations,native,arm64,x64,elf-pe,wasm,macho}.jas)
+for src in "${parts[@]}"; do test -r "$src"; done
+assemble() {
+    { cat bootstrap/assembler.j0; printf '\0'; cat "${parts[@]}"; } | bin/j0
+}
+replace=${1:-}
+. bootstrap/products.sh
+write_product bin/jalc.j0 program assemble
+echo 'Jalium compiler assembled and reproduced'

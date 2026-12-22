@@ -1,0 +1,180 @@
+module Collections {
+    use Memory;
+    // Managed containers share the versioned storage and cleanup rules
+    // of Memory. Ordinary reads accept either the owner or its Lens.
+    count(data:Memory.Lens)? noalloc = Memory._count(Memory._view(data)?);
+    capacity(data:Memory.Lens)? noalloc = Memory._cap(Memory._view(data)?);
+    reset(data:Memory.Pack) noalloc = Memory._empty(Memory._base(data.key));
+    reserve(data:Memory.Pack,n)? = Memory._cap(Memory._reserve(data.key,n)?);
+    clone(data:Memory.Lens)? = Memory._clonePack(data)?;
+    copyWithin(dst:Memory.Pack,src:Memory.Lens)? noalloc = Memory._copyWithin(dst.key,src)?;
+    // Fixed storage kernels for u32 elements. A zeroed buffer is empty.
+    // Word 0 is the count. All mutators check their bounds before writing.
+    size(data:[u32])? noalloc = {
+        data.size == 0 or data[0] >= data.size => fail 65;
+        data[0];
+    }
+    clear(edit data:[u32])? noalloc = {
+        data.size == 0 => fail 65;
+        data[0] -> 0;
+        0;
+    }
+    // Initialise caller storage and return its element capacity. No user
+    // element is touched until the corresponding count has been validated.
+    initList(edit data:[u32])? noalloc = {
+        do clear(edit data)?;
+        data.size-1;
+    }
+    initStack(edit data:[u32])? noalloc = initList(edit data)?;
+    initSet(edit data:[u32])? noalloc = initList(edit data)?;
+    initDictionary(edit data:[u32])? noalloc = {
+        do clear(edit data)?;
+        (data.size-1)/2;
+    }
+    initQueue(edit data:[u32])? noalloc = {
+        data.size<2 => fail 65;
+        data[0] -> 0;
+        data[1] -> 0;
+        data.size-2;
+    }
+    replaceAt(edit data:[u32],index,value)? noalloc = {
+        n = size(data)?;
+        index>=n => fail 66;
+        data[index+1] -> value;
+        n;
+    }
+    at(data:[u32], index)? noalloc = {
+        n = size(data)?;
+        index >= n => fail 66;
+        data[index + 1];
+    }
+    append(edit data:[u32], value)? noalloc = {
+        n = size(data)?;
+        n + 1 == data.size => fail 75;
+        data[n + 1] -> value;
+        data[0] -> n + 1;
+        n + 1;
+    }
+    insert(edit data:[u32], index, value)? noalloc = {
+        n = size(data)?;
+        index > n => fail 66;
+        n + 1 == data.size => fail 75;
+        each i < n - index { data[n + 1 - i] -> data[n - i]; }
+        data[index + 1] -> value;
+        data[0] -> n + 1;
+        n + 1;
+    }
+    removeAt(edit data:[u32], index)? noalloc = {
+        n = size(data)?;
+        index >= n => fail 66;
+        value = data[index + 1];
+        each i in index + 1..n { data[i] -> data[i + 1]; }
+        data[0] -> n - 1;
+        value;
+    }
+    push(edit data:[u32], value)? noalloc = append(edit data, value)?;
+    peek(data:[u32])? noalloc = {
+        n = size(data)?;
+        n == 0 => fail 66;
+        data[n];
+    }
+    pop(edit data:[u32])? noalloc = {
+        n = size(data)?;
+        n == 0 => fail 66;
+        value = data[n];
+        data[0] -> n - 1;
+        value;
+    }
+
+    // Queue storage reserves a second word for its ring cursor.
+    queueSize(data:[u32])? noalloc = {
+        data.size < 2 or data[0] > data.size - 2 => fail 65;
+        data[0] != 0 and data[1] >= data.size - 2 => fail 65;
+        data[0];
+    }
+    enqueue(edit data:[u32], value)? noalloc = {
+        n = queueSize(data)?;
+        capacity = data.size - 2;
+        n == capacity => fail 75;
+        when n == 0 { data[1] -> 0; }
+        data[2 + (data[1] + n) % capacity] -> value;
+        data[0] -> n + 1;
+        n + 1;
+    }
+    front(data:[u32])? noalloc = {
+        queueSize(data)? == 0 => fail 66;
+        data[2 + data[1]];
+    }
+    dequeue(edit data:[u32])? noalloc = {
+        value = front(data)?;
+        data[1] -> (data[1] + 1) % (data.size - 2);
+        data[0] -> data[0] - 1;
+        value;
+    }
+
+    // Sets preserve insertion order. Duplicate inserts need no free slot.
+    contains(data:[u32], value)? noalloc = {
+        n = size(data)?;
+        each i < n { data[i + 1] == value => true; }
+        false;
+    }
+    add(edit data:[u32], value)? noalloc = {
+        contains(data, value)? => false;
+        do append(edit data, value)?;
+        true;
+    }
+    discard(edit data:[u32], value)? noalloc = {
+        n = size(data)?;
+        each i < n {
+            data[i + 1] == value => { do removeAt(edit data, i)?; true; }
+        }
+        false;
+    }
+
+    // Small fixed dictionaries store consecutive key/value pairs.
+    pairCount(data:[u32])? noalloc = {
+        data.size == 0 or data[0] > (data.size - 1) / 2 => fail 65;
+        data[0];
+    }
+    get(data:[u32], key)? noalloc = {
+        n = pairCount(data)?;
+        each i < n { data[1 + 2 * i] == key => data[2 + 2 * i]; }
+        fail 66;
+    }
+    put(edit data:[u32], key, value)? noalloc = {
+        n = pairCount(data)?;
+        each i < n {
+            data[1 + 2 * i] == key => { data[2 + 2 * i] -> value; n; }
+        }
+        n == (data.size - 1) / 2 => fail 75;
+        data[1 + 2 * n] -> key;
+        data[2 + 2 * n] -> value;
+        data[0] -> n + 1;
+        n + 1;
+    }
+    addPair(edit data:[u32],key,value)? noalloc = {
+        n = pairCount(data)?;
+        each i<n { data[1+2*i]==key => fail 65; }
+        put(edit data,key,value)?;
+    }
+    keyAt(data:[u32],index)? noalloc = {
+        n = pairCount(data)?;
+        index>=n => fail 66;
+        data[1+2*index];
+    }
+    remove(edit data:[u32], key)? noalloc = {
+        n = pairCount(data)?;
+        each i < n {
+            data[1 + 2 * i] == key => {
+                value = data[2 + 2 * i];
+                each j in i+1..n {
+                    data[2*j-1] -> data[2*j+1];
+                    data[2*j] -> data[2*j+2];
+                }
+                data[0] -> n - 1;
+                value;
+            }
+        }
+        fail 66;
+    }
+}

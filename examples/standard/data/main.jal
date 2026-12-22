@@ -1,0 +1,46 @@
+use Std;
+
+// One length-prefixed UTF-8 document. Create exclusively and validate
+// the saved bytes in seven-byte chunks before printing the exact amount.
+buffer header[4];
+buffer page[256];
+buffer state[160];
+buffer out[128];
+buffer stamp[20];
+document="{\"name\":\"海湾\",\"amount\":12345678901234567890.000000000001,\"utc\":\"2024-02-29T23:59:59Z\"}";
+main={
+    do Json.validate(edit state,document)?;
+    file=File.create("海湾.jdata")?;
+    defer File.dispose(file);
+    do Binary.write32BE(edit header,0,document.size)?;
+    do File.writeAll(file,header)?;
+    do File.writeAll(file,document)?;
+    do File.flush(file)?;
+    do File.seek(file,0)?;
+    do Stream.readExact(file,edit header)?;
+    size=Binary.read32BE(header,0)?;
+    size!=document.size or size>page.size => System.invalid;
+    do Json.begin(edit state)?;
+    received [left=size] = {
+        left==0 => Json.finish(state)?;
+        n={left<7 => left; 7;};
+        pos=size-left;
+        do Stream.readExact(file,edit page[pos..pos+n])?;
+        do Json.feed(edit state,page[pos..pos+n])?;
+        next left-n;
+    };
+    found [at=0] = {
+        token=Json.readToken(edit state,page[0..size],at)?;
+        token.kind==Json.numberToken => token;
+        next token.end;
+    };
+    amount=Json.parseDecimal(page[found.start..found.end])?;
+    n=Json.writeDecimal(edit out,amount)?;
+    write out[0..n];
+    write 10;
+    seconds=Time.parseUtc("2024-02-29T23:59:59Z")?;
+    do Time.formatUtcInto(edit stamp,seconds+1)?;
+    write stamp;
+    write 10;
+    0;
+}

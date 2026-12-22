@@ -1,0 +1,684 @@
+// Decode the AArch64 integer, branch, scalar/SIMD memory and ABI instructions
+// used by the raw seeds and compiler back end. Reject unknown instructions.
+export function runArm(m) {
+  const {r,view,profile,load64,store64,written,base,start,limit,maxSteps}=m
+  let pc=m.entry, steps=0, zero=false, carry=false, negative=false, overflow=false
+  // Preserve every byte through SIMD loads and stores. A JS number
+  // cannot represent arbitrary 64-bit payloads.
+  const vectors=new Uint8Array(32*16)
+  const lanes=new DataView(vectors.buffer),permute=new Uint8Array(16)
+  function vector(load,reg,ptr,size) {
+    const at=ptr-base,slot=reg*16
+    if(at<0 || at+size>m.ram.length)throw Error("vector outside memory")
+    if(load) {
+      if(profile&&at>=profile.stack)profile.stackLoad+=size
+      vectors.set(m.ram.subarray(at,at+size),slot)
+      if(size<16)vectors.fill(0,slot+size,slot+16)
+    } else {
+      written(at,size)
+      m.ram.set(vectors.subarray(slot,slot+size),at)
+    }
+  }
+  const read = i => i===31 ? 0 : r[i]
+  // Integer homes normally retain just their word result. Preserve
+  // a product exactly until the last wide guard or a register write.
+  let productReg=-1,fullProduct=0n
+  const write = (i,x) => {
+    if(productReg===i)productReg=-1
+    if(i!==31)r[i]=x
+  }
+  function condition(n) {
+    switch(n) {
+      case 0:return zero
+      case 1:return !zero
+      case 2:return carry
+      case 3:return !carry
+      case 4:return negative
+      case 5:return !negative
+      case 6:return overflow
+      case 7:return !overflow
+      case 8:return carry && !zero
+      case 9:return !carry || zero
+      case 10:return negative===overflow
+      case 11:return negative!==overflow
+      case 12:return !zero && negative===overflow
+      case 13:return zero || negative!==overflow
+      case 14:return true
+      default:throw Error("unsupported condition "+n)
+    }
+  }
+  function arithmetic(wide,sub,flags,left,right) {
+    if(!wide) {left>>>=0;right>>>=0}
+    const result=sub ? left-right : left+right
+    const value=wide ? result : result>>>0
+    if(flags) {
+      const signed=sub?(left|0)-(right|0):(left|0)+(right|0)
+      overflow=!wide && (signed>0x7fffffff || signed< -0x80000000)
+      zero=value===0
+      // The model holds signed syscall errors in a JS number. Preserve
+      // their u64 order for the carry bit of SUBS, CMP and ADDS.
+      if(wide)carry=sub?((left<0)!==(right<0)?left<0:left>=right)
+        :(left<0&&right<0 || (left<0||right<0)&&result>=0)
+      else carry=sub?left>=right:result>=2**32
+      negative=wide?result<0:(value|0)<0
+    }
+    return value
+  }
+  function memory(load,reg,ptr,size) {
+    const at=ptr-base
+    if(load) {
+      if(profile&&at>=profile.stack)profile.stackLoad+=size
+      const x=size===8?load64(at):size===4?view.getUint32(at,true):size===2?view.getUint16(at,true):view.getUint8(at)
+      write(reg,x)
+    } else {
+      const x=read(reg)
+      written(at,size)
+      if(size===8)store64(at,x)
+      else if(size===4)view.setUint32(at,x,true)
+      else if(size===2)view.setUint16(at,x,true)
+      else view.setUint8(at,x)
+    }
+  }
+  while(!m.done) {
+    m.pc=pc
+    if(++steps>maxSteps)throw Error("instruction limit exceeded")
+    if(pc<start||pc>=limit||pc%4)throw Error("branch outside code")
+    const w=view.getUint32(pc-base,true)
+    const dst=w&31, a=w>>>5&31, b=w>>>16&31, c=w>>>10&31
+    const wide=w>=0x80000000, top=w>>>24, origin=pc
+    if(profile) {
+      profile.peak=Math.max(profile.peak,profile.entrySP-r[31])
+      // MOV register aliases are ORR with the zero register or ADD #0
+      // to/from SP. Count move-wide immediates separately.
+      if(((w&0x7fe0ffe0)===0x2a0003e0) ||
+         ((w&0x7ffffc00)===0x11000000 && (dst===31||a===31)))profile.regMoves++
+      if((top&0x1f)===0x12 && (w&0x00800000))profile.immMoves++
+      if((top&0xfc)===0x94 || top===0xd6 && (w>>>21&3)===1)profile.calls++
+    }
+    pc+=4
+    if((top&0xfc)===0x14 || (top&0xfc)===0x94) {
+      if(wide)r[30]=pc
+      pc=origin+((w<<6)>>4)
+    } else if(top===0x54) {
+      if(condition(w&15))pc=origin+(((w<<8)>>13)*4)
+    } else if((top&0x7e)===0x34) {
+      const value=wide?read(dst):read(dst)>>>0
+      if((value!==0)===!!(top&1))pc=origin+(((w<<8)>>13)*4)
+    } else if ((top&0x7e)===0x36) {
+      const bit=(wide?32:0)+(w>>>19&31)
+      const set=bit===63 ? read(dst)<0 : !!(Math.floor(read(dst)/2**bit)&1)
+      if(set===!!(top&1))pc=origin+(((w<<13)>>18)*4)
+    } else if((top&0x9f)===0x10 || (top&0x9f)===0x90) {
+      const value=((w<<8)>>13)*4+(w>>>29&3)
+      write(dst,wide?Math.floor(origin/4096)*4096+value*4096:origin+value)
+    } else if((w&0xffe0fc1f)>>>0===0xeb20401f) { // CMP Xn,Wm,UXTW
+      if(a===productReg){
+        const diff=fullProduct-BigInt(read(b)>>>0)
+        zero=diff===0n
+        carry=diff>=0n
+        negative=BigInt.asIntN(64,diff)<0n
+        overflow=fullProduct>=(1n<<63n)&&diff<(1n<<63n)
+      }else arithmetic(true,true,true,read(a),read(b)>>>0)
+    } else if((w&0xfffffc00)>>>0===0xd360fc00) {
+      const value=read(a)
+      if(!Number.isSafeInteger(value)||value<0)throw Error("imprecise high half")
+      write(dst,Math.floor(value/0x100000000))
+    } else if((w&0xffe0fc00)>>>0===0x8b202000) {
+      r[dst]=r[a]+(read(b)&65535) // ADD Xd, Xn, Wm, UXTH
+    } else if((w&0xffe0fc00)>>>0===0x8b204000) {
+      r[dst]=r[a]+(read(b)>>>0) // ADD Xd, Xn, Wm, UXTW
+    } else if((w&0xffe0e000)>>>0===0x8b200000 && (w>>>10&7)<=4) {
+      // ADD Xd, Xn, Wm, UXTB #shift
+      r[dst]=r[a]+((read(b)&255)<<(w>>>10&7))
+    } else if((top&0x1f)===0x11 || (top&0x1f)===0x0b) {
+      const flags=top&32, immediate=top&16
+      const left=immediate?r[a]:read(a)
+      const shift=w>>>10&63, mode=w>>>22&3
+      if(!immediate && (mode>1 || mode && wide || !wide && shift>=32))throw Error("unsupported add shift")
+      const right=immediate?(w>>>10&4095)*(w&0x400000?4096:1)
+        :mode===1?read(b)>>>shift:read(b)*2**shift
+      const value=arithmetic(wide,top&64,flags,left,right)
+      if(dst!==31 || immediate&&!flags)r[dst]=value
+    } else if((w&0xffe08000)===0x13800000 && a===b) {
+      const x=read(a),s=(w>>>10)&31
+      write(dst,(x>>>s|x<<(32-s))>>>0)
+    } else if((w&0xffe0ffe0)>>>0===0x2a2003e0) { // MVN Wd, Wm
+      write(dst,~read(b)>>>0)
+    } else if((w&0xffc0fc00)>>>0===0x6a000000) { // ANDS or BICS, unshifted Wm
+      const right=(w&0x00200000)?~read(b):read(b)
+      const result=(read(a)&right)>>>0
+      zero=result===0;negative=(result|0)<0;carry=false;overflow=false
+      write(dst,result)
+    } else if((top===0x0a||top===0x2a||top===0x4a) && !(w&0x00a08000)) {
+      const right=(w&0x00400000)?read(b)>>>c:read(b)<<c
+      write(dst,(top===0x4a?read(a)^right:top===0x2a?read(a)|right:read(a)&right)>>>0)
+    } else if((top&0x1f)===0x0a && (!(w&0x00a0fc00) || !wide && (w&0x00e08000)===0x00c00000)) {
+      const left=read(a),x=read(b),s=(w>>>10)&31
+      const right=(w&0x00c00000)===0x00c00000?(x>>>s|x<<(32-s))>>>0:x
+      if(wide && a===31 && (top&0x60)===0x20)write(dst,right)
+      else {
+        const v=(top&0x40)?left^right:(top&0x20)?left|right:left&right
+        write(dst,v>>>0)
+      }
+    } else if((top===0x12 || top===0x32 || top===0x52 || top===0x72) && !(w&0x00c00000)) {
+      // DecodeBitMasks for 32-bit AND/ORR/EOR/ANDS. Reconstruct and rotate
+      // one element, then double it until all 32 bits are populated.
+      const field=w>>>10&63, size=1<<(31-Math.clz32(~field&63))
+      const ones=(field&(size-1))+1, rotate=b&(size-1)
+      if(size<2 || ones===size)throw Error("invalid logical immediate")
+      const bits=2**ones-1
+      let mask=(bits>>>rotate | bits<<(size-rotate)) & (0xffffffff>>>(32-size))
+      for(let width=size;width<32;width*=2)mask|=mask<<width
+      const x=read(a)
+      const result=(top===0x32 ? x|mask : top===0x52 ? x^mask : x&mask)>>>0
+      if(top===0x72){
+        zero=result===0;negative=(result|0)<0;carry=false;overflow=false
+      }
+      write(dst,result)
+    } else if((top&0x1f)===0x12 && (w&0x00800000)) {
+      const shift=(w>>>21&3)*16, imm=(w>>>5&65535)*2**shift
+      const kind=top&0x60
+      if(wide && kind===0x60 && shift===32 && r[dst]>=0 && r[dst]<=0xffffffff) {
+        write(dst,r[dst]+imm)
+        continue
+      }
+      if(shift>=32)throw Error("unsupported move width")
+      if(kind===0x60)write(dst,((r[dst]&~(65535<<shift))|imm)>>>0)
+      else if(kind===0x40)write(dst,imm)
+      else if(kind===0)write(dst,wide?~imm:~imm>>>0)
+      else throw Error("unsupported wide move")
+    } else if((w&0xffe08000)>>>0===0x9ba00000) {
+      // The compiler supplies a zero-extended word as the addend.
+      // XZR gives the UMULL alias. Keep all bits through the check.
+      const product=BigInt(read(a)>>>0)*BigInt(read(b)>>>0)+BigInt(read(c))
+      if(c!==31&&profile)profile.longMadds=(profile.longMadds??0)+1
+      const use=view.getUint32(pc-base,true)
+      write(dst,Number(product&0xffffffffn))
+      if(use===0xd360fc01+dst*32){
+        if(++steps>maxSteps)throw Error("instruction limit exceeded")
+        write(1,Number(product>>32n))
+        pc+=4
+      }else if((use&0xffe0ffff)>>>0===0xeb20401f+dst*32){
+        productReg=dst
+        fullProduct=product
+      }else throw Error("unsupported use of UMADDL")
+    } else if((w&0xffe08000)>>>0===0x9b000000) {
+      const value=read(a)*read(b)+read(c)
+      if(!Number.isSafeInteger(value))throw Error("imprecise MADD")
+      write(dst,value)
+    } else if(top===0x1b) {
+      const product=Math.imul(read(a),read(b))
+      write(dst,(read(c)+(w&0x8000?-product:product))>>>0)
+    } else if((w&0xfffffc00)===0x5ac00400 || (w&0xfffffc00)===0x5ac00800) {
+      const x=read(a)>>>0, swapped=((x&0xff00ff)<<8 | (x>>>8&0xff00ff))>>>0
+      write(dst,w&0x800 ? (swapped<<16|swapped>>>16)>>>0 : swapped)
+    } else if(top===0x33) { // BFM, including BFI and BFXIL
+      const high=w>>>10&63, low=w>>>16&63
+      if(high>31 || low>31)throw Error("unsupported bitfield move")
+      const shift=high<low?32-low:0, cut=high<low?0:low
+      const mask=(0xffffffff>>>(31-high+cut))<<shift
+      write(dst,((read(dst)&~mask)|((read(a)>>>cut)<<shift&mask))>>>0)
+    } else if((w&0xfffffc00)===0x5ac00000) { // RBIT Wd, Wn
+      const n=read(a)
+      let value=0
+      for(let i=0;i<32;i++)value=(value<<1)|((n>>>i)&1)
+      write(dst,value>>>0)
+    } else if((w&0xfffffc00)===0x5ac01000) { // CLZ Wd, Wn
+      write(dst,Math.clz32(read(a)))
+    } else if(top===0x53) {
+      const high=w>>>10&63, low=w>>>16&63
+      if(high>31 || low>31)throw Error("unsupported bitfield")
+      const operand=read(a)>>>0
+      const field=high<low ? (operand & (0xffffffff>>>(31-high)))<<(32-low)
+        : (operand>>>low) & (0xffffffff>>>(31-high+low))
+      write(dst,field>>>0)
+    } else if((w&0x7fe00000)===0x1ac00000) {
+      const left=read(a)>>>0,right=read(b)>>>0
+      const op=w>>>10&63
+      if(op!==2 && op!==8 && op!==9)throw Error("unsupported arithmetic")
+      if(wide && op===2)write(dst,read(b)?Math.floor(read(a)/read(b)):0)
+      else write(dst,(op===2?left/right:op===8?left<<right:left>>>right)>>>0)
+    } else if((w&0xffe0fc00)>>>0===0x1a000000) { // ADC Wd,Wn,Wm
+      write(dst,(read(a)+read(b)+(carry?1:0))>>>0)
+    } else if((w&0xffe0fc00)>>>0===0x5a000000) { // SBC Wd,Wn,Wm
+      write(dst,(read(a)-read(b)-(carry?0:1))>>>0)
+    } else if((w&0xffe00c00)>>>0===0x5a800400) { // CSNEG Wd,Wn,Wm,cond
+      write(dst,(condition(w>>>12&15)?read(a):-read(b))>>>0)
+    } else if((w&0xffe00c10)>>>0===0x7a400800) { // CCMP Wn, #imm5, #nzcv, cond
+      if(condition(w>>>12&15))arithmetic(false,true,true,read(a),b)
+      else {
+        negative=!!(w&8);zero=!!(w&4);carry=!!(w&2);overflow=!!(w&1)
+      }
+    } else if((w&0x7fe00800)===0x1a800000) {
+      const value=condition(w>>>12&15)?read(a):read(b)+(w>>>10&1)
+      write(dst,wide?value:value>>>0)
+    } else if((w&0xffe0fc1f)>>>0===0xf8a05800) { // PRFM PLDL1KEEP, [Xn, Wm, UXTW #3]
+      // Model only the address, never an actual load or register write.
+      const at=r[a]+(read(b)>>>0)*8-base
+      if(at<0||at+8>m.ram.length)throw Error("prefetch outside image")
+      if(profile)profile.prefetches=(profile.prefetches??0)+1
+    } else if((top&0x3f)===0x39 || (top&0x3f)===0x38) {
+      const size=1<<(w>>>30),load=w&0x00400000
+      let ptr=r[a], next
+      if(top&1)ptr+=(w>>>10&4095)*size
+      else if(w&0x00200000) {
+        // UXTW takes the low word. LSL takes the whole X register.
+        const index=(w&0x6000)===0x4000?read(b)>>>0:read(b)
+        ptr+=index*((w&0x1000)?size:1)
+      } else {
+        const off=(w<<11)>>23,mode=w>>>10&3
+        if(mode===1 || mode===3)next=ptr+off
+        if(mode!==1)ptr+=off
+      }
+      // An indexed LDR may fetch an arbitrary 64-bit bitset. Keep the
+      // exact bits through an immediate LSRV with a W-register consumer,
+      // just as for the checked UMADDL pair above.
+      if(load && size===8 && !(top&1) && w&0x00200000 && pc+8<=limit) {
+        const use=view.getUint32(pc-base,true), narrow=view.getUint32(pc+4-base,true)
+        const out=use&31, count=use>>>16&31
+        // Split a two-word record before converting either half to a JS
+        // number. The following MOV takes only the low word. An
+        // in-place role payload also keeps the real high tag bits,
+        // so an accidental use as a 64-bit pointer remains visible.
+        const payload=dst>=6 && dst===(b&31)
+        if((use&0xffffffe0)>>>0===0xd360fc00+dst*32 && out!==dst && dst!==31 &&
+           (payload || (narrow&0xffffffe0)>>>0===0x2a0003e0+dst*65536)) {
+          if(++steps>maxSteps)throw Error("instruction limit exceeded")
+          if(profile&&ptr-base>=profile.stack)profile.stackLoad+=size
+          const data=payload?load64(ptr-base):view.getUint32(ptr-base,true)
+          if(!Number.isSafeInteger(data))throw Error("unrepresentable role payload")
+          write(dst,data)
+          write(out,view.getUint32(ptr+4-base,true))
+          pc+=4
+          continue
+        }
+        if((use&0xffe0fc00)>>>0===0x9ac02400 && (use>>>5&31)===dst && dst!==31 &&
+           count!==dst && out!==31 && narrow>>>24===0x53 && (narrow>>>5&31)===out) {
+          const bits=view.getBigUint64(ptr-base,true)
+          const result=bits>>BigInt(read(count)&63)
+          if(++steps>maxSteps)throw Error("instruction limit exceeded")
+          if(profile&&ptr-base>=profile.stack)profile.stackLoad+=size
+          write(dst,Number(bits&0xffffffffn))
+          write(out,Number(result&0xffffffffn))
+          pc+=4
+          continue
+        }
+      }
+      memory(load,dst,ptr,size)
+      if(next!==undefined)r[a]=next
+    } else if((top===0x3c || top===0xfc) && (w&0x00200400)===0x400) {
+      const wideVector=!!(w&0x00800000)
+      if(wideVector!==(top===0x3c))throw Error("unexpected SIMD width")
+      const offset=(w<<11)>>23
+      vector(w&0x00400000,dst,r[a]+(w&0x800?offset:0),wideVector?16:8)
+      r[a]+=offset
+    } else if((w&0xfffffc00)===0x4cdf2000) { // LD1 {Vd.16B .. Vd+3.16B}, [Xn], #64
+      for(let j=0;j<4;j++)vector(true,(dst+j)&31,r[a]+j*16,16)
+      r[a]+=64
+    } else if((w&0xffffffe0)===0x4f000400) { // MOVI Vd.4S, #0
+      vectors.fill(0,dst*16,dst*16+16)
+    } else if((w&0xffffffe0)===0x4f00e420) { // MOVI Vd.16B, #1
+      vectors.fill(1,dst*16,dst*16+16)
+    } else if((w&0xfffffc00)===0x4e010c00) { // DUP Vd.16B, Wn
+      vectors.fill(read(a)&255,dst*16,dst*16+16)
+    } else if((w&0xfffffc00)===0x4e020c00) { // DUP Vd.8H, Wn
+      for(let j=0;j<16;j+=2)lanes.setUint16(dst*16+j,read(a),true)
+    } else if((w&0xffe0fc00)===0x6e608400) { // SUB Vd.8H, Vn.8H, Vm.8H
+      for(let j=0;j<16;j+=2) {
+        const u=lanes.getUint16(a*16+j,true), v=lanes.getUint16(b*16+j,true)
+        lanes.setUint16(dst*16+j,u-v,true)
+      }
+    } else if((w&0xffe0fc00)===0x6e208c00) { // CMEQ Vd.16B, Vn.16B, Vm.16B
+      for(let j=0;j<16;j++)vectors[dst*16+j]=vectors[a*16+j]===vectors[b*16+j]?255:0
+    } else if((w&0xffe08400)===0x6e000000) { // EXT Vd.16B, Vn.16B, Vm.16B, #n
+      const start=(w>>>11)&15
+      const combined=new Uint8Array(32)
+      combined.set(vectors.subarray(a*16,a*16+16))
+      combined.set(vectors.subarray(b*16,b*16+16),16)
+      vectors.set(combined.subarray(start,start+16),dst*16)
+    } else if((w&0xfffffc00)===0x0e013c00) { // UMOV Wd, Vn.B[0]
+      write(dst,vectors[a*16])
+    } else if((w&0xfffffc00)===0x6e30a800) { // UMAXV Bd,Vn.16B
+      if(profile)profile.byteMaxima=(profile.byteMaxima??0)+1
+      let maximum=0
+      for(let j=0;j<16;j++)maximum=Math.max(maximum,vectors[a*16+j])
+      vectors.fill(0,dst*16,dst*16+16)
+      vectors[dst*16]=maximum
+    } else if((w&0xbfe0fc00)===0x2e20c000) { // UMULL / UMULL2 Vd.8H, Vn, Vm
+      const off=(w>>>30&1)*8
+      const product=Array.from({length:8},(_,j)=>vectors[a*16+off+j]*vectors[b*16+off+j])
+      for(let j=0;j<8;j++)lanes.setUint16(dst*16+2*j,product[j],true)
+    } else if((w&0xffe0fc00)===0x4e60bc00) { // ADDP Vd.8H,Vn.8H,Vm.8H
+      const pairs=Array.from({length:8},(_,j)=>{
+        const p=(j<4?a:b)*16+(j&3)*4
+        return lanes.getUint16(p,true)+lanes.getUint16(p+2,true)
+      })
+      for(let j=0;j<8;j++)lanes.setUint16(dst*16+2*j,pairs[j],true)
+    } else if((w&0xffe3fc00)===0x0e023c00) { // UMOV Wd,Vn.H[index]
+      write(dst,lanes.getUint16(a*16+2*(w>>>18&7),true))
+    } else if((w&0xffe0fc00)===0x6e809400) { // UDOT Vd.4S, Vn.16B, Vm.16B
+      for(let j=0;j<16;j+=4) {
+        let sum=lanes.getUint32(dst*16+j,true)
+        for(let k=j;k<j+4;k++)sum+=vectors[a*16+k]*vectors[b*16+k]
+        lanes.setUint32(dst*16+j,sum,true)
+      }
+    } else if((w&0xfffffc00)===0x6e202800) { // UADDLP Vd.8H, Vn.16B
+      for(let j=0;j<16;j+=2)
+        lanes.setUint16(dst*16+j,vectors[a*16+j]+vectors[a*16+j+1],true)
+    } else if((w&0xfffffc00)===0x6e206800) { // UADALP Vd.8H, Vn.16B
+      for(let j=0;j<16;j+=2) {
+        const pair=vectors[a*16+j]+vectors[a*16+j+1]
+        lanes.setUint16(dst*16+j,lanes.getUint16(dst*16+j,true)+pair,true)
+      }
+    } else if((w&0xfffffc00)===0x6e606800) { // UADALP Vd.4S, Vn.8H
+      for(let j=0;j<16;j+=4) {
+        const pair=lanes.getUint16(a*16+j,true)+lanes.getUint16(a*16+j+2,true)
+        lanes.setUint32(dst*16+j,lanes.getUint32(dst*16+j,true)+pair,true)
+      }
+    } else if((w&0xffe0fc00)===0x4ec03800) { // ZIP1 Vd.2D, Vn.2D, Vm.2D
+      const lo=lanes.getBigUint64(a*16,true),hi=lanes.getBigUint64(b*16,true)
+      lanes.setBigUint64(dst*16,lo,true)
+      lanes.setBigUint64(dst*16+8,hi,true)
+    } else if((w&0xffe0fc00)===0x4e801800) { // UZP1 Vd.4S selects even words
+      const src=[a*16,a*16+8,b*16,b*16+8].map(pos=>lanes.getUint32(pos,true))
+      for(const [i,x] of src.entries())lanes.setUint32(dst*16+4*i,x,true)
+    } else if((w&0xffe0fc00)===0x6ea08c00||(w&0xffe0fc00)===0x6ea03c00||
+              (w&0xffe0fc00)===0x6ea03400) { // CMEQ / CMHS / CMHI .4S
+      const op=w&0xffe0fc00
+      for(let j=0;j<16;j+=4) {
+        const x=lanes.getUint32(a*16+j,true),y=lanes.getUint32(b*16+j,true)
+        const pass=op===0x6ea08c00?x===y:op===0x6ea03c00?x>=y:x>y
+        lanes.setUint32(dst*16+j,pass?0xffffffff:0,true)
+      }
+    } else if((w&0xfffefc00)===0x6eb0a800) { // UMINV / UMAXV Sd, Vn.4S
+      const min=!!(w&0x10000)
+      let value=min?0xffffffff:0
+      for(let j=0;j<16;j+=4)value=(min?Math.min:Math.max)(value,lanes.getUint32(a*16+j,true))
+      vectors.fill(0,dst*16,dst*16+16)
+      lanes.setUint32(dst*16,value,true)
+    } else if((w&0xffe0fc00)===0x6ea06400||(w&0xffe0fc00)===0x6ea06c00||
+              (w&0xffe0fc00)===0x4e601c00) { // UMAX / UMIN .4S and BIC .16B
+      const op=w&0xffe0fc00
+      for(let j=0;j<16;j+=4) {
+        const x=lanes.getUint32(a*16+j,true),y=lanes.getUint32(b*16+j,true)
+        const z=op===0x6ea06400?Math.max(x,y):op===0x6ea06c00?Math.min(x,y):x&~y
+        lanes.setUint32(dst*16+j,z,true)
+      }
+    } else if((w&0xffe0fc00)===0x4e60d400||(w&0xffe0fc00)===0x4ee0d400||
+              (w&0xffe0fc00)===0x6e60dc00||(w&0xffe0fc00)===0x6e60fc00||
+              (w&0xffe0fc00)===0x4e60e400||(w&0xffe0fc00)===0x6e60e400||
+              (w&0xffe0fc00)===0x6ee0e400) { // arithmetic and ordered comparisons .2D
+      const op=w&0xffe0fc00
+      for(let j=0;j<16;j+=8) {
+        const x=lanes.getFloat64(a*16+j,true),y=lanes.getFloat64(b*16+j,true)
+        const z=op===0x4e60d400?x+y:op===0x4ee0d400?x-y:
+          op===0x6e60dc00?x*y:op===0x6e60fc00?x/y:
+          op===0x4e60e400?x===y:op===0x6e60e400?x>=y:x>y
+        if(typeof z==="boolean")lanes.setBigUint64(dst*16+j,z?0xffffffffffffffffn:0n,true)
+        else lanes.setFloat64(dst*16+j,z,true)
+      }
+    } else if((w&0xbffffc00)===0x2f08a400 || (w&0xbffffc00)===0x2f10a400) {
+      // USHLL/USHLL2 widening one half of a byte or halfword vector.
+      const from=a*16+((w>>>30&1)*8)
+      const halfwords=(w&0x100000)!==0
+      permute.set(vectors.subarray(from,from+8))
+      for(let i=0;i<8;i+=halfwords?2:1) {
+        if(halfwords)lanes.setUint32(dst*16+i*2,permute[i]|permute[i+1]<<8,true)
+        else lanes.setUint16(dst*16+i*2,permute[i],true)
+      }
+    } else if((w&0xfffffc00)===0x4e040c00) { // DUP Vd.4S, Wn
+      for(let j=0;j<16;j+=4)lanes.setUint32(dst*16+j,read(a),true)
+    } else if((w&0xffe0fc00)===0x4f205400 || (w&0xffe0fc00)===0x6f200400) { // SHL / USHR Vd.4S
+      const amount=(w>>>16)&31
+      for(let j=0;j<16;j+=4) {
+        const source=lanes.getUint32(a*16+j,true)
+        const value=(w&0x20000000) ? (amount===0?0:source>>>(32-amount)) : source<<amount
+        lanes.setUint32(dst*16+j,value,true)
+      }
+    } else if((w&0xffe0fc00)===0x4ea08400 || (w&0xffe0fc00)===0x6ea08400 ||
+              (w&0xffe0fc00)===0x4ea09c00 || (w&0xffe0fc00)===0x4e201c00 ||
+              (w&0xffe0fc00)===0x4ea01c00 || (w&0xffe0fc00)===0x6e201c00) {
+      const op=w&0xffe0fc00
+      for(let j=0;j<16;j+=4) {
+        const x=lanes.getUint32(a*16+j,true),y=lanes.getUint32(b*16+j,true)
+        const z=op===0x4ea08400?x+y:op===0x6ea08400?x-y:op===0x4ea09c00?Math.imul(x,y):
+          op===0x4e201c00?x&y:op===0x4ea01c00?x|y:x^y
+        lanes.setUint32(dst*16+j,z,true)
+      }
+    } else if((w&0xbfe0fc00)===0x2ea08000) { // UMLAL / UMLAL2 Vd.2D,Vn,Vm
+      const high=(w>>>30&1)*8
+      const products=[0,4].map(off=>BigInt(lanes.getUint32(a*16+high+off,true))*
+                                    BigInt(lanes.getUint32(b*16+high+off,true)))
+      for(let j=0;j<2;j++) {
+        const p=dst*16+j*8
+        lanes.setBigUint64(p,lanes.getBigUint64(p,true)+products[j],true)
+      }
+    } else if((w&0xfffffc00)===0x6ea06800) { // UADALP Vd.2D, Vn.4S
+      for(let j=0;j<16;j+=8) {
+        const pair=lanes.getUint32(a*16+j,true)+lanes.getUint32(a*16+j+4,true)
+        const off=dst*16+j
+        lanes.setBigUint64(off,lanes.getBigUint64(off,true)+BigInt(pair),true)
+      }
+    } else if((w&0xffe0fc00)===0x4e20bc00) { // ADDP Vd.16B, Vn.16B, Vm.16B
+      // Read both sources before updating an overlapping destination.
+      for(let i=0;i<16;i++){
+        const j=(i<8?a:b)*16+2*(i&7)
+        permute[i]=vectors[j]+vectors[j+1]
+      }
+      vectors.set(permute,16*dst)
+    } else if((w&0xfffffc00)===0x5ef1b800) { // ADDP Dd, Vn.2D
+      const pair=lanes.getBigUint64(a*16,true)+lanes.getBigUint64(a*16+8,true)
+      lanes.setBigUint64(dst*16,pair,true)
+      lanes.setBigUint64(dst*16+8,0n,true)
+    } else if((w&0xfffffc00)===0x6eb03800) { // UADDLV Dd, Vn.4S
+      let sum=0
+      for(let j=0;j<16;j+=4)sum+=lanes.getUint32(a*16+j,true)
+      vectors.fill(0,dst*16,dst*16+16)
+      lanes.setBigUint64(dst*16,BigInt(sum),true)
+    } else if((w&0xfffffc00)>>>0===0x9e660000) { // FMOV Xd, Dn
+      write(dst,Number(lanes.getBigUint64(a*16,true)))
+    } else if((w&0xfffffc00)===0x4eb1b800) { // ADDV Sd, Vn.4S
+      let sum=0
+      for(let j=0;j<16;j+=4)sum+=lanes.getUint32(a*16+j,true)
+      vectors.fill(0,dst*16,dst*16+16)
+      lanes.setUint32(dst*16,sum,true)
+    } else if((w&0xfffffc00)===0x1e270000) { // FMOV Sd, Wn
+      vectors.fill(0,dst*16,dst*16+16)
+      lanes.setUint32(dst*16,read(a),true)
+    } else if((w&0xfffffc00)===0x4e0c1c00) { // INS Vd.S[1], Wn
+      lanes.setUint32(dst*16+4,read(a),true)
+    } else if((w&0xffe7fc00)===0x0e043c00) { // UMOV Wd, Vn.S[index]
+      write(dst,lanes.getUint32(a*16+4*(w>>>19&3),true))
+    } else if(top===0x1e && (w&0x00a00000)===0x00200000) {
+      const double=!!(w&0x400000), op=w&0xffa0fc00
+      const value=i=>double?lanes.getFloat64(16*i,true):lanes.getFloat32(16*i,true)
+      const x=value(a),y=value(b)
+      if((w&0xfffffc00)===0x1e260000) {
+        write(dst,lanes.getUint32(a*16,true))
+        continue
+      }
+      if(op===0x1e204000 && b===0 && double) { // FMOV Dd, Dn
+        lanes.setBigUint64(dst*16,lanes.getBigUint64(a*16,true),true)
+        lanes.setBigUint64(dst*16+8,0n,true)
+        continue
+      }
+      const conditional=(w&0xffe00c10)===0x1e600400 // FCCMP Dn, Dm, #nzcv, cond
+      if(conditional&&!condition(w>>>12&15)){
+        negative=!!(w&8)
+        zero=!!(w&4)
+        carry=!!(w&2)
+        overflow=!!(w&1)
+        continue
+      }
+      if(conditional||op===0x1e202000 && dst===0) { // FCCMP or FCMP
+        const unordered=Number.isNaN(x)||Number.isNaN(y)
+        negative=x<y
+        zero=x===y
+        carry=unordered||x>=y
+        overflow=unordered
+        continue
+      }
+      let result
+      if((w&0xffe01fe0)===0x1e601000) { // FMOV Dd, #imm8
+        const imm=w>>>13&255
+        result=(imm&128?-1:1)*(1+(imm&15)/16)*2**((imm>>>4&3)+(imm&64?-3:1))
+      }
+      else if(op===0x1e200800)result=x*y
+      else if(op===0x1e201800)result=x/y
+      else if(op===0x1e202800)result=x+y
+      else if(op===0x1e203800)result=x-y
+      else if(op===0x1e200000&&b===2)result=read(a)|0
+      else if(op===0x1e200000&&b===3)result=read(a)>>>0
+      else throw Error("unsupported scalar floating instruction "+w.toString(16))
+      vectors.fill(0,dst*16,dst*16+16)
+      if(double)lanes.setFloat64(dst*16,result,true)
+      else lanes.setFloat32(dst*16,result,true)
+    } else if(top===0xac || top===0xad) {
+      const off=((w<<10)>>25)*16, load=w&0x00400000
+      const mode=w>>>23&3,addr=r[a]
+      if(mode===0)throw Error("unexpected SIMD pair mode")
+      const ptr=mode===1?addr:addr+off
+      vector(load,dst,ptr,16)
+      vector(load,c,ptr+16,16)
+      if(mode!==2)r[a]=addr+off
+    } else if(top===0xa8 || top===0xa9 || top===0x28 || top===0x29) {
+      const width=top<0x80?4:8
+      const off=((w<<10)>>25)*width, load=w&0x00400000
+      const mode=w>>>23&3,addr=r[a]
+      const ptr=mode===1?addr:addr+off
+      memory(load,dst,ptr,width)
+      memory(load,c,ptr+width,width)
+      if(mode!==2)r[a]=addr+off
+    } else if(top===0x58) {
+      memory(true,dst,origin+(((w<<8)>>13)*4),8)
+    } else if(top===0xd6 && dst===0) {
+      const op=w>>>21&3
+      const target=r[a]
+      if(op===1)r[30]=pc
+      if(target>=start && target<limit)pc=target
+      else {
+        m.invoke(target)
+        pc=r[30]
+      }
+    } else if(w===0xd4001001||w===0xd4000001) {
+      carry=m.syscall(r[m.os==="macos"?16:8])
+    } else if((w&0xff800000)>>>0===0x3d800000) { // STR/LDR Qd, [Xn,#imm]
+      vector(w&0x00400000,dst,r[a]+((w>>>10)&4095)*16,16)
+    } else if((w&0xffe0fc00)===0x0cc07000) { // LD1 {Vd.8B}, [Xn], Xm
+      vector(true,dst,r[a],8)
+      r[a]+=b===31?8:read(b)
+    } else if((w&0xbfe0ec00)===0x0dc08000 || (w&0xbfe0fc00)===0x0dc08400) { // LD1 {Vd.S/D}[lane], [Xn], Xm
+      const size=w&1024?8:4,lane=((w>>>30&1)*8+(w>>>12&1)*4)
+      const ptr=r[a]-base
+      if(ptr<0||ptr+size>m.ram.length)throw Error("LD1 outside memory")
+      if(profile&&ptr>=profile.stack)profile.stackLoad+=size
+      vectors.set(m.ram.subarray(ptr,ptr+size),16*dst+lane)
+      r[a]+=b===31?size:read(b)
+    } else if((w&0xfffffc00)===0x4ddfc000) { // LD1R {Vd.16B}, [Xn], #1
+      const ptr=r[a]++-base
+      if(profile&&ptr>=profile.stack)profile.stackLoad++
+      vectors.fill(view.getUint8(ptr),16*dst,16*dst+16)
+    } else if((w&0xff20bc00)===0x4e002800) { // TRN1 / TRN2
+      const width=1<<(w>>>22&3),second=(w>>>14&1)*width
+      for(let j=0;j<16;j++){
+        const src=j&width?b:a
+        permute[j]=vectors[src*16+(j&~width)+second]
+      }
+      vectors.set(permute,16*dst)
+    } else if((w&0xffe0fc00)===0x4e000000) { // TBL Vd.16B, {Vn.16B}, Vm.16B
+      for(let j=0;j<16;j++){
+        const index=vectors[16*b+j]
+        permute[j]=index<16?vectors[16*a+index]:0
+      }
+      vectors.set(permute,16*dst)
+    } else if((w&0xffe0fc00)===0x6e203400 || (w&0xffe0fc00)===0x6e208400) { // CMHI, SUB .16B
+      for(let j=0;j<16;j++){
+        const x=vectors[16*a+j],y=vectors[16*b+j]
+        vectors[16*dst+j]=w&0x8000?x-y:x>y?255:0
+      }
+    } else if((w&0xbfe0fc00)===0x2e201000) { // UADDW / UADDW2 Vd.8H,Vn.8H,Vm
+      const offset=(w>>>30&1)*8
+      for(let j=0;j<8;j++){
+        const sum=lanes.getUint16(16*a+2*j,true)+vectors[16*b+offset+j]
+        permute[2*j]=sum
+        permute[2*j+1]=sum>>>8
+      }
+      vectors.set(permute,16*dst)
+    } else if((w&0xfffffc00)===0x4c408800||(w&0xfffffc00)===0x4c9f8800) { // LD2/ST2 .4S
+      const ptr=r[a]-base
+      if(ptr<0||ptr+32>m.ram.length)throw Error("pair vector outside memory")
+      if(!(w&0x400000))written(ptr,32)
+      else if(profile&&ptr>=profile.stack)profile.stackLoad+=32
+      for(let j=0;j<8;j++) {
+        const offset=((dst+(j&1))&31)*16+(j>>>1)*4
+        if(w&0x400000)lanes.setUint32(offset,view.getUint32(ptr+j*4,true),true)
+        else view.setUint32(ptr+j*4,lanes.getUint32(offset,true),true)
+      }
+      if(w&0x800000)r[a]+=32
+    } else if((w&0xfffffc00)===0x4cdf4800) { // LD3 .4S with post-increment
+      const ptr=r[a]-base
+      if(ptr<0||ptr+48>m.ram.length)throw Error("LD3 outside memory")
+      if(profile&&ptr>=profile.stack)profile.stackLoad+=48
+      for(let j=0;j<12;j++) {
+        const offset=((dst+j%3)&31)*16+Math.floor(j/3)*4
+        lanes.setUint32(offset,view.getUint32(ptr+j*4,true),true)
+      }
+      r[a]+=48
+    } else if((w&0xfffffc00)===0x4cdf0000) { // LD4 {Vd.16B..Vd+3.16B}, [Xn], #64
+      const ptr=r[a]-base
+      if(ptr<0||ptr+64>m.ram.length)throw Error("LD4 outside memory")
+      if(profile&&ptr>=profile.stack)profile.stackLoad+=64
+      for(let j=0;j<64;j++)vectors[((dst+(j&3))&31)*16+(j>>>2)]=m.ram[ptr+j]
+      r[a]+=64
+    } else if((w&0xfffffc00)===0x4c9f2000) { // ST1 {Vd.16B..Vd+3.16B}, [Xn], #64
+      for(let j=0;j<4;j++)vector(false,(dst+j)&31,r[a]+j*16,16)
+      r[a]+=64
+    } else if((w&0xffe0bc00)===0x4e001800) { // UZP1 or UZP2 .16B
+      const tmp=new Uint8Array(16),offset=(w>>>14)&1
+      for(let j=0;j<16;j++)tmp[j]=vectors[(j<8?a:b)*16+2*(j&7)+offset]
+      vectors.set(tmp,dst*16)
+    } else if((w&0xfff8fc00)===0x4f08_5400 || (w&0xfff8fc00)===0x6f08_0400 ||
+              (w&0xfff8fc00)===0x4f08_0400 || (w&0xfff8fc00)===0x6f08_5400 ||
+              (w&0xfff8fc00)===0x6f08_4400) { // 8-bit lane shifts and inserts
+      const op=w&0xfff8fc00,n=b&7
+      for(let j=0;j<16;j++){
+        const x=vectors[16*a+j],d=vectors[16*dst+j]
+        vectors[16*dst+j]=op===0x4f085400?x<<n:op===0x6f080400?x>>>(8-n):
+          op===0x4f080400?((x<<24)>>24)>>(8-n):op===0x6f085400?(x<<n)|(d&((1<<n)-1)):
+          (x>>>(8-n))|(d&~((1<<n)-1))
+      }
+    } else if((w&0xfff8fc00)===0x4f00e400) { // MOVI Vd.16B, #imm8
+      vectors.fill(((w>>>11)&224)|a,16*dst,16*dst+16)
+    } else if((w&0xfffffc00)===0x4e1f0400) { // DUP Vd.16B, Vn.B[15]
+      vectors.fill(vectors[a*16+15],dst*16,dst*16+16)
+    } else if((w&0xfffffc00)===0x6e205800 || (w&0xfffffc00)===0x4e205800) { // NOT or CNT
+      for(let j=0;j<16;j++){
+        let x=vectors[16*a+j]
+        if(top===0x6e)x=~x
+        else {x-=x>>>1&85;x=(x&51)+(x>>>2&51);x=(x+(x>>>4))&15}
+        vectors[16*dst+j]=x
+      }
+    } else if((w&0xffe0fc00)===0x6ea01c00 || (w&0xffe0fc00)===0x6ee01c00 ||
+              (w&0xffe0fc00)===0x4ee01c00 || (w&0xffe0fc00)===0x4e208400 ||
+              (w&0xffe08000)>>>0===0xce000000) { // BIT, BIF, ORN, ADD .16B, EOR3
+      const op=w&0xffe0fc00
+      for(let j=0;j<16;j++){
+        const x=vectors[16*a+j],y=vectors[16*b+j],d=vectors[16*dst+j]
+        vectors[16*dst+j]=top===0xce?x^y^vectors[16*c+j]:op===0x4e208400?x+y:
+          op===0x4ee01c00?x|~y:op===0x6ea01c00?d^((d^x)&y):d^((d^x)&~y)
+      }
+    } else if((w&0xbfe0fc00)===0x0ee0e000) { // 64-bit polynomial multiply, PMULL / PMULL2
+      const off=(w>>>30&1)*8
+      let x=lanes.getBigUint64(16*a+off,true),y=lanes.getBigUint64(16*b+off,true),out=0n
+      while(y){if(y&1n)out^=x;y>>=1n;x<<=1n}
+      lanes.setBigUint64(dst*16,out,true)
+      lanes.setBigUint64(dst*16+8,out>>64n,true)
+    } else if((w&0xfffffc00)===0x6e703800) { // UADDLV Sd, Vn.8H
+      let sum=0
+      for(let j=0;j<16;j+=2)sum+=lanes.getUint16(a*16+j,true)
+      vectors.fill(0,dst*16,dst*16+16)
+      lanes.setUint32(dst*16,sum,true)
+    } else if(w!==0xd503201f)throw Error("unsupported ARM64 instruction "+w.toString(16))
+  }
+  return steps
+}

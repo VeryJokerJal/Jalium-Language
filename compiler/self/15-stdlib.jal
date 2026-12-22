@@ -1,0 +1,527 @@
+// S <decimal byte count> LF <Std package> <ordinary request>. Keep the
+// package below the application window in the declaration arena. Keep
+// spellings intact until allocation diagnostics have finished.
+stdBase = 458752;
+stdSize() = mem[8552:le32];
+stdBad() = { do location(); print "damaged Std package; reinstall Std.jalpkg"; stop 65; }
+stdMissing() = { do location(); print "missing Std package; install Std.jalpkg"; stop 65; }
+stdVersion() = { do location(); print "incompatible Std package; install Std2"; stop 65; }
+stdConflict() = { do location(); print "ambiguous Std member; use ::Std or a local alias"; stop 65; }
+standardLength() = {
+    count [size = 0, digits = 0] = {
+        c = read;
+        c == 10 and digits != 0 => size;
+        digits == 6 or !isDigit(c) => stdBad();
+        next size * 10 + c - '0', digits + 1;
+    };
+    count > 262144 => stdBad();
+    count;
+}
+standardBody(count) = {
+    read into mem[stdBase..stdBase + count] != count => stdBad();
+    count;
+}
+readStandard() = standardBody(standardLength());
+stdIndexed() = stdSize() >= 4 and mem[stdBase + 3] == '2';
+stdHeader() = {
+    stdSize() == 0 => stdMissing();
+    end = stdBase + stdSize();
+    stdSize() < 8 or (mem[stdBase:le32] & 16777215) != le"Std" => stdBad();
+    mem[stdBase + 3] != '1' and !stdIndexed() => stdVersion();
+    mem[stdBase + 4] != 10 => stdBad();
+    start [at = stdBase + 5, value = 0] = {
+        at >= end => stdBad();
+        c = mem[at];
+        c == 10 and at > stdBase + 5 => {
+            sum := 0;
+            each i in at + 1..end {
+                mem[i] == 0 => stdBad();
+                sum -> sum *% 31 +% mem[i];
+            }
+            sum != value => stdBad();
+            at + 1;
+        }
+        !isDigit(c) or at >= stdBase + 15 or value > 429496729
+            or value == 429496729 and c > '5' => stdBad();
+        next at + 1, value * 10 + (c - '0');
+    };
+    start;
+}
+// Std2 directory nodes live under a private scope beyond the symbol table.
+// A node is never a program symbol. Its slot and flags hold the byte range.
+// The module owner uses the node itself as its (unspellable) member key.
+stdRoot = 327696;
+stdOrder = 999424; // Per-session order of loaded bodies, see sessionStdLoad.
+// This header precedes the ordinary declaration arena. Keep one bit
+// per interned spelling, so an open group at the end of the last unit
+// can see earlier references without a third pass over the sources.
+stdPlan() = (stdBase + stdSize() + 15) & 0xfffffff8;
+stdWord(raw) = stdPlan()+16+((raw-65536)>>9)*4;
+stdBit(raw) = 1 << (((raw-65536)>>4) & 31);
+stdSeen(raw) = (mem[stdWord(raw):le32] & stdBit(raw)) != 0;
+// Decode the qualified tag created by moduleMember. A directory
+// node may own a body (bit 0), have children (bit 1), or both.
+stdTag(node) = mem[327680+(node-65536)/4:le32]-1;
+stdParent(node) = 65536+(stdTag(node)>>14)*16;
+stdLeaf(node) = 65536+(stdTag(node) & 16383)*16;
+stdMarkParents(parent) = {
+    parent == stdRoot or (kind(parent) & 2) != 0 => 0;
+    mem[parent+4:le32] -> kind(parent) | 2;
+    next stdParent(parent);
+}
+stdUnder(node,root) = {
+    node == root => true;
+    node == stdRoot => false;
+    next stdParent(node),root;
+}
+stdOwner(node) = moduleMember(node, node);
+stdPath() [parent = stdRoot] = {
+    raw = takeName();
+    node = moduleMember(parent, raw);
+    token() == '*' => failSemi();
+    when token() == '.' { do advance(); token() != '*' => next node; }
+    mem[8572:le32] -> raw;
+    mem[8576:le32] -> parent;
+    node;
+}
+// While collecting imports, skip ordinary bytes inside a body. Stop at
+// boundaries owned by the scanner, at possible module initials, and at
+// digits so the normal numeric scanner can request wide-integer support.
+// Bytes 41504..41599 fit between Layout.pureEffects and the guard
+// analysis at 41600. Index by printable ASCII. Entry 127 is the enable
+// flag, cleared for each new source and set only after reading Std2.
+stdStops = Layout.pureEffects + 256 - 32;
+stdStopTable() = {
+    stops = stdStops;
+    each c in 32..128 {
+        flag = {
+            c == 127 or c == '/' or c == '"' or c == '\'' or c == '{' or c == '}' => 1;
+            c == '.' => 2;
+            isDigit(c) => 3;
+            // BigInt, Decimal, use and packed be/le literals.
+            c == 'B' or c == 'D' or c == 'u' or c == 'b' or c == 'l' => 4;
+            0;
+        };
+        mem[stops+c] -> flag;
+    }
+    names [i=mem[stdPlan():le32]] = {
+        i == 0 => 0;
+        raw = stdLeaf(mem[i:le32]);
+        mem[stops+mem[mem[raw:le32]]] -> 4;
+        next mem[i+4:le32];
+    };
+    names;
+}
+stdBodyAdvance() = {
+    stops = stdStops;
+    end [p=cursor(),line=lineNumber()] = {
+        c = mem[p];
+        c-%32 >= 95 => {
+            c == 10 => next p+%1,line+%1;
+            mem[136:le32] -> line;
+            p;
+        }
+        k = mem[stops+%c];
+        k == 0 => next p+%1,line;
+        when k == 2 {
+            // A non-candidate member cannot open a module. Preserve
+            // ranges, spaced dots and possible qualifiers for stdCollect.
+            nextByte = mem[p+%1];
+            mem[40960+%nextByte] == 2 and mem[stops+%nextByte] == 0 => next p+%2,line;
+        }
+        when k >= 3 {
+            mem[40960+%mem[p-%1]] > 1 => next p+%1,line;
+            when k == 3 {
+                // At least 32 hex digits are necessary to set bit 127.
+                // A decimal point may instead start a float or a range.
+                after [q=p+%1] = {
+                    mem[40960+%mem[q]] <= 1 => q;
+                    next q+%1;
+                };
+                after-%p < 32 and mem[after] != '.' => next after,line;
+            }
+        }
+        mem[136:le32] -> line;
+        p;
+    };
+    mem[128:le32] -> end;
+    advance();
+}
+stdDirectory() = {
+    mem[8564:le32] != 0 => 0;
+    begin = stdHeader();
+    mem[8564:le32] -> begin;
+    saved = cursor();
+    last = sourceEnd();
+    line = lineNumber();
+    prev = token();
+    mem[128:le32] -> begin;
+    mem[132:le32] -> stdBase + stdSize();
+    // Skip unrequested module bodies without interning their declarations.
+    entries [count = 0] = {
+        cursor() == sourceEnd() => count;
+        do advance();
+        token() < 65536 or !moduleStart(token()) => stdBad();
+        do advance();
+        node = stdPath();
+        (kind(node) & 1) != 0 or token() != 'N' => stdBad();
+        size = mem[148:le32];
+        start = cursor();
+        size < 3 or size > sourceEnd() - start or mem[start] != '{' => stdBad();
+        end = start + size;
+        mem[end - 2] != '}' or mem[end - 1] != 10 => stdBad();
+        do stdMarkParents(mem[8576:le32]);
+        item = ruleEnd();
+        plan = stdPlan();
+        tail = mem[plan+12:le32];
+        when tail == 0 { mem[plan:le32] -> item; }
+        when tail != 0 { mem[tail+4:le32] -> item; }
+        mem[plan+12:le32] -> item;
+        do appendPair(node,0);
+        mem[node + 4:le32] -> kind(node) | 1;
+        mem[node + 8:le32] -> start;
+        mem[node + 12:le32] -> end;
+        mem[128:le32] -> end;
+        next count + 1;
+    };
+    entries == 0 => stdBad();
+    // Keep the ordinary token stream for small files and editor queries.
+    when last >= Layout.source+8192 and target() != 'Q' and target() != 'D' { do stdStopTable(); }
+    mem[128:le32] -> saved;
+    mem[132:le32] -> last;
+    mem[136:le32] -> line;
+    mem[144:le32] -> prev;
+    0;
+}
+stdPublic(raw) = {
+    stdIndexed() => stdOwner(moduleMember(stdRoot, raw));
+    stdSymbol(raw);
+}
+stdImportStart() = {
+    currentModule() != 0 or mem[8556] == 0 or !word3(token(), le"use") => false;
+    at = gap(cursor(), false);
+    mem[at] == ':' and mem[at + 1] == ':' => true;
+    (mem[at:le32] & 16777215) != le"Std" => false;
+    isWord(mem[at+3]) => false;
+    dotAt = gap(at + 3, false);
+    // A preceding project declaration keeps its ordinary meaning.
+    // An absolute ::Std always addresses the installed package.
+    mem[dotAt] == ';' or mem[dotAt] == '.' and mem[gap(dotAt+1,false)] == '*' => {
+        local = mem[stdPlan()+8:le32];
+        local == 0 or cursor()<local;
+    }
+    mem[dotAt] != '.' => false;
+    // Preserve ordinary use Std.localMember for project declarations.
+    path = gap(dotAt + 1, false);
+    stdIndexed() => {
+        do stdDirectory();
+        saved = cursor();
+        line = lineNumber();
+        prev = token();
+        mem[128:le32] -> path;
+        do advance();
+        node = moduleMember(stdRoot, identifier());
+        found = kind(node) != 0 or mem[gap(cursor(), false)] == '.';
+        mem[128:le32] -> saved;
+        mem[136:le32] -> line;
+        mem[144:le32] -> prev;
+        found;
+    }
+    // A project member has only one segment. Even when a package is
+    // missing or incompatible, a deeper import needs a package diagnostic.
+    after [i = path] = { !isWord(mem[i]) => gap(i, false); next i + 1; };
+    mem[after] == '.' => true;
+    // Std1 has no directory. Only its root-level names need a fallback.
+    head = mem[path:le32];
+    mem[stdPlan()+8:le32] == 0 => true;
+    (head == le"Math" or head == le"Text") and !isWord(mem[path + 4])
+        or head == le"Memo" and (mem[path + 4:le32] & 65535) == le"ry" and !isWord(mem[path + 6])
+        or head == le"Conv" and (mem[path + 4:le32] & 16777215) == le"ert" and !isWord(mem[path + 7])
+        or head == le"Coll" and mem[path + 4:le32] == le"ecti" and (mem[path + 8:le32] & 16777215) == le"ons" and !isWord(mem[path + 11]);
+
+}
+// An owner outside the intern table gives the package a private namespace.
+// Its members cannot be named by guessing a top-level module spelling.
+stdSymbol(raw) = moduleMember(0, raw);
+stdFind(raw, owner) [step = 0] = {
+    token() == 256 => 0;
+    token() < 65536 or !moduleStart(token()) => stdBad();
+    do advance();
+    name = takeName();
+    do need('{');
+    name != raw => { do skipTemplate(); next step; }
+    stdBody(owner);
+}
+stdBody(owner) = {
+    do declareNamespace(owner);
+    mem[owner + 12:le32] -> 0;
+    // A package module can use several private dependencies. Finish one
+    // before resolving the next, keeping the user's import scope separate.
+    dependencies [n = 0] = {
+        token() < 65536 or !useStart(token()) => n;
+        do advance();
+        dep = { stdIndexed() => stdPath(); takeName(); };
+        alias = { stdIndexed() => mem[8572:le32]; dep; };
+        do terminator();
+        saved = token();
+        targetId = stdLoad(dep);
+        mem[144:le32] -> saved;
+        targetId == 0 => stdBad();
+        mem[348:le32] -> owner;
+        do bindImport(alias, targetId);
+        mem[348:le32] -> 0;
+        next n + 1;
+    };
+    mem[348:le32] -> owner;
+    mem[owner + 12:le32] -> flags(owner) | 1;
+    mem[8560] -> 1;
+    do declarations();
+    when owner == mem[23000:le32] {
+        mem[mem[23040:le32] + 4:le32] -> 0;
+    }
+    mem[8560] -> 0;
+    mem[1272:le32] -> here();
+    owner;
+}
+stdLoad(raw) = {
+    owner = { stdIndexed() => stdOwner(raw); stdSymbol(raw); };
+    kind(owner) == 12 and flags(owner) == 0 => stdBad();
+    kind(owner) == 12 => owner;
+    when mem[204] != 0 { do sessionStdLoad(raw,owner); }
+    begin = { mem[8564:le32] != 0 => mem[8564:le32]; stdHeader(); };
+    mem[8564:le32] -> begin;
+    saved = cursor();
+    last = sourceEnd();
+    line = lineNumber();
+    mem[132:le32] -> stdBase + stdSize();
+    mem[136:le32] -> 3;
+    found = {
+        stdIndexed() => {
+            (kind(raw) & 1) == 0 => stdBad();
+            mem[128:le32] -> slot(raw) + 1;
+            do advance();
+            do stdBody(owner);
+            // closeModule has read the next module keyword or EOF.
+            after = { flags(raw) == sourceEnd() => 0; 6; };
+            cursor() != flags(raw) + after => stdBad();
+            owner;
+        }
+        mem[128:le32] -> begin;
+        do advance();
+        stdFind(raw, owner);
+    };
+    mem[128:le32] -> saved;
+    mem[132:le32] -> last;
+    mem[136:le32] -> line;
+    mem[144:le32] -> raw;
+    found;
+}
+// Bind only after loading all requested bodies, so imports in the
+// application cannot capture the package's private dependencies.
+stdQueue(name,targetId) = {
+    tail = mem[8600:le32];
+    when tail == 0 { mem[8596:le32] -> ruleEnd(); }
+    when tail != 0 { mem[tail + 12:le32] -> ruleEnd(); }
+    mem[8600:le32] -> ruleEnd();
+    do appendPair(name,targetId);
+    appendPair(lineNumber(),0);
+}
+stdBind(collect:bool, raw, targetId) = {
+    kind(targetId) == 0 or kind(targetId) == 11 or kind(targetId) == 20 => failImportMember();
+    name = {
+        word2(token(), le"as") => { do advance(); takeName(); }
+        raw;
+    };
+    when collect { do stdQueue(name,targetId); }
+    terminator();
+}
+stdMembers(owner) [item=slot(owner)] = {
+    item == 0 => 0;
+    raw = mem[item:le32];
+    member = moduleMember(owner,raw);
+    when kind(member)!=0 and kind(member)!=11 and kind(member)!=20 {
+        do stdQueue(raw,member);
+    }
+    next mem[item+4:le32];
+}
+stdGroup(scope,absolute:bool) = {
+    plan = stdPlan();
+    mode = { absolute => 1; 0; };
+    // Repeating a directive across files must not multiply the work.
+    seen [at = mem[plan+4:le32]] = {
+        at == 0 => false;
+        mem[at:le32] == scope and mem[at+12:le32] == mode => true;
+        next mem[at+4:le32];
+    };
+    seen => 0;
+    item = ruleEnd();
+    do appendPair(scope,mem[plan+4:le32]);
+    do appendPair(lineNumber(),mode);
+    mem[plan+4:le32] -> item;
+    0;
+}
+stdOpen(scope,absolute) [item=mem[stdPlan():le32]] = {
+    item == 0 => 0;
+    node = mem[item:le32];
+    raw = stdLeaf(node);
+    when stdSeen(raw) and mem[mem[raw:le32]]!='_' and stdUnder(node,scope) {
+        targetId = stdLoad(node);
+        when absolute == 0 { mem[targetId+12:le32] -> flags(targetId) | 4; }
+        do stdQueue(raw,targetId);
+    }
+    next mem[item+4:le32];
+}
+stdGroups() [item=mem[stdPlan()+4:le32]] = {
+    item == 0 => 0;
+    mem[136:le32] -> mem[item+8:le32];
+    do stdOpen(mem[item:le32],mem[item+12:le32]);
+    next mem[item+4:le32];
+}
+stdUse(collect:bool) = {
+    do advance();
+    absolute = token() == ':';
+    when absolute { do advance(); do need(':'); }
+    !word3(token(), le"Std") => failLibrary();
+    do advance();
+    dot = token() == '.';
+    when dot { do advance(); }
+    !dot or token() == '*' => {
+        !stdIndexed() => { do stdHeader(); stdVersion(); }
+        do stdDirectory();
+        when dot { do advance(); }
+        when collect { do stdGroup(stdRoot,absolute); }
+        terminator();
+    }
+    stdIndexed() => {
+        do stdDirectory();
+        node = stdPath();
+        leaf = mem[8572:le32];
+        parent = mem[8576:le32];
+        star = token() == '*';
+        when star { do advance(); }
+        // A path can have both a module and child modules. Its plain
+        // form exposes them all lazily. An alias names only the owner.
+        branch = (kind(node) & 2) != 0;
+        when collect and branch and token() == ';' { do stdGroup(node,absolute); }
+        kind(node) == 2 or branch and !star and token() == ';' => terminator();
+        isMember = kind(node) == 0;
+        moduleId = { isMember => parent; node; };
+        moduleId == stdRoot or (kind(moduleId) & 1) == 0 => failLibrary();
+        isMember and star => failImportMember();
+        saved = token();
+        owner = stdLoad(moduleId);
+        when !absolute { mem[owner + 12:le32] -> flags(owner) | 4; }
+        mem[144:le32] -> saved;
+        star => {
+            when collect { do stdMembers(owner); }
+            terminator();
+        }
+        targetId = { isMember => moduleMember(owner, leaf); owner; };
+        stdBind(collect, leaf, targetId);
+    }
+    when mem[8564:le32] == 0 { mem[8564:le32] -> stdHeader(); }
+    ioPath = word2(token(), le"IO");
+    when ioPath { do advance(); do need('.'); }
+    raw = identifier();
+    at = mem[raw:le32];
+    consoleName = mem[at:le32] == le"Cons" and (mem[at + 4:le32] & 16777215) == le"ole" and !isWord(mem[at + 7]);
+    ioPath != consoleName => failLibrary();
+    owner = { collect => stdLoad(raw); stdSymbol(raw); };
+    owner == 0 or kind(owner) != 12 => failLibrary();
+    when !absolute { mem[owner + 12:le32] -> flags(owner) | 4; }
+    do advance();
+    member = { token() == '.' => { do advance(); token() == '*' => '*'; takeName(); } 0; };
+    member == '*' => {
+        do advance();
+        when collect { do stdMembers(owner); }
+        terminator();
+    }
+    targetId = { member == 0 => owner; moduleMember(owner, member); };
+    stdBinding = { member != 0 => member; raw; };
+    stdBind(collect, stdBinding, targetId);
+}
+// Only the top-level imports belong to this compilation entry. Use the
+// normal scanner to skip strings, packed literals, comments and nested code.
+stdCollect() [depth = 0, previous = 0] = {
+    t = token();
+    t == 256 => 0;
+    t == '"' => { do quoted(false); next depth, 0; }
+    t == '{' => {
+        mem[stdStops+127] != 0 => { do stdBodyAdvance(); next depth + 1, 0; }
+        do advance(); next depth + 1, 0;
+    }
+    t == '}' and depth != 0 => { do advance(); next depth - 1, 0; }
+    // Punctuation, small integers and fixed tokens cannot request an
+    // import. Keep only a single dot for the following qualified name.
+    t < 65536 and t != 'H' and t != 'W' => {
+        mem[stdStops+127] != 0 and depth != 0 and t != '.' => { do stdBodyAdvance(); next depth, 0; }
+        do advance();
+        t == '.' and previous != '.' => next depth, t;
+        next depth, 0;
+    }
+    // A large literal needs the numeric runtime, without importing any
+    // library names into the project. Reuse the ordinary package loader.
+    mem[23000:le32] == 0 and stdSize() != 0 and (t == 'H'
+        or t == 'W' and mem[8668:le32] >= 32768
+        or t >= 65536 and (mem[mem[t:le32]] == 'B' or mem[mem[t:le32]] == 'D')
+            and bigName(t) != 0 and mem[gap(cursor(),false)] == '(') => {
+        mem[23112:le32] -> le"Memo";
+        mem[23116:le32] -> le"ry";
+        raw = intern(23112,6,10529);
+        when stdIndexed() { do stdDirectory(); }
+        entryId = { stdIndexed() => moduleMember(stdRoot,raw); raw; };
+        do stdLoad(entryId);
+        do advance();
+        next depth, 0;
+    }
+    depth == 0 and stdImportStart() => { do stdUse(true); next depth, 0; }
+    // A declaration, plain variable, field or quoted word cannot
+    // activate an unrelated module. The scanner already skips comments.
+    rawName = advance();
+    when rawName >= 65536 and previous != '.' {
+        when token() == '.' and mem[cursor()] != '.' or previous >= 65536 and word3(previous, le"use") {
+            wordAt = stdWord(rawName);
+            mem[wordAt:le32] -> mem[wordAt:le32] | stdBit(rawName);
+        }
+        when depth == 0 and word3(token(),le"Std") and moduleKeyword(rawName)
+            and mem[stdPlan()+8:le32] == 0 {
+            mem[stdPlan()+8:le32] -> cursor();
+        }
+    }
+    next depth, rawName;
+}
+prepareStandard() = {
+    mem[8556] == 0 => 0;
+    mem[8564:le32] -> 0;
+    end = stdBase + stdSize();
+    mem[end:le32] -> 0;
+    mem[end + 4:le32] -> 0;
+    plan = stdPlan();
+    mem[8232:le32] -> plan + 2064;
+    mem[stdStops+127] -> 0;
+    each i < 516 { mem[plan+i*4:le32] -> 0; }
+    when mem[204] != 0 { mem[directory()+stdOrder:le32] -> 0; }
+    do advance();
+    do stdCollect();
+    do stdGroups();
+    // The package directory is complete. Retain the first application
+    // instruction in place of the directory builder's tail pointer.
+    mem[plan+12:le32] -> here();
+    when mem[204] != 0 and mem[232:le32] != 0
+        and mem[directory()+stdOrder:le32] != mem[oldDirectory()+stdOrder:le32] {
+        do invalidateTail();
+    }
+    bound [item = mem[8596:le32]] = {
+        item == 0 => 0;
+        name = mem[item:le32];
+        targetId = mem[item + 4:le32];
+        mem[136:le32] -> mem[item + 8:le32];
+        when kind(name) != 20 or slot(name) != targetId {
+            do bindImport(name, targetId);
+        }
+        next mem[item + 12:le32];
+    };
+    mem[128:le32] -> Layout.source;
+    mem[136:le32] -> 1;
+    0;
+}

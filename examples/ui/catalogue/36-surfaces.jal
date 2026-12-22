@@ -1,0 +1,168 @@
+mapType() noalloc = isType("MapView") or isType("MapViewSurface") or isType("MapScaleBar") or isType("GeographicHeatmap") or isType("GeographicHeatmapView");
+mediaType() noalloc = isType("MediaElement") or isType("MediaVideoSurface") or isType("CameraView");
+mapArea(b:L.Box) noalloc = L.Box(b.x,b.y,b.width,b.height-46);
+mapState() ? noalloc = S.view(model[14],model[15],model[16])?;
+scaleLegend(box:L.Box,s:W.Style)? noalloc = {
+    w=min(146,box.width-24);x=box.x+12;y=box.y+box.height/2;
+    do rect(x,y,w,2,s.text)?;
+    each i<5 {do rect(x+w*i/4,y-6,2,8,s.text)?;}
+    do num(282,L.Box(x,y+3,w,28),14,s.text,(65535>>model[16])*w/box.width)?;
+    0;
+}
+mapView(b:L.Box,s:W.Style)? noalloc = {
+    v=mapState()?;
+    area=mapArea(b);
+    scale=isType("MapScaleBar");
+    heat=isType("GeographicHeatmap") or isType("GeographicHeatmapView");
+    bar=L.Box(b.x,b.y+b.height-38,b.width,38);
+    do button(200,L.row(bar,3,0,5)?,s,false,"−")?;
+    do button(201,L.row(bar,3,1,5)?,s,false,"定位")?;
+    do button(202,L.row(bar,3,2,5)?,s,false,"+")?;
+    scale=>scaleLegend(area,s)?;
+    do pill(area,6,s.base)?;
+    when !isType("GeographicHeatmapView") {do P.grid(edit frame,area,4,6,s.track)?;}
+    when !heat {
+        each i<48 {
+            scratch[i*2] -> 8000+i*1070;
+            scratch[i*2+1] -> 19000+i*630+(i%9)*230;
+        }
+        do S.mapLayer(edit frame,area,v,scratch[0..96],3,s.border)?;
+    }
+    each i<32 {
+        scratch[i*2] -> 15800+(i*997)%33000;
+        scratch[i*2+1] -> 14000+(i*1999)%38000;
+    }
+    when heat {
+        each i<3 {
+            do S.mapLayer(edit frame,area,v,scratch[0..64],18-7*i,colorData[1+i])?;
+        }
+    }
+    when !heat {
+        do S.mapLayer(edit frame,area,v,scratch[0..64],5,s.accent)?;
+        do dot(area.x+area.width/2,area.y+area.height/2,7,s.text)?;
+        do dot(area.x+area.width/2,area.y+area.height/2,3,s.control)?;
+    }
+    when isType("MapView") or isType("GeographicHeatmap") {
+        overlay=L.Box(area.x+4,area.y+4,116,52);
+        do pill(overlay,6,s.control)?;
+        do scaleLegend(overlay,s)?;
+    }
+    0;
+}
+mapTap(e:Window.Event,b:L.Box)? noalloc = {
+    area=mapArea(b);
+    e.kind!=Window.pointerDown or !L.contains(area,e.x,e.y)=>0;
+    v=mapState()?;
+    model[14] -> S.coordinate(e.x,area.x,area.width,v.x,v.span)?;
+    model[15] -> S.coordinate(e.y,area.y,area.height,v.y,v.span)?;
+    0;
+}
+surfaceStart()? noalloc = {
+    model[14] -> 32768;model[15] -> 32768;model[16] -> 1;
+    when isType("RazorItemsHost") {do setValue("项目 · {}")?;}
+    when isType("WebView") or isType("WebBrowser") {do setValue("<h1>Jalium</h1><p>本地文档</p>")?;}
+    when mediaType() {
+        model[2] -> 1;
+        each i<4 {
+            each j<96 {
+                y=j/12;x=j%12;
+                c={y>4+x%3=>0xff23684c;y==2 and x==2+i*2=>0xffffc34a;0xff91cce5;};
+                model[96+i*96+j] -> c;
+            }
+        }
+    }
+    0;
+}
+surfaceEvent(id,flags)? noalloc = {
+    when mapType() {
+        when id==201 {model[14] -> 32768;model[15] -> 32768;model[16] -> 1;}
+        when id==200 or id==202 {step=E.step(model[16],0,6,1,id==200)?;model[16] -> step;}
+    }
+    when mediaType() {
+        when id==200 {
+            model[0] -> model[0]^1;
+            when model[0]==1 {do Anim.start(edit clock,1600,0,false,false)?;}
+        }
+        when id==201 or id==202 {
+            model[0] -> 0;
+            model[1] -> (model[1]+pick(id==201,3,1))%4;
+        }
+        when id==203 {model[2] -> model[2]^1;}
+    }
+    when isType("WebBrowser") {
+        when id==200 or id==201 {
+            p=X.navigate(edit model[48..66],id==200)?;
+            when p==0 {do setValue("<h1>Jalium</h1><p>本地文档</p>")?;}
+            when p==1 {do setValue("<p>离线帮助</p>支持段落和换行。")?;}
+        }
+        when id==202 {do X.visit(edit model[48..66],1)?;do setValue("<p>离线帮助</p>支持段落和换行。")?;}
+    }
+    when isType("NotifyIcon") {
+        when id==200 {model[0] -> model[0]^1;}
+        when id==201 {model[1] -> model[1]+1;}
+        when id==202 {model[1] -> 0;}
+    }
+    0;
+}
+videoView(b:L.Box,s:W.Style)? noalloc = {
+    camera=isType("CameraView");
+    view=isType("MediaVideoSurface");
+    area=mapArea(b);
+    line=L.Box(b.x,b.y+b.height-36,b.width,36);
+    do pill(area,6,s.base)?;
+    camera and model[0]==0=> {
+        do caption(271,area,14,s.secondary,"未连接摄像头帧源")?;
+        button(200,line,s,false,"查看测试帧")?;
+    }
+    when model[0]==1 and !camera {
+        model[1] -> min(3,clock[1]/400);
+        do Anim.request(edit frame)?;
+    }
+    do S.video(edit frame,area,model[96..480],12,8,model[1],view or model[2]==0)?;
+    camera => button(200,line,s,true,"关闭测试帧")?;
+    do button(201,L.row(line,4,0,4)?,s,false,"上帧")?;
+    when model[0]==1 {do button(200,L.row(line,4,1,4)?,s,true,"暂停")?;}
+    when model[0]==0 {do button(200,L.row(line,4,1,4)?,s,true,"播放")?;}
+    do button(202,L.row(line,4,2,4)?,s,false,"下帧")?;
+    view=>num(243,L.row(line,4,3,4)?,15,s.accent,model[1]+1)?;
+    button(203,L.row(line,4,3,4)?,s,model[2]==0,"填充")?;
+}
+localPage(b:L.Box,s:W.Style)? noalloc = {
+    browser=isType("WebBrowser");
+    template=isType("RazorItemsHost");
+    line=L.Box(b.x,b.y,b.width,36);
+    do field(209,line,s,"本地内容")?;
+    box=L.Box(b.x,b.y+42,b.width,b.height-42-pick(browser,42,0));
+    n=indexState[10];
+    when browser {
+        strip=L.Box(b.x,b.y+b.height-36,b.width,36);
+        do W.button(edit tree,edit frame,200,1,pick(model[48]==0,A.disabled,0),L.row(strip,3,0,4)?,s,false,"后退","")?;
+        do W.button(edit tree,edit frame,201,1,pick(model[48]+1>=model[49],A.disabled,0),L.row(strip,3,1,4)?,s,false,"前进","")?;
+        do button(202,L.row(strip,3,2,4)?,s,true,"帮助")?;
+    }
+    template=> {
+        each i<3 {
+            len=X.cellText(edit digits,recordsData,64,i)?;
+            size=S.itemText(edit scrollback,value[0..n],digits[0..len]) catch err=>0;
+            row=L.column(box,3,i,4)?;
+            when size>0 {do pill(row,6,s.base)?;do caption(240+i,row,15,s.text,scrollback[0..size])?;}
+        }
+        0;
+    }
+    len=S.plainText(edit scrollback,value[0..n]) catch err=>4097;
+    len>4096=>caption(231,box,14,s.secondary,"标签尚未闭合")?;
+    E.page(edit tree,edit frame,240,1,box,s,scrollback[0..len],0,16,false)?;
+}
+services(b:L.Box,s:W.Style)? noalloc = {
+    mapType()=>mapView(b,s)?;
+    mediaType()=>videoView(b,s)?;
+    isType("NotifyIcon")=> {
+        bar=L.Box(b.x,b.y,b.width,38);
+        do button(200,L.row(bar,2,0,4)?,s,true,"应用内通知")?;
+        do button(201,L.row(bar,2,1,4)?,s,false,"新增")?;
+        do num(221,center(b,100,32),18,s.accent,model[1])?;
+        when model[0]!=0 {do button(202,L.Box(b.x,b.y+b.height-38,b.width,38),s,false,"全部已读")?;}
+        0;
+    }
+    localPage(b,s)?;
+}

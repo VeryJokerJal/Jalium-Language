@@ -1,0 +1,126 @@
+module UI.Presenters {
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Forms;
+    use UI.Accessibility;
+    use UI.Window;
+    use System;
+    use Text;
+
+    // A bounded collection of LF-delimited UTF-8 titles. No string arrays
+    // or allocation, item IDs are based on model index rather than position.
+    count(labels:[u8])? noalloc = {
+        labels.size==0 => 0;
+        !Text.validateUtf8(labels) => fail System.invalid;
+        n:=1;
+        each i,c in labels {
+            c==0 or c==10 and (i==0 or i+1==labels.size or labels[i-1]==10) => fail System.invalid;
+            when c==10 {n -> n+1;}
+        }
+        n;
+    }
+    items(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8],role,selected,first,visible,horizontal:bool)? noalloc = {
+        n=count(labels)?;
+        base==0 or n>65536-base or first>n or visible==0 or visible>512 => fail System.invalid;
+        start:=0; index:=0;
+        each i<labels.size+1 {
+            index>=first+visible or index>=n => index-first;
+            when i==labels.size or labels[i]==10 {
+                when index>=first {
+                    pos=index-first;
+                    c={horizontal=>Layout.row(b,visible,pos,4)?;Layout.column(b,visible,pos,2)?;};
+                    chosen={index==selected=>Accessibility.selected|Accessibility.bold;0;};
+                    flag={role==Accessibility.button=>Accessibility.selectable;0;};
+                    do Forms.row(edit tree,edit dst,base+index,parent,role,Accessibility.centered|chosen|flag,c,s,0,labels[start..i])?;
+                }
+                index -> index+1;
+                start -> i+1;
+            }
+        }
+        n-first;
+    }
+    tabs(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8],selected)? noalloc = {
+        n=count(labels)?;
+        selected>=n => fail System.invalid;
+        items(edit tree,edit dst,base,parent,b,s,labels,Accessibility.tab,selected,0,n,true)?;
+    }
+    menu(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8])? noalloc = {
+        n=count(labels)?;
+        items(edit tree,edit dst,base,parent,b,s,labels,Accessibility.menuItem,n,0,n,false)?;
+    }
+    dialog(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,title:[u8],message:[u8],accept:[u8],cancel:[u8])? noalloc = {
+        b.width<154 or b.height<120 or base==0 or base>65531 => fail System.invalid;
+        do Controls.add(edit tree,base,parent,Accessibility.dialog,0,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0 => 0;
+        do Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,14,s.base)?;
+        do Controls.emit(tree,edit dst,base,16,s.text,title,"")?;
+        do Controls.add(edit tree,base+1,base,Accessibility.heading,Accessibility.centered|Accessibility.bold,Layout.Box(b.x+8,b.y+6,b.width-16,28))?;
+        do Controls.emit(tree,edit dst,base+1,17,s.text,title,"")?;
+        do Controls.add(edit tree,base+2,base,Accessibility.label,Accessibility.centered,Layout.Box(b.x+8,b.y+36,b.width-16,24))?;
+        do Controls.emit(tree,edit dst,base+2,14,s.secondary,message,"")?;
+        bar=Layout.Box(b.x+12,b.y+b.height-50,b.width-24,38);
+        do Widgets.button(edit tree,edit dst,base+3,base,0,Layout.row(bar,2,0,8)?,s,false,cancel,"")?;
+        Widgets.button(edit tree,edit dst,base+4,base,0,Layout.row(bar,2,1,8)?,s,true,accept,"")?;
+    }
+    // Caller owns popup state, including the return focus ID.
+    popup(anchor:Layout.Box,screen:Layout.Box,w,h)? noalloc = {
+        w>screen.width or h>screen.height or w==0 or h==0 => fail System.invalid;
+        x=Layout.constrain(anchor.x,screen.x,screen.x+screen.width-w)?;
+        bottom=anchor.y+anchor.height;
+        bottom>=screen.y and bottom<=screen.y+screen.height-h => Layout.Box(x,bottom,w,h);
+        y=Layout.constrain(anchor.y,screen.y+h,screen.y+screen.height)?-h;
+        Layout.Box(x,y,w,h);
+    }
+    // Draw decoded ARGB cells or bitmap icons. Transparent runs are omitted.
+    // A caller can tile larger images across its own frame budget.
+    bitmap(edit dst:[u8],b:Layout.Box,cols,pixels:[u32])? noalloc = {
+        cols==0 or pixels.size==0 or pixels.size%cols!=0 or pixels.size>65535 or b.width>65535 or b.height>65535 => fail System.invalid;
+        rows=pixels.size/cols;
+        cols>b.width or rows>b.height => fail System.invalid;
+        each y<rows {
+            start:=0;
+            ink:=pixels[y*cols];
+            each j<cols {
+                x=j+1;
+                when x==cols or pixels[y*cols+x]!=ink {
+                    when ink>>24!=0 {
+                        left=start*b.width/cols;
+                        top=y*b.height/rows;
+                        do Drawing.rect(edit dst,b.x+left,b.y+top,x*b.width/cols-left,(y+1)*b.height/rows-top,ink)?;
+                    }
+                    start -> x;
+                    when x<cols {ink -> pixels[y*cols+x];}
+                }
+            }
+        }
+        rows;
+    }
+    // Frame index and progress for externally supplied, fixed-duration frames.
+    frameAt(ms,duration,count,repeat:bool)? noalloc = {
+        duration==0 or count==0 => fail System.invalid;
+        i=ms/duration;
+        repeat => i%count;
+        i>=count => count-1;
+        i;
+    }
+    // Hold/repeat timing in milliseconds. A large delayed tick produces
+    // at most a single activation and cannot flood the event loop.
+    repeatTick(edit state:[u32],e:Window.Event,b:Layout.Box,delay,period)? noalloc = {
+        state.size<2 or period==0 => fail System.invalid;
+        e.kind==Window.pointerDown => {
+            start={Layout.contains(b,e.x,e.y)=>1;0;};
+            state[0] -> start;state[1] -> delay;
+            start;
+        }
+        e.kind==Window.cancelled or e.kind==Window.pointerUp or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.pointerMove and !Layout.contains(b,e.x,e.y) => {
+            state[0] -> 0;
+            0;
+        }
+        e.kind!=Window.tick or state[0]==0 => 0;
+        e.x<state[1] => {state[1] -> state[1]-e.x;0;}
+        state[1] -> period;
+        1;
+    }
+}

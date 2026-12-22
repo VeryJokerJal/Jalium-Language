@@ -1,0 +1,158 @@
+module UI.Editing {
+    use Text;
+    use Memory;
+    use UI.Typography;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Controls;
+    use System;
+
+    // Password masks contain one glyph per grapheme, never the original
+    // value. The caller owns and explicitly clears any sensitive storage.
+    mask(edit dst:[u8],src:[u8])? noalloc = {
+        count=Text.length(src)?;
+        count>dst.size/3 => fail System.exhausted;
+        each i<count {
+            dst[i*3] -> 226;
+            dst[i*3+1] -> 128;
+            dst[i*3+2] -> 162;
+        }
+        count*3;
+    }
+    // Append a Unicode scalar or an IME commit with a bounded history.
+    append(edit store:[u8],n,src:[u8])? noalloc = {
+        n>store.size or !Text.validateUtf8(src) => fail System.invalid;
+        src.size>store.size-n => fail System.exhausted;
+        do Memory.copy(edit store[n..n+src.size],src)?;
+        n+src.size;
+    }
+    eraseLast(edit store:[u8],n)? noalloc = {
+        n>store.size => fail System.invalid;
+        count=Text.length(store[0..n])?;
+        size=Typography.backspace(edit store,n,Typography.Selection(count,count))?;
+        each i<n-size {store[size+i] -> 0;}
+        size;
+    }
+    _hex(v) noalloc = {v<10=>48+v;55+v;}
+    hexByte(edit out:[u8],value)? noalloc = {
+        value>255 or out.size<2 => fail System.invalid;
+        hi=_hex(value/16); lo=_hex(value%16);
+        out[0] -> hi;out[1] -> lo;
+        2;
+    }
+    _digit(c)? noalloc = {
+        c>=48 and c<=57 => c-48;
+        c>=65 and c<=70 => c-55;
+        c>=97 and c<=102 => c-87;
+        fail System.invalid;
+    }
+    editByte(edit bytes:[u8],index,pair:[u8])? noalloc = {
+        index>=bytes.size or pair.size!=2 => fail System.invalid;
+        byte=_digit(pair[0])?*16+_digit(pair[1])?;
+        bytes[index] -> byte;
+        byte;
+    }
+    step(value,lo,hi,amount,back:bool)? noalloc = {
+        value<lo or value>hi or amount==0 => fail System.invalid;
+        back and value-lo<amount => lo;
+        back => value-amount;
+        amount>hi-value => hi;
+        value+amount;
+    }
+    // A caller provides the scrollback buffer and an exact valid byte count.
+    // Drop complete old lines when necessary. Terminal input is text only.
+    writeLine(edit store:[u8],size,text:[u8])? noalloc = {
+        size>store.size or !Text.validateUtf8(text) => fail System.invalid;
+        text.size>=store.size => fail System.exhausted;
+        start:=0;
+        each j<size {
+            when size-start>store.size-text.size-1 {
+                when store[j]==10 {start -> j+1;}
+            }
+        }
+        size-start>store.size-text.size-1 => fail System.exhausted;
+        used=size-start;
+        when start>0 {do Memory.move(edit store,0,start,used)?;}
+        do Memory.copy(edit store[used..used+text.size],text)?;
+        store[used+text.size] -> 10;
+        used+text.size+1;
+    }
+    // Flow layout consumes only whole clusters. Count terminal columns
+    // conservatively for CJK and emoji, and hand text shaping to the system.
+    lineEnd(src:[u8],start,columns)? noalloc = {
+        start>src.size or columns==0 => fail System.invalid;
+        at:=start; count:=0;
+        each i<src.size-start {
+            at>=src.size or src[at]==10 => at;
+            width={src[at]>=224=>2;1;};
+            count+width>columns and at!=start => {
+                // Keep a closing CJK mark with the preceding cluster.
+                when at+3<=src.size {
+                    mark=src[at..at+3];
+                    mark=="，" or mark=="。" or mark=="、" or mark=="！" or mark=="？" or mark=="”" or mark=="）" => Text.nextBoundary(src,at)?;
+                }
+                at;
+            }
+            end=Text.nextBoundary(src,at)?;
+            at -> end; count -> count+width;
+        }
+        at;
+    }
+    // Build start offsets with the same row metrics as page(). A zero-length
+    // document has one empty page. Each offset points to a grapheme boundary.
+    paginate(edit offsets:[u32],b:Layout.Box,src:[u8],pt)? noalloc = {
+        pt<8 or pt>128 or b.width<pt*2 or b.height<pt+10 or !Text.validateUtf8(src) => fail System.invalid;
+        rows=b.height/(pt+10);
+        at:=0; pages:=0;
+        each j<src.size+1 {
+            pages>=offsets.size => fail System.exhausted;
+            offsets[pages] -> at;
+            pages -> pages+1;
+            each i<rows {
+                end=lineEnd(src,at,b.width*3/(pt*2))?;
+                at -> end;
+                when at<src.size and src[at]==10 {at -> at+1;}
+                at==src.size => pages;
+            }
+        }
+        pages;
+    }
+    // Markdown subset: headings, quotes, unordered lists, rules and fenced code.
+    // Return the next source offset for a paginated reader.
+    page(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],start,pt,markup:bool)? noalloc = {
+        start>src.size or pt<8 or pt>128 or b.width<pt*2 or b.height<pt+10 => fail System.invalid;
+        !Text.validateUtf8(src) => fail System.invalid;
+        rowH=pt+10; at:=start; code:=0;
+        each i<b.height/rowH {
+            at>=src.size => at;
+            y=b.y+i*rowH;
+            stop=lineEnd(src,at,b.width*3/(pt*2))?;
+            line=src[at..stop];
+            title=markup and code==0 and line.size>=2 and line[0]==35 and line[1]==32;
+            quote=markup and code==0 and line.size>=2 and line[0]==62 and line[1]==32;
+            bullet=markup and code==0 and line.size>=2 and line[0]==45 and line[1]==32;
+            fence=markup and line.size>=3 and line[0..3]=="```";
+            rule=markup and code==0 and line=="---";
+            when fence {code -> code^1;}
+            when rule {do Drawing.rect(edit frame,b.x,y+rowH/2,b.width,1,s.border)?;}
+            when quote {do Drawing.rect(edit frame,b.x,y,3,rowH,s.accent)?;}
+            when bullet {do Drawing.rounded(edit frame,b.x,y+rowH/2-3,6,6,3,s.accent)?;}
+            skip={title or quote or bullet=>2;0;};
+            when !fence and !rule and line.size>skip {
+                off={quote or bullet or code!=0=>12;0;};
+                role={title=>Accessibility.heading;Accessibility.label;};
+                flags={title=>Accessibility.bold;0;};
+                size={title=>pt+3;pt;};
+                ink={quote or code!=0=>s.accent;s.text;};
+                when code!=0 {do Drawing.rect(edit frame,b.x,y,b.width,rowH,s.track)?;}
+                do Controls.add(edit tree,base+i,parent,role,flags,Layout.Box(b.x+off,y,b.width-off,rowH))?;
+                do Controls.emit(tree,edit frame,base+i,size,ink,line[skip..line.size],"")?;
+            }
+            at -> stop;
+            when at<src.size and src[at]==10 {at -> at+1;}
+        }
+        at;
+    }
+}

@@ -1,0 +1,556 @@
+// Jalium compiler. An optional R precedes the target byte and UTF-8 source.
+// Only the pages actually touched need physical storage on a native host.
+// 0..1 MiB        scanner, bindings, relation storage, output metadata
+// 1..27 MiB       normal session source and eight zero sentinel bytes
+// 27..29 MiB      two session directories, one for a shared full build
+// 29..41 MiB      instructions, each one opcode plus a little-endian u32
+// A large source shifts directories and instructions in 1.25 MiB steps,
+// leaving the image address fixed. Small one-shot builds skip the
+// directories. After parsing they can use 17..29 MiB for labels.
+// 41..64 MiB      image. Only a completed image is sent to the caller.
+module Layout {
+    // A release-only native flag between Flow and DoubleFrame scratch.
+    forwardCall = 24636;
+    pureEffects = 41248;
+    // Last 4 KiB below the symbol table. Parse only, released before
+    // the image writer can reuse the base64 output window.
+    shortNames = 61440;
+    MiB = 1 << 20;
+    addressSpace = 64 * MiB;
+    source = MiB;
+    directoryA = 27 * MiB;
+    directoryB = directoryA + MiB;
+    instructions = directoryB + MiB;
+    operands = instructions + 1;
+    instructionBytes = 12 * MiB;
+    lastInstruction = instructionBytes - 5;
+    image = instructions + instructionBytes;
+    imageBytes = addressSpace - image;
+    lastImageWord = imageBytes - 4;
+    singleLabels = instructions - instructionBytes;
+    // Each shift preserves both 16 KiB pages and five-byte instruction
+    // boundaries. Retain a minimum of 5.75 MiB for the largest parse.
+    shiftStep = 5 * MiB / 4;
+    sessionMax = source + 32 * MiB - 8;
+    singleMax = sessionMax;
+    directorySum = directoryA + directoryB;
+    // Offsets within each 1 MiB session directory. Text references grow
+    // down into unused name space. Six words follow the saved body area.
+    patchStart = 917544;
+    textState = 983016;
+    patchLimit = textState - patchStart;
+    splitLimit = (instructionBytes - 128) / 2;
+}
+use Layout.addressSpace;
+buffer mem[addressSpace];
+textOwner = 255;
+textView = 0xffff_ff00;
+
+// Large sources occupy the beginning of the instruction window.
+// Keeping an origin in JIR coordinates leaves the hot opcode and
+// operand accessors unchanged. The displacement is a multiple of five.
+// Recover the displacement from either rotating directory. Their
+// spacing (1 MiB) is smaller than one shift step (1.25 MiB), so
+// division gives the same result for both. No persistent word can
+// alias the register planner or the relation evaluation stack.
+codeOrigin() = {
+    address = mem[252:le32];
+    address <= Layout.directoryB => 0;
+    ((address - Layout.directoryA) / Layout.shiftStep) * Layout.shiftStep;
+}
+directoryStart() = Layout.directoryA + codeOrigin();
+sourceOrigin(size) = {
+    normal = Layout.directoryA - Layout.source - 8;
+    size <= normal => 0;
+    (1 + (size - normal - 1) / Layout.shiftStep) * Layout.shiftStep;
+}
+
+// Frequently read state. All source and instruction offsets are byte offsets.
+cursor() = mem[128:le32];
+sourceEnd() = mem[132:le32];
+lineNumber() = mem[136:le32];
+token() = mem[144:le32];
+numberValue() = mem[148:le32];
+here() = mem[152:le32];
+live() = mem[156:le32];
+arity() = mem[160:le32];
+localCount() = live() - arity();
+entry() = mem[168:le32];
+functionName() = mem[172:le32];
+nesting() = mem[176:le32];
+epoch() = mem[184:le32];
+loopDepth() = mem[188:le32];
+capacity() = mem[192:le32];
+target() = mem[196:le32];
+isArm() = target() == 109 or target() == 115 or target() == 97 or target() == 118;
+isWasm() = target() == 98 or target() == 106;
+isRelease() = mem[281] != 0;
+
+// The stage-zero program reports diagnostics on its byte stream and exits 65.
+// These functions follow that protocol even when several calls deep.
+decimal(n) = {
+    when n >= 10 { do decimal(n / 10); }
+    write 48 + n % 10;
+    0;
+}
+
+location() = {
+    target()=='D' or (target()=='Q' and (qOptions() & 4096)!=0) => editorLocation();
+    write "Jalium line ";
+    do decimal(lineNumber());
+    write ": ";
+    0;
+}
+failSyntax() = { do location(); print "unexpected token"; stop 65; }
+failBadName() = { do location(); print "expected identifier"; stop 65; }
+failUnknown() = { do location(); print "unknown name"; stop 65; }
+failDuplicate() = { do location(); print "duplicate name"; stop 65; }
+failReadonly() = { do location(); print "cannot modify a read-only binding"; stop 65; }
+failType() = { do location(); print "type mismatch"; stop 65; }
+failBadArgs() = { do location(); print "wrong argument count"; stop 65; }
+failConstant() = { do location(); print "expected a compile-time scalar expression"; stop 65; }
+failConstantDivisor() = { do location(); print "zero divisor in compile-time expression"; stop 65; }
+failNumericRange() = { do location(); print "numeric literal out of range"; stop 65; }
+failRange() = { do location(); print "integer literal exceeds u32"; stop 65; }
+failTooLarge() = { do location(); print "compiler limit exceeded"; stop 65; }
+failMissing() = { do location(); print "expected main = ..."; stop 65; }
+failOutputForm() = { do location(); print "use write value or print value without call parentheses"; stop 65; }
+failReadForm() = { do location(); print "use read without parentheses"; stop 65; }
+failNoname() = { do location(); print "identifier too long"; stop 65; }
+failBadByte() = { do location(); print "invalid source byte"; stop 65; }
+failDepth() = { do location(); print "nesting limit exceeded"; stop 65; }
+failBorrowError() = { do location(); print "read-only view conflicts with write or call"; stop 65; }
+failPacked() = { do location(); print "expected one to four bytes in packed literal"; stop 65; }
+failByteLiteral() = { do location(); print "expected a single byte literal"; stop 65; }
+failBadString() = { do location(); print "invalid write string"; stop 65; }
+failSemi() = { do location(); print "expected ; between statements"; stop 65; }
+failCloseBrace() = { do location(); print "expected } to close block"; stop 65; }
+failOpenBrace() = { do location(); print "expected { to start block"; stop 65; }
+failEmptyStmt() = { do location(); print "empty statement"; stop 65; }
+failUnready() = { do location(); print "cannot read a result inside its own definition"; stop 65; }
+failUnreachable() = { do location(); print "statement after final answer"; stop 65; }
+failNoAnswer() = { do location(); print "missing final answer"; stop 65; }
+failWantGuard() = { do location(); print "expected => after condition"; stop 65; }
+failStateCount() = { do location(); print "wrong number of next values"; stop 65; }
+failStateEmpty() = { do location(); print "next needs parameters or initial state"; stop 65; }
+failAnswerType() = { do location(); print "inconsistent answer type"; stop 65; }
+failBadChange() = { do location(); print "use -> to change a mutable binding"; stop 65; }
+failActionValue() = { do location(); print "action block expects actions or guarded answers"; stop 65; }
+failStateTarget() = { do location(); print "next keep can only update the current loop inputs"; stop 65; }
+failBadWidth() = { do location(); print "expected le32 after : in buffer index"; stop 65; }
+failShortWord() = { do location(); print "le32 needs a buffer of at least 4 bytes"; stop 65; }
+failFormalOnce() = { do location(); print "use every rule parameter exactly once"; stop 65; }
+failFormalOnly() = { do location(); print "rules accept only parameters, constants, +, -, * and ^"; stop 65; }
+failRuleOnly() = { do location(); print "use a rule inside fit or keep"; stop 65; }
+failRuleEffect() = { do location(); print "updates require expressions without calls to impure functions or I/O"; stop 65; }
+failRuleTwice() = { do location(); print "duplicate update target"; stop 65; }
+failRuleRead() = { do location(); print "use each target once in the relation"; stop 65; }
+failRuleHole() = { do location(); print "expected exactly one ? in the relation"; stop 65; }
+failRuleChange() = { do location(); print "keep needs a replacement and a ?"; stop 65; }
+failRuleArrow() = { do location(); print "expected (variable -> value)"; stop 65; }
+failRuleMath() = { do location(); print "relations accept u32, +, -, * and ^"; stop 65; }
+failRuleElse() = { do location(); print "keep requires else"; stop 65; }
+failRuleEqual() = { do location(); print "fit requires =="; stop 65; }
+
+failBadDigit() = { do location(); print "invalid digit or separator in integer literal"; stop 65; }
+
+failRangeBuffer() = { do location(); print "expected buffer before byte range"; stop 65; }
+failGeneric() = { do location(); print "expected a generic module, write use Source[Type] as Name;"; stop 65; }
+failLibrary() = { do location(); print "use needs a previously declared library module"; stop 65; }
+failImportMember() = { do location(); print "unknown or private library member"; stop 65; }
+failUseAlias() = { do location(); print "expected as and a name after the type arguments"; stop 65; }
+failImportWord() = { do location(); print "import a library with use Name;"; stop 65; }
+failGenericBody() = { do location(); print "generic module needs a concrete instance to check its body"; stop 65; }
+failGenericArgs() = { do location(); print "wrong number of module type arguments"; stop 65; }
+failModuleInside() = { do location(); print "nested module declaration"; stop 65; }
+failModuleMain() = { do location(); print "main must be outside a module"; stop 65; }
+failModuleField() = { do location(); print "expected module name before ."; stop 65; }
+failModuleUse() = { do location(); print "expected . and a module member"; stop 65; }
+failBadField() = { do location(); print "unknown record field"; stop 65; }
+failScalarField() = { do location(); print "record fields must be u32 or bool"; stop 65; }
+failRecordType() = { do location(); print "expected a record, object or role type"; stop 65; }
+failRecordForward() = { do location(); print "declare functions with typed parameters before calling them"; stop 65; }
+failCopyInto() = { do location(); print "expected into before copy destination"; stop 65; }
+failSnapshot() = { do location(); print "snapshot contents are read-only, replace it with -> copy"; stop 65; }
+failReplace() = { do location(); print "expected copy before replacement source"; stop 65; }
+failEach() = { do location(); print "expected each i < count, each i in start..end or each item in sequence"; stop 65; }
+failEditInput() = { do location(); print "edit requires a writable array or slice parameter"; stop 65; }
+failEditMark() = { do location(); print "match edit on the parameter and the argument"; stop 65; }
+failEditNext() = { do location(); print "next must keep each edit parameter on its own storage"; stop 65; }
+failListOnly() = { do location(); print "expected a writable list"; stop 65; }
+failListSize() = { do location(); print "only list size can be shortened"; stop 65; }
+failBufferSize() = { do location(); print "expected size after buffer name"; stop 65; }
+failByteRangeOnly() = { do location(); print "byte operation requires an untyped buffer"; stop 65; }
+failBufferOrder() = { do location(); print "declare buffers at top level before functions"; stop 65; }
+failRangeDots() = { do location(); print "expected .. between byte offsets"; stop 65; }
+
+// No tree is retained. Branch operands link outstanding destinations until
+// their instruction address is known. Offset 0 belongs to the entry call.
+// Comparison tokens 1..6 and ASCII operators. For the lower ASCII
+// group use bit (code - 32) for %, &, *, +, -, /, < and >.
+simpleOperator(op) = {
+    op >= 64 => op == 94 or op == 124;
+    op < 32 => op -% 1 < 6;
+    ((0x5000_ac60 >> (op -% 32)) & 1) != 0;
+}
+opcode(offset) = mem[Layout.instructions + offset];
+operand(offset) = mem[Layout.operands + offset:le32];
+scanOp(start,index,op,value) = {
+    p = start + index * 5;
+    opcode(p) == op and operand(p) == value;
+}
+scanEnd(start,words) = {
+    p = start + words * 5;
+    p == here() or (p < here() and opcode(p) == 70);
+}
+fix(offset, value) = { mem[Layout.operands + offset:le32] -> value; 0; }
+patch(offset) = { mem[300:le32] -> 0; fix(offset, here()); }
+patchList(link) = {
+    link == 0 => 0;
+    previous = operand(link);
+    do patch(link);
+    next previous;
+}
+
+// A function may shrink substantially after parsing. Preserve only the
+// part of the following code and label table that it would overwrite.
+// The previous directory's patch space is idle until the next edit.
+directory() = mem[252:le32];
+oldDirectory() = Layout.directorySum + 2 * codeOrigin() - directory();
+tailBackup() = oldDirectory() + Layout.patchStart;
+protectTail(end) = {
+    first = mem[212:le32];
+    nextFree = mem[208:le32];
+    ceiling = first + Layout.patchLimit;
+    end > ceiling => { mem[208:le32] -> 0; 0; }
+    wanted = end + 511;
+    limit = {
+        ceiling < wanted and ceiling < Layout.instructionBytes => ceiling;
+        wanted < Layout.instructionBytes => wanted;
+        Layout.instructionBytes;
+    };
+    copy mem[Layout.instructions + nextFree..Layout.instructions + limit]
+        into mem[tailBackup() + nextFree - first];
+    mem[208:le32] -> limit;
+    0;
+}
+emit(op, value) = {
+    at = here();
+    at > mem[8408:le32] => failTooLarge();
+    // The current instruction limit is at most Layout.lastInstruction.
+    when mem[208:le32] != 0 and at +% 5 > mem[208:le32] { do protectTail(at +% 5); }
+    mem[Layout.instructions +% at] -> op;
+    mem[Layout.operands +% at:le32] -> value;
+    mem[152:le32] -> at +% 5;
+    at;
+}
+simple(op) = emit(op, 0);
+
+enter() = {
+    nesting() >= 128 => failDepth();
+    mem[176:le32] -> nesting() + 1;
+    0;
+}
+leave() = { mem[176:le32] -> nesting() - 1; 0; }
+
+// Kind 1 integer, 2 boolean, 3 integer function, 4 buffer, 5 view,
+// 6 rule, 7 formal, 8 uninitialized result, 9 boolean function,
+// 10 function awaiting a result type, 11 unresolved integer function,
+// 12 module (flags is one after its declaration), 13 record type,
+// 14 generic module, 15 type parameter, 16 integer and 17 boolean constant.
+// 18 a value object, 19 a closed role. A value of any of these types
+// has the same calling convention as an ordinary record.
+// 20 is a compile-time use binding pointing at the original symbol.
+// 21 holds a fixed-width numeric constant (word data, nominal type).
+// A record binding carries its type symbol as its kind (at least 65536).
+// A record-returning function stores that aligned symbol divided by 16,
+// in the separate range 4096..20479.
+kind(id) = mem[id + 4:le32];
+slot(id) = mem[id + 8:le32];
+flags(id) = mem[id + 12:le32];
+binding(index) = mem[512 + 4 * index:le32];
+methodOwner() = mem[1268:le32];
+storageOpen() = here() == codeOrigin() + 10 or here() == mem[1272:le32];
+objectType(id) = kind(id) == 18 or kind(id) == 19;
+valueLayout(id) = kind(id) == 13 or objectType(id);
+transition(id) = (flags(id) & 0x40000000) != 0;
+pureFunction(id) = kind(id) != 11 and (flags(id) & 0x20000000) != 0;
+pureRegion() = mem[1276] != 0 or pureFunction(functionName());
+
+// Slot 128 is a scratch value, including the status paired with a
+// 127-word result. User bindings stop at 127. Parameters start at 129.
+remember(count) = {
+    count > 128 => failTooLarge();
+    when count > mem[164:le32] { mem[164:le32] -> count; }
+    0;
+}
+// Name an existing frame word (a staged edit) or the next local.
+// The scope stack, not the physical payload, owns the binding.
+bindAt(id, type, mode, index, scopeSlot) = {
+    when methodOwner() != 0 {
+        word = mem[id:le32];
+        mem[word:le32] == le"self" and wordBoundary(word + 4) != 0 => failObjectSelf();
+    }
+    kind(id) != 0 => failDuplicate();
+    scopeSlot >= 127 => failTooLarge();
+    when type == 1 and index <= 127 { mem[17408 + index * 4:le32] -> 0; }
+    mem[id + 4:le32] -> type;
+    mem[id + 8:le32] -> index;
+    mem[id + 12:le32] -> mode;
+    mem[512 + scopeSlot * 4:le32] -> id;
+    0;
+}
+bind(id, type, mode, index) = {
+    do bindAt(id, type, mode, index, live());
+    mem[156:le32] -> live() + 1;
+    remember(localCount());
+}
+popScope(base) = {
+    when target()=='D' {each i in base..live() {do editorExit(binding(i));}}
+    each i in base..live() { mem[binding(i) + 4:le32] -> 0; }
+    mem[156:le32] -> base;
+    0;
+}
+requireInt(type) = { type != 1 => failType(); 1; }
+requireBool(type) = { type != 2 => failType(); 2; }
+
+// A binding packs the creation depth, owner and first endpoint slot
+// into successive bytes. A zero slot denotes the entire owner. The 32
+// descriptors at 1280..1792 become SHA-256 scratch space after lowering.
+isList(index) = index < 32 and (mem[1140:le32] & (1 << index)) != 0;
+automatic(index) = index < 32 and (mem[1144:le32] & (1 << index)) != 0;
+bufferCount() = mem[376:le32];
+bufferOwner(id) = (slot(id) >> 8) & 255;
+viewSlot(id) = slot(id) >> 16;
+// A memory operand packs the field number above the owner byte. Bounds
+// apply to the logical element index before scaling it to a byte address.
+// In generated memory operands owner 32 denotes a checked byte address
+// from a parameter. The high bit requests byte units for a copy target.
+bufferBase(key) = {
+    key >= 65536 => mem[1920 + (key & 31) * 4:le32];
+    (key & 255) == 32 => (key >> 8) * 4;
+    mem[1280 + 16 * (key & 31):le32] + (key >> 8) * 4;
+}
+bufferSize(key) = {
+    (key & 255) == 32 => addressSpace + mem[8396:le32];
+    n = mem[1284 + 16 * (key & 31):le32];
+    (key & 128) != 0 => n * stride(key & 31);
+    n;
+}
+stride(key) = {
+    (key & 255) >= 32 => 1;
+    mem[1792 + 4 * (key & 31):le32];
+}
+// During parsing, an owner above 31 identifies the declaration of an
+// incoming read-only parameter. Its flags carry the element type.
+elementType(index) = {
+    index == textOwner => 0;
+    index >= 32 => flags(binding(index - 32)) & 0xfffff;
+    mem[1292 + 16 * index:le32];
+}
+viewUnit(index) = {
+    index < 32 => 1;
+    type = elementType(index);
+    type == 0 or type == 2 => 1;
+    wordCount(type) * 4;
+}
+endSlot(first) = { first > 128 => first - 1; first + 1; }
+memoryKey(index) = { index >= 32 => 32; index; }
+accessLimit(key, op) = {
+    (op == 111 or op == 112) and stride(key) == 1 => bufferSize(key) - 3;
+    bufferSize(key);
+}
+version(index) = {
+    index >= 32 => { editMask(index) == 0 => 0; mem[982784 + editOrdinal(index) * 4:le32]; }
+    epoch() + mem[1288 + 16 * index:le32];
+}
+addBuffer(id, size, type) = {
+    kind(id) != 0 => failDuplicate();
+    size == 0 or size > addressSpace => failRange();
+    n = bufferCount();
+    width = { type == 0 or type == 2 => 1; wordCount(type) * 4; };
+    n >= 32 or size > (addressSpace - capacity()) / width => failTooLarge();
+    mem[1792 + 4 * n:le32] -> width;
+    mem[id + 4:le32] -> 4;
+    mem[id + 8:le32] -> n << 8;
+    mem[1280 + 16 * n:le32] -> capacity();
+    mem[1284 + 16 * n:le32] -> size;
+    mem[1288 + 16 * n:le32] -> 0;
+    mem[1292 + 16 * n:le32] -> type;
+    mem[192:le32] -> capacity() + size * width;
+    mem[376:le32] -> n + 1;
+    0;
+}
+
+// Each completed definition has a transitive set of potentially modified
+// owners. Recursive calls and unresolved forward calls assume all owners.
+effectSlot(id) = { id == 384 => 364; 393216 + (id - 65536) / 4; }
+writes(mask) = {
+    when target()=='Q' {do qCapture(1,mask);}
+    (mask & mem[496:le32]) != 0 => conflict();
+    mem[352:le32] -> mem[352:le32] | mask;
+    loopDepth() == 0 => 0;
+    at = 6144 + loopDepth() * 8;
+    mem[at:le32] -> mem[at:le32] | mask;
+    0;
+}
+mutate() = {
+    mem[184:le32] -> epoch() + 1;
+    writes(0xffff_ffff);
+}
+isSnapshot(index) = index < 32 and (mem[1168:le32] & (1 << index)) != 0;
+// A writable slice has an explicit parameter and argument marker.
+// A function can have at most 32 independent writable inputs. Their
+// versions and loop read/write sets are separate from global owners.
+readSlot(id) = { id == 384 => 1208; 983040 + (id - 65536) / 4; }
+reads(mask) = {
+    when target()=='Q' {do qCapture(0,mask);}
+    (mask & mem[1176:le32]) != 0 => conflict();
+    mem[1180:le32] -> mem[1180:le32] | mask;
+    0;
+}
+editOrdinal(index) = (flags(binding(index - 32)) >> 20) & 31;
+editMask(index) = {
+    index == textOwner => 0;
+    index < 32 or (flags(binding(index - 32)) & 0x20000000) == 0 => 0;
+    1 << editOrdinal(index);
+}
+editable(id) = {
+    kind(id) == 4 => !isSnapshot(bufferOwner(id));
+    kind(id) != 5 => false;
+    index = bufferOwner(id);
+    editMask(index) != 0 and binding(index - 32) == id;
+}
+recordWidth(key) = {
+    (key & 255) == 32 => key >> 8;
+    stride(key) / 4;
+}
+editWrites(mask) = {
+    when target()=='Q' {do qCapture(3,mask);}
+    (mask & mem[1184:le32]) != 0 => conflict();
+    loopDepth() == 0 => 0;
+    at = 981744 + loopDepth() * 8;
+    mem[at:le32] -> mem[at:le32] | mask;
+    0;
+}
+touchEdit(mask) = {
+    each i < mem[1192:le32] {
+        when (mask & (1 << i)) != 0 {
+            at = 982784 + i * 4;
+            mem[at:le32] -> mem[at:le32] + 1;
+        }
+    }
+    editWrites(mask);
+}
+holdView(index, writing) = {
+    index < 32 => {
+        mask = 1 << index;
+        (mem[1176:le32] & mask) != 0 => conflict();
+        when writing != 0 {
+            (mem[496:le32] & mask) != 0 => conflict();
+            mem[1176:le32] -> mem[1176:le32] | mask;
+        }
+        mem[496:le32] -> mem[496:le32] | mask;
+        0;
+    }
+    mask = editMask(index);
+    mask == 0 => 0;
+    (mem[1188:le32] & mask) != 0 => conflict();
+    when writing != 0 {
+        (mem[1184:le32] & mask) != 0 => conflict();
+        mem[1188:le32] -> mem[1188:le32] | mask;
+    }
+    mem[1184:le32] -> mem[1184:le32] | mask;
+    0;
+}
+finishArguments(held, exclusive, inputs, edits) = {
+    owners = mem[1176:le32] ^ exclusive;
+    params = mem[1188:le32] ^ edits;
+    mem[496:le32] -> held;
+    mem[1176:le32] -> exclusive;
+    mem[1184:le32] -> inputs;
+    mem[1188:le32] -> edits;
+    when owners != 0 {
+        each i < bufferCount() {
+            when (owners & (1 << i)) != 0 { do mutateOwner(i); }
+        }
+    }
+    params != 0 => touchEdit(params);
+    0;
+}
+mutateOwner(index) = {
+    index >= 32 => touchEdit(editMask(index));
+    isSnapshot(index) => failSnapshot();
+    replaceOwner(index);
+}
+replaceOwner(index) = {
+    at = 1288 + 16 * index;
+    mem[at:le32] -> mem[at:le32] + 1;
+    writes(1 << index);
+}
+callEffects(id) = {
+    bufferCount() == 0 => 0;
+    kind(id) == 11 => mutate();
+    do reads(mem[readSlot(id):le32]);
+    mask = mem[effectSlot(id):le32];
+    mask == 0 => 0;
+    mask == 0xffff_ffff => mutate();
+    each i < bufferCount() {
+        when (mask & (1 << i)) != 0 {
+            at = 1288 + 16 * i;
+            mem[at:le32] -> mem[at:le32] + 1;
+        }
+    }
+    writes(mask);
+}
+loopEnter() = {
+    depth = loopDepth() + 1;
+    depth > 129 => failDepth();
+    mem[188:le32] -> depth;
+    mem[6144 + depth * 8:le32] -> 0;
+    mem[6148 + depth * 8:le32] -> 0;
+    when mem[1192:le32] != 0 {
+        mem[981744 + depth * 8:le32] -> 0;
+        mem[981748 + depth * 8:le32] -> 0;
+    }
+    0;
+}
+conflict() = { mem[136:le32] -> mem[140:le32]; failBorrowError(); }
+loopLeave() = {
+    base = 6144 + loopDepth() * 8;
+    mask = mem[base:le32];
+    (mem[base + 4:le32] & mask) != 0 => conflict();
+    at = 981744 + loopDepth() * 8;
+    mem[188:le32] -> loopDepth() - 1;
+    when mem[1192:le32] != 0 {
+        edits = mem[at:le32];
+        (mem[at + 4:le32] & edits) != 0 => conflict();
+        do editWrites(edits);
+    }
+    writes(mask);
+}
+checkView(id) = {
+    index = bufferOwner(id);
+    when index < 32 { do reads(1 << index); }
+    kind(id) != 5 => 0;
+    index >= 32 => {
+        mask = editMask(index);
+        when target()=='Q' {do qCapture(2,mask);}
+        (mem[1188:le32] & mask) != 0 => conflict();
+        mask == 0 or binding(index - 32) == id => 0;
+        flags(id) != version(index) => conflict();
+        depth = slot(id) & 255;
+        when depth < loopDepth() {
+            at = 981756 + depth * 8;
+            mem[at:le32] -> mem[at:le32] | mask;
+        }
+        0;
+    }
+    flags(id) != version(index) => conflict();
+    depth = slot(id) & 255;
+    when depth < loopDepth() {
+        at = 6156 + depth * 8;
+        mem[at:le32] -> mem[at:le32] | (1 << index);
+    }
+    0;
+}

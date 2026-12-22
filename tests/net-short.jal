@@ -1,0 +1,15 @@
+use Std.Net.Tcp;
+use Std.Tasks;
+use Std.System;
+buffer b[8];
+main noalloc = {
+    limit=Tasks.timeout(3000)?;
+    c=Tcp.connect(Tcp.loopback,47564,limit)?;
+    defer Tcp.dispose(c);
+    n=Tcp.writeFully(c,"0123456789",limit);
+    n.error!=0 or n.count!=10 => 1;
+    do Tcp.shutdownWrite(c)?;
+    r=Tcp.readFully(c,edit b,limit);
+    r.error!=System.truncated or r.count!=5 or b[0..5]!="hello" => 2;
+    0;
+}

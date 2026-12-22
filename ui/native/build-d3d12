@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/../.."
+case "$1" in
+ windows-x64) cpu=x86_64;;
+ windows-arm64) cpu=aarch64;;
+ *) exit 64;;
+esac
+out=${2:-bin/ui/$1}
+mkdir -p "$out"
+"${ZIG:-zig}" c++ -target "$cpu-windows-gnu" -U_WIN32_WINNT -D_WIN32_WINNT=0x0a00 -std=c++17 -O2 -s -municode ui/native/d3d12.cpp -ld3d12 -ldxgi -luser32 -lgdi32 -ladvapi32 -o "$out/d3d12.exe"
+rm -f "$out/d3d12.lib"
+cp ui/shaders/bay.vert.dxbc ui/shaders/bay.frag.dxbc ui/shaders/materials.dxbc "$out/"

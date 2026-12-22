@@ -1,0 +1,70 @@
+param(
+    [Parameter(Mandatory,Position=0)][ValidateSet('build','check','asm','run','package')][string]$Action,
+    [Parameter(Mandatory,Position=1)][string]$File,
+    [Alias('o')][string]$OutputPath,
+    [string]$Target,
+    [switch]$Release,
+    [switch]$UI,
+    [string[]]$ProgramArgs = @()
+)
+. "$PSScriptRoot\bootstrap\io.ps1"
+if ($Action -eq 'package') {
+    if (!$UI -or !$OutputPath) { throw 'Use package PROJECT -UI -o NEW_FILE.exe [-Target windows-x64] [-Release]' }
+    if (!$Target) { $Target = Get-JaliumWindowsTarget }
+    $options = @()
+    if ($Release) { $options += '--release' }
+    & node "$PSScriptRoot\tools\ui-package.mjs" $File --target $Target -o $OutputPath @options
+    exit $LASTEXITCODE
+}
+if ($UI -and $Action -notin @('check','build')) { throw 'Use -UI with check or build' }
+if ($Action -eq 'run') {
+    if ($Target -or $OutputPath) { throw 'Use run FILE_OR_PROJECT [-Release]' }
+    $node = (Get-Command node -CommandType Application -ErrorAction Stop).Source
+    $runner = Join-Path $PSScriptRoot 'web\run.mjs'
+    $program = (Resolve-Path -LiteralPath $File).ProviderPath
+    if ($Release) { & $node $runner $program '--release' '--' @ProgramArgs }
+    else { & $node $runner $program '--' @ProgramArgs }
+    exit $LASTEXITCODE
+}
+if (!$Target) { $Target = Get-JaliumWindowsTarget }
+if (![IO.File]::Exists($Seed)) { $Seed = Join-Path $Root 'bin\j0-self.exe' }
+$targets = @{ 'windows-x64'='w'; 'windows-arm64'='v'; 'macos-x64'='d'; 'macos-arm64'='m'; 'linux-x64'='l'; 'linux-arm64'='a'; 'wasm32'='b'; 'macos-system'='j' }
+if (!$targets.ContainsKey($Target)) { throw 'Unsupported target' }
+$tag = $targets[$Target]
+if ($Release) {
+    if ($Action -ne 'build') { throw 'Use -Release with build' }
+    $tag = 'R' + $tag
+}
+if ($Action -eq 'check') { $tag = '?' }
+if ($Action -eq 'asm') { $Compiler = Join-Path $Root 'bootstrap\assembler.j0'; $tag = '' }
+$inputPath = (Resolve-Path -LiteralPath $File).ProviderPath
+if ($Action -ne 'asm' -and [IO.Directory]::Exists($inputPath)) {
+    $source = Get-JaliumProjectSource $inputPath
+} elseif ($Action -ne 'asm' -and $inputPath.EndsWith('.jalproj', [StringComparison]::Ordinal)) {
+    $source = Get-JaliumManifestSource $inputPath
+} else {
+    $source = [IO.File]::ReadAllBytes($inputPath)
+}
+if ($Action -ne 'asm' -and ([Text.Encoding]::ASCII.GetString($source) -cmatch 'Std|Big|Dec|[0-9a-fA-F_]{32}')) {
+    $packagePath = Join-Path $Root 'stdlib\Std.jalpkg'
+    if ($UI) { $packagePath = Join-Path $Root 'stdlib\Std.UI.jalpkg' }
+    [byte[]]$package = @()
+    if ([IO.File]::Exists($packagePath)) { $package = [IO.File]::ReadAllBytes($packagePath) }
+    $request = [IO.MemoryStream]::new()
+    try {
+        $request.Write($package, 0, $package.Length)
+        $request.Write([Text.Encoding]::ASCII.GetBytes($tag), 0, $tag.Length)
+        $request.Write($source, 0, $source.Length)
+        $source = $request.ToArray()
+        $tag = "S$($package.Length)`n"
+    } finally { $request.Dispose() }
+}
+if ($Action -ne 'asm' -and [IO.File]::Exists($DirectCompiler)) {
+    $result = Invoke-JaliumCompiler $source $tag
+} else {
+    $result = Invoke-JaliumMachine ([IO.File]::ReadAllBytes($Compiler)) $source $tag
+}
+if ($Action -ne 'check') {
+    if (!$OutputPath) { throw 'Specify -o PATH for a new file.' }
+    Write-JaliumFile ($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)) $result
+}

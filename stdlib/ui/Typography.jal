@@ -1,0 +1,47 @@
+module UI.Typography {
+    use Text;
+    use Memory;
+    use System;
+    record Selection(anchor,caret);
+    // All public positions are grapheme indices. Native IMEs own marked
+    // text until commit. A failed replacement leaves the old value intact.
+    position(src:[u8],index)? noalloc = Text.offset(src,index)?;
+    replace(edit store:[u8],size,selection:Selection,insert:[u8])? noalloc = {
+        size>store.size or !Text.validateUtf8(insert) => fail System.invalid;
+        a=selection.anchor;
+        b=selection.caret;
+        first={a<b=>a;b;};
+        last={a>b=>a;b;};
+        start=position(store[0..size],first)?;
+        end=position(store[0..size],last)?;
+        used=size-(end-start);
+        insert.size>store.size-used => fail System.exhausted;
+        do Memory.move(edit store,start+insert.size,end,size-end)?;
+        do Memory.copy(edit store[start..start+insert.size],insert)?;
+        used+insert.size;
+    }
+    backspace(edit store:[u8],size,selection:Selection)? noalloc = {
+        selection.anchor==selection.caret and selection.caret!=0 =>
+            replace(edit store,size,Selection(selection.caret-1,selection.caret),"")?;
+        replace(edit store,size,selection,"")?;
+    }
+    utf16Offset(src:[u8],index)? noalloc = {
+        n=position(src,index)?;
+        units:=0;
+        each i<n {
+            c=src[i];
+            when c<128 or c>=192 { units -> units+1; }
+            when c>=240 { units -> units+1; }
+        }
+        units;
+    }
+    // Reject a UTF-16 offset inside a surrogate pair or grapheme rather
+    // than moving a user's selection across a combining sequence.
+    graphemeAt(src:[u8],units)? noalloc [at=0,index=0,used=0] = {
+        used==units => index;
+        at==src.size or used>units => fail System.invalid;
+        end=Text.nextBoundary(src,at)?;
+        width=utf16Offset(src[at..end],1)?;
+        next end,index+1,used+width;
+    }
+}

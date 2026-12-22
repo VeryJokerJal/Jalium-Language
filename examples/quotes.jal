@@ -1,0 +1,39 @@
+// Concrete prices expose only their common operations through Price.
+object Fixed(price) {
+    total(units) = price;
+    add(k)? -> {
+        k > 100 - price => fail 11;
+        price -> price + k;
+    }
+}
+
+object Metered(base, rate) {
+    total(units) = base + rate * units;
+    add(k)? -> {
+        k > 25 - base => fail 12;
+        base -> base + k;
+    }
+    unit() = rate;
+}
+
+role Price = Fixed | Metered;
+
+list prices[4]:Price;
+
+quote(item:Price, quantity) = item.total(quantity);
+
+main noalloc = {
+    prices[] -> Price(Fixed(12));
+    prices[] -> Price(Metered(15, 3));
+    sum := 0;
+    each row in prices {
+        value = quote(row, 5);
+        print value;
+        sum -> sum + value;
+    }
+    print sum;
+
+    edit prices[0].add(5), prices[1].add(2)?;
+    print prices[0].total(5) + prices[1].total(5);
+    0;
+}

@@ -1,0 +1,37 @@
+// Debit and credit form a single edit. Nothing is published on failure.
+object Account(balance, ceiling) {
+    funds() = balance;
+
+    take(n)? -> {
+        n > balance => fail 41;
+        balance -> balance - n;
+    }
+
+    add(n)? -> {
+        balance > ceiling or n > ceiling - balance => fail 42;
+        balance -> balance + n;
+    }
+}
+
+list accounts[8]:Account;
+
+transfer(edit rows:[Account], from, to, amount)? = {
+    amount == 0 or from == to => fail 40;
+    from >= rows.size or to >= rows.size => fail 43;
+    edit rows[from].take(amount), rows[to].add(amount)?;
+    0;
+}
+
+showBalances() = {
+    each account in accounts { print account.funds(); }
+    0;
+}
+
+main noalloc = {
+    accounts[] -> Account(60, 100);
+    accounts[] -> Account(95, 100);
+    print transfer(edit accounts, 0, 1, 10) catch code => code;
+    do showBalances();
+    print transfer(edit accounts, 0, 1, 5) catch code => code;
+    showBalances();
+}

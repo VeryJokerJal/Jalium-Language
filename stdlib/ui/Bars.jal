@@ -1,0 +1,77 @@
+module UI.Bars {
+    use UI.Layout;
+    use UI.Widgets;
+    use UI.Drawing;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Window;
+    use System;
+
+    separator(edit dst:[u8],b:Layout.Box,color,vertical:bool)? noalloc = {
+        b.width==0 or b.height==0 => fail System.invalid;
+        vertical => Drawing.rect(edit dst,b.x+b.width/2,b.y,1,b.height,color)?;
+        Drawing.rect(edit dst,b.x,b.y+b.height/2,b.width,1,color)?;
+    }
+    ticks(edit dst:[u8],b:Layout.Box,steps,major,color)? noalloc = {
+        steps==0 or major==0 or steps>512 or b.width<=steps or b.height<2 => fail System.invalid;
+        each i<steps+1 {
+            h={i%major==0=>b.height;b.height/2;};
+            do Drawing.rect(edit dst,b.x+(b.width-1)*i/steps,b.y,1,h,color)?;
+        }
+        steps+1;
+    }
+    segment(value,limit,steps)? noalloc = {
+        limit==0 or limit>65535 or value>limit or steps==0 or steps>limit => fail System.invalid;
+        ((value*steps+limit/2)/limit*limit+steps/2)/steps;
+    }
+    // Logical extent includes the viewport. A page that fills it cannot scroll.
+    thumb(b:Layout.Box,extent,page,offset,vertical:bool)? noalloc = {
+        length={vertical=>b.height;b.width;};
+        length<16 or length>65535 or page==0 or extent>65535 or page>extent or offset>extent-page => fail System.invalid;
+        width=Layout.constrain(length*page/extent,16,length)?;
+        pos={extent==page=>0;offset*(length-width)/(extent-page);};
+        vertical=>Layout.Box(b.x,b.y+pos,b.width,width);
+        Layout.Box(b.x+pos,b.y,width,b.height);
+    }
+    scrollBar(edit dst:[u8],b:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool)? noalloc = {
+        t=thumb(b,extent,page,offset,vertical)?;
+        r={vertical=>b.width/2;b.height/2;};
+        r==0 or r>8 => fail System.invalid;
+        do Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,r,s.track)?;
+        Drawing.rounded(edit dst,t.x,t.y,t.width,t.height,r,s.accent)?;
+    }
+    // Capture the grab point to prevent jumps. Clicking the trough pages once.
+    scroll(edit grab:[u32],e:Window.Event,b:Layout.Box,extent,page,offset,vertical:bool)? noalloc = {
+        grab.size==0 => fail System.invalid;
+        t=thumb(b,extent,page,offset,vertical)?;
+        origin={vertical=>b.y;b.x;};
+        length={vertical=>b.height;b.width;};
+        start={vertical=>t.y;t.x;};
+        size={vertical=>t.height;t.width;};
+        p={vertical=>e.y;e.x;};
+        when e.kind==Window.pointerDown or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or length==size {grab[0] -> 0;}
+        length==size => offset;
+        when e.kind==Window.pointerDown and Layout.contains(b,e.x,e.y) {
+            p<start and page>offset=>0;
+            p<start=>offset-page;
+            p>=start+size=>Layout.constrain(offset+page,0,extent-page)?;
+            grab[0] -> p-start+1;
+        }
+        point=grab[0];
+        when e.kind==Window.pointerUp {grab[0] -> 0;}
+        point==0 or point>size or e.kind!=Window.pointerMove and e.kind!=Window.pointerUp => offset;
+        lo=origin+point-1;
+        distance=length-size;
+        delta=Layout.constrain(p,lo,lo+distance)?-lo;
+        (delta*(extent-page)+distance/2)/distance;
+    }
+    infoBar(edit tree:[u32],edit dst:[u8],id,parent,b:Layout.Box,s:Widgets.Style,message:[u8],close:[u8])? noalloc = {
+        b.width<120 or b.height<40 or id==0 or id>65534=>fail System.invalid;
+        do Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,10,s.base)?;
+        do Drawing.rounded(edit dst,b.x+12,b.y+b.height/2-5,10,10,5,s.accent)?;
+        do Controls.add(edit tree,id,parent,Accessibility.status,0,Layout.Box(b.x+32,b.y,b.width-80,b.height))?;
+        do Controls.emit(tree,edit dst,id,15,s.text,message,"")?;
+        close.size==0 => 0;
+        Widgets.button(edit tree,edit dst,id+1,parent,0,Layout.Box(b.x+b.width-42,b.y+b.height/2-18,36,36),s,false,"×",close)?;
+    }
+}

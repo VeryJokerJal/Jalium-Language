@@ -1,0 +1,20 @@
+// Unpack a batch of little-endian length-prefixed payloads, up to 64 KiB.
+// Frame lengths exclude the four-byte header. Reject a truncated batch.
+buffer wire[65536];
+
+main = {
+    n = read into wire[0..wire.size];
+    n == wire.size and read != 256 => stop 65;
+    batch = wire[0..n];
+    done [at = 0] = {
+        at == batch.size => 0;
+        rest = batch[at..batch.size];
+        rest.size < 4 => stop 65;
+        size = rest[0:le32];
+        size > rest.size - 4 => stop 65;
+        payload = rest[4..4 + size];
+        write from payload[0..payload.size];
+        next at + 4 + payload.size;
+    }
+    done;
+}

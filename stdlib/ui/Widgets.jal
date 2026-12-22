@@ -1,0 +1,140 @@
+module UI.Widgets {
+    use System;
+    use UI.Window;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Theme;
+
+    record Style(text,secondary,control,base,accent,onAccent,border,track);
+    style(mode,flags)? noalloc = {
+        p=Theme.resolve(mode,flags)?;
+        (flags&Window.contrast)!=0 => Style(p.text,p.secondary,p.control,p.base,p.accent,p.control,p.outline,p.outline);
+        Theme.isDark(mode,flags) => Style(p.text,p.secondary,p.control,p.base,0xff74e3a7,0xff062f20,0xff89958e,0xff57635e);
+        Style(p.text,p.secondary,p.control,0xfff3f6f4,0xff207245,0xffffffff,0xff78867f,0xffcddad3);
+    }
+    _start(edit tree:[u32],edit frame:[u8],id,parent,role,flags,b:Layout.Box)? noalloc = {
+        do Controls.add(edit tree,id,parent,role,flags,b)?;
+        f=Controls.flagsOf(tree,id)?;
+        c=Controls.visibleBox(tree,id)?;
+        (f&Accessibility.hidden)!=0 or c.width==0 or c.height==0 => Accessibility.hidden;
+        do Drawing.clip(edit frame,c.x,c.y,c.width,c.height)?;
+        f;
+    }
+    _end(tree:[u32],edit frame:[u8],id,pt,color,name:[u8],value:[u8])? noalloc = {
+        do Drawing.restore(edit frame)?;
+        Controls.emit(tree,edit frame,id,pt,color,name,value)?;
+    }
+    _panel(edit frame:[u8],b:Layout.Box,r,edge,fill)? noalloc = {
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,r,edge)?;
+        edge==fill => 0;
+        Drawing.rounded(edit frame,b.x+1,b.y+1,b.width-2,b.height-2,r-1,fill)?;
+    }
+    button(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,primary:bool,title:[u8],description:[u8])? noalloc = {
+        b.width<24 or b.height<24 => fail System.invalid;
+        f=_start(edit tree,edit frame,id,parent,Accessibility.button,flags|Accessibility.centered,b)?;
+        f==Accessibility.hidden => 0;
+        off=(f&Accessibility.disabled)!=0;
+        active=primary or (f&Accessibility.selected)!=0;
+        bg={off=>s.track;active=>s.accent;s.control;};
+        edge={off or active=>bg;s.border;};
+        ink={off=>s.secondary;active=>s.onAccent;s.text;};
+        do _panel(edit frame,b,10,edge,bg)?;
+        _end(tree,edit frame,id,15,ink,title,description)?;
+    }
+    segment(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,count,index,selected,title:[u8])? noalloc = {
+        selected>=count => fail System.invalid;
+        cell=Layout.row(b,count,index,5)?;
+        on={selected==index=>Accessibility.selected|Accessibility.bold;0;};
+        button(edit tree,edit frame,id,parent,(flags&253)|Accessibility.selectable|on,cell,s,false,title,"")?;
+    }
+    toggleSwitch(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,on:bool,title:[u8])? noalloc = {
+        b.width<64 or b.height<32 => fail System.invalid;
+        state={on=>Accessibility.selected;0;};
+        f=_start(edit tree,edit frame,id,parent,Accessibility.button,(flags&253)|Accessibility.selectable|state,b)?;
+        f==Accessibility.hidden => 0;
+        off=(f&Accessibility.disabled)!=0;
+        edge={off=>s.track;on=>s.accent;s.border;};
+        thumb={off=>s.border;on=>s.onAccent;s.control;};
+        ink={off=>s.secondary;s.text;};
+        x=b.x+b.width-42;
+        y=b.y+b.height/2;
+        offset={on=>21;3;};
+        do Drawing.rounded(edit frame,x,y-12,42,24,12,edge)?;
+        do Drawing.rounded(edit frame,x+offset,y-9,18,18,9,thumb)?;
+        _end(tree,edit frame,id,15,ink,title,"")?;
+    }
+    textBox(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,title:[u8],value:[u8])? noalloc = {
+        b.width<40 or b.height<32 => fail System.invalid;
+        f=_start(edit tree,edit frame,id,parent,Accessibility.field,flags,b)?;
+        f==Accessibility.hidden => 0;
+        bg={(f&Accessibility.disabled)!=0=>s.base;s.control;};
+        do _panel(edit frame,b,12,s.border,bg)?;
+        _end(tree,edit frame,id,16,s.text,title,value)?;
+    }
+
+    // Bounded integer range. The upper limit keeps coordinate products in u32.
+    _range(value,limit) noalloc = limit>0 and limit<=65535 and value<=limit;
+    progressBar(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,value,limit,title:[u8],description:[u8])? noalloc = {
+        !_range(value,limit) or b.width>65535 or b.height<4 or b.width<b.height => fail System.invalid;
+        f=_start(edit tree,edit frame,id,parent,Accessibility.image,flags,b)?;
+        f==Accessibility.hidden => 0;
+        ink={(f&Accessibility.disabled)!=0=>s.border;s.accent;};
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,b.height/2,s.track)?;
+        n=b.width*value/limit;
+        when n!=0 {
+            r={n<b.height=>n/2;b.height/2;};
+            do Drawing.rounded(edit frame,b.x,b.y,n,b.height,r,ink)?;
+        }
+        _end(tree,edit frame,id,14,s.text,title,description)?;
+    }
+    // Composite range control. id is the track, id+1 and id+2 are
+    // keyboard-accessible decrement and increment buttons.
+    _track(b:Layout.Box)? noalloc = {
+        b.height<32 or b.height>128 or b.width>65535 or b.width<2*b.height+52 => fail System.invalid;
+        Layout.Box(b.x+b.height+8,b.y,b.width-2*b.height-16,b.height);
+    }
+    slider(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,value,limit,title:[u8],less:[u8],more:[u8])? noalloc = {
+        id>65533 or !_range(value,limit) => fail System.invalid;
+        t=_track(b)?;
+        f=_start(edit tree,edit frame,id,parent,Accessibility.group,flags,b)?;
+        f==Accessibility.hidden => 0;
+        ink={(f&Accessibility.disabled)!=0=>s.border;s.accent;};
+        y=t.y+t.height/2;
+        x=t.x+10;
+        w=t.width-20;
+        n=(w*value+limit/2)/limit;
+        do Drawing.rounded(edit frame,x,y-2,w,4,2,s.track)?;
+        when n!=0 {do Drawing.rect(edit frame,x,y-2,n,4,ink)?;}
+        do Drawing.rounded(edit frame,x+n-10,y-10,20,20,10,ink)?;
+        do Drawing.rounded(edit frame,x+n-6,y-6,12,12,6,s.control)?;
+        do _end(tree,edit frame,id,14,s.text,title,"")?;
+        left={value==0=>Accessibility.disabled;0;};
+        right={value==limit=>Accessibility.disabled;0;};
+        do button(edit tree,edit frame,id+1,id,left,Layout.Box(b.x,b.y,b.height,b.height),s,false,"−",less)?;
+        button(edit tree,edit frame,id+2,id,right,Layout.Box(b.x+b.width-b.height,b.y,b.height,b.height),s,false,"+",more)?;
+    }
+    // Keep one capture word per slider. Dispatch against the previous tree.
+    slide(tree:[u32],edit capture:[u32],id,e:Window.Event,value,limit,step,focused)? noalloc = {
+        capture.size==0 or id==0 or id>65533 or !_range(value,limit) or step==0 or step>limit => fail System.invalid;
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.pointerDown {capture[0] -> 0;}
+        Controls.find(tree,id)?==0 or (Controls.flagsOf(tree,id)?&(Accessibility.hidden|Accessibility.disabled))!=0 => {capture[0] -> 0;value;}
+        c=Controls.visibleBox(tree,id)?;
+        c.width==0 or c.height==0 => {capture[0] -> 0;value;}
+        key=e.kind==Window.keyDown and e.y==0 and (focused==id+1 or focused==id+2) and Controls.accepts(tree,focused)?;
+        action=e.kind==Window.action and Controls.accepts(tree,e.x)?;
+        action and e.x==id+1 or key and (e.x==37 or e.x==40) => {value<step=>0;value-step;}
+        action and e.x==id+2 or key and (e.x==39 or e.x==38) => {limit-value<step=>limit;value+step;}
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerMove and e.kind!=Window.pointerUp => value;
+        t=_track(Controls.bounds(tree,id)?)?;
+        when e.kind==Window.pointerDown and Layout.contains(t,e.x,e.y) and Layout.contains(c,e.x,e.y) {capture[0] -> id;}
+        capture[0]!=id => value;
+        when e.kind==Window.pointerUp {capture[0] -> 0;}
+        w=t.width-20;
+        pos=Layout.constrain(e.x,t.x+10,t.x+10+w)?-t.x-10;
+        pos==w => limit;
+        raw=(pos*limit+w/2)/w;
+        Layout.constrain((raw+step/2)/step*step,0,limit)?;
+    }
+}

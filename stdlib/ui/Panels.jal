@@ -1,0 +1,69 @@
+module UI.Panels {
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Workspace;
+    use System;
+
+    // Equal rounding of cumulative edges keeps adjacent weighted tracks flush.
+    track(b:Layout.Box,weights:[u32],index,gap,vertical:bool)? noalloc = {
+        index>=weights.size or weights.size>512 or gap>4096 or b.width>65535 or b.height>65535=>fail System.invalid;
+        total:=0;before:=0;
+        each i,v in weights {
+            v==0 or v>65535-total=>fail System.invalid;
+            when i==index {before -> total;}
+            total -> total+v;
+        }
+        span={vertical=>b.height;b.width;};
+        space=gap*(weights.size-1);
+        space>=span=>fail System.invalid;
+        start=before*(span-space)/total;
+        len=(before+weights[index])*(span-space)/total-start;
+        vertical=>Layout.Box(b.x,b.y+start+index*gap,b.width,len);
+        Layout.Box(b.x+start+index*gap,b.y,len,b.height);
+    }
+    fit(b:Layout.Box,w,h,stretch:bool)? noalloc = {
+        w==0 or h==0 or w>65535 or h>65535 or b.width>65535 or b.height>65535 => fail System.invalid;
+        byWidth=b.width*h<=b.height*w;
+        width={stretch or byWidth=>b.width;b.height*w/h;};
+        height={stretch or !byWidth=>b.height;b.width*h/w;};
+        Layout.Box(b.x+(b.width-width)/2,b.y+(b.height-height)/2,width,height);
+    }
+    // Render selection handles *after* the child, including at viewport edges.
+    adorn(edit dst:[u8],b:Layout.Box,ink,paper,size)? noalloc = {
+        size<4 or size>b.width/2 or size>b.height/2=>fail System.invalid;
+        each i<4 {
+            x=b.x+(i%2)*(b.width-size);y=b.y+(i/2)*(b.height-size);
+            do Workspace.border(edit dst,Layout.Box(x,y,size,size),1,size/2,ink,paper)?;
+        }
+        4;
+    }
+    // Stable tool-window chrome. Focus, hide and close are separate actions.
+    titleBar(edit tree:[u32],edit dst:[u8],id,parent,b:Layout.Box,s:Widgets.Style,name:[u8],maximized:bool)? noalloc = {
+        id==0 or id>65532 or b.width<182 or b.height<30=>fail System.invalid;
+        do Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,6,s.track)?;
+        do Controls.add(edit tree,id,parent,Accessibility.heading,Accessibility.bold,Layout.Box(b.x+10,b.y,b.width-124,b.height))?;
+        do Controls.emit(tree,edit dst,id,14,s.text,name,"")?;
+        strip=Layout.Box(b.x+b.width-114,b.y,114,b.height);
+        each i<3 {
+            cell=Layout.row(strip,3,i,0)?;
+            do Controls.add(edit tree,id+1+i,parent,Accessibility.button,Accessibility.centered,cell)?;
+            when i==0 {do Controls.emit(tree,edit dst,id+1,15,s.text,"−","最小化")?;}
+            when i==1 and maximized {do Controls.emit(tree,edit dst,id+2,15,s.text,"❐","还原")?;}
+            when i==1 and !maximized {do Controls.emit(tree,edit dst,id+2,16,s.text,"□","最大化")?;}
+            when i==2 {do Controls.emit(tree,edit dst,id+3,16,s.text,"×","关闭")?;}
+        }
+        id+3;
+    }
+    // Horizontal or vertical divider with an embedded, accessible section name.
+    divider(edit tree:[u32],edit dst:[u8],id,parent,b:Layout.Box,s:Widgets.Style,text:[u8])? noalloc = {
+        b.width<110 or b.height<20 => fail System.invalid;
+        side=(b.width-86)/2;
+        do Drawing.rect(edit dst,b.x,b.y+b.height/2,side,1,s.border)?;
+        do Drawing.rect(edit dst,b.x+b.width-side,b.y+b.height/2,side,1,s.border)?;
+        do Controls.add(edit tree,id,parent,Accessibility.label,Accessibility.centered,Layout.Box(b.x+side,b.y,86,b.height))?;
+        Controls.emit(tree,edit dst,id,13,s.secondary,text,"")?;
+    }
+}

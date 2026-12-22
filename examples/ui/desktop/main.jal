@@ -1,0 +1,69 @@
+// Standalone form with custom-drawn controls, system text shaping and IME.
+use Std.UI.Window;
+use Std.UI.Accessibility as A;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Forms as F;
+use Std.UI.Controls as C;
+use Std.UI.Layout as L;
+use Std.UI.Theme;
+use Std.Memory;
+use Std.Convert;
+buffer frame[32768];
+buffer tree[181]:u32;
+buffer data[4096];
+buffer digits[16];
+buffer state[4]:u32;
+buffer drag[1]:u32;
+reset()? noalloc = {
+    n=Memory.copy(edit data,"山海之间")?;
+    state[0] -> n;
+    state[1] -> 65;
+    state[2] -> 1;
+    drag[0] -> 0;
+    0;
+}
+paint(e:Window.Event)? noalloc = {
+    when e.state==0 or e.kind==Window.action and e.x==10 {do reset()?;}
+    when e.kind==Window.changed {
+        n=Window.readText(e,edit data)?;
+        state[0] -> n;
+    }
+    when e.kind==Window.focusIn {state[3] -> e.x;}
+    when e.kind==Window.focusOut {state[3] -> 0;}
+    when e.kind==Window.action and e.x==8 {state[2] -> state[2]^1;}
+    level=W.slide(tree,edit drag,4,e,state[1],100,5,state[3])?;
+    state[1] -> level;
+    s=W.style(Theme.system,e.flags)?;
+    width=L.constrain(e.width-32,0,530)?;
+    height=L.constrain(e.height-16,0,410)?;
+    x=(e.width-width)/2;y=(e.height-height)/2;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,1,s.base)?;
+    do C.add(edit tree,1,0,A.group,0,L.Box(0,0,e.width,e.height))?;
+    do C.emit(tree,edit frame,1,16,s.text,"Jalium · 自绘表单","")?;
+    do D.rounded(edit frame,x,y,width,height,16,s.control)?;
+    bx=x+16;w=width-32;
+    do C.add(edit tree,2,1,A.heading,A.bold,L.Box(bx,y+8,w,32))?;
+    do C.emit(tree,edit frame,2,21,s.text,"自绘表单","")?;
+    do W.textBox(edit tree,edit frame,3,1,0,L.Box(bx,y+height*16/100,w,38),s,"标题",data[0..state[0]])?;
+    do W.slider(edit tree,edit frame,4,1,0,L.Box(bx,y+height*32/100,w,38),s,level,100,"进度","减小","增大")?;
+    size=Convert.formatInto(edit digits,level)?;
+    digits[size] -> '%';
+    do W.progressBar(edit tree,edit frame,7,1,0,L.Box(bx,y+height*49/100,w,6),s,level,100,"进度",digits[0..size+1])?;
+    do F.choice(edit tree,edit frame,8,1,0,L.Box(bx,y+height*54/100,w,38),s,F.checkBox,state[2]==1,"显示预览")?;
+    when state[2]==1 and state[0]>0 {
+        do C.add(edit tree,9,1,A.status,A.bold,L.Box(bx,y+height*68/100,w,32))?;
+        do C.emit(tree,edit frame,9,16+level/10,s.accent,data[0..state[0]],"")?;
+    }
+    do W.button(edit tree,edit frame,10,1,0,L.Box(bx,y+height-48,w,36),s,true,"恢复默认","")?;
+    Window.present(frame)?;
+}
+main noalloc [running=0] = {
+    e=Window.receive()?;
+    e.kind==0 and running==0 => 69;
+    e.kind==0 or e.kind==Window.closing => 0;
+    e.width<280 or e.height<306 => 65;
+    do paint(e)?;
+    next 1;
+}

@@ -1,0 +1,393 @@
+// A leaf returning one scalar can keep private f64 values in D registers
+// for the entire frame. No memory, external calls or observation of their
+// raw words is permitted. In particular a NaN can feed later arithmetic
+// and comparisons, but cannot escape with a noncanonical payload.
+//
+// This is an internal leaf of a standalone image. Jalium's internal
+// calling convention carries every argument and result as integer
+// words and has no live V registers across calls. Descending D31..D9
+// leaves D0..D8 free for parallel right hand sides. The 23 descriptors
+// use 276 bytes. Label index 511 denotes the checked-arithmetic exit.
+//
+// Reuse Flow's scratch only while proving and emitting one complete body.
+// All branches must land at a statement with an empty evaluation stack.
+// No instruction is committed until every input, store and edge is valid.
+module DoubleFrame {
+    base = 24576 + 64;
+    argc = base + 4;
+    top = base + 8;
+    count = base + 12;
+    general = base + 16;
+    code = base + 20;
+    fault = base + 24;
+    begin = base + 28;
+    stack = 24704;
+    slots = 25088;
+    literals = 25344;
+    labels = 25632;
+    first = 28672;
+}
+fpPut(w) = {
+    p = mem[DoubleFrame.code:le32];
+    mem[p:le32] -> w;
+    mem[DoubleFrame.code:le32] -> p + 4;
+    0;
+}
+fpGeneral(slotNo) = {
+    slotNo == 0 or slotNo > 134 => 0;
+    id = DoubleFrame.slots + slotNo;
+    r = mem[id];
+    r >= 32 => 0;
+    r != 0 => r;
+    reg = {
+        slotNo > 128 => 131 + mem[DoubleFrame.argc:le32] - slotNo;
+        nextReg = mem[DoubleFrame.general:le32];
+        mem[DoubleFrame.general:le32] -> nextReg + 1;
+        nextReg;
+    };
+    reg > 17 => 0;
+    mem[id] -> reg;
+    reg;
+}
+// A compact descriptor distinguishes a literal, an incoming parameter
+// pair and a local. Never assign two interpretations to a single word.
+fpDouble(kindNo,lo,hi) = {
+    n = mem[DoubleFrame.count:le32];
+    when kindNo == 1 {
+        each i < n {
+            p = DoubleFrame.literals + i * 12;
+            mem[p:le32] == 1 and mem[p + 4:le32] == lo and mem[p + 8:le32] == hi => 31 - i;
+        }
+    }
+    n == 23 => 0;
+    pos = DoubleFrame.literals + n * 12;
+    mem[pos:le32] -> kindNo;
+    mem[pos + 4:le32] -> lo;
+    mem[pos + 8:le32] -> hi;
+    mem[DoubleFrame.count:le32] -> n + 1;
+    31 - n;
+}
+fpPair(low,high) = {
+    low == 0 or low > 134 or high == 0 or high > 134 => 0;
+    param = low > 128;
+    param and (low != high + 1 or high <= 128 or low > 128 + mem[DoubleFrame.argc:le32]) => 0;
+    !param and (high != low + 1 or high > 128) => 0;
+    a = DoubleFrame.slots + low;
+    b = DoubleFrame.slots + high;
+    id = mem[a];
+    id >= 41 and id < 64 and mem[b] == 128 => id - 32;
+    id != 0 or mem[b] != 0 => 0;
+    r = { param => fpDouble(2,131 + mem[DoubleFrame.argc:le32] - low,0); fpDouble(0,0,0); };
+    r == 0 => 0;
+    mem[a] -> r + 32;
+    mem[b] -> 128;
+    r;
+}
+fpImmediate(lo,hi) = {
+    // AArch64 modified FP immediates include the signed powers
+    // times 1 + k/16 with exponents -3 through 4. Check *all*
+    // omitted bits before replacing the two word transfers.
+    exponent = (hi >> 20) & 2047;
+    direct = lo == 0 and (hi & 65535) == 0 and exponent >= 1020 and exponent < 1028;
+    direct => {
+        bit = { exponent < 1024 => 64; 0; };
+        imm = ((hi >> 24) & 128) | ((hi >> 16) & 63) | bit;
+        0x1e60_1000 + imm * 8192;
+    }
+    0;
+}
+fpInit() = {
+    each i < mem[DoubleFrame.count:le32] {
+        p = DoubleFrame.literals + i * 12;
+        mode = mem[p:le32];
+        lo = mem[p + 4:le32];
+        hi = mem[p + 8:le32];
+        r = 31 - i;
+        when mode == 2 {
+            do word32(0x1e27_0000 + lo * 32 + r);
+            do word32(0x4e0c_1c00 + (lo + 1) * 32 + r);
+        }
+        immediate = fpImmediate(lo,hi);
+        when mode == 1 and immediate != 0 { do word32(immediate + r); }
+        when mode == 1 and immediate == 0 {
+            when lo != 0 { do armLiteral(1,lo); }
+            source = { lo == 0 => 31; 1; };
+            do word32(0x1e27_0000 + source * 32 + r);
+            when hi != 0 {
+                do armLiteral(1,hi);
+                do word32(0x4e0c_1c20 + r);
+            }
+        }
+    }
+    0;
+}
+fpJump(targetIR,cond) = {
+    base = mem[DoubleFrame.base:le32];
+    targetIR <= base or targetIR > base + 1920 => 0;
+    do fpPut(0xff00_0000 + ((targetIR - base) / 5) * 32 + cond);
+    1;
+}
+// A floating predicate and an independent scalar predicate can guard
+// a scalar copy without two branches. Neither comparison can trap or
+// affect the other. If the integer guard fails, FCCMP must set the
+// flags for a *false* floating predicate, including the unordered case.
+// fpCommit rejects any edge into the skipped interior of the pair.
+fpSelect(at,end,operands,skip) = {
+    stop = at + 40;
+    stop > end or operand(at + 5) != stop or opcode(at + 10) != 103
+        or opcode(at + 15) != 105 or operand(at + 15) > 4095
+        or !fpCompare(opcode(at + 20)) or opcode(at + 25) != 90
+        or operand(at + 25) != stop or opcode(at + 30) != 103 or opcode(at + 35) != 115 => false;
+    x = fpGeneral(operand(at + 10));
+    src = fpGeneral(operand(at + 30));
+    dst = fpGeneral(operand(at + 35));
+    x == 0 or src == 0 or dst == 0 => false;
+    nzcv = { skip == 1 => 0; skip == 8 or skip == 2 => 2; skip == 11 => 8; 4; };
+    test = armFalse(opcode(at + 20)) ^ 1;
+    do fpPut(0x7100_001f + x * 32 + operand(at + 15) * 1024);
+    do fpPut(0x1e60_0400 + operands + test * 4096 + nzcv);
+    do fpPut(0x1a80_0000 + dst * 65536 + (skip ^ 1) * 4096 + src * 32 + dst);
+    true;
+}
+fpMath(at,end,top,tag) = {
+    top < 2 or tag < 256 => 0;
+    op = tag & 255;
+    x = mem[DoubleFrame.stack + top - 2];
+    y = mem[DoubleFrame.stack + top - 1];
+    operands = x * 32 + y * 65536;
+    fpCompare(op) => {
+        top != 2 or at + 10 > end or opcode(at + 5) != 90 => 0;
+        mem[DoubleFrame.top:le32] -> 0;
+        fpSelect(at,end,operands,fpArmFalse(op)) => 40;
+        do fpPut(0x1e60_2000 + operands);
+        10 * fpJump(operand(at + 5),fpArmFalse(op));
+    }
+    op != 42 and op != 43 and op != 45 and op != 47 => 0;
+    dst = top - 2;
+    // An immediately consumed result can use its destination directly.
+    // With earlier pending values a parallel update may still want it.
+    top == 2 and at + 15 <= end and opcode(at + 5) == 115 and opcode(at + 10) == 115 => {
+        r = fpPair(operand(at + 10),operand(at + 5));
+        r == 0 => 0;
+        do fpPut(fpArmOp(op) + 0x0040_0000 + operands + r);
+        mem[DoubleFrame.top:le32] -> 0;
+        15;
+    }
+    do fpPut(fpArmOp(op) + 0x0040_0000 + operands + dst);
+    mem[DoubleFrame.stack + dst] -> dst;
+    mem[DoubleFrame.top:le32] -> top - 1;
+    5;
+}
+// Fold a temporary into its final slot. A parallel update may still
+// read the old destination. Delay the final operation in that case,
+// only if both its inputs survive. The interval starts with an empty
+// evaluation stack and has no interior branch targets. Only scalar
+// arithmetic and an integer overflow exit can occur between FP ops.
+fpMerge(src,dst) = {
+    src >= 9 => false;
+    end = mem[DoubleFrame.code:le32];
+    begin = mem[DoubleFrame.begin:le32];
+    merged [p=end,usedMask=0,changedMask=0] = {
+        p == begin or p + 160 <= end => false;
+        at = p - 4;
+        w = mem[at:le32];
+        high = w >> 24;
+        high == 17 or high == 49 or high == 81 or high == 113
+            or high == 82 or high == 42 or (w & 0xffff_fffe) == 0xff00_3fe2 =>
+            next at,usedMask,changedMask;
+        (w & 0xffe0_cc00) != 0x1e60_0800 => false;
+        r = w & 31;
+        used = (1 << ((w >> 5) & 31)) | (1 << ((w >> 16) & 31));
+        r == src => {
+            op = w - src + dst;
+            (usedMask & (1 << dst)) == 0 => {
+                mem[at:le32] -> op;
+                true;
+            }
+            (changedMask & used) != 0 => false;
+            each i in at / 4..end / 4 - 1 { mem[4 * i:le32] -> mem[4 * i + 4:le32]; }
+            mem[end - 4:le32] -> op;
+            true;
+        }
+        r == dst or (used & (1 << src)) != 0 => false;
+        next at,usedMask | used,changedMask | (1 << r);
+    };
+    merged;
+}
+fpAssign(at,top) = {
+    top == 0 or opcode(at + 5) != 115 => 0;
+    dst = fpPair(operand(at + 5),operand(at));
+    dst == 0 => 0;
+    src = mem[DoubleFrame.stack + top - 1];
+    when dst != src {
+        // Snapshot an earlier RHS before overwriting its source. D0..8
+        // are temporaries indexed by stack position, D9..31 persistent.
+        each i < top - 1 {
+            when mem[DoubleFrame.stack + i] == dst {
+                do fpPut(0x1e60_4000 + dst * 32 + i);
+                mem[DoubleFrame.stack + i] -> i;
+            }
+        }
+        when !fpMerge(src,dst) { do fpPut(0x1e60_4000 + src * 32 + dst); }
+    }
+    mem[DoubleFrame.top:le32] -> top - 1;
+    10;
+}
+fpSmall(op,left,right) = {
+    op == 103 => {
+        r = fpGeneral(left);
+        r == 0 => false;
+        do fpPut(0x2a00_03e0 + r * 65536 + right);
+        true;
+    }
+    left > 65535 => false;
+    do fpPut(0x5280_0000 + left * 32 + right);
+    true;
+}
+fpScalar(at,arg,end) = {
+    last = opcode(at + 15);
+    x = fpGeneral(arg);
+    x == 0 => 0;
+    y = operand(at + 5);
+    cmp = opcode(at + 10);
+    fpCompare(cmp) and last == 90 and mem[DoubleFrame.top:le32] == 0 => {
+        when opcode(at + 5) == 105 {
+            y > 4095 => 0;
+            do fpPut(0x7100_001f + x * 32 + y * 1024);
+        }
+        when opcode(at + 5) == 103 {
+            r = fpGeneral(y);
+            r == 0 => 0;
+            do fpPut(0x6b00_001f + x * 32 + r * 65536);
+        }
+        20 * fpJump(operand(at + 15),armFalse(cmp));
+    }
+    // W0 is private until the return. Preserve each overflow exit in
+    // a left-associated chain and write the destination only at the end.
+    span [at2=at,acc=x] = {
+        at2 + 20 > end => 0;
+        argTag = opcode(at2 + 5);
+        rhs = operand(at2 + 5);
+        op = opcode(at2 + 10);
+        nextTag = opcode(at2 + 15);
+        op != 43 and op != 45 and op != 141 and op != 142 => 0;
+        chain = nextTag == 103 or nextTag == 105;
+        !chain and nextTag != 115 and (nextTag != 82 or mem[DoubleFrame.top:le32] != 0) => 0;
+        dst = { nextTag == 115 => fpGeneral(operand(at2 + 15)); 0; };
+        dst == 0 and nextTag == 115 => 0;
+        sub = { op == 45 or op == 142 => 0x4000_0000; 0; };
+        checked = { op >= 141 => 0x2000_0000; 0; };
+        math = sub + checked + acc * 32 + dst;
+        when argTag == 105 {
+            rhs > 4095 => 0;
+            do fpPut(0x1100_0000 + math + rhs * 1024);
+        }
+        when argTag == 103 {
+            r = fpGeneral(rhs);
+            r == 0 => 0;
+            do fpPut(0x0b00_0000 + math + r * 65536);
+        }
+        when checked != 0 {
+            cond = { op == 141 => 2; 3; };
+            do fpPut(0xff00_3fe0 + cond);
+            mem[DoubleFrame.fault:le32] -> 1;
+        }
+        when nextTag == 82 { do fpPut(0xd65f_03c0); }
+        chain => next at2 + 10,0;
+        at2 - at + 20;
+    };
+    span;
+}
+fpStep(at,end) = {
+    op = opcode(at);
+    arg = operand(at);
+    top = mem[DoubleFrame.top:le32];
+    op == 74 and top == 0 => 5 * fpJump(arg,14);
+    op == 149 => fpMath(at,end,top,arg);
+    at + 10 > end => 0;
+    op == 115 => fpAssign(at,top);
+    op != 103 and op != 105 => 0;
+    after = opcode(at + 5);
+    rhs = operand(at + 5);
+    after == 82 and top == 0 => {
+        !fpSmall(op,arg,0) => 0;
+        do fpPut(0xd65f_03c0);
+        10;
+    }
+    after == 115 => {
+        dst = fpGeneral(rhs);
+        dst == 0 or !fpSmall(op,arg,dst) => 0;
+        10;
+    }
+    when op == 103 and at + 20 <= end and (after == 105 or after == 103) {
+        third = opcode(at + 10);
+        (third != 0 and fpCompare(third) and opcode(at + 15) == 90 or after == 105
+            or third == 43 or third == 45 or third == 141 or third == 142) =>
+            fpScalar(at,arg,end);
+    }
+    after != op or top >= 9 => 0;
+    r = { op == 103 => fpPair(arg,rhs); fpDouble(1,arg,rhs); };
+    r == 0 => 0;
+    mem[DoubleFrame.stack + top] -> r;
+    mem[DoubleFrame.top:le32] -> top + 1;
+    10;
+}
+fpEnd(frame) [p=frame + 5,seen=0] = {
+    p == here() or opcode(p) == 70 => { seen == 0 => 0; p; }
+    p >= frame + 1925 or opcode(p) == 131 => 0;
+    opcode(p) == 99 => p | 0x8000_0000;
+    opcode(p) == 149 => next p + 5,1;
+    next p + 5,seen;
+}
+fpLabel(frame,at) = DoubleFrame.labels + (at - frame) / 5 * 4;
+fpResolve(frame,end) = {
+    last = mem[DoubleFrame.code:le32];
+    each i in DoubleFrame.first / 4..last / 4 {
+        w = mem[i * 4:le32];
+        when w >= 0xff00_0000 {
+            index = (w >> 5) & 511;
+            targetPos = {
+                index == 511 => last;
+                frame + index * 5 >= end => 0;
+                mem[DoubleFrame.labels + index * 4:le32];
+            };
+            targetPos == 0 => false;
+            offset = ((targetPos -% i * 4) >> 2) & 0x7ffff;
+            mem[i * 4:le32] -> 0x5400_0000 + offset * 32 + (w & 15);
+        }
+    }
+    true;
+}
+fpCommit(frame,end) = {
+    last = mem[DoubleFrame.code:le32];
+    do fpInit();
+    each i in DoubleFrame.first / 4..last / 4 { do word32(mem[i * 4:le32]); }
+    when mem[DoubleFrame.fault:le32] != 0 {
+        do word32(0x5280_08e0);
+        do armExit();
+    }
+    do combine((end - frame) / 5 - 1);
+    true;
+}
+fpPlan(frame,shape,end) = {
+    mem[DoubleFrame.base:le32] -> frame;
+    mem[DoubleFrame.argc:le32] -> shape >> 8;
+    mem[DoubleFrame.count:le32] -> 0;
+    mem[DoubleFrame.general:le32] -> 9;
+    mem[DoubleFrame.top:le32] -> 0;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    mem[DoubleFrame.fault:le32] -> 0;
+    each i < 34 { mem[DoubleFrame.slots + 4 * i:le32] -> 0; }
+    each i < (end - frame) / 5 { mem[DoubleFrame.labels + 4 * i:le32] -> 0; }
+    ok [at = frame + 5] = {
+        at == end => mem[DoubleFrame.top:le32] == 0;
+        when mem[DoubleFrame.top:le32] == 0 {
+            mem[DoubleFrame.begin:le32] -> mem[DoubleFrame.code:le32];
+            mem[fpLabel(frame,at):le32] -> mem[DoubleFrame.code:le32];
+        }
+        span = fpStep(at,end);
+        span == 0 => false;
+        next at + span;
+    };
+    ok and fpResolve(frame,end);
+}

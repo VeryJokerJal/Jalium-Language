@@ -1,0 +1,608 @@
+checkedOperator(op) = op >= 141 and op <= 143;
+wordOperator(op) = { op == 141 => 43; op == 142 => 45; op == 143 => 42; op; }
+inlineOperator(op) = simpleOperator(op) or checkedOperator(op);
+// Inline a small value projection or arithmetic operation directly on
+// the evaluated arguments. Match complete instruction shapes. Any unknown
+// instruction, status word, local slot or recursive edge keeps its call.
+plainInputs(start, count) = {
+    here() != start + 5 * count => false;
+    each i < count {
+        op = opcode(start + 5 * i);
+        op != 103 and op != 105 => false;
+    }
+    true;
+}
+simpleResult(at, count) = opcode(at) == 82 and operand(at) == count;
+oneResult(at, count) = {
+    simpleResult(at, count) => true;
+    // A one-field transition computes the replacement and immediately
+    // returns that same field. The old parameter slot is unobservable.
+    opcode(at) == 115 and operand(at) == 128 + count
+        and opcode(at + 5) == 103 and operand(at + 5) == 128 + count
+        and simpleResult(at + 10, count);
+}
+// Only load the observed word of a borrowed row. Keep the checked
+// address computation, including any side effects of the subscript.
+projectView(start, count, index) = {
+    size = count * 10 + 5;
+    here() < start + size => false;
+    begin = here() - size;
+    opcode(begin) != 115 or operand(begin) != localCount() + 1 => false;
+    each i < count {
+        at = begin + 5 + i * 10;
+        opcode(at) != 103 or operand(at) != operand(begin)
+            or opcode(at + 5) != 111 or operand(at + 5) != i * 256 + 32 => false;
+    }
+    mem[152:le32] -> begin;
+    do emit(111, 32 + index * 256);
+    true;
+}
+// Keep the selected result while consuming the rest, including the
+// results of calls with observable effects. Shared with record projections.
+selectWord(count, index) = {
+    isRelease() and !isWasm() and index != 0 => emit(122, count * 256 + index);
+    each i < count - 1 - index { do simple(100); }
+    when index != 0 {
+        temp = localCount() + 1;
+        do remember(temp);
+        do emit(115, temp);
+        each i < index { do simple(100); }
+        do emit(103, temp);
+    }
+    0;
+}
+// A nullary factory returning only literal words has no observable
+// effects. Verify the complete body before removing its call.
+literalProjection(start, count, index) = {
+    here() != start + 5 or opcode(start) != 99 => false;
+    frame = operand(start);
+    frame < 10 or frame >= slot(functionName()) or opcode(frame) != 70
+        or operand(frame) != (count - 1) * 65536 => false;
+    at = { opcode(frame + 5) == 78 => frame + 10; frame + 5; };
+    end = at + count * 5;
+    end >= slot(functionName()) or !simpleResult(end, (count - 1) * 256) => false;
+    each i < count { opcode(at + i * 5) != 105 => false; }
+    mem[Layout.instructions + start] -> 105;
+    do fix(start, operand(at + index * 5));
+    true;
+}
+projectArgument(start, count, index) = {
+    count == 1 => true;
+    literalProjection(start, count, index) => true;
+    plainInputs(start, count) => {
+        at = start + index * 5;
+        mem[Layout.instructions + start] -> opcode(at);
+        do fix(start, operand(at));
+        mem[152:le32] -> start + 5;
+        true;
+    }
+    // A checked row load produces precisely this many words. Replacing
+    // it by one field keeps the original owner and the same index check.
+    end = here() - 5;
+    opcode(end) == 75 and end >= start and recordWidth(operand(end)) == count => {
+        mem[Layout.instructions + end] -> 111;
+        do fix(end, operand(end) | (index << 8));
+        true;
+    }
+    opcode(end) == 111 and projectView(start, count, index) => true;
+    // A view used by an edit law can already own scratch slots. Stay
+    // out of them on a missed pattern. Avoid long sequences of Wasm drops.
+    isWasm() and (opcode(end) == 111 or count > 8) => false;
+    do selectWord(count, index);
+    true;
+}
+// A wrapper forwarding every argument in order can use the target ABI
+// directly. Only an already completed definition can be the destination.
+forwarded(at, count) = {
+    each i < count {
+        item = at + 5 * i;
+        opcode(item) != 103 or operand(item) != 128 + count - i => false;
+    }
+    call = at + 5 * count;
+    opcode(call) != 99 or !simpleResult(call + 5, count) => false;
+    dest = operand(call);
+    dest < 10 or dest >= at or opcode(dest) != 70 or (operand(dest) >> 8) != count => false;
+    do emit(99, dest);
+    true;
+}
+commutative(op) = op == 1 or op == 2 or op == 38 or op == 42 or op == 43 or op == 94 or op == 124 or op == 141 or op == 143;
+// Left associative binary operations can move past a literal (never
+// a call or a load from mutable storage). Keep the order of both operations.
+leftInputs(at, start) = {
+    here() != start + 15 or opcode(start + 10) != 105
+        or operand(at + 5) != 130 or opcode(at + 15) != 103 or operand(at + 15) != 129 => false;
+    first = opcode(at + 10);
+    second = opcode(at + 20);
+    !inlineOperator(first) or !inlineOperator(second) or !oneResult(at + 25, 3) => false;
+    literal = operand(start + 10);
+    mem[152:le32] -> start + 10;
+    do scalarOp(start, start + 5, first);
+    right = emit(105, literal);
+    do scalarOp(start, right, second);
+    true;
+}
+threeInputs(at, start) = {
+    opcode(at + 5) == 103 and opcode(at + 10) != 103 => leftInputs(at, start);
+    opcode(at + 5) != 103 or opcode(at + 10) != 103 => false;
+    inner = opcode(at + 15);
+    a = operand(at + 5);
+    b = operand(at + 10);
+    (a != 130 or b != 129) and (a != 129 or b != 130 or !commutative(inner)) => false;
+    outer = opcode(at + 20);
+    !inlineOperator(inner) or !inlineOperator(outer) or !simpleResult(at + 25, 3) => false;
+    here() == start + 15 and opcode(start + 10) == 105 => {
+        do scalarOp(start + 5, start + 10, inner);
+        do scalarOp(start, start + 5, outer);
+        true;
+    }
+    do simple(inner);
+    do simple(outer);
+    true;
+}
+// A pure getter such as end() = start + length needs only two words.
+// Reordering is safe for literal and local inputs. For a checked row,
+// require one simple index and keep the check on the first read.
+binaryFields(at, start, count) = {
+    opcode(at + 5) != 103 or !oneResult(at + 15, count) => false;
+    op = opcode(at + 10);
+    !inlineOperator(op) => false;
+    other = operand(at + 5);
+    other <= 128 or other > 128 + count => false;
+    x = 128 + count - operand(at);
+    y = 128 + count - other;
+    plainInputs(start, count) => {
+        left = start + x * 5;
+        right = start + y * 5;
+        a = opcode(left);
+        b = opcode(right);
+        first = operand(left);
+        last = operand(right);
+        mem[152:le32] -> start;
+        do emit(a, first);
+        rhs = emit(b, last);
+        do scalarOp(start, rhs, op);
+        true;
+    }
+    here() != start + 10 or opcode(start + 5) != 75 => false;
+    kindOfIndex = opcode(start);
+    kindOfIndex != 103 and kindOfIndex != 105 => false;
+    region = operand(start + 5);
+    region >= 32 or isList(region) or recordWidth(region) != count => false;
+    index = operand(start);
+    mem[152:le32] -> start + 5;
+    do emit(111, region + 256 * x);
+    do emit(kindOfIndex, index);
+    do emit(111, region + 256 * y + 32768);
+    do simple(op);
+    true;
+}
+inlineValue(frame, start) = {
+    frame >= slot(functionName()) or opcode(frame) != 70 => false;
+    shape = operand(frame);
+    (shape & 0xffff00ff) != 0 => false;
+    count = shape >> 8;
+    at = { opcode(frame + 5) == 78 => frame + 10; frame + 5; };
+    first = opcode(at);
+    arg = operand(at);
+    first == 105 and simpleResult(at + 5, count) and plainInputs(start, count) => {
+        mem[152:le32] -> start;
+        do emit(105, arg);
+        true;
+    }
+    first == 65 and count == 1 and (arg & 255) == 129
+        and opcode(at + 5) == 103 and operand(at + 5) == 129 and simpleResult(at + 10, count) => {
+        op = { (arg & 1048576) != 0 => 45; 43; };
+        right = emit(105, (arg >> 8) & 4095);
+        do scalarOp(start, right, op);
+        true;
+    }
+    count == 0 => forwarded(at, count);
+    first != 103 or arg < 129 or arg > 128 + count => false;
+    simpleResult(at + 5, count) => projectArgument(start, count, 128 + count - arg);
+    count >= 3 and binaryFields(at, start, count) => true;
+    arg != 128 + count => false;
+    when count >= 3 and count <= 8 {
+        forwarded(at, count) => true;
+    }
+    count == 3 => threeInputs(at, start);
+    count > 3 => false;
+    opcode(at + count * 5) == 99 => forwarded(at, count);
+    op = opcode(at + 10);
+    !inlineOperator(op) or !oneResult(at + 15, count) => false;
+    count == 1 and opcode(at + 5) == 105 => {
+        right = emit(105, operand(at + 5));
+        do scalarOp(start, right, op);
+        true;
+    }
+    count != 2 or opcode(at + 5) != 103 or operand(at + 5) != 129 => false;
+    here() == start + 10 and opcode(start + 5) == 105 => {
+        do scalarOp(start, start + 5, op);
+        true;
+    }
+    do simple(op);
+    true;
+}
+// Straight-line multiword transitions can leave most fields unchanged.
+// Use the otherwise idle inverse-rule workspace. This pass never runs
+// while solving a relation. Each 12-byte descriptor represents a local,
+// a literal or one nontrapping operation on two such inputs. A computed
+// stack value owns its descriptor, so a later assignment cannot change
+// what an earlier read meant (including simultaneous swaps).
+fieldLeaf(at, op, value) = {
+    mem[at:le32] -> op;
+    mem[at + 4:le32] -> value;
+    0;
+}
+fieldCopy(dest, src) = {
+    mem[dest:le32] -> mem[src:le32];
+    mem[dest + 4:le32] -> mem[src + 4:le32];
+    mem[dest + 8:le32] -> mem[src + 8:le32];
+    0;
+}
+fieldBinary(left, right, op) = {
+    mem[left + 1] != 0 or mem[right + 1] != 0 => false;
+    when mem[left] == 105 and mem[right] == 105 {
+        a = mem[left + 4:le32];
+        b = mem[right + 4:le32];
+        raw = wordOperator(op);
+        checkedOperator(op) and integerOverflow(raw, a, b) => false;
+        value = constantOp(raw, a, b);
+        mem[left + 4:le32] -> value;
+    }
+    when mem[left] != 105 or mem[right] != 105 {
+        // A projection could discard the result and its trap.
+        checkedOperator(op) => false;
+        mem[left + 1] -> op;
+        mem[left + 2] -> mem[right];
+        mem[left + 8:le32] -> mem[right + 4:le32];
+    }
+    true;
+}
+// The order and number of input operations are observable. At most two
+// can survive in a single descriptor. Check their original ordinals
+// before erasing any part of the function.
+fieldReads(total) = {
+    left = mem[13824] == 114;
+    right = mem[13825] != 0 and mem[13826] == 114;
+    left and mem[13828:le32] != 0 => false;
+    n = { left => 1; 0; };
+    !right => n == total;
+    mem[13832:le32] != n or n + 1 != total => false;
+    mem[13832:le32] -> 0;
+    true;
+}
+fieldOperandSlot(index, count, locals) = {
+    index > 128 and index <= 128 + count => index - 128;
+    index > 0 and index <= locals => count + index;
+    0;
+}
+fieldPlan(begin, count, width, locals, end) [at = begin, top = 13824, inputs = 0] = {
+    at >= end => false;
+    op = opcode(at);
+    arg = operand(at);
+    op == 82 => {
+        top != 13824 + 12 * width or arg != count + (width - 1) * 256 => false;
+        locals == 0 or at + 5 == end and fieldReads(inputs);
+    }
+    op == 114 and locals != 0 and inputs < 2 and top < 15360 => {
+        do fieldLeaf(top, op, inputs);
+        next at + 5, top + 12, inputs + 1;
+    }
+    op == 103 or op == 115 or op == 65 => {
+        index = { op == 65 => arg & 255; arg; };
+        number = fieldOperandSlot(index, count, locals);
+        number == 0 => false;
+        src = 12288 + 12 * (number - 1);
+        op != 115 and mem[src] == 0 => false;
+        op == 103 => {
+            top == 15360 => false;
+            do fieldCopy(top, src);
+            next at + 5, top + 12, inputs;
+        }
+        op == 115 => {
+            top == 13824 => false;
+            do fieldCopy(src, top - 12);
+            next at + 5, top - 12, inputs;
+        }
+        sign = { (arg & 1048576) == 0 => 43; 45; };
+        do fieldLeaf(15360, 105, (arg >> 8) & 4095);
+        !fieldBinary(src, 15360, sign) => false;
+        next at + 5, top, inputs;
+    }
+    op == 105 and top < 15360 => {
+        do fieldLeaf(top, 105, arg);
+        next at + 5, top + 12, inputs;
+    }
+    top < 13848 or !inlineOperator(op) or op == 47 or op == 37 => false;
+    !fieldBinary(top - 24, top - 12, op) => false;
+    next at + 5, top - 12, inputs;
+}
+fieldDest(first, i) = { first == 0 => 0; first > 128 => first - i; first + i; }
+unchangedField(at, index) = mem[at:le32] == 103 and mem[at + 4:le32] == index;
+emitField(at) = {
+    left = emit(mem[at], mem[at + 4:le32]);
+    mem[at + 1] == 0 => 0;
+    right = emit(mem[at + 2], mem[at + 8:le32]);
+    scalarOp(left, right, mem[at + 1]);
+}
+// No jump or unresolved call may target an instruction that we move.
+// Other calls and arithmetic (including faults) stay in original order.
+straightBody(start, end) = {
+    opcode(end) != 82 => false;
+    each i < (end - start) / 5 {
+        at = start + 5 * i;
+        op = opcode(at);
+        when op == 99 {
+            dest = operand(at);
+            dest < 10 or dest >= start - 5 or opcode(dest) != 70 => false;
+        }
+        op != 103 and op != 105 and op != 115 and op != 65 and op != 114
+            and op != 100 and op != 99 and op != 130 and !(at == start and op == 78) and !inlineOperator(op) => false;
+    }
+    true;
+}
+
+// Count future uses of each local up to two. Working backwards makes
+// dead copies disappear before we consider the preceding proposal. A
+// store immediately followed by its sole reader can stay on the stack.
+compactLocals(frame) = {
+    shape = operand(frame);
+    words = shape & 255;
+    shape >= 65536 or words == 0 and here() - frame < 35 => 0;
+    start = frame + 5;
+    // A Wasm function with inputs has a loop header, end and unreachable
+    // even if it never branches back. Keep that envelope around the body.
+    last = here() - 5;
+    end = {
+        last > start + 10 and opcode(start) == 78 and opcode(last - 5) == 69
+            and opcode(last) == 85 => last - 10;
+        last;
+    };
+    end <= start or !straightBody(start, end) => 0;
+    each i < words { mem[12289 + i] -> 0; }
+    first [from = end, to = end] = {
+        from == start => to;
+        at = from - 5;
+        op = opcode(at);
+        arg = operand(at);
+        when op == 65 and (arg & 255) <= 128 { mem[12288 + (arg & 255)] -> 2; }
+        when op == 130 {
+            when (arg & 255) <= 128 { mem[12288 + (arg & 255)] -> 2; }
+            when (arg & 32768) != 0 and ((arg >> 16) & 255) <= 128 {
+                mem[12288 + ((arg >> 16) & 255)] -> 2;
+            }
+        }
+        when arg <= 128 {
+            pos = 12288 + arg;
+            when op == 103 and mem[pos] < 2 { mem[pos] -> mem[pos] + 1; }
+            when op == 115 {
+                uses = mem[pos];
+                mem[pos] -> 0;
+                uses == 0 and at > start and (opcode(at - 5) == 103 or opcode(at - 5) == 105) =>
+                    next at - 5, to;
+                uses == 1 and opcode(to) == 103 and operand(to) == arg => next at, to + 5;
+            }
+        }
+        mem[Layout.instructions + to - 5] -> op;
+        mem[Layout.operands + to - 5:le32] -> arg;
+        // The two literal operations at the top of the stack carry no
+        // branches, faults or reads. Reuse the two packed step words.
+        when op == 105 and to + 15 <= end and opcode(to + 5) == 105 {
+            low = stepWord(to - 5);
+            highStep = stepWord(to + 5);
+            (low | highStep) < 65536 => {
+                mem[Layout.instructions + to + 10] -> 97;
+                mem[Layout.operands + to + 10:le32] -> low | (highStep << 16);
+                next at, to + 10;
+            }
+        }
+        next at, to - 5;
+    };
+    first == start => 0;
+    high := 0;
+    each i < (end - first) / 5 {
+        at = first + i * 5;
+        op = opcode(at);
+        when op == 130 and (operand(at) & 32768) != 0 {
+            second = (operand(at) >> 16) & 255;
+            when second <= 128 and second > high { high -> second; }
+        }
+        when op == 103 or op == 115 or op == 65 or op == 130 {
+            index = operand(at) & 255;
+            when index <= 128 and index > high { high -> index; }
+        }
+    }
+    do fix(frame, (shape & 0xffffff00) | high);
+    copy mem[Layout.instructions + first..Layout.instructions + here()] into mem[Layout.instructions + start];
+    mem[152:le32] -> here() - (first - start);
+    0;
+}
+// After type, borrow and effect checks, a straight-line function with a
+// single result can return its value without constructing any local slots.
+// Unknown operations, calls, control flow, traps or changed I/O keep the
+// original frame. Arguments still use the ordinary calling convention.
+foldLocals(frame) = {
+    shape = operand(frame);
+    count = (shape >> 8) & 255;
+    locals = shape & 255;
+    shape >= 65536 or locals == 0 or locals + count > 127 => 0;
+    each i < count { do fieldLeaf(12288 + i * 12, 103, 129 + i); }
+    each i < locals { mem[12288 + (count + i) * 12] -> 0; }
+    !fieldPlan(frame + 5, count, 1, locals, here()) => 0;
+    do fix(frame, count * 256);
+    mem[152:le32] -> frame + 5;
+    do emitField(13824);
+    emit(82, count);
+}
+inlineFields(frame, start, dest) = {
+    frame >= slot(functionName()) or opcode(frame) != 70 => 0;
+    shape = operand(frame);
+    width = (shape >> 16) + 1;
+    count = (shape >> 8) & 255;
+    width < 2 or width > count or count > 127 or (shape & 255) != 0 => 0;
+    end = start + count * 5;
+    dest == 0 and here() != end => 0;
+    dest != 0 and (here() != end + 5 or opcode(end) != 99 or operand(end) != frame) => 0;
+    each i < count {
+        pos = start + i * 5;
+        op = opcode(pos);
+        op != 103 and op != 105 => 0;
+        do fieldLeaf(12288 + 12 * (count - i - 1), op, operand(pos));
+    }
+    begin = { opcode(frame + 5) == 78 => frame + 10; frame + 5; };
+    !fieldPlan(begin, count, width, 0, slot(functionName())) => 0;
+    // A small preview can compute its new fields directly. For wide
+    // values, avoid duplicating a long sequence of arithmetic at each use.
+    when dest == 0 and width > 4 {
+        each i < width { mem[13825 + i * 12] != 0 => 0; }
+    }
+    changedCount := 0;
+    single := 0;
+    mem[152:le32] -> start;
+    each i < width {
+        at = 13824 + i * 12;
+        index = fieldDest(dest, i);
+        when dest == 0 or !unchangedField(at, index) {
+            do emitField(at);
+            changedCount -> changedCount + 1;
+            single -> index;
+        }
+    }
+    dest == 0 => 1;
+    changedCount == 1 => { do commitEdit(start, single); 1; }
+    each i < width {
+        offset = width - 1 - i;
+        index = fieldDest(dest, offset);
+        when !unchangedField(13824 + offset * 12, index) { do emit(115, index); }
+    }
+    1;
+}
+// Optimize a single infallible edit of an array row. An index may be
+// a checked literal or an unchanged local. Keep the first dynamic bounds
+// check and mark subsequent accesses to the same row with bit 15.
+rowTerm(mode, index, op, arg, proof) = {
+    op != 111 => { do emit(op, arg); proof; }
+    do emit(mode, index);
+    do emit(111, arg | proof);
+    32768;
+}
+rowChanged(at, key) = mem[at:le32] != 111 or mem[at + 4:le32] != key;
+inlineRow(base, start) = {
+    !isRelease() or ruleEnd() != base + 24 => 0;
+    addr = mem[base + 8:le32];
+    addr == 0 => 0;
+    width = flags(mem[base + 12:le32]);
+    width < 2 or here() < start + width * 5 + 25 or start + width * 35 > mem[8408:le32] => 0;
+    call = here() - width * 5 - 5;
+    frame = operand(call);
+    opcode(call) != 99 or frame >= slot(functionName()) or opcode(frame) != 70 => 0;
+    shape = operand(frame);
+    count = (shape >> 8) & 255;
+    (shape & 255) != 0 or (shape >> 16) + 1 != width or count < width or count > 127 => 0;
+    region = bufferOwner(mem[base:le32]);
+    mode = { addr < 256 => 103; 105; };
+    index = { addr < 256 => operand(start); addr - 256; };
+    args = { addr < 256 => start + 20; start + width * 10; };
+    call != args + (count - width) * 5 => 0;
+    when addr < 256 {
+        // Only g(index), s(address), g(address), K(row). A computed
+        // subscript, a view, or a list must retain its own checks.
+        region >= 32 or isList(region) or opcode(start) != 103 => 0;
+        opcode(start + 5) != 115 or operand(start + 5) != addr => 0;
+        opcode(start + 10) != 103 or operand(start + 10) != addr => 0;
+        opcode(start + 15) != 75 or operand(start + 15) != region => 0;
+    }
+    each i < width {
+        pos = start + 10 * i;
+        key = region + i * 256;
+        when addr >= 256 {
+            opcode(pos) != 105 or operand(pos) != index => 0;
+            opcode(pos + 5) != 111 or operand(pos + 5) != key => 0;
+        }
+        out = here() - 5 - 5 * i;
+        opcode(out) != 115 or operand(out) != mem[base + 4:le32] + i => 0;
+        do fieldLeaf(12288 + 12 * (count - 1 - i), 111, key);
+    }
+    each i in width..count {
+        pos = args + (i - width) * 5;
+        op = opcode(pos);
+        op != 103 and op != 105 => 0;
+        do fieldLeaf(12288 + 12 * (count - 1 - i), op, operand(pos));
+    }
+    begin = { opcode(frame + 5) == 78 => frame + 10; frame + 5; };
+    !fieldPlan(begin, count, width, 0, slot(functionName())) => 0;
+    mem[152:le32] -> start;
+    // Stage all changed values before the first store, including swaps.
+    proof := 0;
+    each i < width {
+        at = 13824 + i * 12;
+        when rowChanged(at, region + i * 256) {
+            do emit(mode, index);
+            lhs = rowTerm(mode, index, mem[at], mem[at + 4:le32], proof);
+            proof -> lhs;
+            when mem[at + 1] != 0 {
+                rhs = rowTerm(mode, index, mem[at + 2], mem[at + 8:le32], proof);
+                proof -> rhs;
+                do simple(mem[at + 1]);
+            }
+        }
+    }
+    each i < width {
+        offset = width - i - 1;
+        key = region + offset * 256;
+        when rowChanged(13824 + 12 * offset, key) {
+            do emit(112, key | proof);
+            proof -> 32768;
+        }
+    }
+    // An identity on a runtime index can still trap.
+    when mode == 103 and proof == 0 {
+        do emit(103, index);
+        do emit(111, region);
+        do simple(100);
+    }
+    1;
+}
+// Inline a scalar buffer read on its one already-evaluated index.
+// The optional checked addition stays before the bounds check. Exclude
+// views, list descriptors, prevalidated accesses and extra status words.
+readShape(frame, end) = {
+    frame < 10 or frame + 15 >= end or opcode(frame) != 70 or operand(frame) != 256 => 0;
+    start = { opcode(frame + 5) == 78 => frame + 10; frame + 5; };
+    direct = opcode(start) == 103 and operand(start) == 129;
+    pos = {
+        direct and opcode(start + 5) != 105 => start + 5;
+        start + 20 >= end or opcode(start + 10) != 141 => 0;
+        direct and opcode(start + 5) == 105 => start + 15;
+        opcode(start) == 105 and opcode(start + 5) == 103 and operand(start + 5) == 129 => start + 15;
+        0;
+    };
+    pos == 0 or pos + 5 >= end or !simpleResult(pos + 5, 1) => 0;
+    load = opcode(pos);
+    (load != 108 and load != 111) or operand(pos) >= 32 or isList(operand(pos)) => 0;
+    pos;
+}
+inlineRead(frame) = {
+    pos = readShape(frame, slot(functionName()));
+    pos == 0 => false;
+    when opcode(pos - 5) == 141 {
+        constant = { opcode(pos - 10) == 105 => pos - 10; pos - 15; };
+        do emit(105, operand(constant));
+        do simple(141);
+    }
+    do emit(opcode(pos), operand(pos));
+    true;
+}
+emitCall(id, start) = {
+    // The session invalidates callers when an inlined method or pure
+    // function changes. A getter can read just one word even in a
+    // development build. Preserve the evaluation of all other arguments.
+    when isRelease() or mem[1276] != 0 and transition(id)
+        or (methodOwner() != 0 or !transition(id)) and pureFunction(id) {
+        !fallible(id) and inlineValue(slot(id), start) => 0;
+        isRelease() and mem[1276] == 0 and transition(id) and !fallible(id)
+            and inlineFields(slot(id), start, 0) != 0 => 0;
+    }
+    inlineRead(slot(id)) => 0;
+    emit(99, slot(id));
+}

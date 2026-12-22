@@ -1,0 +1,147 @@
+diagram(b:L.Box,s:W.Style,src:[u8])? noalloc = {
+    // A bounded linear Mermaid chain: each nonempty UTF-8 label forms a node.
+    start:=0;count:=0;
+    each i<src.size+1 {
+        when i==src.size or i+3<=src.size and src[i..i+3]=="-->" {
+            i<=start or count==5=>caption(281,b,14,s.secondary,"请输入 2 至 5 个节点")?;
+            scratch[count*2] -> start;scratch[count*2+1] -> i;
+            start -> i+3;count -> count+1;
+        }
+    }
+    count<2=>caption(281,b,14,s.secondary,"使用 --> 连接节点")?;
+    each i<count {
+        c=L.row(b,count,i,12)?;
+        box=center(c,c.width,40);
+        when i>0 {
+            y=box.y+20;
+            do rect(box.x-12,y,12,2,s.border)?;
+            do stroke(box.x-5,y-4,box.x-1,y,1,s.text)?;
+            do stroke(box.x-5,y+4,box.x-1,y,1,s.text)?;
+        }
+        do pill(box,6,pick(i==0,s.accent,s.track))?;
+        do caption(240+i,box,14,pick(i==0,s.onAccent,s.text),src[scratch[i*2]..scratch[i*2+1]])?;
+    }
+    0;
+}
+glyphPanel(b:L.Box,s:W.Style)? noalloc = {
+    source=isType("FontIconSource") or isType("SymbolIconSource") or isType("IconSourceElement");
+    font=isType("FontIcon") or isType("FontIconSource");
+    strip=L.Box(b.x,b.y,b.width,38);
+    when font {do field(120,strip,s,"输入图标字形")?;}
+    when !font {do U.tabs(edit tree,edit frame,220,1,strip,s,"星标\n音符\n搜索",model[8]%3)?;}
+    region=L.Box(b.x,b.y+42,b.width,b.height-42);
+    each i<pick(source,3,1) {
+        cell=L.row(region,pick(source,3,1),i,5)?;
+        size=min(cell.width-12,min(cell.height-8,18+options[2]/2+i*12));
+        ink=pick(i==1,s.text,s.accent);
+        when source {do pill(cell,9,pick(i==model[8]%3,s.track,s.base))?;}
+        when font and indexState[10]!=0 {
+            len=Text.nextBoundary(value[0..indexState[10]],0)?;
+            do caption(240+i,cell,size,ink,value[0..len])?;
+        }
+        when !font {
+            code={isType("IconSourceElement")=>(model[8]+i)%3;model[8]%3;};
+            when code==0 {do caption(240+i,cell,size,ink,"★")?;}
+            when code==1 {do caption(240+i,cell,size,ink,"♫")?;}
+            when code==2 {
+                x=cell.x+cell.width/2;y=cell.y+cell.height/2;
+                r=max(5,size/4);
+                do dot(x,y,r,ink)?;
+                do dot(x,y,r-3,pick(source,s.base,s.control))?;
+                do stroke(x+r*2/3,y+r*2/3,x+r+6,y+r+6,3,ink)?;
+            }
+        }
+    }
+    0;
+}
+effectText(b:L.Box,s:W.Style,p,pt,n)? noalloc = {
+    pulse=isType("PulsingBlurTextEffect");
+    wave=isType("WaveBounceEffect");
+    count=min(24,min(b.width/20,Text.length(value[0..n])?));
+    when clock[4]==Anim.playing {do Anim.request(edit frame)?;}
+    when pulse {
+        do pill(b,12,s.base)?;
+        blur=p*(1000-p)/30000;
+        when blur>0 {
+            tint=Anim.color(s.control,s.text,180)?;
+            each i<4 {
+                dx=pick(i<2,blur,0);dy=pick(i>=2,blur,0);
+                c=L.Box(b.x+dx*(i%2),b.y+dy*(i%2),b.width-dx,b.height-dy);
+                do caption(261+i,c,pt,tint,value[0..n])?;
+            }
+        }
+        do caption(266,b,pt,Anim.color(s.text,s.secondary,blur*110)?,value[0..n])?;
+    }
+    pulse=>0;
+    width=min(b.width,count*(pt+pick(wave,6,2)));
+    strip=center(b,width,b.height-22);
+    at:=0;
+    each i<count {
+        end=Text.nextBoundary(value[0..n],at)?;
+        cell=L.row(strip,count,i,0)?;
+        delay=i*400/count;
+        t={p<=delay=>0;min(600,p-delay);};
+        y=pick(wave,t*(600-t)/6800,0);
+        color={wave=>s.text;Anim.color(s.accent,s.text,t*1000/600)?;};
+        do caption(250+i,L.Box(cell.x,cell.y+10-y,cell.width,cell.height),min(cell.width,pt),color,value[at..end])?;
+        at -> end;
+    }
+    0;
+}
+inlineText(b:L.Box,s:W.Style,n,h)? noalloc = {
+    area=L.Box(b.x,b.y+44,b.width,b.height-44);
+    isType("AccessText") => {
+        do button(200,center(area,160,38),s,model[0]==1,value[0..n])?;
+        caption(241,L.Box(b.x,b.y+b.height-24,b.width,24),13,s.secondary,"快捷键 S")?;
+    }
+    isType("Label") => {
+        do label(248,L.Box(area.x,area.y,area.width,26),14,s.secondary,"字段标题")?;
+        label(249,L.Box(area.x,area.y+30,area.width,area.height-30),h/2+6,s.text,value[0..n])?;
+    }
+    isType("Section") => {
+        do node(245,A.heading,A.bold,L.Box(area.x,area.y,area.width,30),18,s.accent,"第一节","")?;
+        E.page(edit tree,edit frame,251,1,L.Box(area.x,area.y+36,area.width,area.height-36),s,value[0..n],0,h/2,false)?;
+    }
+    isType("Paragraph") => E.page(edit tree,edit frame,250,1,area,s,value[0..n],0,h/2+1,false)?;
+    isType("Glyphs")=>effectText(area,s,1000,h,n)?;
+    when isType("Run") {do pill(area,9,s.base)?;}
+    split=Text.nextBoundary(value[0..n],0)?;
+    first=L.Box(area.x,area.y,h+8,area.height);
+    rest=L.Box(area.x+h+8,area.y,area.width-h-8,area.height);
+    do node(241,A.label,A.bold|A.centered,first,h,s.accent,value[0..split],"")?;
+    when n>split {do label(242,rest,pick(isType("Span"),h,h/2+2),s.text,value[split..n])?;}
+    0;
+}
+figure(b:L.Box,s:W.Style)? noalloc = {
+    right=isType("Floater");
+    width=b.width*max(25,min(60,options[2]))/100;
+    y=b.y+b.height/2;
+    x=b.x+pick(right,b.width-width,0);
+    paper=L.Box(x,b.y,width,b.height);
+    do pill(paper,9,s.track)?;
+    do dot(x+width/2,y-20,16,0xffebb04d)?;
+    do pill(L.Box(x+8,y+10,width-16,24),10,s.accent)?;
+    col=L.Box(b.x+pick(right,0,width+12),b.y,b.width-width-12,b.height);
+    E.page(edit tree,edit frame,221,1,col,s,"归航\n远处亮起了一盏小灯。海雾散去，灯塔就在岸边。",0,16,false)?;
+}
+pageFrame(b:L.Box,s:W.Style)? noalloc = {
+    spread=isType("DocumentPagePanel") or isType("FixedDocumentSequence");
+    single=isType("FixedPage");
+    count=pick(spread,2,1);
+    options[15] -> pick(single,1,6/count);
+    do pill(b,7,s.track)?;
+    each i<count {
+        slot=L.row(b,count,i,4)?;
+        paper=Z.fit(L.inset(slot,6)?,pick(isType("FixedDocument"),4,3),4,false)?;
+        do pill(paper,4,s.control)?;
+        numPage=options[1]*count+i+1;
+        do num(261+i,L.Box(paper.x,paper.y+paper.height-26,paper.width,24),13,s.secondary,numPage)?;
+        do rect(paper.x+10,paper.y+10,paper.width/2,8,s.accent)?;
+        each j<min(7,(paper.height-54)/12) {
+            do rect(paper.x+10,paper.y+26+j*12,paper.width-20-(numPage+j)%4*6,3,s.border)?;
+        }
+        when single {do Z.adorn(edit frame,paper,s.accent,s.control,8)?;}
+        when isType("FixedDocumentSequence") {do dot(paper.x+paper.width-12,paper.y+14,6,colorData[i])?;}
+    }
+    0;
+}

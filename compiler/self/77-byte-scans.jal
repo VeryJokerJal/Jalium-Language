@@ -1,0 +1,1297 @@
+// Release optimizations for loops over verified byte slices. A match
+// is structural, including the error returns, every edge and both bounds.
+// All of the range checks use the same exclusive end as the original
+// traversal. An unfamiliar body goes through the ordinary lowering.
+// Up to nine digits in bases through 11 fit in u32, including
+// 11^9-1. Read each lane from inside the nonempty slice, even
+// when it is shorter than nine. Missing lanes contribute zero.
+// W9..W17 hold units through the highest digit, in that order.
+scanNine(first,limit,radix) = {
+    do word32(0x7100_24bf);
+    large = position(); do word32(0);
+    each i < 9 {
+        r = 9 + i;
+        do word32(0x7100_04a0 + i * 1024);
+        when i != 0 { do word32(0x1a9f_2000); }
+        do word32(0x3860_68c0 + r);
+        do word32(0x5100_0000 + r * 33 + first * 1024);
+        when i != 0 { do word32(0x1a9f_2000 + r * 33); }
+        do word32(0x7100_001f + r * 32 + limit * 1024);
+        // The invalid digit handler follows the remaining seven-word
+        // lanes, the ten-word reduction and the ten-word scalar loop.
+        do word32(0x5400_0008 + (21 + (8 - i) * 7) * 32);
+    }
+    // Evaluate three independent triples, then combine in base radix^3.
+    each i < 3 {
+        do word32(0x1b07_296a + i * 3171);
+        do word32(0x1b07_2549 + i * 3171);
+    }
+    do word32(0x5280_0007 + radix * radix * radix * 32);
+    do word32(0x1b07_31ec); do word32(0x1b07_2583);
+    do word32(0xd65f_03c0);
+    image32(large,0x5400_0008 + (position() - large) * 8);
+}
+// Only widen a load within one fixed byte buffer. The unsigned
+// difference from its base rejects both lower addresses and the
+// final 15 bytes. A literal, a list or a different range falls
+// back to individual reads. Limit duplication to four comparisons.
+scanDigitWindow() [i=0,one=0,two=0,three=0,last=0] = {
+    i == bufferCount() or one != 0 => {
+        when one != 0 { do image32(one,0x5400_0009+(position()-one)*8); }
+        when two != 0 { do image32(two,0x5400_0009+(position()-two)*8); }
+        when three != 0 { do image32(three,0x5400_0009+(position()-three)*8); }
+        last;
+    }
+    stride(i) != 1 or isList(i) or automatic(i) or bufferSize(i)<16 => next i+1,one,two,three,last;
+    origin = bufferBase(i);
+    when origin != 0 {
+        immediate = armOffset(origin);
+        when immediate != 0xffff_ffff { do word32(0x5100_0060+immediate); }
+        when immediate == 0xffff_ffff { do armLiteral(0,origin); do word32(0x4b00_0060); }
+    }
+    reg = { origin == 0 => 3; 0; };
+    do armCompareLimit(reg,bufferSize(i)-16);
+    check = position(); do word32(0);
+    next i+1,two,three,last,check;
+}
+// Fold contiguous digits into a checked u32. The prefix, alphabet,
+// radix and two failure values come from the program. Only nonnegative
+// digits follow the product, so a high half after UMADDL catches both
+// overflows. The invalid digit check precedes that operation each time.
+scanParse(frame) = {
+    short = scanEnd(frame,43);
+    !short and !scanEnd(frame,45) => false;
+    tail = { short => frame - 10; frame; };
+    empty = operand(frame + 40);
+    first = { short => 0; operand(frame + 120); };
+    limit = operand(tail + 140);
+    invalid = operand(tail + 160);
+    radix = operand(tail + 175);
+    empty > 65535 or invalid > 65535 or first > 255 or limit > 255 or radix < 2 or radix > 256 => false;
+    // Reject an empty view. Initialize the accumulator.
+    !scanOp(frame,1,103,129) or !scanOp(frame,2,103,130) or !scanOp(frame,3,45,0) or !scanOp(frame,4,105,0)
+    or !scanOp(frame,5,1,0) or !scanOp(frame,6,90,frame + 50) or !scanOp(frame,7,89,1)
+    or !scanOp(frame,8,105,empty) or !scanOp(frame,9,82,258) or !scanOp(frame,10,105,0)
+    or !scanOp(frame,11,115,1)
+    // Walk the view from its first byte to the exclusive end.
+    or !scanOp(frame,12,103,130) or !scanOp(frame,13,103,129) or !scanOp(frame,14,115,2)
+    or !scanOp(frame,15,115,3) or !scanOp(frame,16,103,3) or !scanOp(frame,17,103,2)
+    or !scanOp(frame,18,60,0) or !scanOp(frame,19,90,tail + 210) or !scanOp(frame,20,103,3)
+    or !scanOp(frame,21,108,32) or !scanOp(frame,22,115,4)
+    // Subtract the first character with wrapping and check its range.
+    or !scanOp(frame,23,103,4) or !short and (!scanOp(frame,24,105,first) or !scanOp(frame,25,45,0))
+    or !scanOp(tail,26,115,5) or !scanOp(tail,27,103,5) or !scanOp(tail,28,105,limit)
+    or !scanOp(tail,29,62,0) or !scanOp(tail,30,90,tail + 170) or !scanOp(tail,31,89,1)
+    or !scanOp(tail,32,105,invalid) or !scanOp(tail,33,82,258)
+    // Checked multiply and add, advance, and return value plus status.
+    or !scanOp(tail,34,103,1) or !scanOp(tail,35,105,radix) or !scanOp(tail,36,146,0)
+    or !scanOp(tail,37,103,5) or !scanOp(tail,38,144,0) or !scanOp(tail,39,115,1)
+    or !scanOp(tail,40,65,259) or !scanOp(tail,41,74,frame + 80) or !scanOp(tail,42,103,1)
+    or !scanOp(tail,43,105,0) or !scanOp(tail,44,82,258) => false;
+    // W3,W4 are the incoming slice and the outgoing result pair.
+    // Validate the exclusive address once before walking X6.
+    do armUpper(4,bufferSize(32));
+    do word32(0x6b03_0085);
+    blank = position(); do word32(0);
+    do word32(0x8b03_0266);
+    do word32(0x5280_0004);
+    outside = {
+        radix<=15 and limit<radix and first+limit<=255 => scanDigitWindow();
+        0;
+    };
+    reject := 0;
+    over := 0;
+    when outside != 0 {
+        // One bad byte anywhere in these groups must be reported
+        // before overflow. Only the final digit can exceed u32.
+        width = scanBias(0xffff_ffff,radix)+1;
+        digits = { width <= 12 => width; 12; };
+        do word32(0x7100_00bf+digits*1024);
+        longInput = position(); do word32(0);
+        do word32(0x3dc0_00c0);
+        literalAt = position(); do word32(0);
+        do word32(0xad40_0801);
+        do word32(0x4e01_0ca3);
+        when first != 0 { do word32(0x4f00_e404+(first & 31)*32+(first >> 5)*65536); do word32(0x6e24_8400); }
+        // TBL picks only in-slice bytes, units first. Subtracting
+        // 1..12 from the length sends missing digits outside the
+        // table, giving zero even with invalid data past the end.
+        do word32(0x6e21_8463);
+        do word32(0x4e03_0000);
+        do word32(0x6e30_a804);
+        // Four triples with weights 1, radix and radix squared.
+        // Radix 15 needs at most 225 per weight and 3374 per triple.
+        when isDarwin() { do word32(0x4f00_0405); do word32(0x6e82_9405); }
+        when !isDarwin() {
+            do word32(0x2e22_c005); do word32(0x6e22_c006);
+            do word32(0x4e66_bca5); do word32(0x4e65_bca5);
+        }
+        do word32(0x1e26_0080); do word32(0x7100_001f + limit * 1024);
+        rejectedAt = position(); reject -> rejectedAt; do word32(0);
+        when isDarwin() {
+            do word32(0x0e04_3ca0); do word32(0x0e0c_3ca1); do word32(0x0e14_3ca2); do word32(0x0e1c_3ca8);
+        }
+        when !isDarwin() {
+            do word32(0x0e02_3ca0); do word32(0x0e06_3ca1); do word32(0x0e0a_3ca2); do word32(0x0e0e_3ca8);
+        }
+        do word32(0x5280_0007 + radix * radix * radix * 32);
+        // High groups fit in u32. Keep the high half through
+        // the last multiply-add for the original range error.
+        do word32(0x1b07_0902); do word32(0x1b07_0441);
+        do word32(0x9ba7_0023); do word32(0xd360_fc61);
+        overflowAt = position(); over -> overflowAt; do word32(0);
+        do word32(0xd65f_03c0);
+        do image32(literalAt,0x1000_0000+(position()-literalAt)*8);
+        do word32(0x8003_0201); do word32(0x8006_0504);
+        do word32(0x8009_0807); do word32(0x800c_0b0a);
+        each i < 4 { do word32(1+radix*256+radix*radix*65536); }
+        do image32(longInput,0x5400_0008+(position()-longInput)*8);
+        do image32(outside,0x5400_0008+(position()-outside)*8);
+    }
+    do word32(0x5280_0003); do word32(0x5280_0007 + radix * 32);
+    when radix<=11 and limit<radix and outside == 0 { do scanNine(first,limit,radix); }
+    do word32(0x3840_14c8);
+    do word32(0x5100_0108 + first * 1024);
+    do word32(0x7100_011f + limit * 1024);
+    do word32(0x5400_00e8);
+    do word32(0x9ba7_2063);
+    do word32(0xd360_fc61);
+    do word32(0x3500_0101);
+    do word32(0x7100_04a5);
+    do word32(0x54ff_ff01);
+    do word32(0xd65f_03c0);
+    when reject != 0 { do image32(reject,0x5400_0008+(position()-reject)*8); }
+    do word32(0x5280_0004 + invalid * 32); do word32(0x1400_0004);
+    do image32(blank,0x5400_0009 + (position() - blank) * 8);
+    do word32(0x5280_0004 + empty * 32); do word32(0x1400_0002);
+    when over != 0 { do image32(over,0x3500_0001+(position()-over)*8); }
+    do word32(0x5280_0964);
+    do word32(0x5280_0003);
+    do word32(0xd65f_03c0);
+    when short { do combine(42); }
+    when !short { do combine(44); }
+    true;
+}
+// Verify a pure digit-count helper by interpreting its unsigned
+// threshold tree on whole intervals. A condition splitting an interval
+// of equal width is deliberately left to the regular call path.
+scanWidth(root,low,high,width) [p = root + 5] = {
+    p + 10 > here() or p > root + 1024 => false;
+    opcode(p) == 105 => operand(p) == width and scanOp(p,1,82,1);
+    p + 20 > here() or !scanOp(p,0,103,129) or opcode(p + 5) != 105 or !scanOp(p,2,60,0)
+        or opcode(p + 15) != 90 => false;
+    cutoff = operand(p + 5);
+    high < cutoff => next p + 20;
+    dest = operand(p + 15);
+    low < cutoff or dest <= p + 15 => false;
+    next dest;
+}
+scanWidths(root,radix) [lo=0,limit=radix,width=1] = {
+    limit == 0 => scanWidth(root,lo,0xffff_ffff,width);
+    !scanWidth(root,lo,limit - 1,width) => false;
+    limit > 0xffff_ffff / radix => next limit,0,width + 1;
+    next limit,limit * radix,width + 1;
+}
+// The largest value in a bit-width bucket has at most one more
+// digit than its smallest value. Store the smaller possible count
+// in one byte. One threshold comparison gives the exact count.
+// Bucket zero uses a zero threshold to format 0 as one digit.
+scanBias(high,radix) [power=radix,width=0] = {
+    high < power => width;
+    power > 0xffff_ffff / radix => width + 1;
+    next power * radix,width + 1;
+}
+// A maximum width of ten ensures powers 2,4,6,8 exist. Divide the
+// original value independently to break the quotient dependency chain.
+scanPairs(first) = {
+    do word32(0x8b03_0268); // X8 = start
+    do word32(0x2a06_03e3); // W3 = length
+    do word32(0x5280_0004); // W4 = status
+    do word32(0x7100_047f);
+    do word32(0x5400_0088); // B.HI
+    do word32(0x1100_00a5 + first * 1024);
+    do word32(0x3900_0105);
+    do word32(0xd65f_03c0);
+    do word32(0x5100_0460); // X7[n-1] is the leading divisor
+    do word32(0xb860_78e0);
+    do word32(0x1ac0_08a2);
+    do word32(0x1100_0042 + first * 1024);
+    do word32(0x9100_a0e7); // digit pairs follow the powers
+    do word32(0xb85e_00e9); do word32(0xb85e_80ea);
+    do word32(0xb85f_00eb); do word32(0xb85f_80ec);
+    do word32(0x1ac9_08ad);
+    do word32(0x1aca_08ae);
+    do word32(0x1acb_08af);
+    do word32(0x1acc_08b0);
+    do word32(0x1b09_95a5);
+    do word32(0x1b09_b5cd);
+    do word32(0x1b09_b9ee);
+    do word32(0x1b09_be0f);
+    do word32(0x7865_78e5);
+    do word32(0x786d_78ed);
+    do word32(0x786e_78ee);
+    do word32(0x786f_78ef);
+    do word32(0x7870_78f0);
+    // Emit from high to low. Clamp each halfword to the start of
+    // the output. Overlapping stores are confined to the preflighted
+    // width. One final byte fixes the leading digit for odd widths.
+    do word32(0x7900_0110);
+    each i < 3 {
+        do word32(0x7100_206c - i * 2049);
+        do word32(0x1a9f_218c - i * 33);
+        do word32(0x782c_690f - i * 65537);
+    }
+    do word32(0x5100_0869);
+    do word32(0x7829_6905);
+    word32(0x3900_0102);
+}
+scanFormat(frame) = {
+    !scanEnd(frame,57) or opcode(frame + 10) != 99 => false;
+    helper = operand(frame + 10);
+    reason = operand(frame + 55);
+    amount = operand(frame + 120);
+    division = opcode(frame + 125);
+    division != 47 and (division != 6 or amount > 4) => false;
+    radix = { division == 6 => 1 << amount; amount; };
+    product = { division == 6 => 5; 42; };
+    first = operand(frame + 210);
+    helper >= frame or opcode(helper) != 70 or operand(helper) != 256
+        or reason > 65535 or radix < 2 or radix > 16 or first > 256 - radix => false;
+    // Compute length and refuse a short destination before any store.
+    !scanOp(frame,1,103,129) or !scanOp(frame,2,99,helper) or !scanOp(frame,3,115,1)
+    or !scanOp(frame,4,103,1) or !scanOp(frame,5,103,130) or !scanOp(frame,6,103,131)
+    or !scanOp(frame,7,45,0) or !scanOp(frame,8,62,0) or !scanOp(frame,9,90,frame + 65)
+    or !scanOp(frame,10,89,1) or !scanOp(frame,11,105,reason) or !scanOp(frame,12,82,259)
+    // Divide the remaining unsigned value for each digit.
+    or !scanOp(frame,13,103,129) or !scanOp(frame,14,115,2) or !scanOp(frame,15,103,1)
+    or !scanOp(frame,16,115,3) or !scanOp(frame,17,105,0) or !scanOp(frame,18,115,4)
+    or !scanOp(frame,19,103,4) or !scanOp(frame,20,103,3) or !scanOp(frame,21,60,0)
+    or !scanOp(frame,22,90,frame + 270) or !scanOp(frame,23,103,2) or !scanOp(frame,24,105,amount)
+    or !scanOp(frame,25,division,0) or !scanOp(frame,26,115,5)
+    // Check length - index - 1 against the actual destination.
+    or !scanOp(frame,27,103,1) or !scanOp(frame,28,103,4) or !scanOp(frame,29,45,0)
+    or !scanOp(frame,30,105,1) or !scanOp(frame,31,45,0) or !scanOp(frame,32,115,6)
+    or !scanOp(frame,33,103,6) or !scanOp(frame,34,103,130) or !scanOp(frame,35,103,131)
+    or !scanOp(frame,36,45,0) or !scanOp(frame,37,4,0) or !scanOp(frame,38,72,0)
+    // Store the alphabet offset plus the exact remainder.
+    or !scanOp(frame,39,103,6) or !scanOp(frame,40,103,131) or !scanOp(frame,41,43,0)
+    or !scanOp(frame,42,105,first) or !scanOp(frame,43,103,2) or !scanOp(frame,44,103,5)
+    or !scanOp(frame,45,105,amount) or !scanOp(frame,46,product,0) or !scanOp(frame,47,45,0)
+    or !scanOp(frame,48,43,0) or !scanOp(frame,49,118,32)
+    // Advance, then return the original width and status.
+    or !scanOp(frame,50,103,5) or !scanOp(frame,51,115,2) or !scanOp(frame,52,65,260)
+    or !scanOp(frame,53,74,frame + 95) or !scanOp(frame,54,103,1) or !scanOp(frame,55,105,0)
+    or !scanOp(frame,56,82,259) => false;
+    !scanWidths(helper,radix) => false;
+    // X7 addresses the packed widths and powers. W5 is the
+    // remaining integer, W6 its exact length.
+    do armUpper(4,bufferSize(32));
+    place = position();
+    do word32(0);
+    do word32(0x5ac0_10a6);
+    do word32(0x3866_68e6);
+    do word32(0x9100_90e7);
+    do word32(0xb866_78e9);
+    do word32(0x6b09_00bf);
+    do word32(0x1a86_34c6);
+    do word32(0x4b03_0084);
+    do word32(0x6b06_009f);
+    room = position(); do word32(0);
+    pairs = scanBias(0xffff_ffff,radix) == 9;
+    when pairs { do scanPairs(first); }
+    when !pairs {
+        // X8 walks backwards. Each division yields two encoded bytes.
+        do word32(0x8b03_0268); do word32(0x8b06_0108);
+        // r - radix*(r/radix) is the low digit. Encode both
+        // characters as one halfword, without a radix^2 table.
+        do word32(0x5280_000c + radix * 32);
+        do word32(0x5280_000d + (radix * 256 - 1) * 32);
+        do word32(0x5280_000e + (first * 257) * 32);
+        do word32(0x2a06_03e3);
+        do word32(0x5280_0004);
+        do word32(0x5280_0009 + radix * radix * 32);
+        do word32(0x7100_08c6);
+        do word32(0x5400_0143);
+        do word32(0x1ac9_08aa);
+        do word32(0x1b09_954b);
+        do word32(0x1acc_096f);
+        do word32(0x0b0b_21cb);
+        do word32(0x1b0d_adeb);
+        do word32(0x781f_ed0b);
+        do word32(0x2a0a_03e5);
+        do word32(0x7100_08c6);
+        do word32(0x54ff_ff02);
+        // A residual count of -1 leaves one leading digit.
+        do word32(0x3100_08df);
+        do word32(0x5400_0060);
+        do word32(0x1100_00a5 + first * 1024);
+        do word32(0x381f_f105);
+    }
+    do word32(0xd65f_03c0);
+    do image32(room,0x5400_0003 + (position() - room) * 8);
+    do word32(0x5280_0003);
+    do word32(0x5280_0004 + reason * 32);
+    do word32(0xd65f_03c0);
+    do image32(place,0x1000_0007 + (position() - place) * 8);
+    each i < 32 { do byte8(scanBias(0xffff_ffff >> i,radix)); }
+    do word32(0);
+    do word32(0);
+    power := radix;
+    each i < scanBias(0xffff_ffff,radix) {
+        do word32(power);
+        power -> power *% radix;
+    }
+    when pairs {
+        each hi < radix {
+            each lo < radix { do word16((hi + first) + (lo + first) * 256); }
+        }
+        when (radix & 1) != 0 { do word16(0); }
+    }
+    do combine(56);
+    true;
+}
+// A count of equal bytes and the OR of a whole input view often
+// precede tokenization. Keep both independent accumulators. W4 is
+// the exclusive end, W5 the comparison word, W6 the remaining size,
+// W7 the number of matches and X8 a pointer. No padded reads.
+scanCountVectors() = {
+    do word32(0x7100_40df);
+    small = position(); do word32(0);
+    // A u32 outside the byte range must never truncate to a match.
+    do word32(0x7103_fcbf);
+    wide = position(); do word32(0);
+    do word32(0x4e01_0ca0);
+    do word32(0x4f00_0401); do word32(0x4f00_0402);
+    do word32(0x4f00_e424);
+    batch = position();
+    do word32(0x3cc1_0503);
+    do word32(0x4ea3_1c21);
+    do word32(0x6e20_8c63);
+    do word32(0x4e24_1c63);
+    do word32(0x6e20_2863);
+    do word32(0x6e60_6862);
+    do word32(0x5100_40c6); do word32(0x7100_40df);
+    do word32(0x5400_0002 + (((batch -% position()) >> 2) & 0x7ffff) * 32);
+    do word32(0x4eb1_b842); do word32(0x1e26_0047);
+    // Fold 16 lanes by rotating 8, 4, 2, then 1 byte in the vector.
+    each i < 4 {
+        do word32(0x6e01_0023 + (8 >> i) * 2048);
+        do word32(0x4ea3_1c21);
+    }
+    do word32(0x0e01_3c22); do word32(0x2a02_0063);
+    do image32(small,0x5400_0003 + (position() - small) * 8);
+    image32(wide,0x5400_0008 + (position() - wide) * 8);
+}
+scanCount(at,cur,end,item) = {
+    !scanOp(at,3,90,at + 100) or opcode(at + 35) != 103
+        or !scanOp(at,8,130,31744 + item) or !scanOp(at,10,103,item)
+        or opcode(at + 55) != 103 or !scanOp(at,12,1,0) or !scanOp(at,13,90,at + 90)
+        or opcode(at + 70) != 103 or !scanOp(at,15,105,1)
+        or !scanOp(at,18,65,256 + cur) or !scanOp(at,19,74,at) => false;
+    high = operand(at + 35);
+    key = operand(at + 55);
+    count = operand(at + 70);
+    tag = opcode(at + 80);
+    tag != 144 and tag != 141 and tag != 43 => false;
+    !scanOp(at,9,115,high) or !scanOp(at,17,115,count) => false;
+    high == cur or high == end or high == item or high == key or high == count
+        or count == cur or count == end or count == item or count == key
+        or key == cur or key == item => false;
+    each i in 1..20 { i != 18 and mem[labelBase() + 4 + at + 5 * i] == 1 => false; }
+    do armLocal(103,cur,8); do armLocal(103,end,4);
+    do word32(0x6b08_0086);
+    empty = position(); do word32(0);
+    do armUpper(4,bufferSize(32));
+    do armLocal(103,high,3); do armLocal(103,key,5);
+    do word32(0x5280_0007);
+    do word32(0x8b08_0268);
+    do scanCountVectors();
+    do word32(0x3400_00e6);
+    do word32(0x3840_1509);
+    do word32(0x2a09_0063);
+    do word32(0x6b05_013f);
+    do word32(0x1a87_14e7);
+    do word32(0x7100_04c6); do word32(0x54ff_ff61);
+    // One addition checks the exact total. The scan has no observable
+    // intermediate writes and the view length itself fits a u32.
+    do armLocal(103,count,1);
+    when tag == 43 { do word32(0x0b07_0021); }
+    when tag != 43 {
+        do word32(0x2b07_0021);
+        reason = { tag == 144 => 75; 71; };
+        do armTrap(reason,0x5400_0002,0x5400_0003);
+    }
+    do word32(0x385f_f109);
+    do armLocal(115,item,9); do armLocal(115,cur,4);
+    do armLocal(115,high,3); do armLocal(115,count,1);
+    do image32(empty,0x5400_0009 + (position() - empty) * 8);
+    do combine(19);
+    true;
+}
+// Read the ten slot numbers in the range loop in instruction order.
+// All must be distinct. Reject any second entry to the body.
+scanPairSlots(at,index) = {
+    index < 2 => operand(at + index * 5);
+    index == 2 => operand(at + 30);
+    index == 3 => operand(at + 40);
+    index < 6 => operand(at + 35 + 5 * index);
+    index < 8 => operand(at + 40 + 5 * index);
+    operand(at + 90 + 5 * index);
+}
+// Check the immediate post-loop assignment. A tentative range may
+// only be written to the next output slot if a later match or this
+// unconditional final pair must replace it. Its two trailing operands
+// are plain local reads, followed by a wrapping subtraction.
+scanFinal(at,count,upper,dst,begin) = {
+    at + 300 > here() or !scanOp(at,40,103,count) or opcode(at + 205) != 115 => false;
+    slotNo = operand(at + 205);
+    slotNo != dst and slotNo != upper and slotNo != begin
+    and scanOp(at,42,103,slotNo) and scanOp(at,43,103,upper)
+    and scanOp(at,44,103,dst) and scanOp(at,45,45,0) and scanOp(at,46,105,8)
+    and scanOp(at,47,47,0) and scanOp(at,48,4,0) and scanOp(at,49,72,0)
+    and scanOp(at,50,103,slotNo) and scanOp(at,51,105,8) and scanOp(at,52,42,0)
+    and scanOp(at,53,103,dst) and scanOp(at,54,43,0) and scanOp(at,55,103,begin)
+    and opcode(at + 280) == 103 and opcode(at + 285) == 103 and scanOp(at,58,45,0)
+    and scanOp(at,59,68,544);
+}
+// In the disjoint, no-wrap case compare 32 bytes in parallel. Always
+// leave at least one scalar iteration to materialize the last byte
+// and the following open interval. A key wider than a byte cannot
+// be truncated by DUP. X1 points at the next uncommitted pair.
+scanRangeVectors() = {
+    do word32(0x7100_809f);
+    tail = position(); do word32(0);
+    do word32(0x7103_fcbf);
+    wide = position(); do word32(0);
+    do word32(0x4e01_0ca0); do word32(0x8b03_0d81);
+    do word32(0x1000_004a); do word32(0x1400_0005);
+    each j < 2 { do word32(0x0804_0201); do word32(0x8040_2010); }
+    do word32(0x3dc0_0143);
+    // Check >=32 free output slots without wrapping the count. On
+    // failure let the scalar loop enforce the limit in source order.
+    batch = position();
+    do word32(0x6b03_0160); do word32(0x7a5f_2800);
+    short = position(); do word32(0);
+    // CMEQ and the per-byte weights reduce via ADDP to one bit per
+    // input byte. The low bit of W10 names the earliest match.
+    do word32(0xacc1_0901);
+    do word32(0x6e20_8c21); do word32(0x6e20_8c42);
+    do word32(0x4e23_1c21); do word32(0x4e23_1c42);
+    do word32(0x4e22_bc21); do word32(0x4e21_bc21); do word32(0x4e21_bc21);
+    do word32(0x0e04_3c2a);
+    zero = position(); do word32(0);
+    do word32(0x3100_055f);
+    partial = position(); do word32(0);
+    // A run of 32 delimiters closes the current interval, followed
+    // by 31 empty intervals, with no need for trailing-zero counts.
+    do word32(0x2881_1827);
+    do word32(0x1100_04c7);
+    do word32(0x5280_03ed);
+    do word32(0x2881_1c27);
+    do word32(0x1100_04e7);
+    do word32(0x7100_05ad); do word32(0x54ff_ffa1);
+    do word32(0x1100_8063);
+    full = position(); do word32(0);
+    do image32(partial,0x5400_0001+(position()-partial)*8);
+    // RBIT + CLZ give the next offset. Clear just that bit.
+    matchAt = position();
+    do word32(0x5ac0_0140); do word32(0x5ac0_1000);
+    do word32(0x0b00_00c0);
+    do word32(0x2881_0027);
+    do word32(0x1100_0407);
+    do word32(0x1100_0463);
+    do word32(0x5100_054d);
+    do word32(0x0a0a_01aa);
+    do word32(0x3600_000a - (position()-matchAt)*8);
+    do image32(full,0x1400_0000+(position()-full)/4);
+    do image32(zero,0x3400_000a+(position()-zero)*8);
+    do word32(0x1100_80c6); do word32(0x5100_8084);
+    do word32(0x7100_809f); do word32(0x5500_0008-(position()-batch)*8);
+    do image32(short,0x5400_0009+(position()-short)*8);
+    do image32(tail,0x5400_0009+(position()-tail)*8);
+    image32(wide,0x5400_0008+(position()-wide)*8);
+}
+// Collect half-open ranges when an indexed byte matches. Test
+// capacity before every store. Update the count only on a match.
+// Preserve the original order on overlap or index overflow.
+scanRanges(at,cur,end,item) = {
+    at + 200 >= here() or !scanOp(at,3,90,at + 200) or !scanOp(at,7,103,item)
+        or opcode(at + 40) != 103 or !scanOp(at,9,1,0) or !scanOp(at,10,90,at + 185)
+        or opcode(at + 55) != 103 or opcode(at + 60) != 115
+        or opcode(at + 70) != 103 or opcode(at + 75) != 103
+        or opcode(at + 130) != 103 or opcode(at + 135) != 103 => false;
+    key = operand(at + 40);
+    count = operand(at + 55);
+    slotNo = operand(at + 60);
+    upper = operand(at + 70);
+    dst = operand(at + 75);
+    begin = operand(at + 130);
+    index = operand(at + 135);
+    tag = opcode(at + 155);
+    tag != 141 and tag != 144 => false;
+    !scanOp(at,13,103,slotNo) or !scanOp(at,16,45,0)
+        or !scanOp(at,17,105,8) or !scanOp(at,18,47,0) or !scanOp(at,19,4,0)
+        or !scanOp(at,20,72,0) or !scanOp(at,21,103,slotNo)
+        or !scanOp(at,22,105,8) or !scanOp(at,23,42,0) or !scanOp(at,24,103,dst)
+        or !scanOp(at,25,43,0) or !scanOp(at,28,68,544)
+        or !scanOp(at,29,103,index) or !scanOp(at,30,105,1) or !scanOp(at,32,115,begin)
+        or !scanOp(at,33,103,count) or !scanOp(at,34,105,1) or !scanOp(at,35,tag,0)
+        or !scanOp(at,36,115,count) or !scanOp(at,37,65,256 + cur)
+        or !scanOp(at,38,65,256 + index) or !scanOp(at,39,74,at) => false;
+    each i in 1..40 { i != 37 and mem[labelBase() + 4 + at + 5 * i] == 1 => false; }
+    each i < 10 {
+        k = scanPairSlots(at,i);
+        each j < i { scanPairSlots(at,j) == k => false; }
+    }
+    // W3 output index, W4 bytes remaining, W5 delimiter, W6 offset,
+    // W7 beginning of the open range, X8 cursor, W9 byte, W11 limit.
+    do armLocal(103,cur,8); do armLocal(103,end,4);
+    do word32(0x6b08_008d);
+    empty = position(); do word32(0);
+    do armUpper(4,bufferSize(32));
+    do word32(0x2a0d_03e4);
+    do armLocal(103,count,3); do armLocal(103,key,5);
+    do armLocal(103,index,6); do armLocal(103,begin,7);
+    do armLocal(103,upper,11); do armLocal(103,dst,12);
+    do armUpper(11,bufferSize(32));
+    final = scanFinal(at,count,upper,dst,begin);
+    when final {
+        // Disjoint if src.end <= dst.begin or dst.end <= src.begin.
+        do word32(0x0b04_0100);
+        do word32(0x6b0c_001f);
+        do word32(0x1a9f_87ed);
+        do word32(0x6b08_017f);
+        do word32(0x1a8d_85ad);
+    }
+    do word32(0x4b0c_016b); do word32(0x5303_7d6b);
+    do word32(0x8b0c_026c); do word32(0x8b08_0268);
+    done := 0;
+    when final {
+        overlap = position(); do word32(0);
+        // The scalar loop preserves the precise failure on index wrap.
+        do word32(0x2b04_00df);
+        carry = position(); do word32(0);
+        do word32(0x2a03_03ee);
+        do scanRangeVectors();
+        fast = position();
+        do word32(0x6b0b_007f);
+        do armTrap(71,0x5400_0002,0x5400_0003);
+        do word32(0x3840_1509);
+        do word32(0x8b03_0d81); do word32(0x2900_1827);
+        do word32(0x1100_04c6);
+        do word32(0x6b05_013f);
+        // Commit the open pair only when the character matches.
+        do word32(0x1a87_00c7);
+        do word32(0x1a83_1463);
+        do word32(0x7100_0484);
+        do word32(0x5400_0001 + (((fast -% position()) >> 2) & 0x7ffff) * 32);
+        do word32(0x6b0e_007f);
+        noMatch = position(); do word32(0);
+        do word32(0x5100_0460);
+        do armLocal(115,slotNo,0);
+        do image32(noMatch,0x5400_0000 + (position() - noMatch) * 8);
+        skip = position(); done -> skip; do word32(0);
+        do image32(overlap,0x3400_000d + (position() - overlap) * 8);
+        do image32(carry,0x5400_0002 + (position() - carry) * 8);
+    }
+    loop = position();
+    do word32(0x3840_1509);
+    do word32(0x6b05_013f);
+    miss = position(); do word32(0);
+    do word32(0x6b0b_007f);
+    do armTrap(71,0x5400_0002,0x5400_0003);
+    do word32(0x8b03_0d81); do word32(0x2900_1827);
+    do word32(0x3100_04c7);
+    reason = { tag == 144 => 75; 71; };
+    do armTrap(reason,0x5400_0002,0x5400_0003);
+    do armLocal(115,slotNo,3);
+    // A successful index is below the view's length in eight-byte
+    // pairs, so incrementing it cannot overflow.
+    do word32(0x1100_0463);
+    do image32(miss,0x5400_0001 + (position() - miss) * 8);
+    do word32(0x1100_04c6); do word32(0x7100_0484);
+    do word32(0x5400_0001 + (((loop -% position()) >> 2) & 0x7ffff) * 32);
+    when final { do image32(done,0x1400_0000 + (position() - done) / 4); }
+    do armLocal(103,end,4);
+    do armLocal(115,item,9); do armLocal(115,cur,4);
+    do armLocal(115,count,3); do armLocal(115,index,6); do armLocal(115,begin,7);
+    do image32(empty,0x5400_0009 + (position() - empty) * 8);
+    do combine(39);
+    true;
+}
+scanLoop(at,cur) = {
+    armPinDivRange(at,cur) => true;
+    at + 100 >= here() or opcode(at + 5) != 103 or opcode(at + 10) != 60
+        or opcode(at + 15) != 90 or !scanOp(at,4,103,cur) or !scanOp(at,5,108,32)
+        or opcode(at + 30) != 115 => false;
+    end = operand(at + 5);
+    item = operand(at + 30);
+    cur == end or cur == item or item == end => false;
+    scanCount(at,cur,end,item) or scanRanges(at,cur,end,item);
+}
+
+// A single tail call from main can place this scalar leaf directly
+// in the entry body. There is then no return address for RET.
+scanReturn() = {
+    entryBody() => armHalt();
+    word32(0xd65f_03c0);
+}
+// Equality may return on a mismatch before an invalid later index.
+// Compare only the common valid prefix, in full words, then two and
+// one byte. Report a bounds failure only if the whole prefix matched.
+// No load passes either physical extent and a zero count reads nothing.
+scanEqual(frame) = {
+    !armPinEqualPlan(frame) => false;
+    count = operand(frame + 5);
+    a = operand(frame + 45);
+    b = operand(frame + 65);
+    first = operand(frame + 60);
+    second = operand(frame + 80);
+    miss = operand(frame + 95);
+    same = operand(frame + 115);
+    // In this private leaf convention parameters occupy W11..W13.
+    lenReg = count - 118;
+    left = a - 118;
+    right = b - 118;
+    empty = position();
+    do word32(0);
+    do armLiteral(2,bufferSize(first));
+    do word32(0x6b00_001f + left * 32 + right * 65536);
+    do word32(0x1a80_2009 + left * 32 + right * 65536);
+    do word32(0x6b09_0049);
+    do armTrap(71,0x5400_0003,0x5400_0002);
+    do word32(0x6b09_001f + lenReg * 32);
+    do word32(0x1a89_9006 + lenReg * 32);
+    do armAddress(3,bufferBase(first));
+    do word32(0x8b00_0064 + left * 65536);
+    when first != second { do armAddress(3,bufferBase(second)); }
+    do word32(0x8b00_0065 + right * 65536);
+    do word32(0x7100_10df);
+    do word32(0x5400_00e3);
+    do word32(0xb840_4487);
+    do word32(0xb840_44a8);
+    do word32(0x6b08_00ff);
+    mismatch = position();
+    do word32(0);
+    do word32(0x5100_10c6);
+    do word32(0x17ff_fff9);
+    do word32(0x3608_00a6);
+    do word32(0x7840_2487);
+    do word32(0x7840_24a8);
+    do word32(0x6b08_00ff);
+    half = position();
+    do word32(0);
+    do word32(0x3600_00a6);
+    do word32(0x3940_0087);
+    do word32(0x3940_00a8);
+    do word32(0x6b08_00ff);
+    last = position();
+    do word32(0);
+    do word32(0x6b09_001f + lenReg * 32);
+    do armTrap(71,0x5400_0008,0x5400_0009);
+    do image32(empty,0x3400_0000 + lenReg + (position() - empty) * 8);
+    do armLiteral(0,same);
+    do scanReturn();
+    do image32(mismatch,0x5400_0001 + (position() - mismatch) * 8);
+    do image32(half,0x5400_0001 + (position() - half) * 8);
+    do image32(last,0x5400_0001 + (position() - last) * 8);
+    do armLiteral(0,miss);
+    do scanReturn();
+    do combine(24);
+    true;
+}
+
+// A fixed array scan with one conditional counter update. Incoming
+// W3/W4 are the endpoints, W5 the key. Range and arithmetic faults
+// both stop with 71, except for recoverable addition which returns 75.
+// No effect can make the intermediate count visible.
+// Retain the original index and count on an empty or reversed range.
+armPinMatchCmp(op,lane,bytes:bool) = {
+    flip = op == 2 or bytes and (op == 3 or op == 4);
+    reverse = op == 60 or (bytes and op == 4 or !bytes and op == 3);
+    bits = {
+        !bytes => armPinRowCompare(op);
+        op == 1 or op == 2 => 0x6e20_8c00;
+        0x6e20_3400;
+    };
+    src = { reverse => lane * 65536; lane * 32; };
+    do word32(bits + src + lane);
+    when flip { do word32(0x6e20_5800 + lane * 33); }
+    0;
+}
+armPinMatchVectors(op,bytes:bool) = {
+    do word32(0x5280_0007);
+    width = { bytes => 16; 8; };
+    do word32(0x7100_00df + width * 1024);
+    small = position(); do word32(0);
+    // A byte lane cannot represent a key outside 0..255.
+    wide = position();
+    when bytes {
+        do word32(0x7103_fcbf);
+        do word32(0);
+        do word32(0x4e01_0ca0);
+        do word32(0x4f00_e424);
+    }
+    when !bytes { do word32(0x4e04_0ca0); }
+    do word32(0x4f00_0401);
+    batch = position();
+    when bytes {
+        do word32(0x3cc1_0503);
+        do armPinMatchCmp(op,3,true);
+        do word32(0x4e24_1c63);
+        do word32(0x6e20_2863);
+        do word32(0x6e60_6861);
+    }
+    when !bytes {
+        do word32(0xacc1_0d02);
+        do armPinMatchCmp(op,2,false);
+        do armPinMatchCmp(op,3,false);
+        do word32(0x6ea2_8421);
+        do word32(0x6ea3_8421);
+    }
+    do word32(0x5100_00c6 + width * 1024);
+    do word32(0x7100_00df + width * 1024);
+    do word32(0x5400_0002 + (((batch -% position()) >> 2) & 0x7ffff) * 32);
+    do word32(0x4eb1_b821); do word32(0x1e26_0027);
+    do word32(0x3400_00c6);
+    do image32(small,0x5400_0003 + (position() - small) * 8);
+    when bytes { do image32(wide+4,0x5400_0008 + (position() - wide - 4) * 8); }
+    when bytes { do word32(0x3840_1509); }
+    when !bytes { do word32(0xb840_4509); }
+    do word32(0x6b05_013f);
+    do word32(0x1a87_04e7 + armFalse(op) * 4096);
+    do word32(0x7100_04c6); word32(0x54ff_ff81);
+}
+armPinMatches(at,cur) = {
+    at + 60 >= here() or opcode(at+5) != 103 or !scanOp(at,2,60,0)
+        or !scanOp(at,4,103,cur) => false;
+    load = opcode(at+25);
+    key = operand(at+30);
+    op = opcode(at+35);
+    owner = operand(at+25);
+    high = operand(at+5);
+    local = opcode(at+30) == 103;
+    bytes = load == 108;
+    size = { bytes => 1; 4; };
+    !bytes and load != 111 or owner >= 32 or isList(owner) or stride(owner) != size
+        or !local and opcode(at+30) != 105 or armPinRowCompare(op) == 0
+        or !scanOp(at,7,op,0) => false;
+    direct = opcode(at+45) == 65;
+    tail = { direct => 10; 13; };
+    after = at + 5*tail;
+    after+10 >= here() or !scanOp(at,3,90,after+10) or !scanOp(at,8,90,after)
+        or !scanOp(after,0,65,256+cur) or !scanOp(after,1,74,at) => false;
+    update = operand(at+45);
+    count = update & 255;
+    when direct { update != 256+count => false; }
+    tag = opcode(at+55);
+    when !direct {
+        tag != 141 and tag != 144 or !scanOp(at,9,103,count) or !scanOp(at,10,105,1) or !scanOp(at,11,tag,0)
+            or !scanOp(at,12,115,count) => false;
+    }
+    count == cur or count == high or cur == high or local and (key == count or key == cur) => false;
+    each i in 1..tail+2 { i != tail and mem[labelBase()+4+at+5*i] == 1 => false; }
+    do armLocal(103,cur,3); do armLocal(103,high,4);
+    do word32(0x6b03_0086);
+    empty = position(); do word32(0);
+    checked = !direct and tag == 144;
+    // Stop at the first invalid index. An earlier recoverable
+    // overflow has priority over the bounds trap on the next load.
+    when checked {
+        do armLiteral(2,bufferSize(owner));
+        do word32(0x6b04_005f); do word32(0x1a84_3046);
+        do word32(0x6b03_00c6);
+        do armTrap(71,0x5400_0009,0x5400_0008);
+    }
+    when !checked { do armUpper(4,bufferSize(owner)); }
+    when local { do armLocal(103,key,5); }
+    when !local { do armLiteral(5,key); }
+    do armAddress(8,bufferBase(owner));
+    when bytes { do word32(0x8b03_0108); }
+    when !bytes { do word32(0x8b03_0908); }
+    do armPinMatchVectors(op,bytes);
+    do armLocal(103,count,1);
+    when direct { do word32(0x0b07_0021); }
+    when !direct {
+        do word32(0x2b07_0021);
+        reason = { checked => 75; 71; };
+        do armTrap(reason,0x5400_0002,0x5400_0003);
+        when checked { do armUpper(4,bufferSize(owner)); }
+    }
+    do armLocal(115,count,1); do armLocal(115,cur,4);
+    do image32(empty,0x5400_0009 + (position() - empty) * 8);
+    do combine(tail+1);
+    true;
+}
+
+// Follow a read-only table using volatile registers only. Keep any
+// existing homes for the state, limit, index and sum. W5 is the trip
+// count, X7 the table, W8 the live length, W9/W10 the saved node and
+// sum, W0 the span, W1 the previous count and W2 the next boundary.
+armPinWalkAdd(op,dst,src) = {
+    op == 0 => 0;
+    op < 141 => word32(armOpBits(op)+src*65536+dst*33);
+    sub = op == 142 or op == 145;
+    inst = { sub => 0x6b00_0000; 0x2b00_0000; };
+    do word32(inst+src*65536+dst*33);
+    bad = { sub => 0x5400_0003; 0x5400_0002; };
+    status = { op >= 144 => 75; 71; };
+    armTrap(status,bad,bad ^ 1);
+}
+armPinWalkRepeat(op,dst) = {
+    // The distance W1 is nonzero. Skip only complete periods and
+    // retain the exact remainder. AND and OR need no further work.
+    do word32(0x4b05_0021);
+    do word32(0x1ac1_08a2); do word32(0x1b02_9425);
+    op == 0 or op == 38 or op == 124 => 0;
+    op == 94 => {
+        do word32(0x3600_0042);
+        word32(0x2a0a_03e0+dst);
+    }
+    delta = { op == 45 or op == 145 or op == 142 => 0x4b00_014a+dst*65536; 0x4b0a_000a+dst*32; };
+    do word32(delta);
+    op == 43 => word32(0x1b02_0140+dst*1025);
+    op == 45 => word32(0x1b02_8140+dst*1025);
+    status = { op >= 144 => 75; 71; };
+    do armPinProduct(0x0002_014a,status);
+    armPinWalkAdd(op,dst,10);
+}
+armPinWalk(at,index) = {
+    mem[8705] != 0 or index < 2 or index > 127 or at+45 > here()
+        or !scanOp(at,1,103,index-1) or !scanOp(at,2,60,0) or opcode(at+15) != 90 => false;
+    exit = operand(at+15);
+    exit < at+45 or exit > here() or exit > at+100
+        or !scanOp(exit-10,0,65,index+256) or !scanOp(exit-5,0,74,at) => false;
+    plan = walkPlan(at+20,exit-10,index);
+    plan == 0 => false;
+    // A short literal bound cannot amortize the extra branches.
+    at >= 20 and opcode(at-20) == 105 and operand(at-20) < 512
+        and scanOp(at-20,1,115,index-1) and scanOp(at-20,3,115,index) => false;
+    each j in 1..(exit-at)/5 { mem[labelBase()+4+at+j*5] == 1 => false; }
+    state = plan & 255;
+    sum = (plan>>8) & 255;
+    op = (plan>>16) & 255;
+    owner = (plan>>24) & 31;
+    before = (plan>>29) != 0;
+    bound = armPinSource(index-1,4);
+    cur = armPinSource(index,5);
+    do word32(0x6b00_0005+bound*32+cur*65536);
+    empty = position(); do word32(0);
+    node = armPinSource(state,3);
+    acc = { sum != 0 => armPinSource(sum,6); 6; };
+    do armAddress(7,bufferBase(owner));
+    when isList(owner) { do armFixed(111,bufferBase(owner+65536),8); }
+    when !isList(owner) { do armLiteral(8,bufferSize(owner)); }
+    // For a complete byte domain only the first subscript can fail.
+    // An earlier checked reduction must retain its original priority.
+    first = !isList(owner) and stride(owner) == 1 and bufferSize(owner) >= 256
+        and (!before or op < 141);
+    when first {
+        do word32(0x6b08_001f+node*32); do armTrap(71,0x5400_0002,0x5400_0003);
+    }
+    do word32(0x5280_0020);
+    reset = position();
+    do word32(0x2a00_03e9+node*65536); do word32(0x2a05_03e1);
+    // A span beyond the last step wraps this boundary. Zero trips
+    // terminate the loop first, so an unreachable boundary is safe.
+    do word32(0x4b00_00a2);
+    when op != 0 and op != 38 and op != 124 { do word32(0x2a00_03ea+acc*65536); }
+    again = position();
+    when before { do armPinWalkAdd(op,acc,node); }
+    when !first {
+        do word32(0x6b08_001f+node*32); do armTrap(71,0x5400_0002,0x5400_0003);
+    }
+    load = { stride(owner) == 1 => 0x3860_48e0; 0xb860_58e0; };
+    do word32(load+node*65537);
+    when !before { do armPinWalkAdd(op,acc,node); }
+    do word32(0x7100_04a5);
+    done = position(); do word32(0);
+    do word32(0x6b09_001f+node*32);
+    hit = position(); do word32(0);
+    do word32(0x6b02_00bf);
+    do word32(0x5500_0001-(position()-again)*8);
+    do word32(0x0b00_0000);
+    do word32(0x1800_0000-(position()-reset)/4);
+    do image32(hit,0x5400_0000+(position()-hit)*8);
+    do armPinWalkRepeat(op,acc);
+    do word32(0x3600_0005-(position()-reset)*8);
+    do image32(done,0x5400_0000+(position()-done)*8);
+    when node == 3 { do armLocal(115,state,3); }
+    when sum != 0 and acc == 6 { do armLocal(115,sum,6); }
+    do armLocal(115,index,bound);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do combine((exit-at)/5-1);
+    true;
+}
+// A word folded over a contiguous byte range. Neither the state
+// update nor multiplication may have effects or trap. Once the first
+// index is valid, its first invalid successor precedes any u32 wrap.
+// Fold only loops whose only live updates are state and index.
+scanFold(at,cur) = {
+    armPinWalk(at,cur) => true;
+    armPinFindBatch(at,cur) => true;
+    armPinRekey(at,cur) => true;
+    armPinMapPairs(at,cur) => true;
+    armPinSquares(at,cur) != 0 => true;
+    armPinMatches(at,cur) => true;
+    at + 75 >= here() or opcode(at + 5) != 103 or !scanOp(at,2,60,0)
+        or !scanOp(at,3,90,at + 75) or opcode(at + 20) != 103
+        or opcode(at + 25) != 103 or !scanOp(at,6,103,cur)
+        or opcode(at + 40) != 108 or opcode(at + 50) != 105 or !scanOp(at,11,42,0)
+        or !scanOp(at,13,65,256 + cur) or !scanOp(at,14,74,at) => false;
+    bound = operand(at + 5);
+    state = operand(at + 20);
+    start = operand(at + 25);
+    owner = operand(at + 40);
+    plus = opcode(at + 35);
+    op = opcode(at + 45);
+    cur == start or cur == state or cur == bound or state == start or state == bound
+        or owner >= 32 or stride(owner) != 1 or isList(owner)
+        or plus != 43 and plus != 141 or !scanOp(at,7,plus,0)
+        or !regOperation(op) or !scanOp(at,9,op,0) or !scanOp(at,12,115,state) => false;
+    each i < 14 { following(at + 5 * i) == 0 => false; }
+    do armLocal(103,cur,3);
+    do armLocal(103,bound,4);
+    do word32(0x6b03_0085);
+    empty = position();
+    do word32(0);
+    do armLocal(103,start,7);
+    when plus == 141 {
+        do word32(0x2b03_00e7);
+        do armTrap(71,0x5400_0002,0x5400_0003);
+    }
+    when plus == 43 { do word32(0x0b03_00e7); }
+    do armLiteral(2,bufferSize(owner));
+    do word32(0x6b07_0049);
+    do armTrap(71,0x5400_0003,0x5400_0002);
+    do word32(0x6b09_00bf);
+    do armTrap(71,0x5400_0008,0x5400_0009);
+    do armAddress(8,bufferBase(owner));
+    do word32(0x8b07_0108);
+    do armLiteral(6,operand(at + 50));
+    do armLocal(103,state,3);
+    do word32(0x3840_1509);
+    do word32(armOpBits(op) + 0x0009_0063);
+    do word32(0x1b06_7c63);
+    do word32(0x7100_04a5);
+    do word32(0x54ff_ff81);
+    do armLocal(115,state,3);
+    do armLocal(115,cur,4);
+    do image32(empty,0x5400_0009 + (position() - empty) * 8);
+    do combine(14);
+    true;
+}
+
+// Repeat one byte or word in the checked interval at X9. Bytes in W5.
+// Fill only whole elements. No tail store can extend past the interval.
+armPinFill(bits,source,value) = {
+    zero = source == 105 and value == 0;
+    when zero { do word32(0x4f00_0400); }
+    when !zero {
+        when source == 103 { do armLocal(103,value,6); }
+        when source == 105 { do armLiteral(6,value); }
+        when bits == 0 { do word32(0x4e01_0cc0); do word32(0x0e04_3c06); }
+        when bits != 0 { do word32(0x4e04_0cc0); }
+    }
+    do word32(0x7101_00a5); do word32(0x5400_00a3);
+    do word32(0xad01_0120); do word32(0xac82_0120);
+    do word32(0x7101_00a5); do word32(0x54ff_ffa2);
+    each i < 6-bits {
+        bit = 5-i;
+        do word32(0x3600_0045 + bit*524288);
+        storeWord = {
+            bit == 5 => 0xac81_0120;
+            bit == 4 => 0x3c81_0520;
+            bit == 3 and !zero => 0xfc00_8520;
+            !zero => 0x3800_0526 + (bit<<30) + (4096<<bit);
+            0x3800_053f + (bit<<30) + (4096<<bit);
+        };
+        do word32(storeWord);
+    }
+    0;
+}
+xPinFill(source,value) = {
+    when source == 103 { do xLocal(0x8b,0,value); }
+    when source == 105 and value != 0 { do byte8(0xb8); do word32(value); }
+    when source == 105 and value == 0 { do word16(0xc031); }
+    0;
+}
+// Append the longest valid prefix, then rejoin the existing failure
+// block if there is another element. Do not evaluate any user code
+// early. The value must be a literal or an invariant word, shared
+// by every field, and the only mutated storage is the destination.
+armPinExtend(at,cur,bound,owner,step,source,value) = {
+    do armLocal(103,cur,3); do armLocal(103,bound,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do armAddress(8,bufferBase(65536+owner));
+    do word32(0xb940_0106);
+    do armLiteral(7,bufferSize(owner));
+    do word32(0x4b06_00e7); do word32(0x6b07_00bf); do word32(0x1a87_30a5);
+    do word32(0x0b05_0063); do word32(0x0b05_00c7);
+    do word32(0xb900_0107);
+    do armLocal(115,cur,3);
+    do armAddress(9,bufferBase(owner));
+    bits = { step == 1 => 0; (step & (step-1)) == 0 => armBitIndex(step); 2; };
+    when step == (1<<bits) {
+        do word32(0x8b06_0129+bits*1024);
+        when bits != 0 { do word32(0x5300_00a5+(32-bits)*65536+(31-bits)*1024); }
+    }
+    when step != (1<<bits) {
+        do armLiteral(2,step);
+        do word32(0x1b02_7cc6); do word32(0x1b02_7ca5);
+        do word32(0x8b06_0129);
+    }
+    do armPinFill(bits,source,value);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do word32(0x6b04_007f);
+    armBranch(at,operand(at+15),0x5400_0002);
+}
+xPinAppend(at,cur,bound,owner,step,source,value) = {
+    // EDX is the induction variable, ESI the old length, ECX
+    // the number of appended elements and then the REP count.
+    do xLocal(0x8b,2,cur); do xLocal(0x8b,0,bound);
+    do word16(0xd029); do word16(0x860f);
+    empty = position(); do word32(0);
+    do word16(0x8b41); do xFixedField(bufferBase(65536+owner),48);
+    do byte8(0xb9); do word32(bufferSize(owner));
+    do word16(0xf129); do word16(0xc839); do word16(0x420f); do byte8(0xc8);
+    do word16(0xca01); do xLocal(0x89,2,cur);
+    do word16(0xf089); do word16(0xc801);
+    do word16(0x8941); do xFixedField(bufferBase(65536+owner),0);
+    when step > 4 { do word16(0xc96b); do byte8(step/4); }
+    when step > 8 { do word16(0xf66b); do byte8(step); }
+    shift = { step>8 => 0; armBitIndex(step); };
+    do word32(0x37bc_8d49 + (shift << 30));
+    do word32(bufferBase(owner));
+    do xPinFill(source,value);
+    when step == 1 { do word16(0xaaf3); }
+    when step != 1 { do word16(0xabf3); }
+    do image32(empty,position()-empty-4);
+    do xLocal(0x8b,0,bound); do word16(0xc239);
+    xJump(3,operand(at+15));
+}
+armPinAppendPlan(at,cur,arm:bool) = {
+    at+110 >= here() or mem[8484:le32] != 0 or mem[8705] != 0
+        or opcode(at+5) != 103 or !scanOp(at,2,60,0) or opcode(at+15) != 90
+        or opcode(at+20) != 86 or !scanOp(at,5,111,32) => false;
+    header = operand(at+20);
+    header < 65536 or header >= 65568 => false;
+    owner = header-65536;
+    bound = operand(at+5);
+    cur == bound or !isList(owner) or !scanOp(at,6,105,bufferSize(owner))
+        or !scanOp(at,7,60,0) or opcode(at+40) != 90
+        or !scanOp(at,9,86,header) or !scanOp(at,10,111,32) => false;
+    step = stride(owner);
+    words = { step == 1 => 1; step/4; };
+    step == 0 or words>16 or step != 1 and words*4 != step => false;
+    source = opcode(at+55);
+    value = operand(at+55);
+    source != 105 and source != 103 or source == 103 and value == cur => false;
+    form = at+55+5*words;
+    exit = operand(at+15) & 0x7fff_ffff;
+    failAt = form+40;
+    exit < failAt+10 or exit >= here() or (operand(at+40) & 0x7fff_ffff) != failAt => false;
+    each i < words { !scanOp(at,11+i,source,value) => false; }
+    store = opcode(form);
+    operand(form) != owner or store != 68 and store != 112 and store != 118
+        or store == 118 and step != 1 or store == 112 and step != 4 or store == 68 and step<4
+        or !scanOp(form,1,86,header) and !scanOp(form,1,86,header+65536)
+        or !scanOp(form,2,86,header) or !scanOp(form,3,111,32)
+        or !scanOp(form,4,105,1) or !scanOp(form,5,43,0) or !scanOp(form,6,112,32)
+        or opcode(form+35) != 74 or (operand(form+35) & 0x7fff_ffff) != exit-10
+        or !scanOp(exit-10,0,65,256+cur) or opcode(exit-5) != 74
+        or (operand(exit-5) & 0x7fff_ffff) != at => false;
+    each i in 1..19+words { mem[labelBase()+4+at+5*i] == 1 => false; }
+    when arm { do armPinExtend(at,cur,bound,owner,step,source,value); }
+    when !arm { do xPinAppend(at,cur,bound,owner,step,source,value); }
+    do combine(18+words);
+    true;
+}
+// REP writes only the checked span. Use a byte count for byte buffers,
+// otherwise scale the count to dwords and the address to full rows.
+xPinClear(cur,bound,temp,owner,step,source,value,listed:bool) = {
+    do xLocal(0x8b,2,cur);
+    do xLocal(0x8b,0,bound);
+    do word16(0xd039); do word16(0x860f);
+    empty = position();
+    do word32(0);
+    // Clamp to the first invalid item. Commit the entire valid prefix
+    // before trapping, just as the original per-element loop would.
+    when listed { do word16(0x8b41); do xFixedField(bufferBase(65536 + owner),8); }
+    when !listed { do byte8(0xb9); do word32(bufferSize(owner)); }
+    do word16(0xc839);
+    do word16(0x420f); do byte8(0xc8);
+    do word16(0xca39);
+    do xBoundsTrap();
+    regs = mem[8484:le32] != 0;
+    when !regs { do word16(0xce89); }
+    do xLocal(0x89,1,cur);
+    when listed { do xSmallImm(0x2d,1); do xLocal(0x89,0,temp); }
+    do word16(0xd129);
+    when step > 4 { do word16(0xc96b); do byte8(step/4); }
+    when step > 8 { do word16(0xd26b); do byte8(step); }
+    shift = { step>8 => 0; armBitIndex(step); };
+    // In a scalar register leaf RDI and RSI may both be live.
+    // Load the repeating word before borrowing RDI for REP.
+    do xPinFill(source,value);
+    when regs { do byte8(0x57); }
+    do word32(0x17bc_8d49 + (shift << 30));
+    do word32(bufferBase(owner));
+    when step == 1 { do word16(0xaaf3); }
+    when step != 1 { do word16(0xabf3); }
+    when regs { do byte8(0x5f); }
+    do xLocal(0x8b,0,bound);
+    when !regs { do word16(0xc639); }
+    when regs { do xLocal(0x8b,1,cur); do word16(0xc139); }
+    do xTrap(71,2);
+    image32(empty,position() - empty - 4);
+}
+
+// Fill only a complete element on every trip of a counted loop.
+// Keep the initial unsigned comparison: an empty range need not have
+// an in-bounds start. A list additionally checks its live length, and
+// its index temporary must have its last value on exit.
+scanClear(at,cur,arm:bool) = {
+    armPinAppendPlan(at,cur,arm) => true;
+    at + 45 >= here() or opcode(at + 5) != 103 or !scanOp(at,2,60,0)
+        or opcode(at + 15) != 90 or operand(at + 20) != cur
+        or opcode(at + 20) != 103 and opcode(at + 20) != 121 => false;
+    // x64 branch relaxation tags both targets between layout passes.
+    end = operand(at + 15) & 0x7fff_ffff;
+    end < at + 45 or end > at + 155 or end >= here()
+        or !scanOp(end - 10,0,65,256 + cur) or opcode(end - 5) != 74
+        or (operand(end - 5) & 0x7fff_ffff) != at => false;
+    count = (end - at) / 5;
+    each i < count - 1 { following(at + 5 * i) == 0 => false; }
+    form = opcode(end - 15);
+    arg = operand(end - 15);
+    owner = arg & 0x7fff;
+    owner >= 32 or arg >= 65536 or form != 68 and form != 112 and form != 118 => false;
+    step = stride(owner);
+    step == 0 or step > 64 or step != 1 and (step & 3) != 0 => false;
+    form == 118 and step != 1 or form == 112 and step != 4
+        or form == 68 and (step < 4 or arg != owner) => false;
+    listed = isList(owner);
+    // Keep tiny fixed owners on the smaller scalar path.
+    !listed and bufferSize(owner) < 64 / step => false;
+    bound = operand(at + 5);
+    temp = operand(at + 25);
+    when listed {
+        count < 16 or temp == cur or temp == bound or opcode(at + 25) != 115
+            or !scanOp(at,6,103,temp) or !scanOp(at,7,86,65536 + owner)
+            or !scanOp(at,8,111,32) or !scanOp(at,9,4,0) or !scanOp(at,10,72,0)
+            or !scanOp(at,11,103,temp) => false;
+    }
+    words = { step == 1 => 1; step / 4; };
+    start = { listed => 12; 5; };
+    count != start + words + 3 => false;
+    source = opcode(at + start*5);
+    value = operand(at + start*5);
+    source != 105 and source != 103 or source == 103 and (value == cur or listed and value == temp) => false;
+    each i < words { !scanOp(at,start+i,source,value) => false; }
+    !arm => {
+        do xPinClear(cur,bound,temp,owner,step,source,value,listed);
+        do combine(count - 1);
+        true;
+    }
+    do armLocal(103,cur,3);
+    do armLocal(103,bound,4);
+    do word32(0x6b03_0085);
+    empty = position();
+    do word32(0);
+    when listed { do armFixed(111,bufferBase(65536 + owner),2); }
+    when !listed { do armLiteral(2,bufferSize(owner)); }
+    // W5 = min(end, live length) - start. No element can be written
+    // on an invalid first index. Test a truncated end after the stores.
+    do word32(0x6b02_009f); do word32(0x1a82_3085);
+    do word32(0x6b03_00a5);
+    do armTrap(71,0x5400_0009,0x5400_0008);
+    do armAddress(9,bufferBase(owner));
+    bits = { (step & (step-1)) == 0 => armBitIndex(step); 2; };
+    when step == (1<<bits) {
+        do word32(0x8b03_0129 + bits * 1024);
+        when bits != 0 { do word32(0x5300_00a5 + (32 - bits) * 65536 + (31 - bits) * 1024); }
+    }
+    when step != (1<<bits) {
+        do armLiteral(1,step);
+        do word32(0x1b01_7c66); do word32(0x1b01_7ca5);
+        do word32(0x8b06_0129);
+    }
+    do armPinFill(bits,source,value);
+    do word32(0x6b02_009f);
+    do armTrap(71,0x5400_0008,0x5400_0009);
+    when listed { do word32(0x5100_0483); do armLocal(115,temp,3); }
+    do armLocal(115,cur,4);
+    do image32(empty,0x5400_0009 + (position() - empty) * 8);
+    do combine(count - 1);
+    true;
+}
+
+// Probe a fixed array of (key, count) records by a masked start index
+// and linear probing. Match the whole leaf, including short circuit,
+// wrap at a dynamic limit and the exact returned value. The first
+// read dominates a possible update of the same row. Keep its address
+// and old count until the store. Recheck *every* subsequent index
+// against the physical buffer, even for a malformed mask or capacity.
+armPinProbe(frame) = {
+    update = !scanEnd(frame,32);
+    update and !scanEnd(frame,38) => false;
+    op = opcode(frame + 15);
+    owner = operand(frame + 40);
+    owner >= 32 or isList(owner) or stride(owner) != 8 or armPinRowMath(op) == 0 => false;
+    loopAt = frame + 35;
+    found = frame + 95;
+    miss = { update => found + 40; found + 10; };
+    !scanOp(frame,1,103,131) or opcode(frame + 10) != 105 or operand(frame + 15) != 0
+        or !scanOp(frame,4,103,130) or !scanOp(frame,5,38,0) or !scanOp(frame,6,115,1)
+        or !scanOp(loopAt,0,103,1) or opcode(loopAt+5) != 75
+        or !scanOp(loopAt,2,115,3) or !scanOp(loopAt,3,115,2)
+        or !scanOp(loopAt,4,103,3) or !scanOp(loopAt,5,105,0) or !scanOp(loopAt,6,2,0)
+        or !scanOp(loopAt,7,90,found) or !scanOp(loopAt,8,103,2)
+        or !scanOp(loopAt,9,103,131) or !scanOp(loopAt,10,1,0)
+        or !scanOp(loopAt,11,90,miss) or !scanOp(miss-5,0,82,3) or opcode(miss-10) != 103 => false;
+    result = operand(miss-10);
+    result != 1 and result != 3 => false;
+    when update {
+        !scanOp(found,0,103,1) or !scanOp(found,1,103,131) or !scanOp(found,2,103,3)
+            or opcode(found+15) != 105 or !scanOp(found,4,43,0) or !scanOp(found,5,68,owner)
+            or operand(found+15) > 4095 => false;
+    }
+    !scanOp(miss,0,103,1) or !scanOp(miss,1,105,1) or !scanOp(miss,2,43,0)
+        or !scanOp(miss,3,103,129) or !scanOp(miss,4,1,0) or !scanOp(miss,5,90,miss+45)
+        or !scanOp(miss,6,105,0) or !scanOp(miss,7,115,1) or !scanOp(miss,8,74,loopAt)
+        or !scanOp(miss,9,65,257) or !scanOp(miss,10,74,loopAt) => false;
+    // Register leaves receive key, mask and capacity in W13,W12,W11.
+    do armLiteral(1,operand(frame+10));
+    do word32(armOpBits(op) + 65536 + 13 * 32 + 2);
+    do word32(0x0a0c_0042);
+    do armAddress(4,bufferBase(owner));
+    do armLiteral(5,bufferSize(owner));
+    begin = position();
+    do word32(0x6b05_005f);
+    do word32(0);
+    do word32(0x8b02_0c86);
+    do word32(0x2940_20c7);
+    do word32(0x3400_0068);
+    do word32(0x6b0d_00ff);
+    reject = position();
+    do word32(0);
+    when update {
+        do word32(0x1100_0109 + operand(found+15) * 1024);
+        do word32(0x2900_24cd);
+    }
+    code = { result == 1 => 0x2a02_03e0; 0x2a08_03e0; };
+    do word32(code);
+    do word32(0xd65f_03c0);
+    do image32(reject,0x5400_0001 + (position() - reject) * 8);
+    do word32(0x1100_0442);
+    do word32(0x6b0b_005f);
+    do word32(0x1a82_03e2);
+    do word32(0x1800_0000 - (position() - begin) / 4);
+    do image32(begin+4,0x5400_0002 + (position()-begin-4)*8);
+    do word32(0x5280_08e0);
+    do armExit();
+    do combine((miss + 50 - frame) / 5);
+    true;
+}

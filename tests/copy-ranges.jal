@@ -1,0 +1,31 @@
+// Exercise overlap, endpoint traps and base offsets on each backend.
+buffer unused[4096];
+buffer first[32];
+buffer pad[65541];
+buffer second[32];
+
+dead() = unused[0];
+
+main = {
+    mode = read;
+    pad[0] -> 99;
+    pad[pad.size - 1] -> 100;
+    each i < first.size {
+        first[i] -> i;
+        second[i] -> 32 + i;
+    }
+    when mode == 0 { copy first[read..read] into first[read]; }
+    when mode == 1 { copy first[read..read] into second[read]; }
+    when mode == 2 { copy second[read..read] into first[read]; }
+    when mode == 3 { copy second[read..read] into second[read]; }
+    when mode == 4 { copy first into second; }
+    when mode == 5 { copy second[0..0] into first[0xffff_ffff]; }
+    when mode == 6 { copy second[0xffff_ffff..1] into first; }
+    when mode == 7 { copy second[0..0xffff_ffff] into first; }
+    when mode == 8 { copy pad into first; }
+    write from first[0..first.size];
+    write from second[0..second.size];
+    write pad[0];
+    write pad[pad.size - 1];
+    0;
+}

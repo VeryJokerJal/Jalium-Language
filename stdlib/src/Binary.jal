@@ -1,0 +1,66 @@
+module Binary {
+    // Validate the complete field before touching the destination.
+    _check(size,at,n)? noalloc = {
+        at>size or n>size-at => fail 75;
+        at+n;
+    }
+    read16LE(src:[u8],at)? noalloc = {
+        do _check(src.size,at,2)?;
+        src[at]|src[at+1]<<8;
+    }
+    read16BE(src:[u8],at)? noalloc = {
+        do _check(src.size,at,2)?;
+        src[at]<<8|src[at+1];
+    }
+    read32LE(src:[u8],at)? noalloc = {
+        do _check(src.size,at,4)?;
+        src[at:le32];
+    }
+    read32BE(src:[u8],at)? noalloc = {
+        do _check(src.size,at,4)?;
+        src[at]<<24|src[at+1]<<16|src[at+2]<<8|src[at+3];
+    }
+    _wide(lo,hi) noalloc = u64.cast(hi)*u64(4294967296)+u64.cast(lo);
+    read64LE(src:[u8],at)? noalloc = {
+        do _check(src.size,at,8)?;
+        _wide(read32LE(src,at)?,read32LE(src,at+4)?);
+    }
+    read64BE(src:[u8],at)? noalloc = {
+        do _check(src.size,at,8)?;
+        _wide(read32BE(src,at+4)?,read32BE(src,at)?);
+    }
+    write16LE(edit dst:[u8],at,v)? noalloc = {
+        end=_check(dst.size,at,2)?;
+        v>65535 => fail 75;
+        dst[at] -> v&255;
+        dst[at+1] -> v>>8;
+        end;
+    }
+    write16BE(edit dst:[u8],at,v)? noalloc = {
+        end=_check(dst.size,at,2)?;
+        v>65535 => fail 75;
+        dst[at] -> v>>8;
+        dst[at+1] -> v&255;
+        end;
+    }
+    write32LE(edit dst:[u8],at,v)? noalloc = {
+        end=_check(dst.size,at,4)?;
+        dst[at:le32] -> v;
+        end;
+    }
+    write32BE(edit dst:[u8],at,v)? noalloc = {
+        end=_check(dst.size,at,4)?;
+        each i<4 { dst[at+i] -> (v>>(24-i*8))&255; }
+        end;
+    }
+    write64LE(edit dst:[u8],at,v:u64)? noalloc = {
+        do _check(dst.size,at,8)?;
+        do write32LE(edit dst,at,bits(v,0))?;
+        write32LE(edit dst,at+4,bits(v,1))?;
+    }
+    write64BE(edit dst:[u8],at,v:u64)? noalloc = {
+        do _check(dst.size,at,8)?;
+        do write32BE(edit dst,at,bits(v,1))?;
+        write32BE(edit dst,at+4,bits(v,0))?;
+    }
+}

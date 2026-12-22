@@ -1,0 +1,59 @@
+module Math {
+    use Memory;
+    max(a:u32, b:u32) = { a > b => a; b; }
+    min(a:u32, b:u32) = { a < b => a; b; }
+    clamp(value:u32, low:u32, high:u32)? = {
+        low > high => fail 65;
+        max(low, min(value, high));
+    }
+    // The largest possible integer square root is 65535.
+    sqrt(n:u32) [lo = 0, hi = 65536] = {
+        hi - lo == 1 => lo;
+        mid = (hi + lo) / 2;
+        mid * mid > n => next lo, mid;
+        next mid, hi;
+    }
+    pow(base:u32, exponent:u32)? [n = base, k = exponent, result = 1] = {
+        k == 0 => result;
+        product = {
+            (k & 1) == 0 => result;
+            n != 0 and result > 4294967295 / n => fail 75;
+            result * n;
+        };
+        k == 1 => product;
+        n > 65535 => fail 75;
+        next n * n, k >> 1, product;
+    }
+
+    // Arbitrary precision
+    addBigInt(a:Memory.BigInt,b:Memory.BigInt)? = Memory.BigInt(Memory._sum(a.key,b.key,0)?);
+    subtractBigInt(a:Memory.BigInt,b:Memory.BigInt)? = Memory.BigInt(Memory._sum(a.key,b.key,1)?);
+    multiplyBigInt(a:Memory.BigInt,b:Memory.BigInt)? = Memory.BigInt(Memory._product(a.key,b.key)?);
+    compareBigInt(a:Memory.BigInt,b:Memory.BigInt) noalloc = i32.cast(Memory._order(a.key,b.key))-i32(1);
+    minBigInt(a:Memory.BigInt,b:Memory.BigInt) noalloc = Memory.BigInt(Memory._choose(a.key,b.key,false));
+    maxBigInt(a:Memory.BigInt,b:Memory.BigInt) noalloc = Memory.BigInt(Memory._choose(a.key,b.key,true));
+    clampBigInt(x:Memory.BigInt,lo:Memory.BigInt,hi:Memory.BigInt)? noalloc = Memory.BigInt(Memory._clamp(x.key,lo.key,hi.key)?);
+    powBigInt(a:Memory.BigInt,n:u32)? = Memory.BigInt(Memory._power(a.key,n)?);
+    add(a:Memory.Decimal,b:Memory.Decimal)? = Memory.Decimal(Memory._sum(a.key,b.key,0)?);
+    subtract(a:Memory.Decimal,b:Memory.Decimal)? = Memory.Decimal(Memory._sum(a.key,b.key,1)?);
+    multiply(a:Memory.Decimal,b:Memory.Decimal)? = Memory.Decimal(Memory._product(a.key,b.key)?);
+    compareDecimal(a:Memory.Decimal,b:Memory.Decimal) noalloc = i32.cast(Memory._order(a.key,b.key))-i32(1);
+    minDecimal(a:Memory.Decimal,b:Memory.Decimal) noalloc = Memory.Decimal(Memory._choose(a.key,b.key,false));
+    maxDecimal(a:Memory.Decimal,b:Memory.Decimal) noalloc = Memory.Decimal(Memory._choose(a.key,b.key,true));
+    clampDecimal(x:Memory.Decimal,lo:Memory.Decimal,hi:Memory.Decimal)? noalloc = Memory.Decimal(Memory._clamp(x.key,lo.key,hi.key)?);
+    powDecimal(a:Memory.Decimal,n:u32)? = Memory.Decimal(Memory._power(a.key,n)?);
+    divideBigInt(a:Memory.BigInt,b:Memory.BigInt)? = Memory.BigInt(Memory._divide(a.key,b.key,0,0)?);
+    remainderBigInt(a:Memory.BigInt,b:Memory.BigInt)? = Memory.BigInt(Memory._divide(a.key,b.key,1,0)?);
+    sqrtBigInt(a:Memory.BigInt)? = Memory.BigInt(Memory._root(a.key,0,true)?);
+    divideExact(a:Memory.Decimal,b:Memory.Decimal)? = Memory.Decimal(Memory._divide(a.key,b.key,2,0)?);
+    divide(a:Memory.Decimal,b:Memory.Decimal,precision)? = {
+        precision==0 => fail 65;
+        Memory.Decimal(Memory._divide(a.key,b.key,2,precision)?);
+    }
+    sqrtExact(a:Memory.Decimal)? = Memory.Decimal(Memory._root(a.key,0,false)?);
+    sqrtDecimal(a:Memory.Decimal,precision)? = {
+        precision==0 => fail 65;
+        Memory.Decimal(Memory._root(a.key,precision,false)?);
+    }
+    round(a:Memory.Decimal,precision)? = Memory.Decimal(Memory._round(a.key,precision)?);
+}

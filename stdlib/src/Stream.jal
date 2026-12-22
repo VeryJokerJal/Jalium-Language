@@ -1,0 +1,33 @@
+module IO.Stream {
+    use System;
+    use IO.File;
+
+    // count is always committed, including on a partial read/write.
+    record Progress(count,error);
+    readFully(file:File.Handle,edit dst:[u8]) noalloc [at=0] = {
+        at==dst.size => Progress(at,0);
+        n=File.readInto(file,edit dst[at..dst.size]) catch e=>e;
+        n==System.ended and at!=0 => Progress(at,System.truncated);
+        n>=0x80000000 => Progress(at,n);
+        next at+n;
+    }
+    readExact(file:File.Handle,edit dst:[u8])? noalloc = {
+        r=readFully(file,edit dst);
+        r.error!=0 => fail r.error;
+        r.count;
+    }
+    writeFully(file:File.Handle,src:[u8]) noalloc [at=0] = {
+        at==src.size => Progress(at,0);
+        n=File.writeSome(file,src[at..src.size]) catch e=>e;
+        n>=0x80000000 => Progress(at,n);
+        next at+n;
+    }
+    copy(source:File.Handle,target:File.Handle,edit chunk:[u8])? noalloc [total=0] = {
+        chunk.size==0 or source.key==target.key => fail System.invalid;
+        n=File.readInto(source,edit chunk) catch e=>e;
+        n==System.ended => total;
+        n>=0x80000000 => fail n;
+        do File.writeAll(target,chunk[0..n])?;
+        next total+n;
+    }
+}

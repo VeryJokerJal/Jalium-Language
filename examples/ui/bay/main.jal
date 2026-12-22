@@ -1,0 +1,129 @@
+use Std.UI.Window;
+use Std.UI.Drawing as D;
+use Std.UI.Materials as M;
+buffer frame[262144];
+
+tone(day:bool,a,b) = { day => a; b; }
+small(a,b) = { a<b => a; b; }
+// Smooth triangular waves, with no signed wrap at either edge.
+swell(x,period) = {
+    n=x%period*2000/period;
+    t={n<1000=>n;2000-n;};
+    t*t*(3000-2*t)/1000000;
+}
+hill(width,horizon,band,height,phase,color)? noalloc = {
+    each i<(width+1)/2 {
+        x=i*2;
+        k=x*1024/width+phase;
+        peak=swell(k,530)*6+swell(k,196)*2+swell(k,79)+swell(k,31)/3;
+        falloff={ band==0 => 1000; small(1000,(width-x)*2800/width); };
+        dy=height*peak/10000*falloff/1000;
+        below=band*falloff/1000;
+        do D.rect(edit frame,x,horizon-dy,2,dy+below,color)?;
+    }
+    0;
+}
+sky(w,h,day:bool)? noalloc = {
+    horizon=h*63/100;
+    water=h-horizon;
+    unit=small(w,h);
+    do D.gradient(edit frame,0,0,w,horizon*2/3,tone(day,0xff76cede,0xff172450),tone(day,0xffffdeae,0xffaf749b))?;
+    do D.gradient(edit frame,0,horizon*2/3,w,horizon-horizon*2/3,tone(day,0xffffdeae,0xffaf749b),tone(day,0xffffb074,0xffff976a))?;
+    when !day {
+        each i<86 {
+            x=(i*971%997)*w/997;
+            y=(i*i*177+81)%991*horizon/1640;
+            size=1+i%2;
+            do D.rect(edit frame,x,y,size,size,0x96fffada)?;
+            when i%19==1 and y>3 and x>3 {
+                do D.rect(edit frame,x-3,y,7,1,0x8fffe5c8)?;
+                do D.rect(edit frame,x,y-3,1,7,0x8fffe5c8)?;
+            }
+        }
+    }
+    sun=w*68/100;
+    cy=horizon*59/100;
+    radius=unit/10;
+    each i<10 {
+        r=radius+unit*(10-i)/64;
+        do D.rounded(edit frame,sun-r,cy-r,r*2,r*2,r,0x0bffe19a)?;
+    }
+    do D.rounded(edit frame,sun-radius,cy-radius,radius*2,radius*2,radius,tone(day,0xfffffcdc,0xffffdea1))?;
+    each i<7 {
+        len=small(w/3,unit*(i%3+2)/14);
+        x=w*(5+i*27%60)/100;
+        do D.rounded(edit frame,x,horizon*(30+i*9)/100,len,1+unit/180,8,0x28fff1da)?;
+    }
+    do hill(w,horizon,0,small(h/4,w/5),53,tone(day,0xffcc9b89,0xff805781))?;
+    do hill(w,horizon,0,small(h/6,w/7),126,tone(day,0xff998d89,0xff4c436c))?;
+    do D.gradient(edit frame,0,horizon,w,water,tone(day,0xff96c7c4,0xff956087),tone(day,0xff21637b,0xff132849))?;
+    do D.clip(edit frame,0,horizon,w,water)?;
+    each i<58 {
+        y=horizon+i*water/58;
+        half=radius*(36+(i*53)%100)/100;
+        drift=radius*(i*i*31%71)/100;
+        do D.rounded(edit frame,sun-half-radius/3+drift,y,half*2,1+water/145,4,tone(day,0x88fff7d4,0x78ffb16c))?;
+        do D.rect(edit frame,w*((i*97)%101)/100,y,w/15+i%45,1,0x37e9e5e2)?;
+    }
+    do D.restore(edit frame)?;
+    do hill(w*44/100,horizon,water/7,small(h/8,w/8),248,tone(day,0xff47787a,0xff2b3459))?;
+    // A small sloop. Each row of the sails is one horizontal span.
+    mast=w*49/100;
+    keel=horizon+water/5;
+    sail=unit/10;
+    do D.rect(edit frame,mast,keel-sail,2,sail,0xff263456)?;
+    each j<sail {
+        do D.rect(edit frame,mast+3,keel-sail+j,j*4/9,1,0xfffff4dc)?;
+        when j>sail/4 { do D.rect(edit frame,mast-j/3,keel-sail+j,j/3,1,0xffffb681)?; }
+    }
+    each j<1+sail/9 {
+        do D.rect(edit frame,mast-sail/2+j,keel+2+j,sail-j*2,1,0xff1c2b47)?;
+    }
+    0;
+}
+paint(e:Window.Event)? noalloc = {
+    w=e.width;
+    h=e.height;
+    w<280 or h<240 or w>4096 or h>4096 => fail 65;
+    wide=w>=560;
+    bar=small(w-32,648);
+    x=(w-bar)/2;
+    y=h-small(h/10,55)-72;
+    bw={wide=>88;58;};
+    first=x+bar-12-2*bw;
+    state={
+        e.kind==Window.activate => 1-(e.state&1);
+        Window.hit(e,first,y+12,bw,48) => 1;
+        Window.hit(e,first+bw,y+12,bw,48) => 0;
+        e.state&1;
+    };
+    day=state==1;
+    solid=(e.flags & (Window.solid|Window.contrast))!=0;
+    do D.beginFrame(edit frame,state,0xff182342)?;
+    do sky(w,h,day)?;
+    do D.text(edit frame,24,18,22,tone(day,0xff173854,0xfff3f1ff),"Jalium")?;
+    do D.text(edit frame,108,23,14,tone(day,0xff173854,0xffede9ff),"光景")?;
+    do D.rounded(edit frame,x,y+5,bar,72,24,0x23031223)?;
+    do D.rounded(edit frame,x,y,bar,72,24,0x80ffffff)?;
+    do D.rounded(edit frame,x+1,y+1,bar-2,70,23,M.layer(day,solid))?;
+    ink=M.ink(day);
+    size={wide=>24;18;};
+    when day {do D.text(edit frame,x+18,y+36-size*3/5,size,ink,"晨光海湾")?;}
+    when !day {do D.text(edit frame,x+18,y+36-size*3/5,size,ink,"暮色海湾")?;}
+    do D.rounded(edit frame,first,y+12,bw*2,48,18,tone(day,0x17103344,0x70070a16))?;
+    sel=first+(1-state)*bw;
+    when (e.flags&Window.focused)!=0 {
+        do D.rounded(edit frame,sel-2,y+10,bw+4,52,18,tone(day,0xff1664ba,0xff95dcff))?;
+    }
+    do D.rounded(edit frame,sel+2,y+14,bw-4,44,15,tone(day,0xff204860,0xffffd99b))?;
+    do D.text(edit frame,first+bw/2-16,y+26,16,tone(day,0xffffffff,ink),"晨光")?;
+    do D.text(edit frame,first+bw+bw/2-16,y+26,16,tone(day,ink,0xff241932),"暮色")?;
+    Window.present(frame)?;
+}
+main [running=0] = {
+    e=Window.receive()?;
+    e.kind==0 and running==0 => 69;
+    e.kind==0 or e.kind==Window.closing => 0;
+    do paint(e)?;
+    next 1;
+}

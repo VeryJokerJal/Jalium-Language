@@ -1,0 +1,139 @@
+module IO.Console {
+    use Memory;
+    use Text;
+    use Convert;
+
+    // Byte output is deliberately transparent, including embedded NULs.
+    write(data:[u8]) noalloc = {
+        write data;
+        data.size;
+    }
+    writeBytes(data:[u8]) noalloc = {
+        write data;
+        data.size;
+    }
+    writeLine(data:[u8]) noalloc = {
+        write data;
+        write 10;
+        data.size+1;
+    }
+    writeU32(value:u32) noalloc = {
+        digits=Convert.digits(value);
+        divisor:=1;
+        each i in 1..digits { divisor -> divisor*10; }
+        each i<digits {
+            write '0'+value/divisor%10;
+            divisor -> divisor/10;
+        }
+        0;
+    }
+    writeShared(value:Memory.Shared)? noalloc = {
+        n=Text.validateShared(value)?;
+        each i<n { write Memory.readAt(value,i)?; }
+        n;
+    }
+    writeSharedLine(value:Memory.Shared)? noalloc = {
+        n=writeShared(value)?;
+        write 10;
+        n+1;
+    }
+    // One explicit marker. Insert the already formatted value literally.
+    // Check validity and result size before sending the first byte.
+    writeFormat(template:[u8],marker:[u8],value:Memory.Shared)? noalloc = {
+        count=Text.replacements(template,marker)?;
+        length=Text.validateShared(value)?;
+        total=template.size-count*marker.size+count*length;
+        result [start=0] = {
+            at=Text.matchOffset(template,start,marker)?;
+            write template[start..at];
+            at==template.size => total;
+            each i<length { write Memory.readAt(value,i)?; }
+            next at+marker.size;
+        };
+        result;
+    }
+    writeFormatLine(template:[u8],marker:[u8],value:Memory.Shared)? noalloc = {
+        n=writeFormat(template,marker,value)?;
+        write 10;
+        n+1;
+    }
+    writeFormatBytes(template:[u8],marker:[u8],value:[u8])? noalloc = {
+        total=Text.replacementSize(template,marker,value)?;
+        result [start=0] = {
+            at=Text.matchOffset(template,start,marker)?;
+            write template[start..at];
+            at==template.size => total;
+            write value;
+            next at+marker.size;
+        };
+        result;
+    }
+
+    // Consume the lookahead only after a bare CR. CRLF counts as one LF.
+    // 256 is EOF, 257 in the input stream means an unavailable input port.
+    record Unit(value,held);
+    unit(held) noalloc = {
+        c={ held==0 => read; held-1; };
+        c!=13 => Unit(c,0);
+        following=read;
+        following==10 or following>256 => Unit(following,0);
+        Unit(13,following+1);
+    }
+    inputError(code) noalloc = { code==257 => 74; 73; }
+    // Read the remainder even on invalid input, a short destination or a
+    // failed allocation. Never consume the first byte of the next line.
+    drain(held,reason)? noalloc [pending=held] = {
+        item=unit(pending);
+        item.value>256 => fail inputError(item.value);
+        item.value==10 or item.value==256 => fail reason;
+        next item.held;
+    }
+    readLineInto(edit dst:[u8])? noalloc [n=0,held=0,state=0] = {
+        item=unit(held);
+        c=item.value;
+        c>256 => fail inputError(c);
+        c==256 and n==0 => fail 66;
+        c==10 or c==256 => {
+            state>0x10ffff => fail 65;
+            n;
+        }
+        cp=Text.decode(state,c) catch error=>0xffffffff;
+        cp==0xffffffff => drain(item.held,65)?;
+        n==dst.size => drain(item.held,75)?;
+        dst[n] -> c;
+        next n+1,item.held,cp;
+    }
+    readLine()? = {
+        first=unit(0);
+        first.value>256 => fail inputError(first.value);
+        first.value==256 => fail 66;
+        initial={ first.value==10 => 0; 32; };
+        key=Memory._make(initial) catch error=>0;
+        key==0 => {
+            first.value!=10 => { do drain(first.held,77)?; fail 77; }
+            fail 77;
+        }
+        line [item=first,n=0,state=0] = {
+            c=item.value;
+            c>256 => { do Memory._del(key); fail inputError(c); }
+            c==10 or c==256 => {
+                state>0x10ffff => { do Memory._del(key); fail 65; }
+                Memory._seal(key,n);
+            }
+            cp=Text.decode(state,c) catch error=>0xffffffff;
+            cp==0xffffffff => {
+                do Memory._del(key);
+                do drain(item.held,65)?;
+                fail 65;
+            }
+            status=Memory._lineByte(key,n,c) catch error=>error;
+            status!=0 => {
+                do Memory._del(key);
+                do drain(item.held,status)?;
+                fail status;
+            }
+            next unit(item.held),n+1,cp;
+        };
+        line;
+    }
+}

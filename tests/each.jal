@@ -1,0 +1,63 @@
+// Exercise the same element loop over a local view and a parameter.
+record Item(id, value);
+buffer calls[2];
+buffer data[12];
+list rows[12]:Item;
+snapshot saved[12]:Item;
+
+bound(id) = {
+    calls[id] -> calls[id] + 1;
+    read;
+}
+walk(items:[Item]) = {
+    each i, item in items[bound(0)..bound(1)] {
+        write i;
+        write item.id;
+        write item.value;
+    }
+    0;
+}
+walkBytes(bytes:[u8]) = {
+    each i, byte in bytes[bound(0)..bound(1)] {
+        write i;
+        write byte;
+    }
+    0;
+}
+
+main noalloc = {
+    mode = read;
+    mode == 99 => { write calls[0]; write calls[1]; 0; }
+    calls[0] -> 0;
+    calls[1] -> 0;
+    rows.size -> 0;
+    each i in 5..17 {
+        rows[] -> Item(i, 202 - i);
+        data[i - 5] -> i;
+    }
+    saved -> copy rows;
+    when mode == 0 {
+        each i in bound(0)..bound(1) { write i; }
+    }
+    when mode == 1 {
+        each i, byte in data[bound(0)..bound(1)] { write i; write byte; }
+    }
+    when mode == 2 { do walkBytes(data[2..10]); }
+    when mode == 3 {
+        each i, item in rows[bound(0)..bound(1)] { write i; write item.id; write item.value; }
+    }
+    when mode == 4 { do walk(rows[2..10]); }
+    when mode == 5 {
+        part = saved[1..11];
+        each item in part[bound(0)..bound(1)] { write item.id; write item.value; }
+    }
+    when mode == 6 {
+        part = data[bound(0)..bound(1)];
+        each i, x in part {
+            each j, y in part { write i; write j; write x; write y; }
+        }
+    }
+    write calls[0];
+    write calls[1];
+    0;
+}

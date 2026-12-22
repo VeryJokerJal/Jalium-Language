@@ -1,0 +1,29 @@
+// Encode binary input as (count, byte) pairs. A run may cross blocks.
+record Run(count, byte);
+buffer block[4096];
+
+flush(run:Run) = {
+    when run.count != 0 {
+        write run.count;
+        write run.byte;
+    }
+    0;
+}
+
+encode(data:[u8], pending:Run) = {
+    run := pending;
+    each byte in data {
+        when run.byte != byte or run.count == 255 {
+            do flush(run);
+            run -> Run(0, byte);
+        }
+        run.count -> run.count + 1;
+    }
+    run;
+}
+
+main noalloc [pending = Run(0, 0)] = {
+    n = read into block[0..block.size];
+    n == 0 => flush(pending);
+    next encode(block[0..n], pending);
+}

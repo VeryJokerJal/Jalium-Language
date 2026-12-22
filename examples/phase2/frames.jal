@@ -1,0 +1,31 @@
+// A5 | length (0..240) | sequence | payload | low byte of length+sequence+payload.
+// A short read is not a frame boundary. At final EOF scan the remaining
+// suffix for complete frames before accounting for abandoned bytes.
+buffer window[512];
+
+main noalloc [lo=0, hi=0, eof=false, total=0, valid=0, payload=0, skipped=0] = {
+    left=hi-lo;
+    left==0 and eof => {
+        print "bytes"; print total; print valid; print payload; print skipped;
+        0;
+    }
+    when left>=2 and window[lo]==0xa5 {
+        n=window[lo+1];
+        n<=240 and left>=n+4 => {
+            id=window[lo+2];
+            sum:=n+id;
+            each i<n { sum -> sum+window[lo+3+i]; }
+            (sum&255)==window[lo+3+n] => {
+                print "frame"; print id; print n;
+                next lo+n+4,hi,eof,total,valid+1,payload+n,skipped;
+            }
+            next lo+1,hi,eof,total,valid,payload,skipped+1;
+        }
+    }
+    eof or left>0 and window[lo]!=0xa5 or left>=2 and window[lo+1]>240 => {
+        next lo+1,hi,eof,total,valid,payload,skipped+1;
+    }
+    copy window[lo..hi] into window;
+    got=read into window[left..window.size];
+    next 0,left+got,got==0,total+got,valid,payload,skipped;
+}

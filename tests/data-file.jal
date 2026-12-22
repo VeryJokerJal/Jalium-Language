@@ -1,0 +1,33 @@
+use Std.IO.File;
+use Std.IO.Stream;
+use Std.System;
+use Std.Diagnostics;
+buffer bytes[8];
+buffer paths[128];
+main noalloc={
+    do File.save("文件.txt","abcdef")?;
+    dup=File.save("文件.txt","never") catch e=>e;
+    Diagnostics.kind(dup)!=System.exists => 1;
+    f=File.update("文件.txt")?;
+    do File.seek(f,2)?;
+    w=Stream.writeFully(f,"XY");
+    w.count!=2 or w.error!=0 => 2;
+    do File.seek(f,0)?;
+    r=Stream.readFully(f,edit bytes);
+    r.count!=6 or r.error!=System.truncated => 3;
+    write bytes[0..r.count];
+    eof=File.readInto(f,edit bytes) catch e=>e;
+    eof!=System.ended => 4;
+    do File.seek(f,0)?;
+    target=File.create("副本.txt")?;
+    copied=Stream.copy(f,target,edit bytes[0..2])?;
+    copied!=6 => 5;
+    do File.close(target)?;
+    do File.close(f)?;
+    stale=File.writeSome(f,"x") catch e=>e;
+    stale!=System.closed => 6;
+    do File.saveReplacing("文件.txt","x")?;
+    do File.save("空","")?;
+    do File.saveStaged(edit paths,"新文件.tmp","文件.txt","done")?;
+    0;
+}

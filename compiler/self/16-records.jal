@@ -1,0 +1,371 @@
+
+// Fixed records contain named scalar fields. Private object fields can
+// include other complete values. Constructors and methods both advance
+// by the physical width of each field. No runtime layout is needed.
+failRecursiveField() = { do location(); print "object fields require a complete type with a finite size"; stop 65; }
+recordStart(id) = {
+    at = mem[id:le32];
+    mem[at:le32] == le"reco" and mem[at + 4] == 'r' and mem[at + 5] == 'd'
+        and !isWord(mem[at + 6]) and isLetter(mem[gap(cursor(), false)]);
+}
+defineRecord() = { do layoutFields(13); terminator(); }
+layoutFields(layout) = {
+    do advance();
+    id = declarationName(identifier());
+    kind(id) != 0 => failDuplicate();
+    do storageMember(id);
+    mem[id + 4:le32] -> layout;
+    // The private method and edit descriptors immediately precede
+    // the first field, after any module export link.
+    when layout == 18 { do appendPair(0, 0); }
+    mem[id + 8:le32] -> ruleEnd();
+    do advance();
+    start = cursor();
+    do need('(');
+    count [n = 0] = {
+        field = identifier();
+        n >= 127 => failTooLarge();
+        each i < n { mem[slot(id) + i * 8:le32] == field => failDuplicate(); }
+        do advance();
+        fieldKind = {
+            token() != ':' => 1;
+            do advance();
+            type = elementName();
+            type > 2 and layout == 13 => failScalarField();
+            type == id => failRecursiveField();
+            type;
+        };
+        // Object descriptors reserve two words before their fields.
+        // The first links methods. The second marks nested layouts or points to an edit block.
+        when layout == 18 and fieldKind >= 65536 { mem[slot(id) - 4:le32] -> 1; }
+        width = wordCount(fieldKind);
+        width == 0 or n + width > 127 => failTooLarge();
+        each i < width { do appendPair(field, fieldKind); }
+        token() != ',' => n + width;
+        do advance();
+        next n + width;
+    };
+    mem[id + 12:le32] -> count;
+    // The gap after the loop table holds 124 layout ranges.
+    when layout == 13 and mem[204] != 0 and mem[372:le32] < 124 {
+        at = 7200 + 8 * mem[372:le32];
+        mem[at:le32] -> start;
+        mem[at + 4:le32] -> mem[220:le32];
+        mem[372:le32] -> mem[372:le32] + 1;
+    }
+    do need(')');
+    id;
+}
+wordCount(type) = { type >= 65536 => flags(type); 1; }
+bindWords(id, type, mode, index) = {
+    n = wordCount(type);
+    live() + n > 127 => failTooLarge();
+    do bind(id, type, mode, index);
+    growBinding(id, n);
+}
+growBinding(id, n) = {
+    n == 1 => 0;
+    live() + n > 128 => failTooLarge();
+    each i in live()..live() + n - 1 { mem[512 + 4 * i:le32] -> id; }
+    mem[156:le32] -> live() + n - 1;
+    remember(localCount());
+}
+fieldNumber(type, field) = {
+    managedType(type) => ownershipError();
+    mem[368] -> 1;
+    each i < flags(type) {
+        mem[slot(type) + 8 * i:le32] == field => i;
+    }
+    failBadField();
+}
+fieldType(type, index) = mem[slot(type) + 8 * index + 4:le32];
+fieldSlot(id, field) = {
+    i = fieldNumber(kind(id), field);
+    pos = { slot(id) > 128 => slot(id) - i; slot(id) + i; };
+    pos + 256 * fieldType(kind(id), i);
+}
+takeField(id) = {
+    do need('.');
+    qHole() => qComplete(kind(id));
+    pos = fieldSlot(id, identifier());
+    do advance();
+    pos;
+}
+// Only record fields can be reordered by a public layout edit. A
+// concrete object with scalar fields keeps its own private slot order.
+independentObject(type) = {
+    kind(type) != 18 => false;
+    info = mem[slot(type) - 4:le32];
+    info <= 1 => info == 0;
+    (flags(info) & 0x0010_0000) == 0;
+}
+noteLayout(type) = {
+    when mem[204] != 0 and !independentObject(type) {
+        mem[368] -> 1;
+    }
+    0;
+}
+recordRead(id) = {
+    do noteLayout(kind(id));
+    do advance();
+    token() == '.' and !objectType(kind(id)) => {
+        field = takeField(id);
+        do emit(103, field & 255);
+        field >> 8;
+    }
+    type = kind(id);
+    each i < flags(type) {
+        index = { slot(id) > 128 => slot(id) - i; slot(id) + i; };
+        do emit(103, index);
+    }
+    type;
+}
+storeWords(first, type) = {
+    count = wordCount(type);
+    // A nested receiver lives in argument slots, in descending order.
+    each i < count {
+        offset = count - 1 - i;
+        index = { first > 128 => first - offset; first + offset; };
+        do emit(115, index);
+    }
+    0;
+}
+recordChange(id) = {
+    flags(id) == 0 => failReadonly();
+    do advance();
+    do need(7);
+    mem[8192:le32] -> 1;
+    numericDestination(kind(id)) != kind(id) => failType();
+    mem[8192:le32] -> 0;
+    do storeWords(slot(id), kind(id));
+    endStatement();
+}
+fieldLine(ctx, depth, id) = {
+    do advance();
+    field = takeField(id);
+    index = field & 255;
+    scalar = field >> 8;
+    token() == 7 => {
+        flags(id) == 0 => failReadonly();
+        do advance();
+        mem[8192:le32] -> 1;
+        expression() != scalar => failType();
+        mem[8192:le32] -> 0;
+        do emit(115, index);
+        do endStatement();
+        0;
+    }
+    do emit(103, index);
+    lineValue(ctx, depth, continuedExpression(scalar));
+}
+parameterKind() = {
+    token() != ':' => 1;
+    do advance();
+    parameterElement();
+}
+parameterElement() = {
+    token() >= 65536 and kind(token()) == 15 => slot(advance());
+    word2(token(), le"u8") and kind(token()) == 0 => { do advance(); 0; }
+    elementName();
+}
+elementName() = {
+    qHole() => qComplete(0);
+    when mem[23048]!=0 and mem[8560]==0 and mem[23052:le32]!=0 {
+        tag = bigName(token());
+        tag!=0 => { do advance(); mem[tag:le32]; }
+    }
+    token() >= 65536 and kind(token()) == 15 => {
+        actual = slot(advance());
+        actual == 0 => 1;
+        actual;
+    }
+    word3(token(), le"u32") and kind(token()) == 0 => { do advance(); 1; }
+    word4(token(), le"bool") and kind(token()) == 0 => { do advance(); 2; }
+    shape = numericShape(token());
+    shape != 0 => numericType(shape);
+    type = {
+        currentModule() != 0 and mem[gap(cursor(), false)] != 46 => memberOrRecord(identifier());
+        referenceName();
+    };
+    do publicStorage(type);
+    !valueLayout(type) => failRecordType();
+    do advance();
+    type;
+}
+// A parameter of type [u8], [u32] or [Record] occupies two slots. It
+// borrows the caller's storage. No address or view can be returned.
+editWord() = word4(token(), le"edit") and isLetter(mem[gap(cursor(), false)]);
+editMarker() = {
+    !editWord() => 0;
+    do advance();
+    0x20000000;
+}
+editArgument() = {
+    mode = editMarker();
+    mode == 0 => 0;
+    qHole() => mode;
+    !editable(identifier()) => failEditInput();
+    mode;
+}
+bindParameter(id, mode) = {
+    mode != 0 and token() != ':' => failEditInput();
+    token() != ':' => bindWords(id, 1, 0, 0);
+    do advance();
+    mode != 0 and token() != '[' => failEditInput();
+    token() != '[' => {
+        // Only read-only views and shared values can be borrowed as parameters.
+        mem[23048] -> 1;
+        value = elementName();
+        mem[23048] -> 0;
+        bindWords(id, value, 0, 0);
+    }
+    do advance();
+    type = parameterElement();
+    do need(']');
+    ordinal = mem[1192:le32];
+    when mode != 0 {
+        ordinal == 32 => failTooLarge();
+        mem[1192:le32] -> ordinal + 1;
+    }
+    tag = { mode == 0 => type; mode | (ordinal << 20) | type; };
+    do bind(id, 5, tag, 0);
+    growBinding(id, 2);
+}
+inputType(id) = {
+    kind(id) == 5 => 0x40000000 | (flags(id) & 0x200fffff);
+    kind(id);
+}
+// The low byte is physical arity. A record or view signature points
+// to one type per slot. Untyped calls need no signature storage.
+functionShape(count) = {
+    each i < count {
+        inputType(binding(i)) != 1 => {
+            base = ruleEnd();
+            base + count * 4 > 981744 => failTooLarge();
+            each k < count { mem[base + 4 * k:le32] -> inputType(binding(k)); }
+            mem[8232:le32] -> base + count * 4;
+            (base << 8) | count;
+        }
+    }
+    count;
+}
+// Pass absolute byte endpoints. V is resolved only after the final
+// buffer layout is known. A subview already has two bounds on the stack.
+passView(expected, looping, mode, state) = {
+    meta = mem[380:le32];
+    index = (meta >> 8) & 255;
+    (expected & 0x20000000) != mode => failEditMark();
+    expected != (0x40000000 | mode | elementType(index)) => failType();
+    when looping == 0 { do holdView(index, mode); }
+    when looping != 0 {
+        mode != 0 and index != bufferOwner(state) => failEditNext();
+        mode == 0 and editMask(index) != 0 => failEditNext();
+        when index < 32 { mem[500:le32] -> mem[500:le32] | (1 << index); }
+    }
+    first = meta >> 16;
+    index >= 32 => {
+        when meta < 0x80000000 {
+            do emit(103, first);
+            do emit(103, endSlot(first));
+        }
+        2;
+    }
+    // A later argument, the callee or a loop back edge must not mutate
+    // the owner between a view's capture and its final possible read.
+    first == 0 => {
+        do emit(86, index);
+        do emit(86, index);
+        when isList(index) { do listLength(index); do scaleOffset(stride(index)); }
+        when !isList(index) { do emit(105, bufferSize(index) * stride(index)); }
+        do simple(43);
+        2;
+    }
+    start = {
+        meta < 0x80000000 => first;
+        temp = localCount() + 1;
+        do remember(temp + 1);
+        do emit(115, temp + 1);
+        do emit(115, temp);
+        temp;
+    };
+    each i < 2 {
+        do emit(103, start + i);
+        do scaleOffset(stride(index));
+        do emit(86, index);
+        do simple(43);
+    }
+    2;
+}
+argumentExpected(signature,index) = {
+    expected = {
+        signature < 256 => 1;
+        signature >= 0x80000000 => {
+            type = signature & 0x7fffffff;
+            index >= flags(type) => failBadArgs();
+            fieldType(type, index);
+        }
+        index >= (signature & 255) => failBadArgs();
+        mem[(signature >> 8) + 4 * index:le32];
+    };
+    expected;
+}
+argumentWidth(signature,index,mode,actual) = {
+    expected = argumentExpected(signature,index);
+    actual == 5 => passView(expected, 0, mode, 0);
+    mode != 0 => failEditInput();
+    expected != actual => failType();
+    wordCount(actual);
+}
+arguments(signature) = argumentsFrom(signature, 0);
+argumentsFrom(signature, skip) = {
+    queryOwner = qTakeCallee();
+    savedQuery = qPush();
+    do advance();
+    do need('(');
+    count [n = skip] = {
+        n == skip and token() == ')' => skip;
+        marker = editArgument();
+        when target()=='Q' and qInQuery() { do qExpected(signature,n,marker,queryOwner); }
+        expected = argumentExpected(signature,n);
+        // A missing or misspelled earlier argument does not change the
+        // parameter at the cursor. Advance by ABI width, not comma count.
+        when target()=='Q' and qInQuery() and !qHole() {
+            when token()>=65536 and kind(token())==0 and mem[gap(cursor(),false)]==',' {
+                do advance();
+            }
+            when token()==',' {
+                do advance();
+                true=>next n+qAdvance(expected);
+            }
+        }
+        start = here();
+        actual = hintedExpression(nmHint(expected));
+        when target()=='Q' and qInQuery() and token()==',' and
+            (actual!=expected or marker!=0) {
+            // Retain the real storage owner even with a missing edit
+            // marker, a wrong element type or a mismatched scalar.
+            when actual==5 {
+                do holdView((mem[380:le32] >> 8) & 255,marker | (expected & 0x20000000));
+            }
+            do advance();
+            true=>next n+qAdvance(expected);
+        }
+        type = {
+            actual == 5 or marker != 0 or expected == actual => actual;
+            actual == mem[23120:le32] and expected == mem[23124:le32] and actual >= 65536 => collectionBorrow();
+            nmCoerce(start,expected,actual,lineNumber());
+        };
+        k = argumentWidth(signature,n,marker,type);
+        token() != ',' => n + k;
+        do advance();
+        next n + k;
+    };
+    do need(')');
+    do qPop(savedQuery);
+    count;
+}
+constructRecord(id) = {
+    do noteLayout(id);
+    arguments(0x80000000 | id) != flags(id) => failBadArgs();
+    id;
+}

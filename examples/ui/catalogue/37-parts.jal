@@ -1,0 +1,99 @@
+// A part can be embedded without its owner. Keep its own state and semantics.
+partCommand() noalloc = isType("AppBarButton") or isType("DevToolsActionButton") or isType("RibbonButton") or isType("AppBarToggleButton") or isType("RibbonToggleButton") or isType("RibbonCheckBox") or isType("ToggleMenuFlyoutItem");
+barButton(b:L.Box,s:W.Style)? noalloc = {
+    on=model[0]!=0;
+    box=center(b,228,108);
+    when isType("AppBarButton") or isType("AppBarToggleButton") {
+        line=L.Box(box.x,box.y,box.width,64);
+        do pill(line,9,s.base)?;
+        do mark(familyCommand,line.x+16,line.y+32,s.accent,s.base)?;
+        right=L.Box(line.x+44,line.y+10,line.width-56,44);
+        when isType("AppBarButton") {do button(200,right,s,true,"新建文档")?;}
+        when isType("AppBarToggleButton") {do F.choice(edit tree,edit frame,200,1,0,right,s,F.toggleButton,on,"显示网格")?;}
+        when on and isType("AppBarToggleButton") {do P.grid(edit frame,L.Box(box.x,box.y+72,box.width,36),2,8,s.border)?;}
+        when isType("AppBarButton") {do num(250,L.Box(box.x,box.y+68,box.width,36),16,s.text,model[26])?;}
+    }
+    isType("RibbonCheckBox")=>F.choice(edit tree,edit frame,200,1,0,center(box,192,38),s,F.checkBox,on,"显示段落标记")?;
+    isType("ToggleMenuFlyoutItem")=>F.row(edit tree,edit frame,200,1,A.menuItem,A.centered|pick(on,A.selected,0),center(box,212,42),s,0,"自动换行")?;
+    isType("DevToolsActionButton")=> {
+        do button(200,L.Box(box.x,box.y,box.width,40),s,true,"捕获帧大小")?;
+        num(271,L.Box(box.x,box.y+54,box.width,42),20,s.text,model[27])?;
+    }
+    isType("RibbonToggleButton")=> {
+        do F.choice(edit tree,edit frame,200,1,0,L.Box(box.x,box.y,box.width,42),s,F.toggleButton,on,"加粗")?;
+        node(271,A.label,A.centered|pick(on,A.bold,0),L.Box(box.x,box.y+50,box.width,40),18,s.text,"Jalium","")?;
+    }
+    isType("RibbonButton")=> {
+        do pill(center(box,96,88),8,pick(on,s.track,s.base))?;
+        do mark(familyTable,box.x+box.width/2-8,box.y+33,s.accent,s.control)?;
+        node(200,A.button,A.centered,L.Box(box.x+box.width/2-46,box.y+50,92,38),15,s.text,"插入表格","")?;
+    }
+    0;
+}
+datePart(b:L.Box,s:W.Style)? noalloc = {
+    isType("CalendarDayButton")=> {
+        box=center(b,76,64);
+        n=Convert.formatInto(edit digits,options[6])?;
+        do item(200,box,s,model[0]!=0,digits[0..n])?;
+        dateTitle(L.Box(b.x,b.y+b.height-28,b.width,26),s)?;
+    }
+    isType("CalendarButton")=> {
+        do button(201,center(b,184,44),s,false,"下一个月 ›")?;
+        dateTitle(L.Box(b.x,b.y,b.width,34),s)?;
+    }
+    each i<12 {
+        c=L.grid(b,4,3,i,4)?;
+        len=Convert.formatInto(edit digits,i+1)?;
+        do item(220+i,c,s,options[5]==i+1,digits[0..len])?;
+    }
+    0;
+}
+embeddedInput(b:L.Box,s:W.Style)? noalloc = {
+    box=center(b,336,130);
+    top=L.Box(box.x,box.y,box.width,36);
+    isType("ComboBoxItem")=>item(200,center(b,220,38),s,model[0]!=0,"按名称排序")?;
+    isType("RibbonTextBox") or isType("EditorTextHint")=> {
+        do field(120,L.Box(box.x,box.y+42,box.width,38),s,"编辑文本")?;
+        when isType("RibbonTextBox") {do label(244,top,14,s.secondary,"文档标题")?;}
+        when isType("EditorTextHint") and indexState[10]==0 {do label(244,L.Box(box.x+12,box.y+43,box.width-26,36),14,s.secondary,"键入内容以隐藏提示")?;}
+        0;
+    }
+    isType("EditControlView") or isType("RichTextBoxView")=> {
+        do field(120,top,s,"编辑内容")?;
+        region=L.Box(box.x,box.y+42,box.width,box.height-42);
+        do pill(region,6,s.base)?;
+        when isType("EditControlView") {do num(245,L.Box(region.x,region.y,28,32),13,s.secondary,1)?;}
+        indexState[10]==0=>0;
+        c=L.Box(region.x+30,region.y,region.width-38,34);
+        node(246,A.label,pick(isType("RichTextBoxView"),A.bold,0),c,16,s.text,value[0..indexState[10]],"")?;
+    }
+    isType("EditorSyntaxPreviewView")=> {
+        do field(120,top,s,"表达式")?;
+        do node(243,A.label,A.bold,L.Box(box.x,box.y+50,66,34),16,s.accent,"main =","")?;
+        indexState[10]==0=>0;
+        label(244,L.Box(box.x+70,box.y+50,box.width-70,34),16,s.text,value[0..indexState[10]])?;
+    }
+    isType("PropertyGridEditor") or isType("PropertyGridRow")=> {
+        do label(221,top,15,s.secondary,"控件属性")?;
+        line=L.Box(box.x,box.y+40,box.width,42);
+        when isType("PropertyGridEditor") {
+            do field(120,L.Box(line.x,line.y,line.width-72,40),s,"名称")?;
+            do button(200,L.Box(line.x+line.width-66,line.y,66,40),s,true,"应用")?;
+            len=X.cellText(edit digits,recordsData,64,0)?;
+            do caption(231,L.Box(box.x,box.y+90,box.width,36),15,s.text,digits[0..len])?;
+        }
+        when isType("PropertyGridRow") {do F.choice(edit tree,edit frame,200,1,0,line,s,F.toggleSwitch,model[0]==0,"可见")?;}
+        0;
+    }
+    0;
+}
+inputPart() noalloc = isType("ComboBoxItem") or isType("RibbonTextBox") or isType("EditorTextHint") or isType("EditControlView") or isType("RichTextBoxView") or isType("EditorSyntaxPreviewView") or isType("PropertyGridEditor") or isType("PropertyGridRow");
+partEvent(id)? noalloc = {
+    when id==200 {
+        model[0] -> model[0]^1;
+        model[26] -> model[26]+1;
+        model[27] -> options[28];
+        when isType("PropertyGridEditor") and indexState[10]>0 and indexState[10]<64 {do X.editCell(edit recordsData,64,0,value[0..indexState[10]])?;}
+    }
+    0;
+}

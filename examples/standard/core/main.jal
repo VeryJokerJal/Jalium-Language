@@ -1,0 +1,30 @@
+// Read up to eight decimal numbers, one per line. Print their maximum.
+// All storage belongs to this application. A blank line ends the batch.
+buffer line[32];
+buffer digits[10];
+buffer numbers[9]:u32;
+
+finish()? noalloc = {
+    n = Collections.size(numbers)?;
+    n == 0 => fail 66;
+    best [i = 0, largest = 0] = {
+        i == n => largest;
+        next i + 1, Math.max(largest, Collections.at(numbers, i)?);
+    };
+    do Memory.fill(edit digits, 0)?;
+    count = Convert.formatInto(edit digits, best)?;
+    do Console.writeLine(digits[0..count]);
+    0;
+}
+
+lineError(code) noalloc = { code == 66 => 0; 256+code; }
+
+main noalloc [round = 0] = {
+    length = Console.readLineInto(edit line) catch error => lineError(error);
+    length > line.size => length-256;
+    src = line[0..length];
+    Text.byteLength(src) == 0 => finish()?;
+    number = Convert.parseU32(src)?;
+    do Collections.append(edit numbers, number)?;
+    next round + 1;
+}

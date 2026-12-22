@@ -1,0 +1,50 @@
+module UI.Accessibility {
+    use UI.Drawing;
+    use UI.Layout;
+    use Text;
+    group = 1;
+    label = 2;
+    button = 3;
+    toggle = 4;
+    field = 5;
+    heading = 6;
+    status = 7;
+    image = 8;
+    tab = 9;
+    item = 10;
+    branch = 11;
+    menuItem = 12;
+    dialog = 13;
+    openText = 14;
+    saveText = 15;
+    disabled = 1;
+    selected = 2;
+    focus = 4;
+    centered = 8;
+    bold = 16;
+    expanded = 32; // branch
+    italic = 32; // text label
+    hidden = 64;
+    selectable = 128;
+    focusable(role) noalloc = role>=button and role<=field or role>=tab and role<=menuItem or role==openText or role==saveText;
+    _valid(s:[u8]) noalloc = {
+        !Text.validateUtf8(s) => false;
+        each c in s { c==0 => false; }
+        true;
+    }
+    node(edit dst:[u8],id,parent,role,flags,b:Layout.Box,size,color,name:[u8],value:[u8])? noalloc = {
+        id==0 or id>65535 or parent>65535 or parent==id or role<1 or role>saveText or flags>255 => fail 65;
+        size==0 or size>512 or name.size==0 or name.size>4096 or value.size>4096 => fail 65;
+        !_valid(name) or !_valid(value) or dst.size<16 => fail 65;
+        p=dst[0:le32];
+        p>dst.size or dst.size-p<40+name.size+value.size => fail 75;
+        at=Drawing.command(edit dst,6,b.x,b.y,b.width,b.height,id|parent<<16,role|flags<<8|size<<16,name.size)?;
+        dst[at:le32] -> color;
+        dst[at+4:le32] -> value.size;
+        each i,c in name { dst[at+8+i] -> c; }
+        each i,c in value { dst[at+8+name.size+i] -> c; }
+        n=at+8+name.size+value.size;
+        dst[0:le32] -> n;
+        n;
+    }
+}

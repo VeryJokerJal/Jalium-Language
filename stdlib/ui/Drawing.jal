@@ -1,0 +1,93 @@
+module UI.Drawing {
+    // Each frame owns its bytes, including UTF-8 payloads. The first
+    // word is the committed end. A failed append never advances it.
+    beginFrame(edit dst:[u8],state,background)? noalloc = {
+        dst.size<16 => fail 75;
+        dst[0:le32] -> 16;
+        dst[4:le32] -> le"JUI1";
+        dst[8:le32] -> state;
+        dst[12:le32] -> background;
+        16;
+    }
+    command(edit dst:[u8],op,x,y,w,h,a,b,r)? noalloc = {
+        dst.size<16 => fail 75;
+        p=dst[0:le32];
+        p<16 or p>dst.size or dst.size-p<32 => fail 75;
+        x>65535 or y>65535 or w>65535 or h>65535 or r>65535 => fail 65;
+        dst[p:le32] -> op;
+        dst[p+4:le32] -> x;
+        dst[p+8:le32] -> y;
+        dst[p+12:le32] -> w;
+        dst[p+16:le32] -> h;
+        dst[p+20:le32] -> a;
+        dst[p+24:le32] -> b;
+        dst[p+28:le32] -> r;
+        dst[0:le32] -> p+32;
+        p+32;
+    }
+    rect(edit dst:[u8],x,y,w,h,color)? noalloc = command(edit dst,1,x,y,w,h,color,color,0)?;
+    rounded(edit dst:[u8],x,y,w,h,r,color)? noalloc = command(edit dst,1,x,y,w,h,color,color,r)?;
+    gradient(edit dst:[u8],x,y,w,h,top,bottom)? noalloc = command(edit dst,1,x,y,w,h,top,bottom,0)?;
+    clip(edit dst:[u8],x,y,w,h)? noalloc = command(edit dst,2,x,y,w,h,0,0,0)?;
+    restore(edit dst:[u8])? noalloc = command(edit dst,3,0,0,0,0,0,0,0)?;
+    text(edit dst:[u8],x,y,size,color,utf8:[u8])? noalloc = {
+        dst.size<16 or utf8.size>4096 or size==0 or size>512 => fail 65;
+        p=dst[0:le32];
+        p>dst.size or dst.size-p<32+utf8.size => fail 75;
+        at=command(edit dst,4,x,y,utf8.size,size,color,color,0)?;
+        each i<utf8.size { dst[at+i] -> utf8[i]; }
+        dst[0:le32] -> at+utf8.size;
+        at+utf8.size;
+    }
+    // A column-major grid of (vertical position, ARGB) pairs. Columns
+    // are evenly spaced. Positions are in ten-thousandths of box height.
+    mesh(edit dst:[u8],x,y,w,h,columns,rows,grain,stops:[u32])? noalloc = {
+        dst.size<16 or w==0 or h==0 or columns<2 or columns>256 or rows<2 or rows>32 or grain>1000 => fail 65;
+        n=columns*rows*2;
+        stops.size!=n => fail 65;
+        p=dst[0:le32];
+        p>dst.size or dst.size-p<32+n*4 => fail 75;
+        each i<n/2 {
+            stops[i*2]>65535 or i%rows!=0 and stops[i*2]<stops[i*2-2] => fail 65;
+        }
+        base=command(edit dst,9,x,y,w,h,columns,rows,grain)?;
+        each i<n {dst[base+4*i:le32] -> stops[i];}
+        dst[0:le32] -> base+n*4;
+        base+n*4;
+    }
+    record Transform(x,y,scale);
+    map(t:Transform,x)? noalloc = x*t.scale/1000;
+    transformed(edit dst:[u8],t:Transform,x,y,w,h,color)? noalloc =
+        rect(edit dst,t.x+map(t,x)?,t.y+map(t,y)?,map(t,w)?,map(t,h)?,color)?;
+    _delta(a,b) noalloc = {a>b=>a-b;b-a;}
+    _lerp(a,b,i,n) noalloc = {a>b=>a-(a-b)*i/n;a+(b-a)*i/n;}
+    // Rasterize connected segments with the existing rectangle primitives.
+    line(edit dst:[u8],x,y,toX,toY,weight,color)? noalloc = {
+        x>65535 or y>65535 or toX>65535 or toY>65535 or weight==0 or weight>512 => fail 65;
+        dx=_delta(x,toX);
+        dy=_delta(y,toY);
+        dy==0 => {left={x<toX=>x;toX;};rect(edit dst,left,y,dx+1,weight,color)?;}
+        dx==0 => {top={y<toY=>y;toY;};rect(edit dst,x,top,weight,dy+1,color)?;}
+        steps={dx>dy=>dx;dy;};
+        dst.size<16 or dst[0:le32]>dst.size or dst.size-dst[0:le32]<(steps+1)*32 => fail 75;
+        each i<steps+1 {
+            do rect(edit dst,_lerp(x,toX,i,steps),_lerp(y,toY,i,steps),weight,weight,color)?;
+        }
+        dst[0:le32];
+    }
+    path(edit dst:[u8],points:[u32],weight,color)? noalloc = {
+        points.size<4 or points.size%2!=0 => fail 65;
+        each i<points.size/2-1 {
+            at=i*2;
+            do line(edit dst,points[at],points[at+1],points[at+2],points[at+3],weight,color)?;
+        }
+        dst[0:le32];
+    }
+    image(edit dst:[u8],x,y,columns,cell,pixels:[u32])? noalloc = {
+        columns==0 or cell==0 or pixels.size%columns!=0 => fail 65;
+        each i,c in pixels {
+            when c>>24!=0 { do rect(edit dst,x+i%columns*cell,y+i/columns*cell,cell,cell,c)?; }
+        }
+        dst[0:le32];
+    }
+}

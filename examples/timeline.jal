@@ -1,0 +1,170 @@
+// A save is a sequence of A commands sorted by track and time.
+// Each track can contain disjoint half-open intervals in [0, 1000000].
+object Clip(lane, first, ticks, source) {
+    track() = lane;
+    start() = first;
+    duration() = ticks;
+    offset() = source;
+    end() = first + ticks;
+
+    keepFirst(length) -> { ticks -> length; }
+    dropFirst(length) -> {
+        first -> first + length, ticks -> ticks - length, source -> source + length;
+    }
+    place(track, start) -> { lane -> track, first -> start; }
+}
+
+buffer clips[32]:Clip;
+snapshot undo[32]:Clip;
+snapshot redo[32]:Clip;
+buffer history[1];
+
+checkpoint() = {
+    undo -> copy clips;
+    history[0] -> 1;
+    0;
+}
+
+fits(id, track, start, length) = {
+    start > 1_000_000 - length => false;
+    each i, other in clips {
+        when i != id and other.duration() != 0 and other.track() == track {
+            start < other.end() and start + length > other.start() => false;
+        }
+    }
+    true;
+}
+
+add(id, c:Clip) = {
+    id >= clips.size or c.track() >= 8 or clips[id].duration() != 0 => false;
+    c.duration() == 0 or c.offset() + c.duration() > 1_000_000 => false;
+    !fits(id, c.track(), c.start(), c.duration()) => false;
+    do checkpoint();
+    clips[id] -> c;
+    true;
+}
+
+split(id, time, child) = {
+    id >= clips.size or child >= clips.size or clips[child].duration() != 0 => false;
+    c = clips[id];
+    time <= c.start() => false;
+    delta = time - c.start();
+    delta >= c.duration() => false;
+    // Both pieces start from c. The second keeps the source offset
+    // at the cut, even after the first piece has been shortened.
+    do checkpoint();
+    edit clips[id].keepFirst(delta);
+    clips[child] -> c.dropFirst(delta);
+    true;
+}
+
+distance(a, b) = { a > b => a - b; b - a; }
+
+// Try both edges of every neighbour. Prefer the closest legal position,
+// with an earlier start breaking a tie. Use the raw position if none fit.
+snap(id, track, requested, length, tolerance) = {
+    best := requested;
+    gap := tolerance + 1;
+    each i, other in clips {
+        when i != id and other.duration() != 0 and other.track() == track {
+            each edge < 2 {
+                candidate = {
+                    edge == 0 => other.end();
+                    other.start() < length => 0xffff_ffff;
+                    other.start() - length;
+                };
+                d = distance(candidate, requested);
+                when d <= tolerance and (d < gap or d == gap and candidate < best)
+                     and fits(id, track, candidate, length) {
+                    best -> candidate, gap -> d;
+                }
+            }
+        }
+    }
+    best;
+}
+
+move(id, track, requested, tolerance) = {
+    id >= clips.size or track >= 8 => false;
+    c = clips[id];
+    c.duration() == 0 => false;
+    start = snap(id, track, requested, c.duration(), tolerance);
+    !fits(id, track, start, c.duration()) => false;
+    c.track() == track and start == c.start() => true;
+    do checkpoint();
+    edit clips[id].place(track, start);
+    true;
+}
+
+number(last:bool) [value = 0, digits = 0] = {
+    ch = read;
+    ch >= '0' and ch <= '9' => {
+        n = value * 10 + ch - '0';
+        n > 1_000_000 => stop 65;
+        next n, digits + 1;
+    }
+    ch == ' ' or ch == '\t' => {
+        digits != 0 and !last => value;
+        next value, digits;
+    }
+    digits == 0 or !last => stop 65;
+    ch == '\n' or ch == '\r' or ch == 256 => value;
+    stop 65;
+}
+
+digitsOf(n) = {
+    when n >= 10 { do digitsOf(n / 10); }
+    write '0' + n % 10;
+    0;
+}
+field(n) = { write ' '; digitsOf(n); }
+
+saveTrack(track) [from = 0] = {
+    best := 1_000_001;
+    id := clips.size;
+    each i, clip in clips {
+        when clip.duration() != 0 and clip.track() == track {
+            at = clip.start();
+            when at >= from and at < best { best -> at, id -> i; }
+        }
+    }
+    id == clips.size => 0;
+    write 'A';
+    do field(id);
+    do field(track);
+    do field(best);
+    length = clips[id].duration();
+    do field(length);
+    do field(clips[id].offset());
+    write '\n';
+    next best + length;
+}
+
+command(op) = {
+    op == 'A' => add(number(false), Clip(number(false), number(false), number(false), number(true)));
+    op == 'S' => split(number(false), number(false), number(true));
+    op == 'M' => move(number(false), number(false), number(false), number(true));
+    end = read;
+    end != '\n' and end != '\r' and end != 256 => stop 65;
+    op == 'P' => { each i < 8 { do saveTrack(i); } true; }
+    op == 'U' and history[0] == 1 => {
+        redo -> copy clips;
+        clips -> copy undo;
+        history[0] -> 2;
+        true;
+    }
+    op == 'R' and history[0] == 2 => {
+        clips -> copy redo;
+        history[0] -> 1;
+        true;
+    }
+    op == 'U' or op == 'R' => false;
+    stop 65;
+}
+
+main noalloc [op = read] = {
+    op == 256 => 0;
+    op == '\n' or op == '\r' => next read;
+    when !command(op) { print "conflict"; }
+    next read;
+}

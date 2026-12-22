@@ -1,0 +1,168 @@
+// J0 in Jalium. The instruction stream, data and output cannot alias the
+// value stack, return stack, or 26 registers. Stack cursors count words.
+KiB = 1024;
+region = 8 * KiB * KiB;
+buffer packet[region];
+buffer data[region];
+buffer output[region];
+buffer values[16 * KiB]:u32;
+buffer returns[8 * KiB]:u32;
+buffer registers[26]:u32;
+
+flush(cursor, status) = {
+    write from output[0..cursor];
+    status;
+}
+
+skip(code:[u8], at) [i = at, depth = 1] = {
+    depth == 0 => i;
+    i == code.size => code.size + 1;
+    op = code[i];
+    op == '[' => next i + 1, depth + 1;
+    op == ']' => next i + 1, depth - 1;
+    next i + 1, depth;
+}
+
+run(size, limit) [pc = 0, input = limit + 1, cursor = 0, sp = 0, rp = 0] = {
+    pc == limit => flush(cursor, 0);
+    pc > limit => 70;
+    op = packet[pc];
+    at = pc + 1;
+    op <= ' ' => next at, input, cursor, sp, rp;
+    op == ']' => next at, input, cursor, sp, rp;
+
+    // Decimal literals, register reads and input each push one value.
+    op >= '0' and op <= '9' => {
+        sp == values.size => 70;
+        value := op - '0';
+        end [i = at] = {
+            packet[i] < '0' or packet[i] > '9' => i;
+            digit = packet[i] - '0';
+            value -> value *% 10 +% digit;
+            next i + 1;
+        };
+        values[sp] -> value;
+        next end, input, cursor, sp + 1, rp;
+    }
+    op >= 'a' and op <= 'z' => {
+        sp == values.size => 70;
+        values[sp] -> registers[op - 'a'];
+        next at, input, cursor, sp + 1, rp;
+    }
+    op == '$' => {
+        sp == values.size => 70;
+        input >= size => {
+            values[sp] -> 256;
+            next at, input, cursor, sp + 1, rp;
+        }
+        values[sp] -> packet[input];
+        next at, input + 1, cursor, sp + 1, rp;
+    }
+    op == '{' => {
+        rp == returns.size => 70;
+        returns[rp] -> at;
+        next at, input, cursor, sp, rp + 1;
+    }
+    op == ')' => {
+        rp == 0 => 70;
+        next returns[rp - 1], input, cursor, sp, rp - 1;
+    }
+
+    sp == 0 => 70;
+    a = values[sp - 1];
+    op >= 'A' and op <= 'Z' => {
+        registers[op - 'A'] -> a;
+        next at, input, cursor, sp - 1, rp;
+    }
+    op == '!' => flush(cursor, a);
+    op == '#' => {
+        cursor == output.size => 70;
+        output[cursor] -> a;
+        next at, input, cursor + 1, sp - 1, rp;
+    }
+    op == ',' => next at, input, cursor, sp - 1, rp;
+    op == '?' => {
+        sp == values.size => 70;
+        values[sp] -> a;
+        next at, input, cursor, sp + 1, rp;
+    }
+    op == '@' => {
+        a > data.size - 4 => 70;
+        values[sp - 1] -> data[a:le32];
+        next at, input, cursor, sp, rp;
+    }
+    op == '.' => {
+        a >= data.size => 70;
+        values[sp - 1] -> data[a];
+        next at, input, cursor, sp, rp;
+    }
+    op == '[' => {
+        a == 0 => next skip(packet[0..limit], at), input, cursor, sp - 1, rp;
+        next at, input, cursor, sp - 1, rp;
+    }
+    op == '}' => {
+        rp == 0 => 70;
+        a == 0 => next at, input, cursor, sp - 1, rp - 1;
+        next returns[rp - 1], input, cursor, sp - 1, rp;
+    }
+    op == '(' => {
+        rp == returns.size => 70;
+        a > limit => 70;
+        returns[rp] -> at;
+        next a, input, cursor, sp - 1, rp + 1;
+    }
+    op == '_' => next a, input, cursor, sp - 1, rp;
+
+    sp == 1 => 70;
+    b = values[sp - 2];
+    op == ':' => {
+        a > data.size - 4 => 70;
+        data[a:le32] -> b;
+        next at, input, cursor, sp - 2, rp;
+    }
+    op == ';' => {
+        a >= data.size => 70;
+        data[a] -> b;
+        next at, input, cursor, sp - 2, rp;
+    }
+    op == '\\' => {
+        values[sp - 2] -> a;
+        values[sp - 1] -> b;
+        next at, input, cursor, sp, rp;
+    }
+    when a == 0 {
+        op == '/' => 70;
+        op == '%' => 70;
+    }
+    valid := true;
+    result = {
+        op == '+' => b +% a;
+        op == '-' => b -% a;
+        op == '*' => b *% a;
+        op == '/' => b / a;
+        op == '%' => b % a;
+        op == '&' => b & a;
+        op == '|' => b | a;
+        op == '^' => b ^ a;
+        op == '<' => { b < a => 1; 0; }
+        op == '>' => { b > a => 1; 0; }
+        op == '=' => { b == a => 1; 0; }
+        op == '~' => b >> a;
+        op == '`' => b << a;
+        valid -> false;
+        0;
+    };
+    !valid => 70;
+    values[sp - 2] -> result;
+    next at, input, cursor, sp - 1, rp;
+}
+
+main noalloc = {
+    size = read into packet[0..packet.size - 1];
+    size == packet.size - 1 and read != 256 => 70;
+    limit [i = 0] = {
+        i == size or packet[i] == 0 => i;
+        next i + 1;
+    };
+    run(size, limit);
+}

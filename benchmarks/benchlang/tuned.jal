@@ -1,0 +1,632 @@
+// Local, non-ranking port of the seven workloads, paired with tuned.cpp.
+use Std.Convert;
+use Std.Text;
+module Sample {
+    bases = 3000000;
+    // Each of the five independent lanes contributes at least six bases.
+    width = (bases-6)/5;
+}
+record Wide(hi,lo);
+record Node(item,left,right);
+record Entry(key,count);
+object AddOp(p) { apply(a) = a+%p; }
+object XorOp(p) { apply(a) = a ^ p; }
+object MulOp(p) { apply(a) = a*%p; }
+object ShiftOp(p) { apply(a) = (a ^ (a >> 5))+%p; }
+object RotateOp(p) { apply(a) = ((a << 3) | (a >> 29)) ^ p; }
+object NotOp(p) { apply(a) = (a ^ 0xffffffff)+%p; }
+role Op = AddOp | XorOp | MulOp | ShiftOp | RotateOp | NotOp;
+record Group(square,
+    m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15,
+    t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,t10,t11,t12,t13,t14,t15);
+record Query(key,link);
+// Six bases select a bin. The remaining twelve fit in a 24-bit word.
+// Keep the small, frequently addressed tables at the start of the arena.
+buffer bins[4096]:u32;
+buffer tails[4096]:u32;
+buffer short[4096]:u32;
+buffer heads[4096]:u32;
+buffer line[49152];
+buffer tokens[4096]:Text.Range;
+buffer wheel[5760]:u32;
+buffer factors[512]:u32;
+buffer factorGroups[32]:Group;
+buffer total[1]:Wide;
+buffer requests[1025]:Query;
+list ops[64]:Op;
+buffer packed[3000000]:u32;
+buffer dna[3000018];
+list nodes[2228224]:Node;
+buffer slots[3000000]:Entry;
+
+// The grid step is exact in binary64. Start at z(1) and add
+// the first-hit counts of eight independent points in each row.
+firstEscape(cx:f64,cy:f64) [x=cx,y=cy,i=1] = {
+    i == 256 => i;
+    xx = x*x;
+    yy = y*y;
+    xx+yy > 4.0 => i;
+    next xx-yy+cx, (x+x)*y+cy, i+1;
+}
+escape(cx:f64,cy:f64) = {
+    step = 3.0 / 2048.0;
+    p1 = cx+step;
+    p2 = p1+step;
+    p3 = p2+step;
+    p4 = p3+step;
+    p5 = p4+step;
+    p6 = p5+step;
+    p7 = p6+step;
+    firstEscape(cx,cy)+firstEscape(p1,cy)+firstEscape(p2,cy)+firstEscape(p3,cy)+
+    firstEscape(p4,cy)+firstEscape(p5,cy)+firstEscape(p6,cy)+firstEscape(p7,cy);
+}
+mandelbrot(rows) = {
+    totalSum := 0;
+    each py < rows {
+        cy = f64.cast(py) / 2048.0 * 3.0 - 1.5;
+        each group < 256 {
+            cx = f64.cast(group*8) / 2048.0 * 3.0 - 2.0;
+            it = escape(cx,cy);
+            totalSum -> totalSum+it;
+        }
+    }
+    totalSum;
+}
+
+addWide(a:Wide,h,l) = {
+    carry = { a.lo+%l < l => 1; 0; };
+    Wide(a.hi+%h+%carry,a.lo+%l);
+}
+decimal(h,l) = {
+    first = (h%10 << 16) | (l >> 16);
+    last = (first%10 << 16) | (l & 65535);
+    when h != 0 or l >= 10 {
+        do decimal(h/10, (first/10 << 16) | (last/10));
+    }
+    write '0'+last%10;
+    0;
+}
+report(n:Wide) = { do decimal(n.hi,n.lo); write '\n'; 0; }
+random(x) pure = {
+    y = x ^ (x << 13);
+    z = y ^ (y >> 17);
+    z ^ (z << 5);
+}
+// Trial divisibility with odd divisors. Each iteration doubles the
+// number of correct low bits of p*inv. A multiple p*k maps to k,
+// with 0 <= k <= floor((2^32-1)/p). Multiplication by inv permutes
+// the words, so exactly the multiples map into that interval.
+inverse(p) = {
+    inv := 1;
+    each i < 5 { inv -> inv*%(2-%(p*%inv)); }
+    inv;
+}
+multiplier(i) = inverse(factors[i]);
+threshold(i) = 0xffffffff/factors[i];
+candidate(n) [j=0] = {
+    p = factorGroups[j];
+    p.square > n => 1;
+    n*%p.m0 <= p.t0 => 0;
+    n*%p.m1 <= p.t1 => 0;
+    n*%p.m2 <= p.t2 => 0;
+    n*%p.m3 <= p.t3 => 0;
+    n*%p.m4 <= p.t4 => 0;
+    n*%p.m5 <= p.t5 => 0;
+    n*%p.m6 <= p.t6 => 0;
+    n*%p.m7 <= p.t7 => 0;
+    n*%p.m8 <= p.t8 => 0;
+    n*%p.m9 <= p.t9 => 0;
+    n*%p.m10 <= p.t10 => 0;
+    n*%p.m11 <= p.t11 => 0;
+    n*%p.m12 <= p.t12 => 0;
+    n*%p.m13 <= p.t13 => 0;
+    n*%p.m14 <= p.t14 => 0;
+    n*%p.m15 <= p.t15 => 0;
+    next j+%1;
+}
+primes() = {
+    used := 0;
+    // The last full group starts above sqrt(8000000). The first
+    // ends below 17*17, so no group can reject a prime as its own divisor.
+    each n in 17..3456 {
+        ok [d=2] = {
+            d*%d > n => true;
+            n%d == 0 => false;
+            next d+%1;
+        };
+        when ok { factors[used] -> n; used -> used+1; }
+    }
+    each j < used/16 {
+        i = j*16;
+        factorGroups[j] -> Group(factors[i]*factors[i],
+            multiplier(i+0),multiplier(i+1),multiplier(i+2),multiplier(i+3),
+            multiplier(i+4),multiplier(i+5),multiplier(i+6),multiplier(i+7),
+            multiplier(i+8),multiplier(i+9),multiplier(i+10),multiplier(i+11),
+            multiplier(i+12),multiplier(i+13),multiplier(i+14),multiplier(i+15),
+            threshold(i+0),threshold(i+1),threshold(i+2),threshold(i+3),
+            threshold(i+4),threshold(i+5),threshold(i+6),threshold(i+7),
+            threshold(i+8),threshold(i+9),threshold(i+10),threshold(i+11),
+            threshold(i+12),threshold(i+13),threshold(i+14),threshold(i+15));
+    }
+
+    // 30030 = 2*3*5*7*11*13. Count those six primes once,
+    // then visit the 5760 coprime offsets in each period.
+    offsets := 0;
+    each v in 17..30047 {
+        when v%2 != 0 and v%3 != 0 and v%5 != 0 and v%7 != 0 and v%11 != 0 and v%13 != 0 {
+            wheel[offsets] -> v;
+            offsets -> offsets+%1;
+        }
+    }
+    count := 6;
+    each i < 8000000/30030 {
+        base = i*%30030;
+        each j < offsets {
+            v = base+%wheel[j];
+            hit = candidate(v);
+            count -> count+%hit;
+        }
+    }
+    last = (8000000/30030)*30030;
+    each j < offsets {
+        v = last+%wheel[j];
+        when v < 8000000 {
+            hit = candidate(v);
+            count -> count+%hit;
+        }
+    }
+    count;
+}
+fib(n) = { n < 2 => n; fib(n-1)+fib(n-2); }
+
+// Breadth-first allocation keeps every child pair adjacent. The checksum
+// reads both stored child indices. The persistent prefix stays live while
+// a complete temporary suffix is constructed, visited and released.
+tree(item,depth) = {
+    root = nodes.size;
+    each level < depth {
+        width = 1 << level;
+        base = (item << level)+%width-%1;
+        first = root+%(2*%width)-%1;
+        each i < width {
+            left = first+%2*%i;
+            nodes[] -> Node(base+%i,left,left+%1);
+        }
+    }
+    leaves = 1 << depth;
+    base = (item << depth)+%leaves-%1;
+    each i < leaves { nodes[] -> Node(base+%i,0,0); }
+    root;
+}
+accumulate(h,l) = {
+    result = addWide(total[0],h,l);
+    total[0] -> result;
+    0;
+}
+visit(root,depth) = {
+    // Each node is below 2^21, so a block of 512 pairs fits in u32.
+    count = (1 << depth)-1;
+    do accumulate(0,nodes[root].item);
+    each block < (count+511)/512 {
+        begin = block*%512;
+        end = { begin+%512 > count => count; begin+%512; };
+        subtotal := 0;
+        each i in begin..end {
+            node = nodes[root+%i];
+            subtotal -> subtotal+%nodes[node.left].item+%nodes[node.right].item;
+        }
+        do accumulate(0,subtotal);
+    }
+    0;
+}
+trees() = {
+    total[0] -> Wide(0,0);
+    persistent = tree(0,20);
+    prefix = nodes.size;
+    each stage < 7 {
+        depth = 4+2*stage;
+        each i < (1 << (20-depth)) {
+            do visit(tree(i+1,depth),depth);
+            nodes.size -> prefix;
+        }
+        do visit(persistent,20);
+    }
+    nodes.size -> 0;
+    total[0];
+}
+
+makeOp(k,p) = {
+    k == 0 => Op(AddOp(p));
+    k == 1 => Op(XorOp(p));
+    k == 2 => Op(MulOp(p));
+    k == 3 => Op(ShiftOp(p));
+    k == 4 => Op(RotateOp(p));
+    Op(NotOp(p));
+}
+dispatch() = {
+    x := 88675123;
+    each i < 64 {
+        x -> random(x);
+        ops[] -> makeOp(i%6,(x >> 16) | 1);
+    }
+    sum := Wide(0,0);
+    each j < 64000000 {
+        op = ops[((x >> 16) ^ x ^ j) & 63];
+        value = op.apply(x);
+        x -> value;
+        added = addWide(sum,0,x & 255);
+        sum -> added;
+    }
+    addWide(sum,0,x);
+}
+
+textBench()? = {
+    x := 521288629;
+    length := 0;
+    sum := Wide(0,0);
+    each round < 2000 {
+        pos := 0;
+        each i < 4096 {
+            x -> random(x);
+            value = (x >> 4) >> ((x & 7)*4);
+            when i != 0 { line[pos] -> ' '; pos -> pos+1; }
+            // The tentative sign is overwritten by the first digit when absent.
+            line[pos] -> '-';
+            // Values are 28-bit. Negation sets bit 31 exactly for nonzero values.
+            negative = ((x >> 3) & 1) & ((0-%value) >> 31);
+            pos -> pos+negative;
+            n = Convert.formatInto(edit line[pos..line.size],value)?;
+            pos -> pos+n;
+        }
+        length -> length+pos;
+        count = Text.splitByteInto(edit tokens,line[0..pos],' ')?;
+        count != 4096 => fail 65;
+        each j < count {
+            token = tokens[j];
+            // Tokens contain only an optional '-' followed by digits.
+            sign = (line[token.start] -% '0') >> 31;
+            v = Convert.parseU32(line[token.start+sign..token.end])?;
+            amount = (v ^ (0-%sign))+%sign;
+            result = addWide(sum,0-%sign,amount);
+            sum -> result;
+        }
+    }
+    sum.hi >= 0x80000000 => addWide(Wide(0xffffffff-sum.hi,0xffffffff-sum.lo),0,length+1);
+    addWide(sum,0,length);
+}
+
+// Dropping the last letter of each key yields all shorter windows
+// except for the single window ending at the last byte.
+lookup(i,k) = {
+    bits := 0;
+    each j < k { bits -> (bits << 2) | dna[i+%j]; }
+    short[bits];
+}
+square(n) = {
+    a = n >> 16; b = n & 65535;
+    cross = 2*a*b + ((b*b) >> 16);
+    do accumulate(a*a+(cross >> 16),n*%n);
+    0;
+}
+reportShort(k) = {
+    each p < 1024 {
+        value = lookup(p*((Sample.bases-18)/1023),k);
+        do accumulate(0,(p+1)*value);
+    }
+    do accumulate(0,lookup(Sample.bases,k));
+    each index < (1 << (2*k)) {
+        n = short[index];
+        when n != 0 {
+            do square(n);
+            do accumulate(0,1);
+        }
+    }
+    0;
+}
+shortKeys() = {
+    short -> copy bins;
+    each i in Sample.bases-11..Sample.bases-5 {
+        key := 0;
+        each j < 6 { key -> (key << 2) | dna[i+%j]; }
+        short[key] -> short[key]+%1;
+    }
+    do reportShort(6);
+    each t < 5 {
+        k = 5-t;
+        each i < (1 << (2*k)) {
+            j = i*4;
+            short[i] -> short[j]+short[j+1]+short[j+2]+short[j+3];
+        }
+        key := 0;
+        each j < k { key -> (key << 2) | dna[Sample.bases-k+j]; }
+        short[key] -> short[key]+%1;
+        when k != 5 { do reportShort(k); }
+    }
+    0;
+}
+request(i,probe) = {
+    key := 0;
+    bin := 0;
+    each j < 6 { bin -> (bin<<2) | dna[i+%j]; }
+    each j in 6..18 { key -> (key<<2) | dna[i+%j]; }
+    requests[probe] -> Query(key,heads[bin]);
+    heads[bin] -> probe+1;
+    0;
+}
+position(key,mask,capacity) [j=(key*%2654435769) & mask] = {
+    cell = slots[j];
+    cell.count == 0 or cell.key == key => j;
+    j+%1 == capacity => next 0;
+    next j+%1;
+}
+increase(key,mask,capacity) [j=(key*%2654435769) & mask] = {
+    cell = slots[j];
+    cell.count == 0 or cell.key == key => {
+        slots[j] -> Entry(key,cell.count+%1);
+        cell.count;
+    }
+    j+%1 == capacity => next 0;
+    next j+%1;
+}
+probes(mask,i,capacity) [p=heads[i]] = {
+    p == 0 => 0;
+    q = requests[p-1];
+    multiple = { p == 1025 => 1; p; };
+    head = tails[q.key >> 12];
+    when head >= 0x40000000 {
+        do accumulate(0,multiple);
+        when head == (q.key | 0x40000000) { do accumulate(0,multiple); }
+    }
+    when head < 0x40000000 {
+        do accumulate(0,multiple*head);
+        do accumulate(0,multiple*slots[position(q.key,mask,capacity)].count);
+    }
+    next q.link;
+}
+// Reserve the low 13 bits for 0 or 2*count-1. Each tag includes
+// bit zero, so (old+1)|tag updates that correction in one step.
+// A missing tag bit rules out a prior hit. Verify matches in full.
+makeTags() = {
+    // Step to the next larger mask of weight five. There are more
+    // than 4096 such words in 19 bits, so low is always nonzero.
+    mask := 31;
+    each n < 4096 {
+        short[(n*%2654435769) & 4095] -> (mask<<13) | 1;
+        low = mask & (0-%mask);
+        raised = mask+%low;
+        mask -> raised | (((mask^raised)>>2)/low);
+    }
+    0;
+}
+occurrences(start,end,value) = {
+    count := 0;
+    each j in start..end {
+        when packed[j] == value { count -> count+%1; }
+    }
+    count;
+}
+quickProbes(start,end,i) [p=heads[i]] = {
+    p == 0 => 0;
+    q = requests[p-1];
+    multiple = { p == 1025 => 1; p; };
+    count = ((tails[q.key>>12] & 8191)+1)>>1;
+    exact = occurrences(start,end,q.key);
+    do accumulate(0,multiple*(count+exact));
+    next q.link;
+}
+// With at most 4095 keys, neither the low counter nor the subtotal
+// (at most 2*4095^2) can overflow. Bound the cost of false positives.
+quickBin(start,end) = {
+    end-start > 4095 => 0xffffffff;
+    sum := 0;
+    hits := 0;
+    each p in start..end {
+        value = packed[p];
+        prefix = (value>>12) & 4095;
+        h = tails[prefix];
+        tag = short[value & 4095];
+        tails[prefix] -> (h+%1) | tag;
+        sum -> sum+%(h & 8191);
+        when (h & tag) == tag and value < 0x80000000 {
+            hits -> hits+%1;
+            hits > 8 => 0xffffffff;
+            b = occurrences(start,p,value);
+            sum -> sum+%(b<<1)-%((0-%b)>>31);
+        }
+    }
+    sum;
+}
+longKeys() = {
+    each p < 1024 { do request(p*((Sample.bases-18)/1023),p); }
+    do request(Sample.bases,1024);
+    do shortKeys();
+    do makeTags();
+    start := 0;
+    each i < 4096 {
+        n = bins[i];
+        bins[i] -> start;
+        start -> start+%n;
+    }
+    digit := 0;
+    key := 0;
+    each i < 5 { digit -> (digit<<2) | dna[i]; }
+    each i in 6..17 { key -> (key<<2) | dna[i]; }
+    // Bit 31 marks the final six prefixes without an 18-base key.
+    each i < Sample.bases-11 {
+        digit -> (digit<<2) | dna[i+%5];
+        key -> (key<<2) | dna[i+%17];
+        bin = digit & 4095;
+        at = bins[bin];
+        packed[at] -> (key & 0x00ffffff) | ((Sample.bases-18-%i) & 0x80000000);
+        bins[bin] -> at+%1;
+    }
+    start -> 0;
+    // Start with one distinct key and one occurrence per window.
+    // The second and subsequent visits add 2*previous-1 apiece.
+    // On the fallback path a lone prefix holds its complete key directly, tagged by bit 30.
+    // Below 256 the correction is at most 509 per key. With two
+    // windows per input position this partial sum always fits a word.
+    small := (Sample.bases-11)*2 + (Sample.bases-17)*2;
+    each i < 4096 {
+        end = bins[i];
+        when end != start {
+            correction = quickBin(start,end);
+            when correction != 0xffffffff {
+                do accumulate(0,correction);
+                do quickProbes(start,end,i);
+            }
+            when correction == 0xffffffff {
+                each p < 4096 { tails[p] -> 0; }
+                table [size=512] = {
+                    size >= 2097152 or size >= 2*(end-start) => size;
+                    next size*2;
+                };
+                // Any one bin has fewer than three million keys. Widen the
+                // probe span even for a mono-base string, leaving a free slot.
+                capacity = { end-start >= table => 3000000; table; };
+                mask = table-1;
+                each p in start..end {
+                    value = packed[p];
+                    prefix = (value>>12) & 4095;
+                    head = tails[prefix];
+                    when head == 0 { tails[prefix] -> value | 0x40000000; }
+                    when head != 0 {
+                        a = {
+                            head >= 0x40000000 => {
+                                when head < 0x80000000 { do increase(head & 0x00ffffff,mask,capacity); }
+                                1;
+                            }
+                            head;
+                        };
+                        tails[prefix] -> a+%1;
+                        when a < 256 { small -> small+%(a<<1)-%1; }
+                        when a >= 256 { do accumulate(0,2*a-1); }
+                        when value < 0x80000000 {
+                            b = increase(value,mask,capacity);
+                            when b < 256 { small -> small+%(b<<1)-%((0-%b)>>31); }
+                            when b >= 256 { do accumulate(0,2*b-1); }
+                        }
+                    }
+                }
+                do probes(mask,i,capacity);
+                each p < capacity { slots[p] -> Entry(0,0); }
+            }
+            start -> end;
+            each p < 4096 { tails[p] -> 0; }
+        }
+    }
+    accumulate(0,small);
+}
+// xorshift is linear in the state bits. Square its 32 columns
+// to advance by an arbitrary block length without reading the block.
+applyShift(state) = {
+    value := 0;
+    each i < 32 {
+        value -> value ^ (short[i] & (0-%((state >> i) & 1)));
+    }
+    value;
+}
+startAfter(state,n) = {
+    each i < 32 { short[i] -> random(1 << i); }
+    step [x=state,k=n] = {
+        k == 0 => x;
+        y = { (k&1) != 0 => applyShift(x); x; };
+        k == 1 => y;
+        each i < 32 { short[i+32] -> applyShift(short[i]); }
+        each i < 32 { short[i] -> short[i+32]; }
+        next y,k>>1;
+    };
+    step;
+}
+generate(seed) = {
+    x := seed;
+    lane1 := startAfter(x,Sample.width);
+    lane2 := startAfter(lane1,Sample.width);
+    lane3 := startAfter(lane2,Sample.width);
+    lane4 := startAfter(lane3,Sample.width);
+    each r < 256 { short[r] -> ((r+%179) >> 8)+%(r >> 7)+%((r+%77) >> 8); }
+    digit0 := 0;
+    digit1 := 0;
+    digit2 := 0;
+    digit3 := 0;
+    digit4 := 0;
+    symbol := 0;
+    each i < Sample.width {
+        x -> random(x);
+        symbol -> short[x >> 24];
+        dna[i] -> symbol;
+        digit0 -> ((digit0<<2) | symbol) & 4095;
+        bins[digit0] -> bins[digit0]+%1;
+        lane1 -> random(lane1);
+        symbol -> short[lane1 >> 24];
+        dna[i+%Sample.width] -> symbol;
+        digit1 -> ((digit1<<2) | symbol) & 4095;
+        bins[digit1] -> bins[digit1]+%1;
+        lane2 -> random(lane2);
+        symbol -> short[lane2 >> 24];
+        dna[i+%Sample.width*2] -> symbol;
+        digit2 -> ((digit2<<2) | symbol) & 4095;
+        bins[digit2] -> bins[digit2]+%1;
+        lane3 -> random(lane3);
+        symbol -> short[lane3 >> 24];
+        dna[i+%Sample.width*3] -> symbol;
+        digit3 -> ((digit3<<2) | symbol) & 4095;
+        bins[digit3] -> bins[digit3]+%1;
+        lane4 -> random(lane4);
+        symbol -> short[lane4 >> 24];
+        dna[i+%Sample.width*4] -> symbol;
+        digit4 -> ((digit4<<2) | symbol) & 4095;
+        bins[digit4] -> bins[digit4]+%1;
+    }
+    // Each lane contributed five incomplete prefixes with a
+    // leading zero. Remove these before joining neighboring lanes.
+    each lane < 5 {
+        digit := 0;
+        each j < 5 {
+            digit -> (digit<<2) | dna[lane*Sample.width+j];
+            bins[digit] -> bins[digit]-1;
+        }
+    }
+    x -> lane4;
+    each i in Sample.width*5..Sample.bases {
+        x -> random(x);
+        dna[i] -> short[x >> 24];
+    }
+    // Six trailing bytes are used by the longer keys. Count the
+    // windows across each block boundary and the partial block.
+    each lane in 1..6 {
+        edge = lane*Sample.width;
+        limit = { lane == 5 => Sample.bases-11; edge; };
+        each i in edge-5..limit {
+            digit := 0;
+            each j < 6 { digit -> (digit<<2) | dna[i+j]; }
+            bins[digit] -> bins[digit]+%1;
+        }
+    }
+    0;
+}
+knucleotide() = {
+    total[0] -> Wide(0,0);
+    do generate(123456789);
+    copy "GGTATTTTAATTTATAGT" into dna[Sample.bases];
+    each i in Sample.bases..Sample.bases+18 {
+        base = dna[i];
+        encoded = { base == 'A' => 0; base == 'C' => 1; base == 'G' => 2; 3; };
+        dna[i] -> encoded;
+    }
+    do longKeys();
+    total[0];
+}
+
+// One newline per workload lets the parent time this single native process.
+main = {
+    print "ready";
+    print primes();
+    print fib(43);
+    print mandelbrot(2048);
+    do report(trees());
+    do report(knucleotide());
+    do report(textBench()?);
+    do report(dispatch());
+    0;
+}

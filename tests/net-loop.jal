@@ -1,0 +1,35 @@
+use Std.Net.Tcp;
+use Std.Tasks;
+use Std.System;
+buffer b[6];
+collision(port)? noalloc = {
+    dup=Tcp.listen(Tcp.loopback,port)?;
+    Tcp.close(dup)?;
+}
+main noalloc = {
+    s=Tcp.listen(Tcp.loopback,0)?;
+    defer Tcp.dispose(s);
+    port=Tcp.port(s)?;
+    busy=collision(port) catch e=>e;
+    busy!=System.ioError => 1;
+    limit=Tasks.timeout(3000)?;
+    c=Tcp.connect(Tcp.loopback,port,limit)?;
+    defer Tcp.dispose(c);
+    do Tcp.wait(s,1,limit)?;
+    t=Tcp.accept(s)?;
+    defer Tcp.dispose(t);
+    do Tcp.writeAll(c,"hello",limit)?;
+    r=Tcp.readFully(t,edit b,Tasks.timeout(120)?);
+    r.count!=5 or r.error!=Tasks.timedOut or b[0..5]!="hello" => 2;
+    do Tcp.wait(c,2,limit)?;
+    do Tcp.shutdownWrite(c)?;
+    z=Tcp.readFully(t,edit b,limit);
+    z.count!=0 or z.error!=System.ended => 3;
+    do Tcp.writeAll(t,"answer",limit)?;
+    reply=Tcp.readFully(c,edit b,limit);
+    reply.error!=0 or b[0..6]!="answer" => 4;
+    do Tcp.close(t)?;
+    stale=Tcp.shutdownWrite(t) catch e=>e;
+    stale!=System.ioError => 5;
+    0;
+}

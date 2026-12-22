@@ -1,0 +1,1126 @@
+// Value objects. The private state is the prefix of a method's ordinary
+// argument list. Observations return a result and transitions return new
+// state. Calls and edits share the same implementation on every target.
+failObjectPolicy() = { do location(); print "methods under an object edit block need ? before ->"; stop 65; }
+failLawField() = { do location(); print "object keep needs a private u32 field or a nested object observation"; stop 65; }
+failObjectMethod() = { do location(); print "expected a method of this object, fields are private"; stop 65; }
+failObjectTarget() = { do location(); print "edit needs a mutable object and a transition"; stop 65; }
+failObjectAction() = { do location(); print "only a transition can change object state"; stop 65; }
+failObjectEffect() = { do location(); print "object actions require pure computation without I/O or external writes"; stop 65; }
+failObjectSelf() = { do location(); print "self is reserved inside object methods"; stop 65; }
+failObjectLaw() = { do location(); print "keep needs a zero-argument u32 observation on an object"; stop 65; }
+failBefore() = { do location(); print "before needs a private field or a named edit participant"; stop 65; }
+failObjectBlock() = { do location(); print "expected a nonempty edit check block with fail on rejection"; stop 65; }
+failObjectRole() = { do location(); print "expected an object type"; stop 65; }
+failObjectContract() = { do location(); print "incompatible methods in role"; stop 65; }
+failSolveArrow() = { do location(); print "write keep before a change with -> ?"; stop 65; }
+failSolveField() = { do location(); print "solve one private u32 field from exactly one object keep"; stop 65; }
+failSolveTarget() = { do location(); print "change fields of the selected object keep"; stop 65; }
+failSolveCount() = { do location(); print "object keep needs one participating equation per ?"; stop 65; }
+failSolveOrder() = { do location(); print "no equation can solve just one remaining ?"; stop 65; }
+failSolveElse() = { do location(); print "give an else branch for a computed failure code"; stop 65; }
+
+objectStart(id) = {
+    at = mem[id:le32];
+    mem[at:le32] == le"obje" and mem[at + 4] == 'c' and mem[at + 5] == 't'
+        and !isWord(mem[at + 6]) and isLetter(mem[gap(cursor(), false)]);
+}
+
+defineObject() = {
+    open = storageOpen();
+    type = layoutFields(18);
+    do need('{');
+    mem[1268:le32] -> type;
+    when word4(token(), le"edit") and mem[gap(cursor(), false)] == '{' {
+        do defineObjectLaw(type);
+    }
+    methods [n = 0] = {
+        token() == '}' => n;
+        token() == 256 => failCloseBrace();
+        raw = identifier();
+        member = moduleMember(type, raw);
+        do compileDefinition(member);
+        link = slot(type) - 8;
+        node = ruleEnd();
+        do appendPair(raw, mem[link:le32]);
+        mem[link:le32] -> node;
+        next n + 1;
+    };
+    methods == 0 => failObjectMethod();
+    mem[1268:le32] -> 0;
+    when open { mem[1272:le32] -> here(); }
+    do advance();
+    when token() == ';' { do advance(); }
+    0;
+}
+
+bindReceiver() = {
+    type = methodOwner();
+    type == 0 => 0;
+    token() != '(' => failObjectMethod();
+    bindFields(type);
+}
+bindFields(type) = {
+    width [i = 0] = {
+        i == flags(type) => i;
+        name = mem[slot(type) + 8 * i:le32];
+        do bindWords(name, fieldType(type, i), 0, 0);
+        next live();
+    };
+    mem[160:le32] -> width;
+    width;
+}
+readSelf() = {
+    type = methodOwner();
+    each i < flags(type) { do emit(103, 128 + arity() - i); }
+    type;
+}
+
+// The pure contract permits ordinary local computation and reads from
+// borrowed inputs. The callee check covers effects hidden behind a call.
+pureBody(start) [pos = start] = {
+    pos >= here() => 0;
+    kindByte = mem[Layout.pureEffects +% opcode(pos)];
+    when kindByte != 0 {
+        kindByte == 1 => failObjectEffect();
+        mem[1276] == 0 and (kindByte == 2 or (operand(pos) & 255) < 32) => failObjectEffect();
+    }
+    next pos +% 5;
+}
+methodContract(id) = {
+    when methodOwner() == 0 {
+        !word4(token(), le"pure") => 0;
+        do advance();
+    }
+    mem[id + 12:le32] -> flags(id) | 0x20000000;
+    mem[1192:le32] != 0 => failObjectEffect();
+    0;
+}
+// An edit block at the beginning of an object is one shared postcondition.
+// Its hidden function takes the proposed receiver then the old words
+// referenced by keep, returning the receiver and status. A proposal
+// therefore has the same behavior in a preview, a role or a group edit.
+objectLaw(type) = {
+    info = mem[slot(type) - 4:le32];
+    info > 1 => info;
+    0;
+}
+// The low byte identifies one saved input. Only a keep term contributes
+// to the inverse lookup in the high bits. A before(...) read may appear
+// on either side of the equation without making its inverse ambiguous.
+oldInput(index) = {
+    law = functionName();
+    offset = 128 + arity() - index;
+    offset >= arity() => failLawField();
+    entryAt = law + 16 + 8 * offset;
+    mem[entryAt] != 0 => entryAt;
+    n = mem[law:le32];
+    n + arity() >= 127 => failTooLarge();
+    mem[entryAt:le32] -> 129 + arity() + n;
+    mem[law + 20 + 8 * n:le32] -> offset;
+    mem[law:le32] -> n + 1;
+    entryAt;
+}
+lawField(index) = {
+    entryAt = oldInput(index);
+    mem[8200:le32] -> 1;
+    (mem[entryAt] << 16) | index;
+}
+lawSlot(index, width, n) = {
+    index <= 128 => index;
+    index > 128 + width => index - width;
+    index + n;
+}
+// During parsing the number of required old words is unknown. Move
+// those parameters to the end once it is known. The proposed value can
+// then flow directly from the transition or any early result into the
+// check without an intermediate copy. Only parameter reads can occur.
+orderLawInputs(frame, width, n) = {
+    n == 0 => 0;
+    each i in 1..(here() - frame) / 5 {
+        at = frame + i * 5;
+        when opcode(at) == 103 { do fix(at, lawSlot(operand(at), width, n)); }
+        when opcode(at) == 139 {
+            packed = operand(at);
+            left = lawSlot((packed >> 16) & 255, width, n);
+            right = lawSlot((packed >> 8) & 255, width, n);
+            do fix(at, (packed & 0xff00_00ff) | (left << 16) | (right << 8));
+        }
+    }
+    0;
+}
+// A method ending in a checked inverse needs no second evaluation of
+// the same equation. 1 means it is the complete policy. Also recognize
+// an optional single field comparison with a literal error. Any other
+// computation, guard order or exit keeps the regular shared checker.
+equationTail(at, checks) = {
+    at == 0 => 0;
+    checks == 1 => 1;
+    size = { isWasm() => 40; 35; };
+    checks != 2 or here() != at + size => 0;
+    opcode(at) != 103 or operand(at) <= 128 or operand(at) > 128 + arity() or opcode(at + 5) != 105 => 0;
+    op = opcode(at + 10);
+    op != 60 and op != 62 and (op < 1 or op > 4) => 0;
+    opcode(at + 15) != 90 or opcode(at + 20) != 89 => 0;
+    opcode(at + 25) != 105 or opcode(at + 30) != 82 => 0;
+    at;
+}
+defineObjectLaw(type) = {
+    do advance();
+    // A private descriptor outside the public method list. The units
+    // at +16 map field to before-slot and before-slot back to field.
+    law = ruleEnd();
+    width = flags(type);
+    frame = here();
+    previous = { mem[204] != 0 => saveLawFrame(frame); 0; };
+    do appendPair(0, 3);
+    // Bits 2..19 bound the saved equations. Bit 1 means no additional
+    // checks. Bit 0 belongs to the transition currently being compiled.
+    // A session still needs the nested-layout flag after the header
+    // replaces it with the policy address. Bit 20 is above the rule arena.
+    nested = mem[slot(type) - 4:le32];
+    do appendPair(frame, 0x2000_0002 | (nested << 20));
+    each i < width { do appendPair(0, 0); }
+    mem[slot(type) - 4:le32] -> law;
+    mem[172:le32] -> law;
+    do resetCallState();
+    mem[1172:le32] -> 0;
+    mem[1196:le32] -> ruleEnd();
+    mem[160:le32] -> 0;
+    do bindFields(type);
+    each i < width {
+        mem[binding(width - i - 1) + 8:le32] -> 129 + i;
+    }
+    mem[164:le32] -> 0;
+    do simple(70);
+    do enter();
+    do need('{');
+    token() == '}' => failObjectBlock();
+    first = ruleEnd();
+    mem[205] -> 6;
+    checks [n = 0] = {
+        token() == '}' => n;
+        token() == 256 => failCloseBrace();
+        before = ruleEnd();
+        do editCondition(6);
+        equation = ruleEnd() > before;
+        when !equation { mem[law + 12:le32] -> flags(law) & 0xffff_fffd; }
+        !word4(token(), le"fail") or kind(token()) != 0 => failObjectBlock();
+        do advance();
+        branch = simple(90);
+        start = here();
+        after = mem[gap(cursor(), false)];
+        direct = after == ';' or after == '}';
+        do requireInt(expression());
+        when direct and equation and here() == start + 5 and opcode(start) == 105 {
+            mem[before:le32] -> operand(start);
+        }
+        do returnFailure(start);
+        do endStatement();
+        do closeArm(branch);
+        when n == 0 and equation { mem[before + 4:le32] -> here(); }
+        next n + 1;
+    };
+    mem[205] -> 0;
+    mem[law + 12:le32] -> flags(law) | ruleEnd();
+    when ruleEnd() > first {
+        mem[first + 4:le32] -> equationTail(mem[first + 4:le32], checks);
+    }
+    do leave();
+    do advance();
+    when token() == ';' { do advance(); }
+    do readSelf();
+    do orderLawInputs(frame, width, mem[law:le32]);
+    count = width + mem[law:le32];
+    count + mem[164:le32] > 127 => failTooLarge();
+    do emit(105, 0);
+    do emit(82, count + width * 256);
+    do pureBody(frame);
+    mem[160:le32] -> count;
+    do finishErrors(width);
+    do fix(frame, width * 65536 + count * 256 + mem[164:le32]);
+    when previous != 0 { do finishLawFrame(frame, previous); }
+    popScope(0);
+}
+saveLawInputs(law) = {
+    law == 0 => 0;
+    !fallible(functionName()) => failObjectPolicy();
+    // The low bit is scoped to this method's final answer.
+    mem[law + 12:le32] -> flags(law) & 0xffff_fffe;
+    each i < mem[law:le32] {
+        offset = mem[law + 20 + i * 8:le32];
+        do emit(103, 128 + arity() - offset);
+        do emit(115, frameSlot(0));
+    }
+    0;
+}
+// In a direct expression that never stores a field, the original
+// arguments are still intact. Remove the old-word saves at the start
+// and pass those inputs directly after the proposed receiver. Branches,
+// calls, locals and earlier mutations keep the ordinary snapshots.
+directLawInputs(law, n) = {
+    !isRelease() or n == 0 or mem[164:le32] != n => false;
+    first = slot(functionName()) + 5;
+    begin = first + n * 10;
+    begin >= here() => false;
+    each i < (here() - begin) / 5 {
+        at = begin + 5 * i;
+        op = opcode(at);
+        op == 103 and operand(at) < 129 => false;
+        op != 103 and op != 105 and !simpleOperator(op) => false;
+    }
+    copy mem[Layout.instructions + begin..Layout.instructions + here()] into mem[Layout.instructions + first];
+    mem[152:le32] -> here() - n * 10;
+    mem[164:le32] -> 0;
+    each i < n {
+        offset = mem[law + 20 + 8 * (n - 1 - i):le32];
+        do emit(103, 128 + arity() - offset);
+    }
+    true;
+}
+checkedTransition(law, type) = {
+    n = mem[law:le32];
+    when !directLawInputs(law, n) { each i < n { do emit(103, n - i); } }
+    do emit(99, slot(law));
+    emit(82, arity() + flags(type) * 256);
+}
+// A final simultaneous change can leave the new leading fields on
+// the evaluation stack. Keep all stores when another path can enter
+// the suffix or skip it. In particular, a conditional change may not run.
+returnPrefix(id, type) = {
+    !isRelease() => 0;
+    n [i = 0] = {
+        i == flags(type) => i;
+        at = here() - 5 * (i + 1);
+        opcode(at) != 115 or operand(at) != 128 + arity() - i => i;
+        next i + 1;
+    };
+    n == 0 => 0;
+    end = here() - n * 5;
+    each i < (end - slot(id)) / 5 {
+        at = slot(id) + i * 5;
+        op = opcode(at);
+        (op == 74 or op == 90) and operand(at) >= end => 0;
+    }
+    mem[152:le32] -> end;
+    n;
+}
+transitionBody(id, ctx) = {
+    type = methodOwner();
+    type == 0 => failSyntax();
+    mem[id + 4:le32] -> type / 16;
+    mem[id + 12:le32] -> flags(id) | 0x40000000;
+    each i < flags(type) { mem[binding(i) + 12:le32] -> 1; }
+    mem[ctx + 8:le32] -> 0;
+    law = objectLaw(type);
+    do saveLawInputs(law);
+    do advance();
+    do suite(ctx, 0, 1);
+    prefix = { law != 0 and (flags(law) & 1) != 0 => flags(type); returnPrefix(id, type); };
+    each i in prefix..flags(type) { do emit(103, 128 + arity() - i); }
+    functionValue(ctx, type);
+}
+
+variants(type) = mem[slot(type):le32];
+variant(type, i) = mem[slot(type) + 8 + 8 * i:le32];
+// Only a freshly constructed or reboxed role ends with a literal tag.
+// Confirm the entire padding suffix. Unknown receivers still dispatch.
+// Validate the role's public method before selecting any concrete method.
+knownVariant(start, type) = {
+    !isRelease() or kind(type) != 19 or here() <= start or opcode(here() - 5) != 105 => 0;
+    tag = operand(here() - 5);
+    tag >= variants(type) => 0;
+    owner = variant(type, tag);
+    pad = flags(type) - flags(owner) - 1;
+    here() <= start + (pad + 1) * 5 => 0;
+    end = here() - (pad + 1) * 5;
+    each i < pad {
+        pos = end + 5 * i;
+        opcode(pos) != 105 or operand(pos) != 0 => 0;
+    }
+    mem[152:le32] -> end;
+    tag + 1;
+}
+boxVariant(type, owner, tag) = {
+    each i < flags(type) - flags(owner) - 1 { do emit(105, 0); }
+    do emit(105, tag);
+    type;
+}
+
+// The receiver words precede all explicitly supplied arguments.
+// A plain object's typed argument may itself be the same object. Its
+// private fields are unaffected by a public record field permutation.
+// Keep all views, roles, foreign layouts and nested state conservative.
+independentMember(type, member) = {
+    !independentObject(type) => false;
+    signature = flags(member) & 0x0fff_ffff;
+    signature < 256 => true;
+    each i < (signature & 255) {
+        arg = mem[(signature >> 8) + 4 * i:le32];
+        arg > 2 and arg != type => false;
+    }
+    true;
+}
+methodName(type, editing:bool) = {
+    do need('.');
+    qHole() => qComplete(type);
+    member = moduleMember(type, identifier());
+    kind(member) == 0 => failObjectMethod();
+    editing and !transition(member) => failObjectTarget();
+    when kind(member) == 10 { mem[member + 4:le32] -> 3; }
+    when mem[204] != 0 and !independentMember(type, member) {
+        mem[368] -> 1;
+    }
+    member;
+}
+// Load the first receiver only after seeing the method contract.
+// A fallible method always has a result on the physical stack. Preserve
+// its local range until we know whether the caller can commit in place.
+invokeTarget(id, start, type) = {
+    member = methodName(type, true);
+    when here() == start {
+        packed = fallible(member) and slot(id) <= 128;
+        // Keep the first Wasm local explicit at both ends. Adjacent
+        // reads and writes can still use local.tee.
+        when packed and isWasm() {
+            do emit(103, slot(id));
+            when flags(type) > 1 { do emit(128, (flags(type) - 1) * 256 + slot(id) + 1); }
+        }
+        when packed and !isWasm() { do emit(128, flags(type) * 256 + slot(id)); }
+        when !packed { do loadProposal(slot(id), type); }
+    }
+    do invoke(member, flags(type), start);
+    member;
+}
+observe(start, type) = {
+    member = methodName(type, false);
+    selected = knownVariant(start, type);
+    selected == 0 => {
+        do invoke(member, flags(type), start);
+        checkedCall(member, resultType(member));
+    }
+    tag = selected - 1;
+    owner = variant(type, tag);
+    actual = moduleMember(owner, token());
+    do invoke(actual, flags(owner), start);
+    kind(member) != type / 16 => checkedCall(member, resultType(member));
+    // Propagation keeps the same concrete type on the success path.
+    // A catch may recover with any implementor and needs the whole role.
+    fallible(member) and token() == '?' => {
+        do checkedCall(actual, owner);
+        boxVariant(type, owner, tag);
+    }
+    status = localCount() + 1;
+    when fallible(member) { do remember(status); do emit(115, status); }
+    do boxVariant(type, owner, tag);
+    when fallible(member) { do emit(103, status); }
+    checkedCall(member, type);
+}
+
+// A comma-separated edit is one state change. Every receiver and argument
+// observes the old bindings. Keep proposals in private slots until all
+// participants have succeeded. The error path skips all remaining calls.
+editStatus() = mem[1276] - 1;
+editBranch(link) = {
+    do emit(103, editStatus());
+    do emit(105, 0);
+    do simple(1);
+    emit(90, link);
+}
+editJoin(link) = {
+    link == 0 => 0;
+    previous = operand(link);
+    do closeArm(link);
+    next previous;
+}
+staged(first, type) = {
+    first != 0 => first;
+    at = localCount() + 1;
+    each i < flags(type) { do frameSlot(0); }
+    at;
+}
+loadProposal(first, type) = {
+    each i < flags(type) {
+        index = { first > 128 => first - i; first + i; };
+        do emit(103, index);
+    }
+    0;
+}
+// A fallible update that ends in one checked primitive can use the
+// caller's own overflow return. Validate the entire method before
+// touching the call site, including a possible store to its receiver.
+// Any extra effect, recovery, cleanup, nonlocal receiver or argument
+// expression keeps the original call and its evaluation order.
+editPrimitiveEnd(pos, frame, count) = {
+    pos + 10 > frame => false;
+    when opcode(pos) == 115 {
+        operand(pos) != 128 + count or opcode(pos + 5) != 103 or operand(pos + 5) != 128 + count => false;
+    }
+    end = { opcode(pos) == 115 => pos + 10; pos; };
+    end + 5 < frame and opcode(end) == 105 and operand(end) == 0
+        and opcode(end + 5) == 82 and operand(end + 5) == 256 + count;
+}
+editPrimitive(start, callee, frame, dest) = {
+    callee + 20 >= frame or opcode(callee) != 70 or dest == 0 or dest > 128 => 0;
+    form = operand(callee);
+    (form & 0xffff_00ff) != 65536 => 0;
+    count = (form >> 8) & 255;
+    count < 1 or count > 3 or here() != start + 5 * (count + 1) => 0;
+    end = here() - 5;
+    opcode(end) != 99 or operand(end) != callee => 0;
+    !(opcode(start) == 128 and operand(start) == 256 + dest
+        or opcode(start) == 103 and operand(start) == dest) => 0;
+    each i in 1..count {
+        op = opcode(start + 5 * i);
+        op != 103 and op != 105 => 0;
+    }
+    head = callee + 5;
+    opcode(head) != 103 => 0;
+    first = operand(head);
+    paired = count == 3 and first == 131;
+    when paired {
+        head + 25 >= frame or opcode(head + 5) != 103 or operand(head + 5) != 130 => 0;
+        logic = opcode(head + 10);
+        logic != 94 and logic != 38 and logic != 124 => 0;
+    }
+    rhs = { paired => head + 15; head + 5; };
+    rhs + 15 >= frame => 0;
+    count == 1 and (first != 129 or opcode(rhs) != 105) => 0;
+    count > 1 and (!paired and first != 130 or opcode(rhs) != 103 or operand(rhs) != 129) => 0;
+    last = opcode(rhs + 5);
+    last < 144 or last > 146 or !editPrimitiveEnd(rhs + 10, frame, count) => 0;
+    // Return the retained byte count and the final checked opcode.
+    // Only the last participant can write the actual destination here.
+    count == 3 and !paired => {
+        each i < 2 {
+            pos = start + 5 * i;
+            mem[Layout.instructions + pos] -> opcode(pos + 5);
+            do fix(pos, operand(pos + 5));
+        }
+        (10 << 8) | last;
+    }
+    mem[Layout.instructions + start] -> 103;
+    do fix(start, dest);
+    when count == 1 {
+        mem[Layout.instructions + end] -> 105;
+        do fix(end, operand(rhs));
+    }
+    paired => {
+        mem[Layout.instructions + end] -> opcode(end - 5);
+        do fix(end, operand(end - 5));
+        mem[Layout.instructions + end - 5] -> opcode(head + 10);
+        do fix(end - 5, 0);
+        (20 << 8) | last;
+    }
+    (10 << 8) | last;
+}
+editChain(id, type, pending, addr, start) [link = pending, first = 0] = {
+    member = invokeTarget(id, start, type);
+    last = token() != ',' and token() != '.' and token() != '{' and !word2(token(), le"as");
+    // Single commit on the direct success path needs no second copy.
+    addr == 0 and last and link == 0 and (!fallible(member) or token() == '?') => {
+        when token() == '?' and flags(type) == 1 and fallible(member) and fallible(functionName())
+                and mem[1276:le32] >> 8 == cleanupBase() {
+            primitive = editPrimitive(start, slot(member), slot(functionName()), slot(id));
+            primitive != 0 => {
+                mem[152:le32] -> start + (primitive >> 8);
+                do simple(primitive & 255);
+                do emit(115, slot(id));
+                do advance();
+                0;
+            }
+        }
+        do checkedCall(member, type);
+        // Only a lone edit that propagates immediately can discard the
+        // receiver on failure. Mark both ends, never just the load.
+        isWasm() and opcode(start + 5) == 128 and opcode(here() - 5) == 126 => {
+            do emit(129, operand(start + 5));
+            do emit(115, slot(id));
+            0;
+        }
+        opcode(start) == 128 and opcode(here() - 5) == 126 => {
+            pair = operand(start) + 65536;
+            do fix(start, pair);
+            do emit(129, pair);
+            0;
+        }
+        flags(type) == 1 and !fallible(member) => {
+            // The shape check in commitChanges preserves nonliteral arguments,
+            // calls and control flow. A forwarded identity needs no store.
+            here() == start + 5 and opcode(start) == 103 and operand(start) == slot(id) => {
+                mem[152:le32] -> start;
+                0;
+            }
+            commitEdit(start, slot(id));
+        }
+        !fallible(member) and inlineFields(slot(member), start, slot(id)) != 0 => 0;
+        do storeWords(slot(id), type);
+        0;
+    }
+    token() == '.' and !fallible(member) => next link, first;
+    when fallible(member) {
+        when editStatus() == 0 { mem[1276] -> frameSlot(0) + 1; }
+        do emit(115, editStatus());
+    }
+    temp = staged(first, type);
+    do storeWords(temp, type);
+    branch = { fallible(member) => editBranch(link); link; };
+    token() == '.' => {
+        do loadProposal(temp, type);
+        next branch, temp;
+    }
+    do appendPair(id, temp);
+    do appendPair(addr, type);
+    alias = {
+        word2(token(), le"as") => {
+            do advance();
+            name = takeName();
+            // A later participant can consume an earlier proposal.
+            // Name the staged value directly, without copying its fields.
+            token() != ',' and token() != '{' => failObjectBlock();
+            do bindAt(name, type, 0, temp, arity() + temp - 1);
+            name;
+        }
+        addr == 0 => id;
+        0;
+    };
+    do appendPair(alias, slot(id));
+    branch;
+}
+// A proven index into a fixed buffer can use the same scalar field
+// instructions as a literal record access. Indices below 256 are
+// ordinary frame slots. Keep views and lists on their checked path.
+constantRow(start, region) = {
+    region >= 32 or isList(region) => false;
+    here() == start + 5 and opcode(start) == 105 and operand(start) < bufferSize(region);
+}
+proposalIndex(addr) = {
+    addr >= 256 => emit(105, addr - 256);
+    emit(103, addr);
+}
+checkProposalIndex(addr, other) = {
+    addr >= 256 and other >= 256 => {
+        addr != other => 0;
+        do emit(105, 1);
+        simple(72);
+    }
+    do proposalIndex(addr);
+    do proposalIndex(other);
+    do simple(1);
+    simple(72);
+}
+editDestination(id) = {
+    kind(id) != 4 and kind(id) != 5 => {
+        kind(id) < 65536 or !objectType(kind(id)) => failObjectTarget();
+        flags(id) == 0 => failReadonly();
+        0;
+    }
+    !editable(id) => failReadonly();
+    type = elementType(bufferOwner(id));
+    type < 65536 or !objectType(type) => failObjectTarget();
+    do advance();
+    token() != '[' => failObjectTarget();
+    start = here();
+    key = parseIndex(id);
+    key >= 262144 => failObjectTarget();
+    do checkView(id);
+    constantRow(start, bufferOwner(id)) => {
+        mem[152:le32] -> start;
+        256 + operand(start);
+    }
+    addr = frameSlot(0);
+    do emit(115, addr);
+    addr;
+}
+editParticipants(base) [link = 0] = {
+    qHole() => qComplete(0);
+    id = identifier();
+    addr = editDestination(id);
+    // Index expressions run once. Disallow two proposals for one location
+    // before evaluating the second method, even with computed indices.
+    each i < (ruleEnd() - base) / 24 {
+        at = base + i * 24;
+        when mem[at:le32] == id {
+            addr == 0 => failRuleTwice();
+            do checkProposalIndex(addr, mem[at + 8:le32]);
+        }
+    }
+    start = here();
+    type = {
+        addr == 0 => { do noteLayout(kind(id)); do advance(); kind(id); }
+        loadOriginal(id, addr);
+    };
+    token() != '.' => failObjectTarget();
+    branch = editChain(id, type, link, addr, start);
+    token() != ',' => branch;
+    mem[206] -> 1;
+    mem[205] -> 4;
+    do advance();
+    next branch;
+}
+// Plain receiver names still mean the original values in arguments.
+// Only the final checks implicitly redirect them to the proposals.
+bindProposals(base) = {
+    each i < (ruleEnd() - base) / 24 {
+        at = base + i * 24;
+        name = mem[at + 16:le32];
+        when name == mem[at:le32] { mem[name + 8:le32] -> mem[at + 4:le32]; }
+    }
+    0;
+}
+proposalFor(name) = {
+    base = cleanupEnd();
+    each i < (mem[8236:le32] - base) / 24 {
+        at = base + i * 24;
+        mem[at + 16:le32] == name => at;
+    }
+    failObjectLaw();
+}
+loadOriginal(id, addr) = {
+    region = bufferOwner(id);
+    addr >= 256 => {
+        type = elementType(region);
+        each i < flags(type) {
+            do emit(105, addr - 256);
+            do emit(111, i * 256 + region);
+        }
+        type;
+    }
+    region >= 32 => loadViewRow(elementType(region), addr);
+    do emit(103, addr);
+    readElement(131072 + region);
+}
+// before refers to a field at method entry, or to an earlier participant.
+// For a row use the saved subscript, never reevaluate the expression.
+startsBefore(id) = {
+    id < 65536 or kind(id) != 0 => false;
+    at = mem[id:le32];
+    mem[at:le32] == le"befo" and mem[at + 4] == 'r' and mem[at + 5] == 'e'
+        and !isWord(mem[at + 6]) and mem[gap(cursor(), false)] == '(';
+}
+beforeValue() = {
+    do advance();
+    do need('(');
+    id = takeName();
+    do need(')');
+    mem[205] == 6 => {
+        type = kind(id);
+        type != 1 and type != 2 and type < 65536 => failBefore();
+        index = slot(id);
+        index <= 128 or index > 128 + arity() => failBefore();
+        each i < wordCount(type) { do emit(103, mem[oldInput(index - i)]); }
+        type;
+    }
+    base = cleanupEnd();
+    each i < (ruleEnd() - base) / 24 {
+        at = base + i * 24;
+        mem[at + 16:le32] == id => {
+            addr = mem[at + 8:le32];
+            addr != 0 => loadOriginal(mem[at:le32], addr);
+            type = mem[at + 12:le32];
+            do loadProposal(mem[at + 20:le32], type);
+            type;
+        }
+    }
+    failBefore();
+}
+// A release getter already reduced to a local read or a literal needs
+// no extra frame slot. Computed observations are evaluated exactly once.
+observationRef(start, member) = {
+    do emitCall(member, start);
+    when isRelease() and here() == start + 5 {
+        opcode(start) == 103 => { mem[152:le32] -> start; operand(start); }
+        opcode(start) == 105 => { mem[152:le32] -> start; literalRef(operand(start)); }
+    }
+    ref = temporary();
+    do emit(115, ref);
+    ref;
+}
+// A keep term is an observation, never a field access. Feed its two
+// results into the checked arithmetic shared by keep, fit and rule.
+observerName() = {
+    do need('.');
+    raw = takeName();
+    do need('(');
+    do need(')');
+    raw;
+}
+observedPair(name) = {
+    at = proposalFor(name);
+    do advance();
+    observeParticipant(at, observerName());
+}
+// In an edit law, sum(.amount()) covers every participant, including
+// unnamed rows. A rule named sum or an object named sum stays usable.
+startsGroupSum() = {
+    !word3(token(), le"sum") => false;
+    at = gap(cursor(), false);
+    mem[at] == '(' and mem[gap(at + 1, false)] == '.';
+}
+groupSum() = {
+    do advance();
+    do need('(');
+    raw = observerName();
+    do need(')');
+    ruleMode() == 6 => childSum(raw);
+    base = cleanupEnd();
+    first = observeParticipant(base, raw);
+    result [at = base + 24, total = first] = {
+        at >= mem[8236:le32] => total;
+        next at + 24, combineRule(total, '+', observeParticipant(at, raw));
+    };
+    result;
+}
+// Observe each version of a child through its public interface. We
+// only keep old words for referenced fields, shared with before(...).
+// A child is always a known input, never an inverse target. For a
+// nontrivial observation, record the child offset and the method id.
+// A projected field or constant already has an ordinary rule leaf.
+childPair(field, raw) = {
+    type = kind(field);
+    type < 65536 or !objectType(type) => failLawField();
+    member = observer(type, raw);
+    start = here();
+    each i < flags(type) { do emit(103, mem[oldInput(slot(field) - i)]); }
+    old = observationRef(start, member);
+    when old <= 128 {
+        offset = 128 + arity() - slot(field);
+        mem[12288 + old * 8:le32] -> (offset << 24) | member;
+        mem[12292 + old * 8:le32] -> 111;
+    }
+    again = here();
+    each i < flags(type) { do emit(103, slot(field) - i); }
+    proposed = observationRef(again, member);
+    (old << 16) | proposed;
+}
+childSum(raw) = {
+    owner = methodOwner();
+    fields = slot(owner);
+    first = mem[fields:le32];
+    pair = childPair(first, raw);
+    result [i = wordCount(kind(first)), total = pair] = {
+        i >= flags(owner) => total;
+        field = mem[fields + 8 * i:le32];
+        next i + wordCount(kind(field)), combineRule(total, '+', childPair(field, raw));
+    };
+    result;
+}
+observer(type, raw) = {
+    member = moduleMember(type, raw);
+    kind(member) != 3 or fallible(member) or (flags(member) & 255) != flags(type) => failObjectLaw();
+    mem[8200:le32] -> 1;
+    member;
+}
+observeParticipant(at, raw) = {
+    type = mem[at + 12:le32];
+    member = observer(type, raw);
+    addr = mem[at + 8:le32];
+    start = here();
+    when addr == 0 { do loadProposal(mem[at + 20:le32], type); }
+    when addr != 0 { do loadOriginal(mem[at:le32], addr); }
+    old = observationRef(start, member);
+    again = here();
+    do loadProposal(mem[at + 4:le32], type);
+    proposed = observationRef(again, member);
+    (old << 16) | proposed;
+}
+editCondition(mode) = {
+    word4(token(), le"keep") and kind(token()) == 0 => {
+        do beginRule(mode, ruleEnd());
+        do advance();
+        pair = ruleExpr(0, 0);
+        hole() == 0 and mode == 6 => failLawField();
+        hole() == 0 => failObjectLaw();
+        when mode == 6 { do saveEquation(pair); mem[1196:le32] -> ruleEnd(); }
+        token() != 'E' => failRuleElse();
+        do advance();
+        do valueOf(pair >> 16);
+        do valueOf(pair & 65535);
+        do simple(1);
+        do predicate();
+        do emit(105, 0);
+        do simple(1);
+        0;
+    }
+    do requireBool(expression());
+    token() != 8 => failWantGuard();
+    advance();
+}
+editChecks(base, pending) = {
+    token() != '{' => pending;
+    do bindProposals(base);
+    when editStatus() == 0 {
+        mem[1276] -> frameSlot(0) + 1;
+        when isWasm() { do emit(105, 0); do emit(115, editStatus()); }
+    }
+    do enter();
+    do advance();
+    token() == '}' => failObjectBlock();
+    mem[205] -> 5;
+    result [link = pending] = {
+        token() == '}' => link;
+        token() == 256 => failCloseBrace();
+        do editCondition(5);
+        !word4(token(), le"fail") or kind(token()) != 0 => failObjectBlock();
+        do advance();
+        branch = simple(90);
+        start = here();
+        do requireInt(expression());
+        do storeFailure(start, editStatus());
+        do endStatement();
+        // Native failure jumps directly to the shared handler. Wasm
+        // expresses the same control flow with a structured success arm.
+        jump = { !isWasm() => emit(74, link); 0; };
+        do closeArm(branch);
+        isWasm() => next editBranch(link);
+        next jump;
+    };
+    mem[205] -> 0;
+    do leave();
+    do advance();
+    result;
+}
+applyProposals(base) = {
+    each i < (ruleEnd() - base) / 24 {
+        at = base + i * 24;
+        id = mem[at:le32];
+        first = mem[at + 4:le32];
+        addr = mem[at + 8:le32];
+        type = mem[at + 12:le32];
+        when addr == 0 {
+            do loadProposal(first, type);
+            mem[id + 8:le32] -> mem[at + 20:le32];
+            do storeWords(slot(id), type);
+        }
+        when addr != 0 {
+            region = bufferOwner(id);
+            when addr < 256 {
+                do emit(103, addr);
+                do loadProposal(first, type);
+                do storeElement(131072 + region, type);
+            }
+            when addr >= 256 {
+                each j < flags(type) {
+                    do emit(105, addr - 256);
+                    do emit(103, first + j);
+                    do emit(112, j * 256 + region);
+                }
+            }
+            do mutateOwner(region);
+        }
+    }
+    0;
+}
+editObjects(ctx, depth) = {
+    do advance();
+    start = here();
+    base = ruleEnd();
+    saved = live();
+    high = mem[164:le32];
+    mem[1276:le32] -> (base << 8) | 1;
+    pending = editParticipants(base);
+    mem[205] -> 0;
+    link = editChecks(base, pending);
+    do pureBody(start);
+    status = editStatus();
+    mem[1276:le32] -> 0;
+    compact = link == 0 and inlineRow(base, start) != 0;
+    when compact {
+        mem[164:le32] -> high;
+        do mutateOwner(bufferOwner(mem[base:le32]));
+    }
+    when !compact { do applyProposals(base); }
+    mem[8232:le32] -> base;
+    jump = { link != 0 and !isWasm() => simple(74); 0; };
+    do editJoin(link);
+    do popScope(saved);
+    link == 0 => {
+        token() == '?' or catchWord() => failPlain();
+        endStatement();
+    }
+    branch = { jump != 0 => jump; do emit(103, status); simple(90); };
+    token() == '?' => {
+        functionName() != 384 and !fallible(functionName()) => failPropagate();
+        do advance();
+        do errorReturn(status);
+        do closeArm(branch);
+        endStatement();
+    }
+    !catchWord() => failUnchecked();
+    do advance();
+    name = takeName();
+    do bind(name, 1, 0, localCount() + 1);
+    when slot(name) != status { do emit(103, status); do emit(115, slot(name)); }
+    token() != 8 => failWantGuard();
+    do parseTail(ctx, depth + 1);
+    do popScope(saved);
+    closeArm(branch);
+}
+
+// A closed role stores one of several values inline. Its interface is
+// the intersection of all method signatures. Only calls through a role
+// need a discriminator. A concrete method remains an ordinary function.
+roleStart(id) = word4(id, le"role") and isLetter(mem[gap(cursor(), false)]);
+methodInputs(id, owner) = (flags(id) & 255) - flags(owner);
+methodInput(id, owner, i) = {
+    signature = flags(id) & 0x0fff_ffff;
+    signature < 256 => 1;
+    mem[(signature >> 8) + 4 * (flags(owner) + i):le32];
+}
+methodResult(id, owner, targetType) = {
+    kind(id) == owner / 16 => targetType / 16;
+    kind(id);
+}
+sharedMethod(type, raw) = {
+    first = variant(type, 0);
+    example = moduleMember(first, raw);
+    result = methodResult(example, first, type);
+    n = methodInputs(example, first);
+    n + flags(type) > 127 => false;
+    each i in 1..variants(type) {
+        owner = variant(type, i);
+        method = moduleMember(owner, raw);
+        kind(method) == 0 or methodResult(method, owner, type) != result
+            or transition(method) != transition(example) or fallible(method) != fallible(example)
+            or methodInputs(method, owner) != n => false;
+        each j < n {
+            methodInput(method, owner, j) != methodInput(example, first, j) => false;
+        }
+    }
+    true;
+}
+// The receiver is supplied by the call syntax. Only the explicit
+// parameters need checking, including both endpoints of a borrowed span.
+roleSignature(type, first, example, count) = {
+    count == flags(type) or (flags(example) & 0x0fff_ffff) < 256 => count;
+    base = ruleEnd();
+    base + 4 * count > 981744 => failTooLarge();
+    each i < count {
+        value = { i < flags(type) => 1; methodInput(example, first, i - flags(type)); };
+        mem[base + 4 * i:le32] -> value;
+    }
+    mem[8232:le32] -> base + count * 4;
+    (base << 8) | count;
+}
+// If every implementation reads the same word (or returns the same
+// literal), the variant tag cannot affect the result. Translate field
+// slots to the padded role layout. Explicit parameters keep their slots.
+uniformObservation(type, raw, explicit) [i = 0, op = 0, value = 0] = {
+    i == variants(type) => { do emit(op, value); 1; }
+    owner = variant(type, i);
+    frame = slot(moduleMember(owner, raw));
+    count = flags(owner) + explicit;
+    opcode(frame) != 70 or operand(frame) != count * 256 => 0;
+    at = { opcode(frame + 5) == 78 => frame + 10; frame + 5; };
+    inst = opcode(at);
+    inst != 103 and inst != 105 or opcode(at + 5) != 82 or operand(at + 5) != count => 0;
+    arg = operand(at);
+    inst == 103 and (arg < 129 or arg > 128 + count) => 0;
+    adjusted = {
+        inst == 103 and arg > 128 + explicit => arg + flags(type) - flags(owner);
+        arg;
+    };
+    i != 0 and (inst != op or adjusted != value) => 0;
+    next i + 1, inst, adjusted;
+}
+roleDispatch(type, raw) = {
+    first = variant(type, 0);
+    example = moduleMember(first, raw);
+    explicit = methodInputs(example, first);
+    count = flags(type) + explicit;
+    id = moduleMember(type, raw);
+    tag = methodResult(example, first, type);
+    mem[id + 4:le32] -> tag;
+    mem[id + 8:le32] -> here();
+    mem[id + 12:le32] -> (flags(example) & 0x7000_0000) | roleSignature(type, first, example, count);
+    mem[effectSlot(id):le32] -> 0;
+    mem[readSlot(id):le32] -> 0;
+    lift = tag == type / 16;
+    status = { fallible(id) => 1; 0; };
+    scratch = { lift => status; 0; };
+    extra = wordCount(resultType(id)) + status - 1;
+    saved = functionName();
+    mem[172:le32] -> id;
+    do emit(70, extra * 65536 + count * 256 + scratch);
+    isRelease() and extra == 0 and uniformObservation(type, raw, explicit) != 0 => {
+        do emit(82, count);
+        mem[172:le32] -> saved;
+        0;
+    }
+    each i < variants(type) {
+        owner = variant(type, i);
+        branch = {
+            i + 1 == variants(type) => 0;
+            do emit(103, 129 + explicit);
+            do emit(105, i);
+            do simple(1);
+            simple(90);
+        };
+        start = here();
+        each j < flags(owner) { do emit(103, 128 + count - j); }
+        each j < explicit { do emit(103, 128 + explicit - j); }
+        do emitCall(moduleMember(owner, raw), start);
+        when lift {
+            when status != 0 { do emit(115, 1); }
+            each j < flags(type) - 1 - flags(owner) { do emit(105, 0); }
+            do emit(105, i);
+            when status != 0 { do emit(103, 1); }
+        }
+        do emit(82, count + 256 * extra);
+        when branch != 0 { do closeArm(branch); }
+    }
+    mem[172:le32] -> saved;
+    0;
+}
+defineRole() = {
+    open = storageOpen();
+    do advance();
+    type = declarationName(identifier());
+    kind(type) != 0 => failDuplicate();
+    mem[type + 4:le32] -> 19;
+    mem[type + 8:le32] -> ruleEnd();
+    do appendPair(0, 0);
+    do advance();
+    do need('=');
+    width := 0;
+    n [i = 0] = {
+        value = referenceName();
+        kind(value) != 18 => failObjectRole();
+        each j < i { variant(type, j) == value => failDuplicate(); }
+        size = flags(value);
+        when size > width { width -> size; }
+        do appendPair(value, 0);
+        do advance();
+        token() != '|' => i + 1;
+        do advance();
+        next i + 1;
+    };
+    n < 2 => failObjectRole();
+    width >= 127 => failTooLarge();
+    mem[slot(type):le32] -> n;
+    mem[type + 12:le32] -> width + 1;
+    start = here();
+    methods [at = mem[slot(variant(type, 0)) - 8:le32]] = {
+        at == 0 => 0;
+        raw = mem[at:le32];
+        when sharedMethod(type, raw) { do roleDispatch(type, raw); }
+        next mem[at + 4:le32];
+    };
+    start == here() => failObjectContract();
+    when open { mem[1272:le32] -> here(); }
+    terminator();
+}
+constructRole(type) = {
+    savedQuery=qPush();
+    when target()=='Q' {do qContext(0x80000000 | type);}
+    mem[368] -> 1;
+    do advance();
+    do need('(');
+    actual = expression();
+    do qPop(savedQuery);
+    do need(')');
+    each i < variants(type) {
+        actual == variant(type, i) => boxVariant(type, actual, i);
+    }
+    failObjectRole();
+}

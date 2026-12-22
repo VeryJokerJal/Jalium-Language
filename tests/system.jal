@@ -1,0 +1,33 @@
+use Std.IO.File;
+use Std.System;
+use Std.Diagnostics;
+use Std.Time;
+buffer data[10];
+denial()? noalloc = {
+    item = File.open("denied")?;
+    File.close(item)?;
+}
+main noalloc = {
+    reason = denial() catch e => e;
+    Diagnostics.kind(reason) != System.denied => 1;
+    Diagnostics.raw(reason) == 0 => 2;
+    old = File.open("例.txt")?;
+    do File.close(old)?;
+    new = File.open("例.txt")?;
+    defer File.dispose(new);
+    bad = File.close(old) catch e => e;
+    bad != System.closed => 3;
+    stale = File.readInto(old,edit data[0..10]) catch e => e;
+    stale != System.closed => 4;
+    n = File.readInto(new,edit data[1..9])?;
+    n != 4 or data[0] != 0 or data[5] != 0 => 5;
+    write from data[1..5];
+    done = File.readInto(new,edit data[0..1]) catch e => e;
+    done != System.ended => 6;
+    t = Time.milliseconds()?;
+    do System.wait(5)?;
+    Time.elapsed(t,Time.milliseconds()?)? != 5 => 7;
+    Time.utcDay(Time.unixSeconds()?) != 1 => 8;
+    System.waitInput(0)? != 1 => 9;
+    0;
+}

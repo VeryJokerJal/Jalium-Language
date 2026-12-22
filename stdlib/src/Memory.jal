@@ -1,0 +1,219 @@
+module Memory {
+    buffer storageArena[262144]:u32;
+    fill(edit dst:[u8], value:u32)? noalloc = {
+        value > 255 => fail 65;
+        each i < dst.size { dst[i] -> value; }
+        dst.size;
+    }
+
+    copy(edit dst:[u8], src:[u8])? noalloc = {
+        src.size > dst.size => fail 75;
+        each i, byte in src { dst[i] -> byte; }
+        src.size;
+    }
+
+    // One exclusive borrow permits overlapping source and destination.
+    move(edit data:[u8], to, from, count)? noalloc = {
+        to > data.size or from > data.size => fail 75;
+        count > data.size - to or count > data.size - from => fail 75;
+        when to <= from {
+            each i < count { data[to + i] -> data[from + i]; }
+        }
+        when to > from {
+            each i < count {
+                j = count - 1 - i;
+                data[to + j] -> data[from + j];
+            }
+        }
+        count;
+    }
+
+    equal(left:[u8], right:[u8]) noalloc = left == right;
+
+    // Unsigned lexicographic order. The first differing byte decides.
+    compare(left:[u8], right:[u8]) noalloc = {
+        each i, byte in left {
+            i == right.size => i32(1);
+            byte < right[i] => i32(-1);
+            byte > right[i] => i32(1);
+        }
+        left.size < right.size => i32(-1);
+        i32(0);
+    }
+    sliceInto(edit dst:[u8], src:[u8], start, count)? noalloc = {
+        start > src.size => fail 75;
+        count > src.size - start or count > dst.size => fail 75;
+        each i < count { dst[i] -> src[start + i]; }
+        count;
+    }
+
+    // Arena control words: allocations, releases, generation, injection
+    // gate and remaining allowance, high water mark. The next 1024 slots
+    // hold [references, block, generation, length] at stable addresses.
+    // Blocks use a two-word header [payload capacity, live].
+    record Owned(key);
+    record Shared(key);
+    record View(key, stamp, offset, length);
+
+    allocations() noalloc = storageArena[0];
+    releases() noalloc = storageArena[1];
+    liveBlocks() noalloc = allocations() - releases();
+    failAfter(successes) noalloc = {
+        storageArena[3] -> 1;
+        storageArena[4] -> successes;
+        0;
+    }
+    allowAllocations() noalloc = { storageArena[3] -> 0; 0; }
+
+    // Coalesce adjacent holes lazily. Neither an unsuccessful search nor
+    // splitting a free block changes a live allocation.
+    // Words 4104..5303 are scratch for binary float formatting. No
+    // callback or allocation can expose a partially converted value.
+    _find(size)? [pos = 5304] = {
+        end = storageArena[5];
+        pos >= end => {
+            storageArena.size - pos < 2 => fail 77;
+            size > storageArena.size - pos - 2 => fail 77;
+            storageArena[pos] -> size;
+            storageArena[5] -> pos + size + 2;
+            pos;
+        }
+        limit = pos + 2 + storageArena[pos];
+        storageArena[pos + 1] != 0 => next limit;
+        capacity = storageArena[pos];
+        capacity >= size => {
+            when capacity - size > 2 {
+                tail = pos + 2 + size;
+                storageArena[tail] -> capacity - size - 2;
+                storageArena[tail + 1] -> 0;
+                storageArena[pos] -> size;
+            }
+            pos;
+        }
+        limit == end => {
+            size > storageArena.size - pos - 2 => fail 77;
+            storageArena[pos] -> size;
+            storageArena[5] -> pos + 2 + size;
+            pos;
+        }
+        storageArena[limit + 1] != 0 => next limit;
+        merged = capacity + 2 + storageArena[limit];
+        storageArena[pos] -> merged;
+        next pos;
+    }
+    _new(size)? = {
+        storageArena[3] != 0 and storageArena[4] == 0 => fail 77;
+        storageArena[2] == 4294967295 => fail 77;
+        block = _find(size)?;
+        when storageArena[3] != 0 { storageArena[4] -> storageArena[4] - 1; }
+        storageArena[0] -> storageArena[0] + 1;
+        storageArena[2] -> storageArena[2] + 1;
+        storageArena[block + 1] -> 1;
+        block;
+    }
+    _free(block) noalloc = {
+        storageArena[block + 1] -> 0;
+        storageArena[1] -> storageArena[1] + 1;
+        0;
+    }
+    _del(key) noalloc = {
+        key == 0 => 0;
+        remaining = storageArena[key] - 1;
+        storageArena[key] -> remaining;
+        remaining == 0 => _free(storageArena[key + 1]);
+        0;
+    }
+    _inc(key) noalloc = {
+        storageArena[key] -> storageArena[key] + 1;
+        key;
+    }
+    _make(size)? = {
+        each i < 1024 {
+            key = 8 + i * 4;
+            storageArena[key] == 0 => {
+                block = _new(size)?;
+                storageArena[key] -> 1;
+                storageArena[key + 1] -> block;
+                storageArena[key + 2] -> storageArena[2];
+                storageArena[key + 3] -> size;
+                key;
+            }
+        }
+        fail 77;
+    }
+    _base(key) noalloc = storageArena[key + 1] + 2;
+    _length(key) noalloc = storageArena[key + 3];
+    _see(key) noalloc = View(key, storageArena[key + 2], 0, _length(key));
+    _read(key, index)? noalloc = {
+        index >= _length(key) => fail 75;
+        storageArena[_base(key) + index];
+    }
+    _copy(key)? = {
+        size = _length(key);
+        other = _make(size)?;
+        src = _base(key);
+        dst = _base(other);
+        each i < size { storageArena[dst + i] -> storageArena[src + i]; }
+        other;
+    }
+
+    allocate(size)? = {
+        key = _make(size)?;
+        dst = _base(key);
+        each i < size { storageArena[dst + i] -> 0; }
+        Owned(key);
+    }
+    length(data:Owned) noalloc = _length(data.key);
+    get(data:Owned, index)? noalloc = _read(data.key, index)?;
+    put(data:Owned, index, value)? noalloc = {
+        index >= _length(data.key) => fail 75;
+        storageArena[_base(data.key) + index] -> value;
+        value;
+    }
+    clone(data:Owned)? = Owned(_copy(data.key)?);
+    grow(data:Owned, size)? = {
+        key = data.key;
+        count = _length(key);
+        size <= count => count;
+        block = _new(size)?;
+        old = storageArena[key + 1];
+        each i < count { storageArena[block + 2 + i] -> storageArena[old + 2 + i]; }
+        each i in count..size { storageArena[block + 2 + i] -> 0; }
+        storageArena[key + 1] -> block;
+        storageArena[key + 2] -> storageArena[2];
+        storageArena[key + 3] -> size;
+        do _free(old);
+        size;
+    }
+    slice(data:Owned, start, count)? noalloc = {
+        size = _length(data.key);
+        start > size => fail 75;
+        count > size - start => fail 75;
+        View(data.key, storageArena[data.key + 2], start, count);
+    }
+    at(view:View, index)? noalloc = {
+        storageArena[view.key] == 0 or storageArena[view.key + 2] != view.stamp => fail 78;
+        index >= view.length => fail 75;
+        storageArena[_base(view.key) + view.offset + index];
+    }
+
+    // Immutable snapshots own one reference. Additional bindings only
+    // retain the descriptor. Both bytes and limbs are unsigned words.
+    freeze(data:Owned)? = Shared(_copy(data.key)?);
+    bytes(src:[u8])? = {
+        key = _make(src.size)?;
+        dst = _base(key);
+        each i, byte in src { storageArena[dst + i] -> byte; }
+        Shared(key);
+    }
+    words(src:[u32])? = {
+        key = _make(src.size)?;
+        dst = _base(key);
+        each i, word in src { storageArena[dst + i] -> word; }
+        Shared(key);
+    }
+    sharedLength(data:Shared) noalloc = _length(data.key);
+    readAt(data:Shared, index)? noalloc = _read(data.key, index)?;
+    references(data:Shared) noalloc = storageArena[data.key];
+    thaw(data:Shared)? = Owned(_copy(data.key)?);
+}

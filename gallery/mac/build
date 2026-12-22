@@ -1,0 +1,46 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mkdir -p bin
+stage=$(mktemp -d "$PWD/bin/gallery-build.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+app="$stage/Jalium Gallery.app"
+mac="$app/Contents/MacOS"
+res="$app/Contents/Resources"
+icons="$stage/Gallery.iconset"
+mkdir -p "$mac" "$res" "$icons"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.jalium.language.gallery</string>
+<key>CFBundleName</key><string>Jalium Gallery</string>
+<key>CFBundleExecutable</key><string>Jalium Gallery</string>
+<key>CFBundleIconFile</key><string>Gallery.icns</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>1</string>
+<key>CFBundleShortVersionString</key><string>1.0</string>
+<key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+for src in gallery/works/*.jal; do
+    ./jal build "$src" -o "$mac/$(basename "$src" .jal)" --target macos-arm64
+    cp "$src" "$res/"
+done
+swiftc -O -target arm64-apple-macosx14.0 gallery/mac/*.swift -o "$mac/Jalium Gallery"
+"$mac/Jalium Gallery" --icon > "$stage/icon.png"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$stage/icon.png" --out "$icons/icon_${size}x${size}.png" >/dev/null
+    sips -z "$((size*2))" "$((size*2))" "$stage/icon.png" --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$icons" -o "$res/Gallery.icns"
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
+dest="$PWD/bin/Jalium Gallery.app"
+if [[ -e "$dest" ]]; then
+    [[ "$(plutil -extract CFBundleIdentifier raw "$dest/Contents/Info.plist")" == com.jalium.language.gallery ]]
+    mv "$dest" "$stage/previous.app"
+fi
+mv "$app" "$dest"
+echo "$dest"

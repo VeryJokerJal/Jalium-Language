@@ -1,0 +1,2111 @@
+
+// Each nested result has its own state, while guards and action suites
+// inherit the containing result. An explicit depth tracks Wasm labels.
+initResult(ctx, id, count) = {
+    mem[ctx:le32] -> id;
+    mem[ctx + 4:le32] -> 0;
+    mem[ctx + 8:le32] -> count;
+    mem[ctx + 16:le32] -> 0;
+    mem[ctx + 20:le32] -> 0;
+    mem[ctx + 24:le32] -> ruleEnd();
+    0;
+}
+stateBase(ctx) = mem[ctx + 4:le32];
+stateSize(ctx) = mem[ctx + 8:le32];
+stateSlot(ctx, i) = {
+    id = binding(stateBase(ctx) + i);
+    kind(id) == 5 or kind(id) >= 65536 and slot(id) > 128 => 128 + arity() - stateBase(ctx) - i;
+    kind(id) >= 65536 => stateBase(ctx) + i - arity() + 1;
+    slot(id);
+}
+stateMember(ctx, id) = {
+    each i < stateSize(ctx) { binding(stateBase(ctx) + i) == id => true; }
+    false;
+}
+
+seeds(ctx) = {
+    do advance();
+    mem[ctx + 4:le32] -> live();
+    count [n = 0] = {
+        id = takeName();
+        do need('=');
+        type = expression();
+        managedType(type) => ownershipError();
+        type > 2 and type < 65536 => failType();
+        first = localCount() + 1;
+        do bindWords(id, type, 0, first);
+        do storeWords(first, type);
+        size = wordCount(type);
+        token() != ',' => n + size;
+        do advance();
+        next n + size;
+    };
+    do need(']');
+    mem[ctx + 8:le32] -> count;
+    0;
+}
+
+functionValue(ctx, type) = {
+    id = functionName();
+    id == 384 and nmHint(type) != 0 and (nmHint(type) & 255) > 32 and nmHint(type) < 512 => failRange();
+    type == 5 or id == 384 and type != 1 => failAnswerType();
+    inferred = { type >= 65536 => type / 16; type == 2 => 9; 3; };
+    when kind(id) == 10 { mem[id + 4:le32] -> inferred; }
+    kind(id) != inferred => failAnswerType();
+    mem[ctx + 20:le32] -> type;
+    // A guarded early answer can replace all fields of a transition.
+    // It must pass the same checks as the ordinary fallthrough result.
+    when transition(id) {
+        law = objectLaw(type);
+        law != 0 and (flags(law) & 1) == 0 => checkedTransition(law, type);
+    }
+    fallible(id) => {
+        do emit(105, 0);
+        emit(82, arity() + wordCount(type) * 256);
+    }
+    emit(82, arity() + (wordCount(type) - 1) * 256);
+}
+yieldValue(ctx, depth, type) = {
+    do managedReturn(type, mem[ctx:le32]);
+    do emitCleanups(mem[ctx + 24:le32]);
+    id = mem[ctx:le32];
+    id == 0 => { do functionValue(ctx, type); endStatement(); }
+    prior = mem[ctx + 20:le32];
+    type == 5 or prior != 0 and prior != 3 and prior != type => failAnswerType();
+    mem[ctx + 20:le32] -> type;
+    do storeWords(slot(id), type);
+    when isWasm() { do emit(66, depth + 1); }
+    when !isWasm() { mem[ctx + 16:le32] -> emit(74, mem[ctx + 16:le32]); }
+    endStatement();
+}
+stopAnswer(ctx) = {
+    do advance();
+    do requireInt(expression());
+    do simple(120);
+    when mem[ctx + 20:le32] == 0 { mem[ctx + 20:le32] -> 3; }
+    endStatement();
+}
+// A state initialized by a read and advanced by the same read can
+// branch to that instruction. Match the complete next expression and
+// store after emitting any cleanups, never just the tail of one arm.
+inputHead(first, head) = {
+    span = here() - first;
+    span != 10 and span != 20 or head < span => head;
+    opcode(here() - 5) != 115 => head;
+    span == 10 and opcode(first) != 114 => head;
+    span == 20 and (opcode(first) != 105 or opcode(first + 5) != 105
+        or opcode(first + 10) != 73) => head;
+    begin = head - span;
+    each i < span / 5 {
+        src = begin + i * 5;
+        dst = first + i * 5;
+        opcode(src) != opcode(dst) or operand(src) != operand(dst) => head;
+    }
+    do seriesSeek(first);
+    begin;
+}
+jumpFrom(ctx, depth, first) = {
+    do emitCleanups(mem[ctx + 24:le32]);
+    isWasm() => emit(66, depth);
+    head = mem[ctx + 12:le32];
+    first != 0 and stateSize(ctx) == 1 => emit(74, inputHead(first, head));
+    emit(74, head);
+}
+jumpAgain(ctx, depth) = jumpFrom(ctx, depth, 0);
+// If the leading next value is its own scalar plus or minus a literal,
+// delay that arithmetic until the other expressions have read the old
+// state. The value needs no saved temporary and cannot fail.
+leadingStep(ctx, start) = {
+    here() != start + 5 and here() != start + 15 => 0;
+    index = stateSlot(ctx, 0);
+    opcode(start) != 103 or operand(start) != index => 0;
+    here() == start + 5 => { mem[152:le32] -> start; index; }
+    count = operand(start + 5);
+    op = opcode(start + 10);
+    opcode(start + 5) != 105 or count >= 4096 or op != 43 and op != 45 => 0;
+    mem[152:le32] -> start;
+    count == 0 => index;
+    op == 45 => 1048576 + count * 256 + index;
+    count * 256 + index;
+}
+repeatAnswer(ctx, depth) = {
+    stateSize(ctx) == 0 => failStateEmpty();
+    do advance();
+    word4(token(), le"keep") and kind(token()) == 0 => keepRule(ctx, depth, 1);
+    first = here();
+    delayed := 0;
+    count [n = 0] = {
+        mode = editArgument();
+        actual = expression();
+        managedType(actual) => ownershipError();
+        n >= stateSize(ctx) => failStateCount();
+        expected = inputType(binding(stateBase(ctx) + n));
+        size = {
+            actual == 5 => passView(expected, 1, mode, binding(stateBase(ctx) + n));
+            mode != 0 => failEditInput();
+            expected != actual => failType();
+            wordCount(actual);
+        };
+        when n == 0 and size == 1 { change = leadingStep(ctx, first); delayed -> change; }
+        token() != ',' => n + size;
+        do advance();
+        next n + size;
+    };
+    count != stateSize(ctx) => failStateCount();
+    moved = { delayed != 0 => 1; 0; };
+    each i < count - moved { do emit(115, stateSlot(ctx, count - i - 1)); }
+    when delayed > 255 { do emit(65, delayed); }
+    do jumpFrom(ctx, depth, first);
+    endStatement();
+}
+
+parseTail(ctx, depth) = {
+    when target()=='Q' {
+        prior=mem[ctx+20:le32];
+        expected={prior==3=>0;prior;};
+        do qContext(expected);
+    }
+    do enter();
+    defer leave();
+    do advance();
+    token() == 256 => failNoAnswer();
+    token() == '{' => suite(ctx, depth, 0);
+    word4(token(), le"next") and kind(token()) == 0 => repeatAnswer(ctx, depth);
+    word4(token(), le"stop") and kind(token()) == 0 => stopAnswer(ctx);
+    word4(token(), le"fail") and kind(token()) == 0 => failureAnswer(ctx);
+    yieldValue(ctx, depth, rootExpression());
+}
+closeArm(branch) = {
+    do patch(branch);
+    when isWasm() { do simple(69); }
+    0;
+}
+lineValue(ctx, depth, type) = {
+    token() != 8 => { do yieldValue(ctx, depth, type); 1; }
+    do requireBool(type);
+    branch = simple(90);
+    do parseTail(ctx, depth + 1);
+    closeArm(branch);
+}
+
+resultBody(ctx) = {
+    count = stateSize(ctx);
+    name = mem[ctx:le32];
+    when count != 0 { do loopEnter(); }
+    mem[ctx + 12:le32] -> here();
+    when isWasm() and name != 0 { do simple(76); }
+    when isWasm() and name == 0 and count != 0 { do simple(78); }
+    do suite(ctx, 0, 0);
+    when count != 0 { do loopLeave(); }
+    mem[ctx + 20:le32] == 0 => failNoAnswer();
+    when mem[ctx + 20:le32] == 3 {
+        mem[ctx + 20:le32] -> 1;
+        when name == 0 { mem[functionName() + 4:le32] -> 3; }
+    }
+    when isWasm() and name != 0 { do simple(69); do simple(69); }
+    when isWasm() and name == 0 and count != 0 { do simple(69); do simple(85); }
+    do patchList(mem[ctx + 16:le32]);
+    mem[ctx + 20:le32];
+}
+// Only a top-level, unconditional binding can establish this fact. A new
+// trip through next repeats the check before any later use. Arguments are
+// immutable until then. Receiver fields, views and lists are excluded.
+rememberIndex(ctx, depth, start) = {
+    !isRelease() or depth != 0 or ctx != 2048 or methodOwner() != 0 => 0;
+    here() != start + 10 or opcode(start) != 103 or operand(start) <= 128 => 0;
+    op = opcode(start + 5);
+    op != 108 and op != 111 => 0;
+    region = operand(start + 5);
+    region >= 32 or isList(region) => 0;
+    mem[2076:le32] -> start;
+    0;
+}
+localResult(ctx, depth) = {
+    id = identifier();
+    when target()=='D' {do editorLocal(id);}
+    kind(id) != 0 => failBadChange();
+    do advance();
+    mode = {
+        token() != ':' => 0;
+        mem[cursor()] != '=' => failSyntax();
+        do advance();
+        1;
+    };
+    when token() != '[' {
+        do need('=');
+        token() != '{' => {
+            start = here();
+            literal = mode == 0 and nmCandidate(token());
+            when literal { mem[8692:le32] -> start; }
+            when token() == '-' { mem[8676:le32] -> 1; }
+            type = managedBinding(rootExpression(), mode);
+            mem[8692:le32] -> 0;
+            do rememberIndex(ctx, depth, start);
+            type == 5 => {
+                mode != 0 => failReadonly();
+                meta = mem[380:le32];
+                index = (meta >> 8) & 255;
+                meta >= 0x80000000 => {
+                    first = localCount() + 1;
+                    do bind(id, 5, version(index), (first << 16) | (index << 8) | loopDepth());
+                    do growBinding(id, 2);
+                    do emit(115, first + 1);
+                    do emit(115, first);
+                    endStatement();
+                }
+                do bind(id, 5, version(index), meta | loopDepth());
+                endStatement();
+            }
+            first = localCount() + 1;
+            do bindWords(id, type, mode, first);
+            // While this body is open, an immutable literal can still
+            // acquire a narrower parameter type or a wider signed type.
+            when mode == 0 and type == 1 and literal and here() == start + 5 and opcode(start) == 105 {
+                mem[17408 + first * 4:le32] -> start;
+            }
+            do storeWords(first, type);
+            do managedCleanup(type, first);
+            endStatement();
+        }
+    }
+    do bind(id, 8, mode, localCount() + 1);
+    base = live();
+    child = ctx + 32;
+    child >= 6144 => failDepth();
+    do initResult(child, id, 0);
+    when token() == '[' { do seeds(child); do need('='); }
+    type = resultBody(child);
+    do popScope(base);
+    mem[id + 4:le32] -> type;
+    growBinding(id, wordCount(type));
+}
+
+// Copy takes a pre-existing destination. The transfer observes the source
+// after the three bounds have been evaluated, before any destination write.
+// A writable parameter carries absolute byte endpoints. Check its
+// relative offset before scaling, then use the ordinary overlap-safe copy.
+copyToInput(src, dest) = {
+    first = localCount() + 1;
+    offset = first + 2;
+    do remember(offset);
+    do emit(115, offset);
+    do emit(115, first + 1);
+    do emit(115, first);
+    width = viewUnit(bufferOwner(dest));
+    do emit(103, offset);
+    do viewSize(dest);
+    do simple(62);
+    do simple(72);
+    when src < 32 {
+        each i < 2 {
+            do emit(103, first + i);
+            do scaleOffset(width);
+            do emit(86, src);
+            do simple(43);
+            do emit(115, first + i);
+        }
+    }
+    do emit(103, offset);
+    do scaleOffset(width);
+    do emit(103, viewSlot(dest));
+    do simple(43);
+    do emit(115, offset);
+    do emit(103, first + 1);
+    do emit(103, first);
+    do simple(45);
+    do emit(103, endSlot(viewSlot(dest)));
+    do emit(103, offset);
+    do simple(45);
+    do simple(62);
+    do simple(72);
+    each i < 3 { do emit(103, first + i); }
+    do emit(67, 32 * 256 + 32);
+    endStatement();
+}
+
+// A complete fixed array and a proven zero destination offset use
+// the same constant-size move as snapshot replacement. Inspect actual
+// instructions so that no bound expression or effect can be discarded.
+wholeTransfer(at, src, dst) = {
+    here() != at + 15 or src >= 32 or dst >= 32 => false;
+    isList(src) or isList(dst) or bufferSize(src) > bufferSize(dst) => false;
+    opcode(at) == 105 and operand(at) == 0
+        and opcode(at + 5) == 105 and operand(at + 5) == bufferSize(src)
+        and opcode(at + 10) == 105 and operand(at + 10) == 0;
+}
+
+copyLine() = {
+    do advance();
+    source = sequenceSource();
+    kind(source) != 4 and kind(source) != 5 => failRangeBuffer();
+    src = bufferOwner(source);
+    start = here();
+    when token() != '[' { do emit(105, 0); do viewSize(source); }
+    when token() == '[' { do rangeLimits(); }
+    !word4(token(), le"into") => failCopyInto();
+    do advance();
+    dest = takeName();
+    kind(dest) == 5 and !editable(dest) => failReadonly();
+    kind(dest) != 4 and kind(dest) != 5 => failRangeBuffer();
+    when token() != '[' { do emit(105, 0); }
+    when token() == '[' {
+        do advance();
+        do requireInt(expression());
+        do need(']');
+    }
+    when needsRange(source) or kind(dest) == 5 {
+        saved = localCount() + 3;
+        do remember(saved);
+        do emit(115, saved);
+        do checkedRange(source);
+        do emit(103, saved);
+    }
+    do checkView(source);
+    dst = bufferOwner(dest);
+    do mutateOwner(dst);
+    elementType(src) != elementType(dst) => failType();
+    dst >= 32 => copyToInput(src, dest);
+    wholeTransfer(start, src, dst) => {
+        mem[152:le32] -> start;
+        when src != dst { do emit(67, src * 256 + 64 + dst); }
+        endStatement();
+    }
+    when src >= 32 and stride(dst) > 1 {
+        temp = localCount() + 1;
+        do remember(temp);
+        do emit(115, temp);
+        do emit(103, temp);
+        do emit(105, bufferSize(dst));
+        do simple(62);
+        do simple(72);
+        do emit(103, temp);
+        do scaleOffset(stride(dst));
+    }
+    when isList(dst) {
+        scale = { src >= 32 => stride(dst); 1; };
+        do checkListDest(dst, scale);
+    }
+    pair = { src >= 32 => 32 * 256 + 128 + dst; src * 256 + dst; };
+    do emit(67, pair);
+    endStatement();
+}
+
+// A literal fixed row built entirely from locals and constants has
+// no observable work between field stores. Expand backwards in place
+// so the back ends can use direct addresses. Calls, reads and traps
+// still finish evaluating the entire constructor before its first store.
+fixedRowWrite(start) = {
+    opcode(here() - 5) != 68 or opcode(start) != 105 => 0;
+    region = operand(here() - 5);
+    region >= 32 or isList(region) => 0;
+    index = operand(start);
+    index >= bufferSize(region) => 0;
+    words = recordWidth(region);
+    here() != start + 10 + 5 * words or start + words * 15 > mem[8408:le32] => 0;
+    each i < words {
+        op = opcode(start + 5 + 5 * i);
+        op != 103 and op != 105 => 0;
+    }
+    each i < words {
+        field = words - 1 - i;
+        src = start + 5 + field * 5;
+        op = opcode(src);
+        value = operand(src);
+        mem[152:le32] -> start + field * 15;
+        do emit(105, index);
+        do emit(op, value);
+        do emit(112, field * 256 + region);
+    }
+    mem[152:le32] -> start + words * 15;
+    0;
+}
+bufferLine(ctx, depth) = {
+    id = takeName();
+    mem[gap(cursor(), false)] == ']' => appendList(id, ctx, depth);
+    start = here();
+    op = parseIndex(id);
+    token() == 7 => {
+        kind(id) != 4 and !editable(id) or op >= 262144 => failReadonly();
+        do advance();
+        held = mem[496:le32];
+        inputs = mem[1184:le32];
+        when isList(bufferOwner(id)) { mem[496:le32] -> held | (1 << bufferOwner(id)); }
+        mem[1184:le32] -> inputs | editMask(bufferOwner(id));
+        expected = { op < 131072 => 1; elementType(op & 255); };
+        do storeElement(op, numericDestination(expected));
+        when isRelease() { do fixedRowWrite(start); }
+        mem[496:le32] -> held;
+        mem[1184:le32] -> inputs;
+        do mutateOwner(bufferOwner(id));
+        do endStatement();
+        0;
+    }
+    do checkView(id);
+    initial = selectedField(start, readElement(op));
+    lineValue(ctx, depth, continuedExpression(initial));
+}
+
+// After checking a scoped, statically true action, an inlined update
+// may still have a store/read through a binding that just went out of
+// scope. Accept the entire arm or leave it alone. No jumps or calls
+// may be moved. A prior branch target clears the adjacency marker.
+checkedAction(start,branch,previous) = {
+    !isRelease() or branch != start + 5 or opcode(start) != 105 or operand(start) != 1 => closeArm(branch);
+    body = start + 10;
+    span = here() - body;
+    span != 20 and span != 30 => closeArm(branch);
+    index = operand(body);
+    op = opcode(body + 10);
+    opcode(body) != 103 or opcode(body + 5) != 105 or op < 141 or op > 146
+        or opcode(here() - 5) != 115 or operand(here() - 5) != index => closeArm(branch);
+    when span == 30 {
+        temp = operand(body + 15);
+        temp <= localCount() or temp > 128 or temp == index
+            or opcode(body + 15) != 115 or opcode(body + 20) != 103
+            or operand(body + 20) != temp => closeArm(branch);
+    }
+    amount = operand(body + 5);
+    mem[152:le32] -> start;
+    do emit(103,index);
+    do emit(105,amount);
+    do simple(op);
+    mem[300:le32] -> previous;
+    mem[304:le32] -> index + op * 256;
+    foldMonotone(start,index,op,amount);
+}
+whenAction(ctx, depth) = {
+    do advance();
+    when target()=='Q' { do qContext(2); }
+    start = here();
+    previous = mem[300:le32];
+    do requireBool(expression());
+    branch = simple(90);
+    do suite(ctx, depth + 1, 1);
+    checkedAction(start,branch,previous);
+}
+// The header evaluates before either binding exists. 0 counts from
+// zero, 1 supplies both numeric bounds, bit 1 marks a sequence view.
+eachSource(second) = {
+    token() == '<' and second == 0 => {
+        do advance();
+        do requireInt(expression());
+        0;
+    }
+    !word2(token(), le"in") => failEach();
+    do advance();
+    type = expression();
+    type != 5 => {
+        do requireInt(type);
+        second != 0 or token() != '.' or mem[cursor()] != '.' => failEach();
+        do advance();
+        do advance();
+        do requireInt(expression());
+        1;
+    }
+    meta = mem[380:le32];
+    first = meta >> 16;
+    when first == 0 { do wholeSize((meta >> 8) & 255); }
+    when first != 0 and first < 32768 {
+        do emit(103, first);
+        do emit(103, endSlot(first));
+    }
+    meta | 2;
+}
+
+frameSlot(id) = {
+    pos = localCount() + 1;
+    id != 0 => { do bind(id, 1, 0, pos); pos; }
+    live() >= 127 => failTooLarge();
+    mem[512 + live() * 4:le32] -> 352;
+    mem[156:le32] -> live() + 1;
+    do remember(pos);
+    pos;
+}
+
+eachItem(region, id, index, proven:bool) = {
+    // The loop reads on every back edge, even when the body never
+    // refers to the source by name. Reject direct and indirect writes.
+    depth = loopDepth();
+    when region < 32 { mem[6148 + depth * 8:le32] -> 1 << region; }
+    when editMask(region) != 0 { mem[981748 + depth * 8:le32] -> editMask(region); }
+    // y reuses the unsigned loop test. Only the read immediately
+    // following this marker has a proven index.
+    when !proven { do emit(103, index); }
+    when proven { do emit(121, index); }
+    type = readElement(elementKey(region));
+    when type >= 65536 { mem[368] -> 1; }
+    slotAt = localCount() + 1;
+    do bindWords(id, type, 0, slotAt);
+    storeWords(slotAt, type);
+}
+
+// The bound has been evaluated exactly once. Only the zero-based numeric
+// form can enter this pass. The body must be one non-trapping update with
+// no local writes except the accumulator. Its index dies with this scope.
+seriesTerm(limit, op, index:bool) = {
+    do emit(103, limit);
+    when op == 94 { do emit(105, 1); do simple(38); }
+    !index => 0;
+    // n*(n-1)/2 without losing bit 32 of the intermediate product.
+    // Divide the even factor first, including when n is zero.
+    when op != 94 { do emit(105, 1); do simple(6); }
+    do emit(103, limit);
+    do emit(105, 1); do simple(45);
+    when op != 94 { do emit(105, 1); do simple(124); }
+    do simple(42);
+    // XOR(0..n) = (n&1)*(n-1) ^ ((n>>1)&1), exclusive upper bound.
+    when op == 94 {
+        do emit(103, limit); do emit(105, 1); do simple(6);
+        do emit(105, 1); do simple(38); do simple(94);
+    }
+    0;
+}
+// For a wrapping update x = a*x +/- b, composition squares the
+// multiplier and changes b to (a + 1)*b. Use the bits of the already
+// evaluated trip count. No inverse or widened division is needed, even
+// when the multiplier is zero or even. A plain multiply needs no bias.
+seriesSeek(pos) = { mem[152:le32] -> pos; 0; }
+affineLoop(bound, head, index, state, mulOp, factor, addOp, bias, combineOp, wasm:bool) = {
+    limit = index - 1;
+    !wasm => {
+        // Four explicit reads keep projections and variable lifetimes
+        // visible to the normal release passes. Op 148 returns one u32.
+        // A direct read or literal bound can feed the calculation itself.
+        input = bound + 20 == head and (opcode(bound) == 103 or opcode(bound) == 105);
+        kindOp = { input => opcode(bound); 103; };
+        count = { input => operand(bound); limit; };
+        begin = { input => bound; head - 10; };
+        do seriesSeek(begin);
+        do emit(103, state); do emit(kindOp, count);
+        do emit(mulOp, factor); do emit(addOp, bias);
+        do emit(148, combineOp); do emit(115, state);
+        true;
+    }
+    tail = index + 1;
+    hasBias = addOp == 103 or bias != 0;
+    when hasBias { do remember(tail); }
+    do seriesSeek(head - 10);
+    do emit(mulOp, factor);
+    do emit(115, index);
+    when hasBias { do emit(addOp, bias); do emit(115, tail); }
+    start = here();
+    do simple(76);
+    do emit(103, limit);
+    end = simple(87);
+    do emit(103, limit); do emit(105, 1); do simple(38);
+    skip = simple(90);
+    do emit(103, state); do emit(103, index); do simple(42);
+    when hasBias { do emit(103, tail); do simple(combineOp); }
+    do emit(115, state);
+    do fix(skip, here());
+    do simple(69);
+    when hasBias {
+        do emit(103, index); do emit(105, 1); do simple(43);
+        do emit(103, tail); do simple(42); do emit(115, tail);
+    }
+    do emit(103, index); do emit(103, index); do simple(42); do emit(115, index);
+    do emit(103, limit); do emit(105, 1); do simple(6); do emit(115, limit);
+    do emit(74, start);
+    do fix(end, here());
+    true;
+}
+
+// A single literal bound has no evaluation effects. Fold the powers of
+// the multiplier and their sum modulo 2^32. An invariant local bias
+// still comes from the caller and is read once at the original site.
+affineFixed(bound, state, factor, addOp, bias, combineOp) = {
+    n = operand(bound);
+    power := 1;
+    sum := 0;
+    a := factor;
+    b := 1;
+    each bit < 32 {
+        when ((n >> bit) & 1) != 0 {
+            sum -> sum *% a +% b;
+            power -> power *% a;
+        }
+        b -> (a +% 1) *% b;
+        a -> a *% a;
+    }
+    do seriesSeek(bound);
+    scale = { addOp == 105 => sum *% bias; sum; };
+    power == 1 and scale == 0 => true;
+    when power == 0 { do emit(105, 0); }
+    when power != 0 {
+        do emit(103, state);
+        when power != 1 { do emit(105, power); do simple(42); }
+    }
+    when scale != 0 {
+        when addOp == 105 { do emit(105, scale); }
+        when addOp == 103 {
+            do emit(103, bias);
+            when scale != 1 { do emit(105, scale); do simple(42); }
+        }
+        do simple(combineOp);
+    }
+    do emit(115, state);
+    true;
+}
+
+// Accept exactly one assignment, using only a literal or an invariant
+// local for each coefficient. The original index and bound are private.
+// Leave checked arithmetic, parameter updates, calls and branches alone.
+// Scalar operands can already be packed into one or two 16-bit steps.
+affineSeries(bound, head, body, size, index, wasm:bool) = {
+    // A strength-reduced multiply by one can be a bare self copy.
+    // Leave the bound evaluation and its store in place.
+    size == 10 and opcode(body) == 103 and opcode(body + 5) == 115
+        and operand(body) == operand(body + 5) => { do seriesSeek(head - 10); true; }
+    size != 15 and size != 20 and size != 30 => false;
+    head + 180 > mem[8408:le32] => false;
+    last = body + size - 5;
+    state = operand(last);
+    state == 0 or state >= index - 1 => false;
+    mulOp := 105;
+    factor := 0;
+    addOp := 105;
+    bias := 0;
+    combineOp := 43;
+    when size == 15 {
+        operand(body) != state => false;
+        packed = operand(body + 5);
+        kindOp = opcode(body + 5);
+        when kindOp == 80 or kindOp == 97 {
+            opcode(body) != 71 or opcode(last) != 83 => false;
+            step = (packed >> 13) & 7;
+            step != 2 and step != 6 => false;
+            factor -> packed & 8191;
+            when step == 6 { factor -> 1 << (factor & 31); }
+        }
+        when kindOp == 130 {
+            opcode(body) != 103 or opcode(last) != 115 or ((packed >> 8) & 127) != 42 => false;
+            mulOp -> 103;
+            factor -> packed & 255;
+        }
+        kindOp != 80 and kindOp != 97 and kindOp != 130 => false;
+        pair = kindOp == 130 and (packed & 32768) != 0;
+        when pair {
+            addOp -> 103;
+            bias -> (packed >> 16) & 255;
+            combineOp -> (packed >> 24) & 127;
+        }
+        when !pair {
+            packed >> 29 > 1 => false;
+            bias -> (packed >> 16) & 8191;
+            when packed >> 29 == 1 { combineOp -> 45; }
+        }
+    }
+    when size != 15 {
+        product = opcode(body + 10);
+        opcode(last) != 115 or product != 42 and product != 5 => false;
+        left = opcode(body) == 103 and operand(body) == state;
+        !left and (opcode(body + 5) != 103 or operand(body + 5) != state) => false;
+        scale = { left => body + 5; body; };
+        newMulOp = opcode(scale);
+        mulOp -> newMulOp;
+        newFactor = operand(scale);
+        factor -> newFactor;
+        when product == 5 {
+            !left or mulOp != 105 => false;
+            factor -> 1 << (factor & 31);
+        }
+        when size == 30 {
+            newAddOp = opcode(body + 15);
+            addOp -> newAddOp;
+            newBias = operand(body + 15);
+            bias -> newBias;
+            newCombineOp = opcode(body + 20);
+            combineOp -> newCombineOp;
+        }
+    }
+    mulOp != 103 and mulOp != 105 or addOp != 103 and addOp != 105 => false;
+    combineOp != 43 and combineOp != 45 => false;
+    mulOp == 103 and (factor == state or factor == index) => false;
+    addOp == 103 and (bias == state or bias == index) => false;
+    fixed = bound + 20 == head and opcode(bound) == 105;
+    fixed and mulOp == 105 => affineFixed(bound, state, factor, addOp, bias, combineOp);
+    // Small known counts already have a compact loop. Reserve the
+    // last slot for the scratch word of a 127-word return.
+    index >= 127 or opcode(head - 20) == 114 or fixed and operand(bound) < 64 => false;
+    affineLoop(bound, head, index, state, mulOp, factor, addOp, bias, combineOp, wasm);
+}
+
+// Sum (i * coefficient) over 0..n. Multiply by the coefficient
+// before the second factor so zero succeeds even for n=UINT_MAX.
+seriesTriangle(limit, mul, kindOp, arg) = {
+    do emit(103, limit);
+    do emit(105, 1); do simple(6);
+    when kindOp != 105 or arg != 1 { do emit(kindOp, arg); do simple(mul); }
+    do emit(103, limit); do emit(105, 1); do simple(45);
+    do emit(105, 1); do simple(124); do simple(mul);
+    0;
+}
+
+// With a literal count, fold the nonnegative part that is already
+// known to fit. A dynamic coefficient and the initial value are still
+// checked at run time. Keep the normal checked path on proven overflow.
+fixedSeries(bound, state, op, mul, kindOp, arg, scaled:bool, extra:bool, varying:bool) = {
+    n = operand(bound);
+    delta := 0;
+    factor := n;
+    when scaled or extra or varying {
+        // T(92682) is the largest triangular sum of 0..n below 2^32.
+        n > 92682 => false;
+        sum = (n >> 1) * ((n -% 1) | 1);
+        when !scaled { delta -> sum; }
+        when scaled { factor -> sum; }
+        when varying { factor -> 0; }
+    }
+    when kindOp == 105 {
+        arg != 0 and factor > (0xffff_ffff - delta) / arg => false;
+        delta -> delta + factor * arg;
+        factor -> 0;
+    }
+    do seriesSeek(bound);
+    delta == 0 and factor == 0 => true;
+    do emit(103, state);
+    when delta != 0 { do emit(105, delta); do simple(op); }
+    when factor != 0 {
+        do emit(103, arg);
+        when factor != 1 { do emit(105, factor); do simple(mul); }
+        do simple(op);
+    }
+    do emit(115, state);
+    true;
+}
+
+// One unsigned accumulator and no other effects. Each old update
+// moves in the same direction. The total fits exactly when none of
+// the partial sums (or their nonnegative products) could have failed.
+// Keep the original trap or fallible return, including status 75.
+checkedSeries(bound, head, body, size, index) = {
+    size != 20 and size != 30 => false;
+    last = body + size - 5;
+    opcode(last) != 115 or head + 110 > mem[8408:le32] => false;
+    op = opcode(last - 5);
+    op != 141 and op != 142 and op != 144 and op != 145 => false;
+    state = operand(last);
+    state == 0 or state >= index - 1 => false;
+    mul = { op >= 144 => 146; 143; };
+    term := body + 5;
+    left = opcode(body) == 103 and operand(body) == state;
+    when !left {
+        size != 20 or op == 142 or op == 145 or opcode(term) != 103 or operand(term) != state => false;
+        term -> body;
+    }
+    scaled := false;
+    extra := false;
+    when size == 30 {
+        inner = opcode(body + 15);
+        when inner == mul {
+            scaled -> true;
+            when opcode(term) == 103 and operand(term) == index { term -> body + 10; }
+            term == body + 5 and (opcode(body + 10) != 103 or operand(body + 10) != index) => false;
+        }
+        when inner != mul {
+            // (s +/- i) +/- b or s +/- (i + b).
+            opcode(term) != 103 or operand(term) != index => false;
+            // The inner operator of a left-associated update is
+            // at +10, the last term at +15.
+            pair = opcode(body + 10) == op;
+            !pair and inner != mul - 2 => false;
+            when pair { term -> body + 15; }
+            when !pair { term -> body + 10; }
+            extra -> true;
+        }
+    }
+    kindOp = opcode(term);
+    arg = operand(term);
+    kindOp != 103 and kindOp != 105 or kindOp == 103 and arg == state => false;
+    varying = kindOp == 103 and arg == index;
+    (scaled or extra) and varying => false;
+    bound + 20 == head and opcode(bound) == 105
+        and fixedSeries(bound, state, op, mul, kindOp, arg, scaled, extra, varying) => true;
+    // A lone slot read can be used directly until the final store.
+    // Keep every other bound evaluation (including I/O) in place.
+    direct = bound + 20 == head and opcode(bound) == 103;
+    limit = { direct => operand(bound); index - 1; };
+    when direct { do seriesSeek(bound); }
+    when !direct { do seriesSeek(head - 10); }
+    // In a recoverable sum, load the unchanged accumulator after the
+    // product so a carry can return without unwinding an extra word.
+    late = op == 144 and !extra and !scaled and !varying and kindOp == 103;
+    when !late { do emit(103, state); }
+    when scaled { do seriesTriangle(limit, mul, kindOp, arg); }
+    when extra or varying { do seriesTriangle(limit, mul, 105, 1); }
+    when extra { do simple(op); }
+    when !scaled and !varying {
+        do emit(103, limit);
+        when kindOp == 103 or arg != 1 { do emit(kindOp, arg); do simple(mul); }
+    }
+    when late { do emit(103, state); }
+    do simple(op);
+    do emit(115, state);
+    true;
+}
+
+// Recognize a sum of invariant, linear and square terms in any
+// order. Read the postfix tree backwards. Each outstanding operand
+// has one sign bit, with a sentinel above the last bit. Reject calls,
+// stores, repeated state and all mixed arithmetic before rewriting.
+polynomialSeries(bound, head, body, size, index) = {
+    size < 30 or size > 60 or head + 220 > mem[8408:le32] => false;
+    last = body + size - 5;
+    opcode(last) != 115 => false;
+    state = operand(last);
+    state == 0 or state >= index - 1 => false;
+    root = opcode(last - 5);
+    wrap = root == 43 or root == 45;
+    !wrap and (root < 141 or root > 145 or root == 143) => false;
+    plus = { wrap => 43; root < 144 => 141; 144; };
+    minus = { wrap => 45; plus + 1; };
+    mul = { wrap => 42; plus + 2; };
+    seen := false;
+    square := 0;
+    linear := 0;
+    scaleOp := 0;
+    factor := 0;
+    constant := 0;
+    biasOp := 0;
+    bias := 0;
+    seriesValid [seriesPos = last, signs = 2] = {
+        seriesPos == body => signs == 1 and seen;
+        signs <= 1 => false;
+        pos = seriesPos - 5;
+        op = opcode(pos);
+        sign = signs & 1;
+        op == plus => next pos, (signs << 1) | sign;
+        op == minus => next pos, (signs << 1) | (sign ^ 1);
+        update = { sign == 0 => plus; minus; };
+        op == mul or wrap and op == 5 => {
+            pos < body + 10 => false;
+            lhs = pos - 10;
+            rhs = pos - 5;
+            first = opcode(lhs) == 103 and operand(lhs) == index;
+            second = opcode(rhs) == 103 and operand(rhs) == index;
+            !first and !second => false;
+            op == 5 and (!first or opcode(rhs) != 105) => false;
+            first and second => {
+                square != 0 => false;
+                square -> update;
+                next lhs, signs >> 1;
+            }
+            linear != 0 => false;
+            coeff = { first => rhs; lhs; };
+            kindOp = opcode(coeff);
+            arg = operand(coeff);
+            kindOp != 103 and kindOp != 105 or kindOp == 103 and arg == state => false;
+            linear -> update;
+            scaleOp -> kindOp;
+            factor -> arg;
+            when op == 5 { factor -> 1 << (arg & 31); }
+            next lhs, signs >> 1;
+        }
+        op != 103 and op != 105 => false;
+        value = operand(pos);
+        op == 103 and value == state => {
+            seen or sign != 0 => false;
+            seen -> true;
+            next pos, signs >> 1;
+        }
+        op == 103 and value == index => {
+            linear != 0 => false;
+            linear -> update;
+            scaleOp -> 105;
+            factor -> 1;
+            next pos, signs >> 1;
+        }
+        constant != 0 => false;
+        constant -> update;
+        biasOp -> op;
+        bias -> value;
+        next pos, signs >> 1;
+    };
+    !seriesValid => false;
+    // A checked sum must be monotone. In that case every subtree
+    // without the state is nonnegative, and every subtraction has
+    // the state on its left. The same overflow path suffices for all.
+    when !wrap {
+        square != 0 and square != root or linear != 0 and linear != root
+            or constant != 0 and constant != root => false;
+    }
+    // A lone slot read can be used directly until the final store.
+    // Keep every other bound evaluation (including I/O) in place.
+    direct = bound + 20 == head and opcode(bound) == 103;
+    limit = { direct => operand(bound); index - 1; };
+    when direct { do seriesSeek(bound); }
+    when !direct { do seriesSeek(head - 10); }
+    when square != 0 and !wrap {
+        // S(2344)=4290161084, S(2345)=4295655420. An overflowing
+        // square sum always overflows the final monotone u32 update.
+        do emit(103, limit); do emit(105, 0xffff_ffff - 2344);
+        do simple(plus); do simple(100);
+    }
+    // Reuse T(n) across both terms. With wrapping arithmetic,
+    // factor it out of the entire expression. For checked sums the
+    // earlier guard proves T(n) fits. Keep the checked scale separate.
+    both = square != 0 and linear != 0;
+    when both and !wrap {
+        do seriesTriangle(limit, 42, 105, 1);
+        do emit(115, index);
+    }
+    do emit(103, state);
+    when square != 0 {
+        // S = T(n) * (2*n-1) / 3. The exact numerator is divisible
+        // by 3, so its low word times the inverse of 3 is S mod 2^32.
+        when both and !wrap { do emit(103, index); }
+        when !both or wrap { do seriesTriangle(limit, 42, 105, 1); }
+        do emit(103, limit); do emit(105, 1); do simple(5);
+        do emit(105, 1); do simple(45);
+        do emit(105, 0xaaaa_aaab); do simple(42);
+        when both and wrap {
+            do emit(scaleOp, factor);
+            when linear == square { do simple(43); }
+            when linear != square { do simple(45); }
+        }
+        do simple(42); do simple(square);
+    }
+    when linear != 0 and (!both or !wrap) {
+        when !both { do seriesTriangle(limit, mul, scaleOp, factor); }
+        when both {
+            do emit(103, index);
+            when scaleOp != 105 or factor != 1 { do emit(scaleOp, factor); do simple(mul); }
+        }
+        do simple(linear);
+    }
+    when constant != 0 {
+        do emit(103, limit);
+        when biasOp != 105 or bias != 1 { do emit(biasOp, bias); do simple(mul); }
+        do simple(constant);
+    }
+    do emit(115, state);
+    true;
+}
+
+// Count a residue class without walking an unsigned half-open range.
+// In [0,n), every class below m occurs n/m times and the first n%m
+// classes occur once more. Keep the division inside the nonempty
+// branch so an empty range may still have a zero modulus.
+residuePrefix(n,op,m,rOp,r) = {
+    do emit(103,n); do emit(op,m); do simple(47);
+    do emit(103,n); do emit(op,m); do simple(37);
+    do emit(rOp,r); do simple(62); do simple(43);
+    0;
+}
+// Translate one immutable argument of an exact, one-expression
+// predicate to its source at this call. Never skip argument effects.
+residueOperand(body,argc,p) = {
+    argc == 0 or opcode(p) == 105 => p;
+    a = operand(p);
+    opcode(p) != 103 or a < 129 or a >= 128+argc => 0;
+    body+(128+argc-a)*5;
+}
+// Native lowering consumes the range, modulus and residue from the
+// expression stack. The bits select a zero lower bound, complement,
+// dynamic modulus and a required residue range check, respectively.
+residueCount(index,limit,op,m,rOp,r,zero:bool,invert:bool,wasm:bool,recover:bool) = {
+    dynamic = op == 103;
+    guard = rOp == 103 or r != 0 and (dynamic or r >= m);
+    !wasm => {
+        mode := 0;
+        when zero { mode -> 1; }
+        when invert { mode -> mode+2; }
+        when dynamic and !recover { mode -> mode+4; }
+        when guard { mode -> mode+8; }
+        do emit(op,m);
+        do emit(rOp,r);
+        emit(150,mode);
+    }
+    when invert {
+        do emit(103,limit);
+        when !zero { do emit(103,index); do simple(45); }
+    }
+    do residuePrefix(limit,op,m,rOp,r);
+    when !zero { do residuePrefix(index,op,m,rOp,r); do simple(45); }
+    when guard { do emit(rOp,r); do emit(op,m); do simple(60); do simple(42); }
+    when invert { do simple(45); }
+    0;
+}
+// Division in a fallible function expands to an explicit failure
+// return. Recognize the entire guard. Neither of its two temporary
+// slots can be visible after the loop.
+residueGuard(body,index,wasm:bool) = {
+    loc = { wasm => body+60; body+55; };
+    scanOp(body,2,115,index+2) and scanOp(body,3,115,index+1)
+        and scanOp(body,4,103,index+2) and scanOp(body,5,105,0)
+        and scanOp(body,6,1,0) and scanOp(body,7,90,body+55)
+        and mem[1172:le32] == body+40 and opcode(body+40) == 89 and scanOp(body,9,105,76)
+        and scanOp(body,10,82,0) and (!wasm or scanOp(body,11,69,0))
+        and scanOp(loc,0,103,index+1) and scanOp(loc,1,103,index+2) and scanOp(loc,2,37,0);
+}
+// A node selects the next node by indexing a single immutable byte
+// or word table. Each transition may fold the old or new node into
+// one independent word. No loop counter or accumulator feeds the next
+// lookup. Keep the original index check, including a list's live size.
+walkSum(p,end,state,limit) = {
+    (p+15 != end and p+20 != end) or opcode(p) != 103 => 0;
+    sum = operand(p);
+    sum == 0 or sum >= limit or sum == state or !scanOp(end-5,0,115,sum) => 0;
+    packed = p+15 == end;
+    op = { packed => operand(p+5)>>8; opcode(p+10); };
+    when packed {
+        !scanOp(p,1,130,op*256+state)
+            or op != 43 and op != 45 and op != 94 and op != 38 and op != 124 => 0;
+    }
+    when !packed {
+        !scanOp(p,1,103,state) or !scanOp(p,2,op,0)
+            or op != 43 and op != 45 and op != 94 and op != 38 and op != 124
+                and op != 141 and op != 142 and op != 144 and op != 145 => 0;
+    }
+    op*256+sum;
+}
+walkAccumulate(state,fold) = {
+    fold == 0 => 0;
+    do emit(103,fold & 255); do emit(103,state);
+    do simple(fold>>8);
+    emit(115,fold & 255);
+}
+// Checkpoint at powers of two. A repeated node proves the complete
+// future, because only the node can change which edge will run. Every
+// skipped edge has already executed once without trapping. The period
+// is positive and at most the distance walked. No lookup table or
+// per-call cache is needed.
+walkLoop(head,index,state,readOp,owner,fold,before,source,wasm:bool) = {
+    limit = index-1;
+    saved = { isList(owner) => index+2; index+1; };
+    mark = saved+1;
+    base = mark+1;
+    op = fold>>8;
+    sum = fold & 255;
+    repeat = fold != 0 and op != 38 and op != 124;
+    top = { repeat => base; mark; };
+    do remember(top);
+    do seriesSeek(head);
+    // A nonzero origin can be very close to the largest u32.
+    // Number the trips from zero without evaluating either bound twice.
+    emptyRange = {
+        source == 0 => 0;
+        do emit(103,index); do emit(103,limit); do simple(60);
+        skip = simple(90);
+        do emit(103,limit); do emit(103,index); do simple(45); do emit(115,limit);
+        do emit(105,0); do emit(115,index);
+        skip;
+    };
+    start = here();
+    when wasm { do simple(76); }
+    do emit(103,index); do emit(103,limit); do simple(60);
+    done = { wasm => simple(87); simple(90); };
+    do emit(103,index); do emit(103,index); do emit(105,1);
+    do simple(45); do simple(38); do emit(105,0); do simple(1);
+    keep = simple(90);
+    do emit(103,state); do emit(115,saved);
+    do emit(103,index); do emit(115,mark);
+    when repeat { do emit(103,sum); do emit(115,base); }
+    do fix(keep,here());
+    when wasm { do simple(69); }
+    when before != 0 { do walkAccumulate(state,fold); }
+    do emit(103,state);
+    when isList(owner) {
+        do emit(115,index+1); do emit(103,index+1); do emit(86,owner+65536);
+        do emit(111,32); do simple(4); do simple(72); do emit(103,index+1);
+    }
+    do emit(readOp,owner); do emit(115,state);
+    when before == 0 { do walkAccumulate(state,fold); }
+    do emit(65,index+256);
+    do emit(103,state); do emit(103,saved); do simple(1);
+    distinct = simple(90);
+    // Remaining work modulo the period. AND and OR are idempotent.
+    when !repeat { do emit(103,limit); }
+    do emit(103,limit); do emit(103,index); do simple(45);
+    do emit(103,index); do emit(103,mark); do simple(45);
+    when !repeat { do simple(37); do simple(45); do emit(115,index); }
+    when repeat {
+        do simple(47); do emit(115,saved);
+        do emit(103,sum);
+        when op == 94 {
+            do emit(103,sum); do emit(103,base); do simple(94);
+            do emit(105,0); do emit(103,saved); do emit(105,1); do simple(38);
+            do simple(45); do simple(38); do simple(94);
+        }
+        when op != 94 {
+            // Checked deltas are monotone. If the product or final
+            // update overflows, one of the skipped steps must trap.
+            subtract = op == 45 or op == 142 or op == 145;
+            when subtract { do emit(103,base); do emit(103,sum); }
+            when !subtract { do emit(103,sum); do emit(103,base); }
+            do simple(45); do emit(103,saved);
+            mul = { op >= 144 => 146; op >= 141 => 143; 42; };
+            do simple(mul); do simple(op);
+        }
+        do emit(115,sum);
+        do emit(103,index); do emit(103,saved); do emit(103,index);
+        do emit(103,mark); do simple(45); do simple(42); do simple(43); do emit(115,index);
+        do emit(103,state); do emit(115,saved);
+    }
+    do fix(distinct,here());
+    when wasm { do simple(69); }
+    do emit(74,start);
+    do fix(done,here());
+    when source != 0 {
+        do fix(emptyRange,here());
+        when wasm { do simple(69); }
+    }
+    0;
+}
+// Pack the state and reduction slots, operation, owner and order.
+walkPlan(body,end,index) = {
+    limit = index-1;
+    // The optional reduction is either three or four instructions.
+    // A packed arithmetic pair must have an identity second operation.
+    after = opcode(body+5) == 108 or opcode(body+5) == 111 or opcode(body+5) == 115;
+    before = { after => 0; opcode(body+5) == 130 => 15; 20; };
+    readAt = body+before;
+    readAt+15 > end or opcode(readAt) != 103 => 0;
+    state = operand(readAt);
+    listed = opcode(readAt+5) == 115;
+    loadAt = { listed => readAt+40; readAt+5; };
+    state == 0 or state >= limit or loadAt+10 > end
+        or !scanOp(loadAt,1,115,state) or opcode(loadAt) != 108 and opcode(loadAt) != 111 => 0;
+    owner = operand(loadAt);
+    owner >= 32 or listed and !isList(owner) or !listed and isList(owner)
+        or opcode(loadAt) == 108 and stride(owner) != 1
+        or opcode(loadAt) == 111 and stride(owner) != 4 => 0;
+    when listed {
+        !scanOp(readAt,1,115,index+1) or !scanOp(readAt,2,103,index+1)
+            or !scanOp(readAt,3,86,owner+65536) or !scanOp(readAt,4,111,32)
+            or !scanOp(readAt,5,4,0) or !scanOp(readAt,6,72,0)
+            or !scanOp(readAt,7,103,index+1) => 0;
+    }
+    before != 0 and loadAt+10 != end => 0;
+    fold = {
+        before != 0 => walkSum(body,readAt,state,limit);
+        loadAt+10 != end => walkSum(loadAt+10,end,state,limit);
+        0;
+    };
+    (before != 0 or loadAt+10 != end) and fold == 0 => 0;
+    flag = { before != 0 => 0x2000_0000; 0; };
+    state | (fold<<8) | (owner<<24) | flag;
+}
+walkSeries(source,head,wasm:bool) = {
+    isArm() or source > 1 or head+520 > mem[8408:le32] or here() < head+45 or here() > head+110 => false;
+    start = { wasm => head+5; head; };
+    index = operand(start);
+    limit = operand(start+5);
+    end = here()-10;
+    index < 2 or index > 124 or index != limit+1 or !scanOp(end,0,65,index+256)
+        or !scanOp(end,1,74,head) => false;
+    source == 0 and head >= 20 and opcode(head-20) == 105 and operand(head-20) < 512 => false;
+    plan = walkPlan(start+20,end,index);
+    plan == 0 => false;
+    owner = (plan >> 24) & 31;
+    readOp = { stride(owner) == 1 => 108; 111; };
+    do walkLoop(head,index,plan & 255,readOp,owner,(plan>>8) & 65535,plan >> 29,source,wasm);
+    true;
+}
+residueSeries(source,head,wasm:bool) = {
+    source > 1 or head+310 > mem[8408:le32] => false;
+    start = { wasm => head+5; head; };
+    body = start+20;
+    end = { wasm => here()-15; here()-10; };
+    end < body+20 or end > body+110 => false;
+    index = operand(start);
+    limit = operand(start+5);
+    index < 2 or index != limit+1 or !scanOp(body,0,103,index) => false;
+    !wasm and !scanOp(end,0,65,256+index) or wasm and !scanOp(end,0,69,0) => false;
+    short = opcode(end-5) == 65;
+    packed = opcode(end-10) == 130;
+    pair = operand(end-10);
+    branch = { short => end-10; packed => end-20; end-25; };
+    branch < body+10 or !scanOp(branch,0,90,end) => false;
+    // The only body effect is a monotone or wrapping update by an
+    // invariant nonnegative value. Multiplication overflow implies
+    // overflow of one of the original checked additions/subtractions.
+    raw = operand(branch+5);
+    state = raw & 255;
+    state == 0 or state >= limit => false;
+    updateOp = { short => 43 + 2*(raw >> 20); packed => pair >> 8; opcode(end-10); };
+    factor = { short => (raw >> 8) & 4095; packed => pair & 255; operand(end-15); };
+    amount = { short => 105; packed => 103; opcode(end-15); };
+    when short { raw >> 20 > 1 => false; }
+    when !short {
+        packed and updateOp != 43 and updateOp != 45 => false;
+        !scanOp(branch,1,103,state) or !scanOp(end-5,0,115,state)
+            or updateOp != 43 and updateOp != 45 and updateOp != 141 and updateOp != 142 and updateOp != 144 and updateOp != 145
+            or amount != 105 and amount != 103 or amount == 103 and (factor == index or factor == state) => false;
+    }
+    call = opcode(branch-5) == 99;
+    argc = { call => (branch-body)/5-1; 0; };
+    recover = !call and branch > body+25;
+    test = { call => operand(branch-5)+%5; branch-25; };
+    when recover {
+        guardLength = { wasm => 60; 55; };
+        test != body+guardLength or !residueGuard(body,index,wasm) => false;
+    }
+    when call {
+        argc > 3 or test < 15 or test > head-30 or !scanOp(test-5,0,70,argc*256)
+            or !scanOp(test,0,103,128+argc) or !scanOp(test,5,82,argc) => false;
+        each i in 1..argc {
+            p = body+5*i;
+            opcode(p) != 105 and opcode(p) != 103 => false;
+        }
+    }
+    !call and !recover and branch != body+25 => false;
+    comparisonOp = opcode(test+20);
+    form = opcode(test+10);
+    comparisonOp != 1 and comparisonOp != 2 or form != 37 and form != 38 => false;
+    left = { recover => body+5; residueOperand(body,argc,test+5); };
+    right = residueOperand(body,argc,test+15);
+    left == 0 or right == 0 => false;
+    op = opcode(left);
+    mask = operand(left);
+    rOp = opcode(right);
+    r = operand(right);
+    op != 103 and op != 105 or op == 103 and (mask == index or mask == state)
+        or rOp != 103 and rOp != 105 or rOp == 103 and (r == index or r == state) => false;
+    // AND is equivalent to remainder only for a low contiguous mask.
+    form == 38 and (op != 105 or mask == 0xffff_ffff or (mask & (mask+%1)) != 0) => false;
+    m = { form == 38 => mask+1; mask; };
+    op == 105 and m == 0 => false;
+    // Feed the evaluated range directly into the native reduction.
+    // No copies to the loop counter and limit are needed. A zero
+    // count updates the local by exactly zero on an empty range.
+    previous = { recover => operand(body+40); 0; };
+    when !wasm and !recover {
+        first = { source == 0 => head-15; head-10; };
+        !scanOp(first,0,115,limit) or !scanOp(head-5,0,115,index)
+            or source == 0 and !scanOp(first,1,105,0) => false;
+        do seriesSeek(first);
+    }
+    when wasm or recover {
+        do seriesSeek(head);
+        do emit(103,index); do emit(103,limit); do simple(60);
+        do simple(90);
+    }
+    when recover {
+        do emit(op,m); do emit(105,0); do simple(1);
+        valid = simple(90);
+        // Retarget the pending failure-width link. The actual return
+        // width may only become known after this loop.
+        mem[1172:le32] -> emit(89,previous);
+        do emit(105,76); do simple(82);
+        do fix(valid,here());
+        when wasm { do simple(69); }
+        when !wasm {
+            when source != 0 { do emit(103,index); }
+            do emit(103,limit);
+        }
+    }
+    subtract = updateOp == 45 or updateOp == 142 or updateOp == 145;
+    do residueCount(index,limit,op,m,rOp,r,source == 0,comparisonOp == 2,wasm,recover);
+    when amount == 103 or factor != 1 {
+        mul = { updateOp < 141 => 42; updateOp < 144 => 143; 146; };
+        do emit(amount,factor); do simple(mul);
+    }
+    // At loop exit the induction variable is private and dead.
+    when subtract { do emit(115,index); }
+    do emit(103,state);
+    when subtract { do emit(103,index); }
+    do simple(updateOp); do emit(115,state);
+    when wasm or recover { do fix(head+15,here()); }
+    when wasm { do simple(69); }
+    true;
+}
+
+reduceSeries(bound, head, test, index) = {
+    body = test + 5;
+    size = here() - 10 - body;
+    checkedSeries(bound, head, body, size, index) => 0;
+    affineSeries(bound, head, body, size, index, isWasm()) => 0;
+    polynomialSeries(bound, head, body, size, index) => 0;
+    size != 5 and size != 15 and size != 30 => 0;
+    op := 43;
+    state := 0;
+    input := 0;
+    suffix := 0;
+    factor := 0;
+    value := 0;
+    first = operand(body);
+    when size == 5 {
+        opcode(body) != 65 or (first >> 20) > 1 => 0;
+        when first >= 1048576 { op -> 45; }
+        state -> first & 255;
+        factor -> 105;
+        value -> (first >> 8) & 4095;
+    }
+    when size > 5 {
+        opcode(body) != 103 or opcode(body + size - 5) != 115 or operand(body + size - 5) != first => 0;
+        state -> first;
+        arg = operand(body + 5);
+        when size == 15 {
+            opcode(body + 5) != 130 or (arg & 32768) != 0 => 0;
+            op -> (arg >> 8) & 127;
+            input -> arg & 255;
+            suffix -> arg >> 16;
+        }
+        when size == 30 {
+            opcode(body + 5) != 103 or opcode(body + 15) != 42 => 0;
+            scale = opcode(body + 10);
+            scale != 103 and scale != 105 => 0;
+            combineOp = opcode(body + 20);
+            op -> combineOp;
+            op == 94 => 0;
+            input -> arg;
+            factor -> scale;
+            scaleValue = operand(body + 10);
+            value -> scaleValue;
+        }
+    }
+    op != 43 and op != 45 and op != 94 or input == state => 0;
+    factor == 103 and (value == state or value == index) => 0;
+    suffix >= 16384 or op == 94 and suffix != 0 => 0;
+    limit = index - 1;
+    // Drop the index initializer too. It cannot be used outside this body.
+    mem[152:le32] -> head - 10;
+    do emit(103, state);
+    do seriesTerm(limit, op, input == index);
+    when input != 0 and input != index { do emit(103, input); do simple(42); }
+    when factor != 0 and (factor != 105 or value != 1) { do emit(factor, value); do simple(42); }
+    do simple(op);
+    when suffix != 0 {
+        do emit(103, limit); do emit(105, suffix & 8191); do simple(42);
+        extra = { suffix < 8192 => 43; 45; };
+        do simple(extra);
+    }
+    emit(115, state);
+}
+
+// Only the native byte writer can turn a validated span into one
+// transfer. Do not move a read across a write or drop other effects.
+// All bindings have already gone through type and borrow checking.
+eachOutput(bound, head, source) = {
+    body = head + 20;
+    end = here();
+    end != body + 25 and end != body + 35 and end != body + 40 => false;
+    opcode(body + 5) != 108 or operand(body) != operand(head) => false;
+    key = operand(body + 5);
+    key > 32 => false;
+    source >= 2 => {
+        // Item binding, a read of that same item and one raw write.
+        // A named relative index adds a second increment and a zero
+        // initializer. Both counters and the item die with the loop.
+        end < body + 35 or opcode(body + 10) != 115 or opcode(body + 15) != 103
+            or operand(body + 10) != operand(body + 15) or opcode(body + 20) != 119 => false;
+        relative = end == body + 40;
+        opcode(body + 25) != 65 or relative and opcode(body + 30) != 65 => false;
+        fixed = opcode(body) == 121;
+        !fixed and opcode(body) != 103 => false;
+        when fixed {
+            do seriesSeek(bound);
+            do emit(105, 0);
+            do emit(105, bufferSize(key));
+        }
+        when !fixed {
+            // A whole list leaves its length in the hidden limit slot.
+            // A slice already put both checked offsets on the stack.
+            when source < 65536 {
+                do seriesSeek(head - 10);
+                do emit(105, 0);
+                do emit(103, operand(head + 5));
+            }
+            when source >= 65536 {
+                skip = { relative => 20; 10; };
+                at = head - skip;
+                // Only a direct slice of a fixed owner has no offset
+                // conversion and exactly the limit checked by op 79.
+                // Preserve both expressions, discard their duplicate
+                // range check. Never remove an inner view's check.
+                plain = source >= 0x8000_0000 and key < 32 and !isList(key)
+                    and at >= bound + 70 and opcode(at - 60) == 115 and opcode(at - 55) == 115
+                    and opcode(at - 50) == 103 and opcode(at - 45) == 103 and opcode(at - 40) == 62
+                    and opcode(at - 35) == 103 and opcode(at - 25) == 62 and opcode(at - 20) == 124
+                    and opcode(at - 30) == 105 and operand(at - 30) == bufferSize(key)
+                    and opcode(at - 15) == 72 and opcode(at - 10) == 103 and opcode(at - 5) == 103;
+                when plain { do seriesSeek(at - 60); }
+                when !plain { do seriesSeek(at); }
+            }
+        }
+        do emit(79, key);
+        true;
+    }
+    end != body + 25 or opcode(body) != 103 or opcode(body + 10) != 119 => false;
+    key >= 32 or isList(key) or stride(key) != 1 => false;
+    size = bufferSize(key);
+    // A constant in-bounds exclusive end needs no exceptional path.
+    when head == bound + 20 and opcode(bound) == 105 {
+        first = { source == 1 => operand(bound); 0; };
+        last = { source == 1 => bound + 5; bound; };
+        count = operand(last);
+        opcode(last) == 105 and (count <= size or count <= first) => {
+            do seriesSeek(bound);
+            when count > first {
+                do emit(105, first); do emit(105, count); do emit(79, key);
+            }
+            true;
+        }
+    }
+    // A numeric loop can fail after writing a valid prefix. The
+    // original index and limit capture both bounds, in source order.
+    // Reversed ranges are empty, even when both bounds exceed size.
+    head + 90 > mem[8408:le32] => false;
+    index = operand(head);
+    limit = operand(head + 5);
+    // Keep the numeric gate only for a pair of arbitrary bounds.
+    when source == 0 { do seriesSeek(head - 10); }
+    when source == 1 { do seriesSeek(body); }
+    startOp = { source == 0 => 105; 103; };
+    start = { source == 0 => 0; index; };
+    do emit(103, limit); do emit(105, size); do simple(62);
+    fits = simple(90);
+    do emit(startOp, start); do emit(105, size); do emit(79, key);
+    // Fall through to the original invalid range. Its check traps
+    // before another byte can be written, after the valid prefix.
+    do fix(fits, here());
+    do emit(startOp, start); do emit(103, limit); do emit(79, key);
+    when source == 1 { do fix(body - 5, here()); }
+    true;
+}
+
+// If only two constants or named slots remain, none of the loop's
+// synthetic bindings need space in the final native frame. More
+// complex bounds can still reference temporaries in that frame.
+eachOutputSimple(bound) = {
+    here() == bound or here() == bound + 15 and opcode(bound + 10) == 79
+        and (opcode(bound) == 103 or opcode(bound) == 105)
+        and (opcode(bound + 5) == 103 or opcode(bound + 5) == 105);
+}
+
+eachAction(ctx, depth) = {
+    base = live();
+    do advance();
+    name = takeName();
+    second = { token() == ',' => { do advance(); takeName(); } 0; };
+    bound = here();
+    earlierSlots = mem[164:le32];
+    source = eachSource(second);
+    region = (source >> 8) & 255;
+    fromZero = source != 1 and source < 65536;
+    hasElement = (source & 2) != 0;
+    relative = second != 0 and !fromZero;
+    named = { hasElement and (second == 0 or relative) => 0; name; };
+    // A whole fixed owner has no range expressions to evaluate and
+    // cannot change extent. Keep the same lexical slot budget in both
+    // modes, but use its actual size as the loop bound in release.
+    proven = isRelease() and hasElement and fromZero and region < 32 and !isList(region);
+    limit = frameSlot(0);
+    when !proven { do emit(115, limit); }
+    when proven { mem[152:le32] -> here() - 5; }
+    index = frameSlot(named);
+    when fromZero { do emit(105, 0); }
+    do emit(115, index);
+    when relative {
+        do emit(105, 0);
+        do emit(115, frameSlot(name));
+    }
+    do loopEnter();
+    head = here();
+    when isWasm() { do simple(76); }
+    do emit(103, index);
+    when !proven { do emit(103, limit); }
+    when proven { do emit(105, bufferSize(region)); }
+    do simple(60);
+    end = { isWasm() => simple(87); simple(90); };
+    when hasElement {
+        item = { second != 0 => second; name; };
+        do eachItem(region, item, index, proven);
+    }
+    do suite(ctx, depth + 2, 1);
+    do emit(65, index + 256 * viewUnit(region));
+    when relative { do emit(65, index + 257); }
+    do emit(74, head);
+    do patch(end);
+    when isRelease() {
+        counted = walkSeries(source,head,isWasm()) or residueSeries(source,head,isWasm());
+        written = !counted and !isWasm() and eachOutput(bound, head, source);
+        when written and eachOutputSimple(bound) { mem[164:le32] -> earlierSlots; }
+        when source == 0 and !written and !counted { do reduceSeries(bound, head, end, index); }
+    }
+    do loopLeave();
+    popScope(base);
+}
+
+writeView() = {
+    held = mem[496:le32];
+    exclusive = mem[1176:le32];
+    inputs = mem[1184:le32];
+    edits = mem[1188:le32];
+    do passView(0x40000000, 0, 0, 0);
+    do finishArguments(held, exclusive, inputs, edits);
+    emit(79, 32);
+}
+outputLine(newline) = {
+    do advance();
+    form = { token() == '"' => directOutput(isWasm()); 0; };
+    // The printed span may include one extra LF without changing the
+    // length seen by other references to the same interned bytes.
+    form == 2 and newline == 1 and isRelease() => {
+        node = readText();
+        do textStart(node);
+        do emit(109, node);
+        do emit(79, 32);
+        do endStatement();
+        0;
+    }
+    formatted := false;
+    action = {
+        form == 1 => quoted(true);
+        form == 2 => { do textSpan(readText()); emit(79, 32); }
+        newline == 0 and word4(token(), le"from") and kind(token()) == 0 => byteRange(79);
+        when target()=='Q' { do qContext(3); }
+        type = outputValue();
+        type == 5 => writeView();
+        do requireInt(type);
+        newline == 0 => simple(119);
+        !isWasm() => {
+            // Native decimal output writes the digits and LF as one
+            // span. Remember every development site so sessions retain
+            // the same dependency on the shared formatter.
+            when !isRelease() { mem[200:le32] -> here(); }
+            formatted -> true;
+            simple(113);
+        }
+        mem[200:le32] -> emit(99, mem[200:le32]);
+        simple(100);
+    };
+    when newline == 1 and !formatted { do emit(105, 10); do simple(119); }
+    do endStatement();
+    0;
+}
+
+// Compare the data, never the addresses. The byte spans came through
+// checked view arguments and include no record padding. Load full words
+// only when four bytes remain on both sides.
+rejectDifferent() = {
+    do simple(2);
+    skip = simple(90);
+    do emit(105, 0);
+    do emit(82, 4);
+    closeArm(skip);
+}
+compareChunks(width, load) = {
+    head = here();
+    when isWasm() { do simple(76); }
+    do emit(103, 132);
+    when width == 4 { do emit(105, 4); do simple(43); }
+    do emit(103, 131);
+    when width == 4 { do simple(3); }
+    when width == 1 { do simple(60); }
+    end = { isWasm() => simple(87); simple(90); };
+    do emit(103, 132);
+    do emit(load, 32);
+    do emit(103, 130);
+    do emit(load, 32);
+    do rejectDifferent();
+    each i < 2 {
+        arg = 132 - i * 2;
+        do emit(103, arg);
+        do emit(105, width);
+        do simple(43);
+        do emit(115, arg);
+    }
+    do emit(74, head);
+    patch(end);
+}
+comparisonSupport() = {
+    mem[8444:le32] == 0 => 0;
+    do patchList(mem[8444:le32]);
+    do emit(70, 1024);
+    do emit(103, 131);
+    do emit(103, 132);
+    do simple(45);
+    do emit(103, 129);
+    do emit(103, 130);
+    do simple(45);
+    do rejectDifferent();
+    do compareChunks(4, 111);
+    do compareChunks(1, 108);
+    do emit(105, 1);
+    emit(82, 4);
+}
+
+printSupport() = {
+    !isWasm() or mem[200:le32] == 0 => 0;
+    do patchList(mem[200:le32]);
+    start = emit(70, 256);
+    do emit(103, 129);
+    do emit(105, 10);
+    do simple(4);
+    branch = simple(90);
+    do emit(103, 129);
+    do emit(105, 10);
+    do simple(47);
+    do emit(99, start);
+    do simple(100);
+    do closeArm(branch);
+    do emit(103, 129);
+    do emit(105, 10);
+    do simple(37);
+    do emit(105, 48);
+    do simple(43);
+    do simple(119);
+    do emit(105, 0);
+    emit(82, 1);
+}
+
+statement(ctx, depth) = {
+    when target()=='Q' { do qContext(0); }
+    qHole() => qComplete(0);
+    id = token();
+    id == 'P' => outputLine(0);
+    id < 65536 => lineValue(ctx, depth, rootExpression());
+    at = gap(cursor(), false);
+    c = mem[at];
+    suffix = mem[at + 1];
+    currentModule() != 0 and (c == '.' or c == '[') and moduleValue(id) != id
+        => lineValue(ctx, depth, rootExpression());
+    c == ':' or c == '=' and suffix != '=' and suffix != '>' => {
+        do localResult(ctx, depth);
+        0;
+    }
+    when kind(id) >= 65536 {
+        c == '-' and suffix == '>' and kind(id) == mem[23120:le32] => collectionCopy(ctx, depth, id);
+        c == '-' and suffix == '>' => { do recordChange(id); 0; }
+        c == '.' and suffix != '.' and !objectType(kind(id)) => fieldLine(ctx, depth, id);
+    }
+    c == '.' and (kind(id) == 4 or kind(id) == 5) => sizeLine(ctx, depth);
+    c == '-' and suffix == '>' => {
+        kind(id) == 4 => replaceLine(ctx, depth);
+        do changeValues();
+        0;
+    }
+    when c == '[' {
+        kind(id) == 0 => { do localResult(ctx, depth); 0; }
+        kind(id) == 4 or kind(id) == 5 => bufferLine(ctx, depth);
+    }
+    when kind(id) == 0 {
+        word4(id, le"edit") and isLetter(c) => { do editObjects(ctx, depth); 0; }
+        deferWord(id) => { do registerCleanup(); 0; }
+        word4(id, le"next") => { do repeatAnswer(ctx, depth); 1; }
+        word4(id, le"stop") => { do stopAnswer(ctx); 1; }
+        word4(id, le"fail") => { do failureAnswer(ctx); 1; }
+        name = mem[id:le32];
+        mem[name:le32] == le"prin" and mem[name + 4] == 't' and !isWord(mem[name + 5]) => outputLine(1);
+        word4(id, le"copy") and c != '(' => { do copyLine(); 0; }
+        word4(id, le"when") => whenAction(ctx, depth);
+        word4(id, le"each") => eachAction(ctx, depth);
+        word2(id, le"do") => {
+            do advance();
+            type = expression();
+            type == 5 => failType();
+            each i < wordCount(type) { do simple(100); }
+            do endStatement();
+            0;
+        }
+        word4(id, le"keep") => { do keepRule(ctx, depth, 0); 0; }
+        word3(id, le"fit") => { do fitRule(ctx, depth); 0; }
+    }
+    lineValue(ctx, depth, rootExpression());
+}
+
+suite(ctx, depth, actions) = {
+    mem[300:le32] -> 0;
+    do enter();
+    token() != '{' => failOpenBrace();
+    pendingBase = ruleEnd();
+    base = live();
+    do advance();
+    end [done = 0] = {
+        done == 1 or token() == '}' => done;
+        token() == 256 => failCloseBrace();
+        token() == ';' => failEmptyStmt();
+        next statement(ctx, depth);
+    };
+    mem[300:le32] -> 0;
+    end != 0 and actions != 0 => failActionValue();
+    end == 0 and actions == 0 => failNoAnswer();
+    token() == 256 => failCloseBrace();
+    token() != '}' => failUnreachable();
+    when actions != 0 { do emitCleanups(pendingBase); }
+    do closeCleanups(pendingBase);
+    do popScope(base);
+    do leave();
+    do advance();
+    when token() == ';' { do advance(); }
+    0;
+}
+
+parameters() [n = 0] = {
+    when n == 0 {
+        token() != '(' => live();
+        do advance();
+        token() == ')' => { do advance(); live(); }
+    }
+    mode = editMarker();
+    id = takeName();
+    do bindParameter(id, mode);
+    mem[160:le32] -> live();
+    token() == ',' => { do advance(); next live(); }
+    do need(')');
+    live();
+}
+
+resetCallState() = {
+    mem[2076:le32] -> 0;
+    mem[352:le32] -> 0;
+    mem[1176:le32] -> 0;
+    mem[1180:le32] -> 0;
+    mem[1184:le32] -> 0;
+    mem[1188:le32] -> 0;
+    mem[1192:le32] -> 0;
+    mem[496:le32] -> 0;
+    mem[500:le32] -> 0;
+    0;
+}
+// Combine repeated pure calls after bounded inlining of a binary sum.
+// There are only five different offsets among sixteen paths at depth
+// four. The proof uses the entire body, never the name or the caller.
+// Both descendants decrease strictly. Above the new guard all calls at
+// depths zero through three pass their original lower-bound test.
+// Since all results are unsigned, any overflow of a regrouped checked
+// sum is also an overflow of the original (and conversely). No state,
+// recoverable errors or side effects may be present.
+treeSumStep(at,frame) = {
+    opcode(at) != 103 or operand(at) != 129 or opcode(at + 5) != 105
+        or opcode(at + 15) != 99 or operand(at + 15) != frame => 0;
+    minus = opcode(at + 10);
+    minus != 45 and minus != 142 => 0;
+    operand(at + 5);
+}
+treeSumCall(frame,delta) = {
+    do emit(103,129); do emit(105,delta); do simple(45);
+    emit(99,frame);
+}
+// S(0), S(1) are the two original seeds in this residue class.
+// Advance the pair by the set bits of the unsigned distance. A stride
+// d acts by the matrix [[q-p,p],[p,q]] with p=F(d), q=F(d+1).
+// Square that matrix after each bit. Arithmetic is modulo 2^32
+// throughout. Even the largest argument takes at most 32 iterations.
+treeSumBinary(wasm:bool) = {
+    do emit(105,1); do emit(115,4);
+    do emit(105,1); do emit(115,5);
+    head = here();
+    when wasm { do simple(76); }
+    do emit(103,1);
+    branch = { wasm => 87; 90; };
+    done = simple(branch);
+    do emit(103,1); do emit(105,1); do simple(38);
+    even = simple(90);
+    do emit(103,2); do emit(103,5); do emit(103,4); do simple(45); do simple(42);
+    do emit(103,3); do emit(103,4); do simple(42); do simple(43);
+    do emit(103,2); do emit(103,4); do simple(42);
+    do emit(103,3); do emit(103,5); do simple(42); do simple(43);
+    do emit(115,3); do emit(115,2);
+    do fix(even,here());
+    when wasm { do simple(69); }
+    // F(2d)=p*(2q-p), F(2d+1)=p*p+q*q.
+    do emit(103,4); do emit(103,5); do emit(103,5); do simple(43);
+    do emit(103,4); do simple(45); do simple(42);
+    do emit(103,4); do emit(103,4); do simple(42);
+    do emit(103,5); do emit(103,5); do simple(42);
+    do simple(43); do emit(115,5); do emit(115,4);
+    do emit(103,1); do emit(105,1); do simple(6); do emit(115,1);
+    do emit(74,head);
+    do fix(done,here());
+    do emit(103,3); do emit(82,1);
+    0;
+}
+// Equal offsets reduce to repeated doubling. With offsets s and 2s,
+// only the last two results are live. All smaller steps on that chain
+// are ancestors of the final answer, so a checked sum traps exactly
+// when the original pure recursion would. Its second seed is positive
+// unless the base is a constant zero, handled before entering the loop.
+treeSumLinear(frame,body,limit,step,big,op,wasm:bool) = {
+    same = step == big;
+    byBits = !same and op == 43;
+    slots = { byBits => 5; same => 2; 3; };
+    do fix(frame,256+slots);
+    baseAt = { wasm => body-15; body-10; };
+    seed = opcode(baseAt);
+    literal = operand(baseAt);
+    do seriesSeek(body);
+    seed == 105 and literal == 0 => {
+        do fix(frame,256);
+        do emit(105,0); do emit(82,1);
+        when wasm { do simple(69); do simple(85); }
+        0;
+    }
+    // k = 1 + floor((n-limit)/step), without overflowing at UINT_MAX.
+    do emit(103,129);
+    when limit != step { do emit(105,limit-step); do simple(45); }
+    when step != 1 { do emit(105,step); do simple(47); }
+    do emit(115,1);
+    when seed == 105 { do emit(105,literal); }
+    when seed != 105 {
+        when step == 1 { do emit(105,limit-big); }
+        when step != 1 {
+            do emit(103,129); do emit(105,limit); do simple(45);
+            do emit(105,step); do simple(37);
+            when limit != big { do emit(105,limit-big); do simple(43); }
+        }
+    }
+    do emit(115,2);
+    when !same {
+        do emit(103,2);
+        when seed != 105 { do emit(105,step); do simple(43); }
+        do emit(115,3);
+    }
+    when byBits {
+        // Small distances take fewer instructions as direct steps.
+        do emit(103,1); do emit(105,64); do simple(62);
+        small = simple(90);
+        do treeSumBinary(wasm);
+        do fix(small,here());
+        when wasm { do simple(69); }
+    }
+
+    // The 32nd doubling yields zero modulo a word, or traps
+    // unless the seed is zero. Further doublings cannot change it.
+    when same {
+        do emit(103,1); do emit(105,32); do simple(62);
+        small = simple(90);
+        do emit(105,32); do emit(115,1);
+        do fix(small,here());
+        when wasm { do simple(69); }
+    }
+    last = { same => 2; 3; };
+    head = here();
+    when wasm { do simple(76); }
+    do emit(103,1);
+    when !same { do emit(105,2); do simple(4); }
+    branch = { wasm => 87; 90; };
+    done = simple(branch);
+    // Advance the pair in place. Each operation produces the
+    // next value exactly where the oldest value had its last use.
+    do emit(103,2); do emit(103,last); do simple(op); do emit(115,2);
+    when !same { do emit(103,2); do emit(103,3); do simple(op); do emit(115,3); }
+    delta = { same => 0x10_0101; 0x10_0201; };
+    do emit(65,delta);
+    do emit(74,head);
+    do fix(done,here());
+    when !same {
+        do emit(103,1);
+        even = simple(90);
+        do emit(103,2); do emit(103,3); do simple(op); do emit(115,3);
+        do fix(even,here());
+        when wasm { do simple(69); }
+    }
+    do emit(103,last); do emit(82,1);
+    when wasm { do simple(69); do simple(85); }
+    0;
+}
+treeSum(frame,wasm:bool) = {
+    size = { wasm => 105; 85; };
+    here() != frame + size or operand(frame) != 256 => 0;
+    start = { wasm => frame + 10; frame + 5; };
+    body = { wasm => frame + 45; frame + 35; };
+    opcode(start) != 103 or operand(start) != 129 or opcode(start + 5) != 105
+        or opcode(start + 15) != 90 or operand(start + 15) != start + 30
+        or opcode(start + 25) != 82 or operand(start + 25) != 1 => 0;
+    when wasm {
+        opcode(frame + 5) != 78 or opcode(start + 30) != 69
+            or opcode(body + 50) != 69 or opcode(body + 55) != 85 => 0;
+    }
+    cmp = opcode(start + 10);
+    cmp != 60 and cmp != 3 => 0;
+    base = opcode(start + 20);
+    base != 105 and (base != 103 or operand(start + 20) != 129) => 0;
+    op = opcode(body + 40);
+    op != 43 and op != 141 or opcode(body + 45) != 82 or operand(body + 45) != 1 => 0;
+    a = treeSumStep(body,frame);
+    b = treeSumStep(body + 20,frame);
+    bound = operand(start + 5);
+    limit = { cmp == 3 => bound +% 1; bound; };
+    big = { a > b => a; b; };
+    a == 0 or b == 0 or big > limit => 0;
+    small = { a < b => a; b; };
+    small == big or small <= 0x7fff_ffff and small*2 == big => treeSumLinear(frame,body,limit,small,big,op,wasm);
+    limit > 0x3fff_ffff => 0;
+    do seriesSeek(body);
+    do emit(103,129); do emit(105,limit + 3 * big); do simple(60);
+    do emit(90,body + 70);
+    do treeSumCall(frame,a); do treeSumCall(frame,b);
+    do simple(op); do emit(82,1);
+    when wasm { do simple(69); }
+    mul = { op == 43 => 42; 143; };
+    when a == b {
+        do treeSumCall(frame,4 * a); do emit(105,16); do simple(mul);
+    }
+    when a != b {
+        each i < 5 {
+            do treeSumCall(frame,(4 - i) * a + i * b);
+            when i != 0 and i != 4 {
+                weight = { i == 2 => 6; 4; };
+                do emit(105,weight); do simple(mul);
+            }
+            when i != 0 { do simple(op); }
+        }
+    }
+    do emit(82,1);
+    when wasm { do simple(69); do simple(85); }
+    0;
+}
+
+parseFunction(id) = {
+    mem[41216] -> 0;
+    do storageMember(id);
+    do resetCallState();
+    mem[206] -> 0;
+    mem[readSlot(id):le32] -> 0xffff_ffff;
+    mem[effectSlot(id):le32] -> 0xffff_ffff;
+    expected = {
+        kind(id) == 11 => {
+            mem[180:le32] -> mem[180:le32] - 1;
+            do patchList(slot(id));
+            mem[id + 4:le32] -> 3;
+            flags(id) & 255;
+        }
+        kind(id) != 0 => failDuplicate();
+        mem[id + 4:le32] -> 10;
+        255;
+    };
+    mem[172:le32] -> id;
+    mem[id + 8:le32] -> here();
+    do advance();
+    mem[160:le32] -> 0;
+    hidden = bindReceiver();
+    count = parameters();
+    each i < count {
+        k = count - i - 1;
+        param = binding(k);
+        address = { kind(param) == 5 => ((129 + i) << 16) | ((k + 32) << 8); 129 + i; };
+        mem[param + 8:le32] -> address;
+    }
+    id == 384 and count > 0 or expected != 255 and count != expected => failBadArgs();
+    shape = functionShape(count);
+    expected != 255 and shape >= 256 => failRecordForward();
+    mem[id + 12:le32] -> returnShape(id, expected, shape);
+    do methodContract(id);
+    do allocationContract(id);
+    when target()=='Q' { do qSignature(id,count); }
+    mem[1196:le32] -> ruleEnd();
+    mem[164:le32] -> 0;
+    frame = simple(70);
+    ctx = 2048;
+    do initResult(ctx, 0, count - hidden);
+    mem[ctx + 4:le32] -> hidden;
+    body = {
+        token() == 7 => transitionBody(id, ctx);
+        when token() == '[' { do seeds(ctx); }
+        do need('=');
+        token() == 256 => failNoAnswer();
+        token() == '{' => resultBody(ctx);
+        result = rootExpression();
+        do managedReturn(result, 0);
+        do functionValue(ctx, result);
+        terminator();
+    };
+    when pureFunction(id) { do pureBody(frame); }
+    (mem[500:le32] & mem[352:le32]) != 0 => conflict();
+    mem[effectSlot(id):le32] -> mem[352:le32];
+    mem[readSlot(id):le32] -> mem[1180:le32];
+    extra = wordCount(mem[ctx + 20:le32]) - 1;
+    status = { fallible(id) => 1; 0; };
+    when status != 0 { do finishErrors(extra + 1); }
+    do fix(frame, (extra + status) * 65536 + count * 256 + mem[164:le32]);
+    when mem[206] != 0 or isRelease() { do compactLocals(frame); }
+    when isRelease() and mem[164:le32] != 0 { do foldLocals(frame); }
+    when isRelease() and count == 1 { do treeSum(frame,isWasm()); }
+    when mem[41216] != 0 and !isRelease() and !isWasm() { do developmentGuards(frame); }
+    popScope(0);
+}
+
+defineBuffer() = {
+    currentModule() != 0 and mem[8560] == 0 or !storageOpen() => failBufferOrder();
+    do advance();
+    id = takeName();
+    when mem[8560] != 0 {
+        mem[23000:le32] != 0 => stdBad();
+        mem[23000:le32] -> currentModule();
+        mem[23040:le32] -> id;
+        mem[1160] -> 1;
+    }
+    do need('[');
+    size = fixedExtent();
+    do need(']');
+    type = { token() == ':' => parameterKind(); 0; };
+    do addBuffer(id, size, type);
+    terminator();
+}
+
+// Keep ordinary functions and object methods in source order. A layout
+// edit can change a method body even if its caller has identical code.
+compileDefinition(id) = {
+    mem[204] != 0 and mem[8560] == 0 and activeTemplate() == 0 => sessionFunction(id);
+    mem[204] == 0 and directory() != 0 and mem[8560] == 0 and activeTemplate() == 0 => briefFunction(id);
+    parseFunction(id);
+}
+
+declarations() [seen = 0] = {
+    token() == 256 => {
+        currentModule() != 0 => failCloseBrace();
+        0;
+    }
+    token() == '}' and currentModule() != 0 => { do closeModule(); mem[8560] != 0 => 0; next 1; }
+    token() == 'U' => { do defineBuffer(); next 1; }
+    when token() != 'M' {
+        listStart(identifier()) => { do defineList(); next 1; }
+        snapshotStart(token()) => {
+            mem[1168:le32] -> mem[1168:le32] | (1 << bufferCount());
+            do defineList();
+            next 1;
+        }
+        word4(identifier(), le"rule") => { do defineRule(); next 1; }
+        moduleStart(token()) => { do openModule(); next 1; }
+        stdImportStart() => { do stdUse(false); next 1; }
+        useStart(token()) => { do useLibrary(); next 1; }
+        importWord(token()) => failImportWord();
+        roleStart(token()) => { do defineRole(); next 1; }
+        objectStart(token()) => { do defineObject(); next 1; }
+        recordStart(token()) => { do defineRecord(); next 1; }
+        mem[gap(cursor(), false)] == '=' => { do defineConstant(declarationName(token())); next 1; }
+    }
+    token() == 'M' and currentModule() != 0 => failModuleMain();
+    do placeLists();
+    id = { token() == 'M' => 384; declarationName(token()); };
+    when id == 384 { mem[168:le32] -> here(); }
+    do compileDefinition(id);
+    next 1;
+}
+
+parseSource() = {
+    mem[152:le32] -> codeOrigin();
+    do resetTexts();
+    mem[1268:le32] -> 0;
+    mem[1272:le32] -> 0;
+    mem[1276:le32] -> 0;
+    mem[8444:le32] -> 0;
+    mem[1212:le32] -> 0;
+    mem[1256:le32] -> 0;
+    mem[1140:le32] -> 0;
+    mem[1144:le32] -> 0;
+    mem[1148:le32] -> 0;
+    mem[1152] -> 0;
+    mem[1156:le32] -> 0;
+    mem[1168:le32] -> 0;
+    do precedenceTable();
+    do simple(99);
+    do simple(120);
+    mem[8232:le32] -> 458752;
+    do ownershipReset();
+    do prepareStandard();
+    do advance();
+    do declarations();
+    target()=='Q' => 0;
+    do unresolved();
+    do checkTemplates();
+    entry() == 0 => failMissing();
+    do fix(codeOrigin(), entry());
+    do printSupport();
+    do comparisonSupport();
+    do nmSupport();
+    checkAllocation();
+}

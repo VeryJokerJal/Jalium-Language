@@ -1,0 +1,155 @@
+// Four documents. Each slot holds length, clean/dirty mark and up to
+// 4091 content bytes. Staging keeps a failed replacement atomic.
+buffer docs[16384];
+buffer draft[16384];
+snapshot undo[16384];
+snapshot redo[16384];
+buffer line[4098];
+buffer needle[4096];
+buffer replacement[4096];
+buffer history[1];
+
+record Edit(remove, insert);
+
+readLine() [n = 0] = {
+    ch = read;
+    ch == 256 and n == 0 => 0xffff_ffff;
+    ch == '\n' or ch == 256 => {
+        n > 0 and line[n - 1] == '\r' => n - 1;
+        n;
+    }
+    n == line.size => stop 65;
+    line[n] -> ch;
+    next n + 1;
+}
+
+select(n) = {
+    n < 2 => stop 65;
+    mask := 0;
+    each i in 1..n {
+        line[i] < 'A' or line[i] > 'D' => stop 65;
+        id = line[i] - 'A';
+        docs[id * 4096 + 4] == 0 => stop 65;
+        flag = 1 << id;
+        (mask & flag) != 0 => stop 65;
+        mask -> mask | flag;
+    }
+    mask;
+}
+
+matches(at, length) = {
+    each i < length { docs[at + i] != needle[i] => false; }
+    true;
+}
+
+// Advance over the old bytes only. The replacement may contain the needle.
+stage(base, edit:Edit) [at = 0, out = 0, hits = 0] = {
+    length = docs[base:le32];
+    start = base + 5;
+    at == length => {
+        when hits != 0 {
+            draft[base:le32] -> out;
+            draft[base + 4] -> '*';
+        }
+        hits;
+    }
+    at + edit.remove <= length and matches(start + at, edit.remove) => {
+        out + edit.insert > 4091 => 0xffff_ffff;
+        copy replacement[0..edit.insert] into draft[start + out];
+        next at + edit.remove, out + edit.insert, hits + 1;
+    }
+    out == 4091 => 0xffff_ffff;
+    draft[start + out] -> docs[start + at];
+    next at + 1, out + 1, hits;
+}
+
+sameText(edit:Edit) = {
+    edit.remove != edit.insert => false;
+    each i < edit.remove { needle[i] != replacement[i] => false; }
+    true;
+}
+
+apply(mask, command) = {
+    length = readLine();
+    length == 0 or length > needle.size => stop 65;
+    copy line[0..length] into needle;
+    size = { command == '?' => length; readLine(); };
+    size > replacement.size => stop 65;
+    copy line[0..size] into replacement;
+    edit = Edit(length, size);
+
+    copy docs into draft;
+    total := 0;
+    each i < 4 {
+        when (mask & (1 << i)) != 0 {
+            n = stage(i * 4096, edit);
+            n == 0xffff_ffff => { print "capacity"; 0; }
+            total -> total + n;
+        }
+    }
+    when total > 0 and !sameText(edit) {
+        undo -> copy docs;
+        copy draft into docs;
+        history[0] -> 1;
+    }
+    print total;
+    0;
+}
+
+open(id, n) = {
+    n < 2 or n > 4093 => stop 65;
+    mark = line[1];
+    mark != '=' and mark != '*' => stop 65;
+    base = id * 4096;
+    docs[base:le32] -> n - 2;
+    docs[base + 4] -> mark;
+    copy line[2..n] into docs[base + 5];
+    history[0] -> 0;
+    0;
+}
+
+// The output is also a valid input stream for a subsequent process.
+show(mask, command) = {
+    each i < 4 {
+        base = i * 4096;
+        when (mask & (1 << i)) != 0 and docs[base + 4] != 0 {
+            when command == '>' { docs[base + 4] -> '='; }
+            write 'A' + i;
+            write docs[base + 4];
+            write from docs[base + 5..base + 5 + docs[base:le32]];
+            write '\n';
+        }
+    }
+    when command == '>' { history[0] -> 0; }
+    0;
+}
+
+main noalloc [n = readLine()] = {
+    n == 0xffff_ffff => 0;
+    n == 0 => next readLine();
+    command = line[0];
+    command >= 'A' and command <= 'D' => { do open(command - 'A', n); next readLine(); }
+    command == '/' or command == '?' and n > 1 => {
+        do apply(select(n), command);
+        next readLine();
+    }
+    command == '?' or command == '>' => {
+        mask = { n == 1 => 15; select(n); };
+        do show(mask, command);
+        next readLine();
+    }
+    n != 1 => 65;
+    command == '-' and history[0] == 1 => {
+        redo -> copy docs;
+        docs -> copy undo;
+        history[0] -> 2;
+        next readLine();
+    }
+    command == '+' and history[0] == 2 => {
+        docs -> copy redo;
+        history[0] -> 1;
+        next readLine();
+    }
+    command == '-' or command == '+' => { print "empty"; next readLine(); }
+    65;
+}

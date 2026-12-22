@@ -1,0 +1,304 @@
+use Std.UI.Drawing as D;
+use Std.UI.Layout as L;
+use Std.UI.Accessibility as A;
+use Std.UI.Materials as M;
+use Std.UI.Animation as T;
+use Std.UI.Theme;
+use Std.UI.Window;
+use Std.Convert;
+use Std.Memory;
+buffer caption[96];
+
+buffer frame[262144];
+buffer mat[44]:u32;
+buffer track[5]:u32;
+// material, appearance, blur, position, capture
+buffer settings[6]:u32;
+columns=65;
+rows=24;
+buffer stops[3120]:u32;
+buffer digits[8];
+min(a,b) noalloc = {a<b=>a;b;}
+max(a,b) noalloc = {a>b=>a;b;}
+bound(a,low,high) noalloc = min(high,max(low,a));
+choose(dark:bool,a,b) noalloc = {dark=>a;b;}
+title(mode)? noalloc = {mode==0=>Memory.copy(edit caption,"云母")?;mode==1=>Memory.copy(edit caption,"亚克力")?;Memory.copy(edit caption,"液态玻璃")?;}
+node(id,role,flags,b:L.Box,pt,ink,name:[u8])? noalloc =
+    A.node(edit frame,id,1,role,flags,b,pt,ink,name,"")?;
+pill(b:L.Box,r,color)? noalloc = D.rounded(edit frame,b.x,b.y,b.width,b.height,r,color)?;
+curve(u,at,span) noalloc = {
+    d={u>at=>u-at;at-u;};
+    t=min(d,span)*1000/span;
+    t*t*(3000-2*t)/1000000;
+}
+// A continuous spectrum across six folded ribbons. Every layer below the lens
+// is part of the application scene and can be sampled offline.
+stop(col,row,y,ink) noalloc = {
+    at=(col*rows+row)*2;
+    stops[at] -> y;
+    stops[at+1] -> ink;
+    0;
+}
+spectrum(w,h,dark:bool)? noalloc = {
+    top=choose(dark,0xff091528,0xffe1f3fa);
+    bottom=choose(dark,0xff172c56,0xffd6e4fa);
+    each i<columns {
+        u=i*1000/(columns-1);
+        slope=curve(u,862,745);
+        fold=curve(u,255,600);
+        a=2460+3750*slope/1000;
+        b=a+260+fold*45/100;
+        c=b+390+curve(u,760,540)*9/10;
+        e=c+640+slope*46/100;
+        f=e+520+fold*13/10;
+        g=f+1200+slope/2;
+        amber=T.color(0xfffb937c,0xffffc273,fold)?;
+        rim=T.color(0xffceeaff,0xffffecb7,fold)?;
+        rose=T.color(0xff9586ff,0xffff4a68,fold)?;
+        violet=T.color(0xff1776db,0xff8244d7,fold)?;
+        azure=T.color(0xff56e3f2,0xff1c9bf7,fold)?;
+        sky=T.color(top,bottom,500)?;
+        blue=choose(dark,0xff23338a,0xff4f54bb);
+        deep=choose(dark,0xff13295d,0xff6684df);
+        do stop(i,0,0,top);
+        do stop(i,1,a-2060,sky);
+        do stop(i,2,a-620,T.color(sky,0xff397ffd,280)?);
+        do stop(i,3,a,choose(dark,0xff375ac5,0xff88bbea));
+        do stop(i,4,a,0xfffffff9);
+        do stop(i,5,a+44,rim);
+        do stop(i,6,b,amber);
+        do stop(i,7,c,rose);
+        do stop(i,8,e-64,violet);
+        do stop(i,9,e,T.color(violet,rim,280)?);
+        do stop(i,10,e,blue);
+        do stop(i,11,e+(f-e)/2,T.color(blue,azure,540)?);
+        do stop(i,12,f-120,azure);
+        do stop(i,13,f-99,T.color(azure,rim,530)?);
+        do stop(i,14,f-87,azure);
+        do stop(i,15,f-48,T.color(azure,rim,380)?);
+        do stop(i,16,f-36,azure);
+        do stop(i,17,f,0xffdaffff);
+        do stop(i,18,f,deep);
+        do stop(i,19,f+180,T.color(deep,blue,420)?);
+        do stop(i,20,g-300,T.color(bottom,blue,170)?);
+        do stop(i,21,g-60,T.color(bottom,azure,140)?);
+        do stop(i,22,g,bottom);
+        do stop(i,23,g+1600,bottom);
+    }
+    D.mesh(edit frame,0,0,w,h,columns,rows,16,stops)?;
+}
+reset(reduced:bool)? noalloc = {
+    settings[0] -> 2;
+    settings[1] -> Theme.system;
+    settings[2] -> 8;
+    settings[3] -> 1001;
+    settings[4] -> 500;
+    settings[5] -> 0;
+    do T.start(edit track,2400,0,true,reduced)?;
+    T.cancel(edit track)?;
+}
+playing() noalloc = track[4]==T.playing;
+update(e:Window.Event,wide:bool,reduced:bool)? noalloc = {
+    when e.state==0 {do reset(reduced)?;}
+    when reduced and (playing() or track[4]==T.paused) {do T.cancel(edit track)?;}
+    when e.kind==Window.tick {do T.advance(edit track,e.x,reduced)?;}
+    when e.kind==Window.action {
+        id=e.x;
+        when id>=10 and id<=12 {settings[1] -> id-10;}
+        when id>=20 and id<=22 {
+            mode=id-20;
+            blur={mode==0=>40;mode==1=>24;8;};
+            settings[0] -> mode;
+            settings[2] -> blur;
+        }
+        when id==30 and settings[2]>0 {settings[2] -> settings[2]-4;}
+        when id==31 and settings[2]<48 {settings[2] -> settings[2]+4;}
+        when id==32 and !reduced {
+            state=track[4];
+            when state==T.playing {do T.pause(edit track)?;}
+            when state==T.paused {do T.resume(edit track)?;}
+            when state==T.stopped or state==T.finished {do T.start(edit track,2400,0,true,false)?;}
+        }
+        when id==33 {do reset(reduced)?;}
+    }
+    // A paused track can be scrubbed without moving the lens anchor.
+    margin=choose(wide and e.height>=480,28,12);
+    bottom=e.height-margin-choose(wide,64,114);
+    span=min(e.width-2*margin,698)-44;
+    left=(e.width-span)/2;
+    duration=track[0];
+    paused=track[4]==T.paused and (e.flags&Window.documents)!=0;
+    when e.kind==Window.pointerDown {
+        scrub=paused and e.y<bottom and e.y+44>=bottom and e.x+22>=left and e.x<=left+span+22;
+        settings[5] -> choose(scrub,2,1);
+        when playing() {do T.pause(edit track)?;}
+    }
+    when paused and settings[5]==2 and (e.kind==Window.pointerMove or e.kind==Window.pointerDown or e.kind==Window.pointerUp) {
+        do T.seek(edit track,(bound(e.x,left,left+span)-left)*duration/span)?;
+    }
+    when paused and e.kind==Window.keyDown {
+        when e.x==36 {do T.seek(edit track,0)?;}
+        when e.x==35 {do T.seek(edit track,duration)?;}
+    }
+    when e.kind==Window.pointerUp or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized {settings[5] -> 0;}
+    when settings[5]==1 and (e.kind==Window.pointerMove or e.kind==Window.pointerDown) {
+        do T.cancel(edit track)?;
+        settings[3] -> min(e.x,e.width)*1000/e.width;
+        settings[4] -> min(e.y,e.height)*1000/e.height;
+    }
+    when e.kind==Window.keyDown {
+        when settings[3]==1001 {settings[3] -> choose(wide,669,500);}
+        when e.x==37 or e.x==123 or e.x==65361 {settings[3] -> max(50,settings[3])-50;}
+        when e.x==39 or e.x==124 or e.x==65363 {settings[3] -> min(1000,settings[3]+50);}
+        when e.x==38 or e.x==126 or e.x==65362 {settings[4] -> max(50,settings[4])-50;}
+        when e.x==40 or e.x==125 or e.x==65364 {settings[4] -> min(1000,settings[4]+50);}
+    }
+    64+settings[0]+settings[1]*4+choose(playing(),16,0);
+}
+lens(b:L.Box,r,p:Theme.Palette,flags,progress,small:L.Box)? noalloc = {
+    dark=Theme.isDark(settings[1],flags);
+    mode=settings[0];
+    when mode!=2 and !Theme.opaque(flags) {
+        do M.init(edit mat,M.shadow,24,choose(dark,0x47040e27,0x2711255f))?;
+        do M.draw(edit frame,L.Box(b.x+2,b.y+10,b.width,b.height),r,mat)?;
+    }
+    when mode==0 {do M.mica(edit mat,!dark)?;}
+    when mode==1 {do M.acrylic(edit mat,!dark)?;}
+    when mode==2 {
+        do M.liquid(edit mat)?;
+        do M.optics(edit mat,60,270,M.rounded,32)?;
+        do M.tintColor(edit mat,0x30132b49)?;
+        do M.lightAt(edit mat,b.x+b.width*progress/1000,b.y+r/4,choose(settings[5]==1,1000,350))?;
+        do M.neighbor(edit mat,small,small.width/2)?;
+    }
+    do M.blurRadius(edit mat,settings[2])?;
+    do M.surface(edit frame,b,r,mat,flags,p.control)?;
+    when mode==2 {
+        do M.liquid(edit mat)?;
+        do M.optics(edit mat,min(24,small.width/2),300,M.rounded,32)?;
+        do M.tintColor(edit mat,0x3564bbff)?;
+        do M.lightAt(edit mat,small.x+small.width,small.y+small.height*3/4,650)?;
+        do M.neighbor(edit mat,b,r)?;
+        do M.blurRadius(edit mat,settings[2]/2)?;
+        do M.surface(edit frame,small,small.width/2,mat,flags,p.control)?;
+    }
+    0;
+}
+choice(group:L.Box,id,index,selected:bool,p:Theme.Palette,label:[u8])? noalloc = {
+    b=L.row(group,3,index,3)?;
+    when selected {do pill(b,16,p.text)?;}
+    fg=choose(selected,p.control,p.text);
+    flags=choose(selected,A.bold|A.selected,0);
+    node(id,A.button,A.centered|A.selectable|flags,b,15,fg,label)?;
+}
+panel(b:L.Box,p:Theme.Palette,night:bool,flags)? noalloc = {
+    do M.acrylic(edit mat,!night)?;
+    do M.tintColor(edit mat,p.overlay)?;
+    do M.blurRadius(edit mat,12)?;
+    M.surface(edit frame,b,22,mat,flags,p.control)?;
+}
+header(w,margin,p:Theme.Palette,night:bool,flags)? noalloc = {
+    fg=p.text;
+    logo=choose(night,0xff7ce2fe,0xff007aaf);
+    do D.rounded(edit frame,margin,margin+17,6,18,3,logo)?;
+    do D.rounded(edit frame,margin+9,margin+10,6,32,3,fg)?;
+    do D.rounded(edit frame,margin+18,margin+14,6,24,3,logo)?;
+    bw=min(228,w-2*margin-88);
+    left=w-margin-bw;
+    label={w<364=>Memory.copy(edit caption,"光谱")?;Memory.copy(edit caption,"光谱透镜")?;};
+    do node(2,A.heading,A.bold,L.Box(margin+34,margin,left-margin-34,52),choose(w>=500,21,17),fg,caption[0..label])?;
+    b=L.Box(left,margin,bw,52);
+    do panel(b,p,night,flags)?;
+    group=L.inset(b,4)?;
+    do choice(group,10,0,settings[1]==0,p,"系统")?;
+    do choice(group,11,1,settings[1]==1,p,"浅色")?;
+    choice(group,12,2,settings[1]==2,p,"深色")?;
+}
+dock(w,h,wide:bool,margin,p:Theme.Palette,night:bool,flags)? noalloc = {
+    dw=min(w-2*margin,698);
+    x=(w-dw)/2;
+    dh=choose(wide,64,114);
+    y=h-margin-dh;
+    when track[4]==T.paused and (flags&Window.documents)!=0 {
+        pos=(dw-44)*track[1]/track[0];
+        do D.rounded(edit frame,x+16,y-30,dw-32,16,8,0xdd152d39)?;
+        do D.rounded(edit frame,x+20,y-24,pos+4,4,2,0xff74e5fa)?;
+        do D.rounded(edit frame,x+16+pos,y-28,12,12,6,0xffffffff)?;
+    }
+    do panel(L.Box(x,y,dw,dh),p,night,flags)?;
+    mainW=choose(wide,310,dw-16);
+    choices=L.Box(x+8,y+choose(wide,10,7),mainW,44);
+    each i<3 {
+        length=title(i)?;
+        do choice(choices,20+i,i,settings[0]==i,p,caption[0..length])?;
+    }
+    rowX=choose(wide,x+mainW+26,x+8);
+    rowY=choose(wide,y+10,y+62);
+    rw=x+dw-8-rowX;
+    blurWidth=min(178,rw/2+10);
+    when wide {do D.rect(edit frame,rowX-9,rowY+8,1,28,0x6090909c)?;}
+    when !wide {do D.rect(edit frame,x+18,y+56,dw-36,1,0x6090909c)?;}
+    solid=Theme.opaque(flags);
+    down=choose(settings[2]==0 or solid,A.disabled,0);
+    up=choose(settings[2]==48 or solid,A.disabled,0);
+    do A.node(edit frame,30,1,A.button,A.centered|down,L.Box(rowX,rowY,44,44),22,p.text,"−","减小模糊")?;
+    n=Convert.formatInto(edit digits,settings[2])?;
+    center=rowX+blurWidth/2;
+    do node(40,A.label,A.centered,L.Box(center-36,rowY,40,44),14,p.secondary,"模糊")?;
+    do node(41,A.status,A.centered|A.bold,L.Box(center+4,rowY,30,44),16,p.text,digits[0..n])?;
+    do A.node(edit frame,31,1,A.button,A.centered|up,L.Box(rowX+blurWidth-44,rowY,44,44),21,p.text,"+","增大模糊")?;
+    other=rowX+blurWidth+4;
+    bw=(rw-blurWidth-4)/2;
+    run=L.Box(other,rowY,bw,44);
+    do pill(run,16,p.text)?;
+    stopped=Theme.reduced(flags);
+    text={stopped=>Memory.copy(edit caption,"静止")?;playing()=>Memory.copy(edit caption,"暂停")?;track[4]==T.paused=>Memory.copy(edit caption,"继续")?;Memory.copy(edit caption,"播放")?;};
+    do node(32,A.button,A.bold|A.centered|choose(stopped,A.disabled,0),run,15,p.control,caption[0..text])?;
+    node(33,A.button,A.centered,L.Box(other+bw,rowY,bw,44),15,p.text,"重置")?;
+}
+paint(e:Window.Event)? noalloc = {
+    w=e.width;
+    h=e.height;
+    wide=w>=708;
+    margin=choose(wide and h>=480,28,12);
+    state=update(e,wide,Theme.reduced(e.flags))?;
+    p=Theme.resolve(settings[1],e.flags)?;
+    night=Theme.isDark(settings[1],e.flags);
+    do D.beginFrame(edit frame,state,p.base)?;
+    do spectrum(w,h,night)?;
+    do A.node(edit frame,1,0,A.group,0,L.Box(0,0,w,h),16,p.text,"Jalium 光谱透镜","")?;
+    progress=T.progress(track,T.smooth)?;
+    top=margin+66;
+    end=h-margin-choose(wide,82,126);
+    r=min(min((end-top)*39/100,w*24/100),250);
+    origin=choose(wide,669,500);
+    posX=w*choose(settings[3]==1001,origin,settings[3])/1000;
+    x=bound(posX+w*progress/8000,r+12,w-r-12);
+    y=bound(h*settings[4]/1000,r+4,h-r-4);
+    b=L.Box(x-r,y-r,r*2,r*2);
+    sr=min(r/3,44);
+    smallX=min(w-2*sr,x+r*95/100+progress*r/5000);
+    smallY=y+r*61/100-sr;
+    small=L.Box(smallX,smallY,sr*2,sr*2);
+    do lens(b,r,p,e.flags,progress,small)?;
+    length=title(settings[0])?;
+    do node(3,A.image,0,b,16,p.text,caption[0..length])?;
+    when wide {
+        left=max(margin,w*7/100);
+        do node(4,A.label,A.bold,L.Box(left,h*30/100,w*35/100,64),min(54,w/19),p.text,caption[0..length])?;
+        hint={Theme.opaque(e.flags)=>Memory.copy(edit caption,"已启用不透明背景")?;Memory.copy(edit caption,"拖动透镜，或使用方向键")?;};
+        do node(5,A.label,0,L.Box(left,h*30/100+66,w*36/100,28),16,p.secondary,caption[0..hint])?;
+    }
+    do header(w,margin,p,night,e.flags)?;
+    do dock(w,h,wide,margin,p,night,e.flags)?;
+    when playing() {do T.request(edit frame)?;}
+    Window.present(frame)?;
+}
+main noalloc [running=0] = {
+    e=Window.receive()?;
+    e.kind==0 and running==0 => 69;
+    e.kind==0 or e.kind==Window.closing => 0;
+    e.width<280 or e.height<306 or e.width<520 and e.height<480 => 65;
+    do paint(e)?;
+    next 1;
+}

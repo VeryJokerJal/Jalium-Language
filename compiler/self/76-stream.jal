@@ -1,0 +1,1256 @@
+// Release-only native register allocation for byte reductions. The
+// numeric parser's scratch at 24..40 KiB is now available. No node or
+// descriptor survives the compilation. Reject the entire plan before
+// emitting any code if a loop needs a spill or a potentially failing op.
+module Flow {
+    work = 24576;
+    cursor = work;
+    flags = work + 4;
+    head = work + 8;
+    back = work + 12;
+    index = work + 16;
+    bound = work + 20;
+    receiver = work + 24;
+    width = work + 28;
+    stack = work + 128;
+    slots = work + 512;
+    nodes = work + 4096;
+    stopAt = work + 12288;
+    initial = work + 12288;
+    locals = initial + 64;
+    result = locals + 1024;
+    row = result + 64;
+    method = work + 32;
+    returns = work + 36;
+    fuel = work + 40;
+    opaque = work + 44;
+    visits = work + 48;
+    x86 = work + 56;
+    outside = work + 3584;
+}
+
+// 32 bytes per value: instruction or source, left, right, inclusive
+// unsigned range, physical register, last use, tied input. The value's
+// address is also its definition order. No memory dependencies are moved.
+flowNode(op, left, right, lo, hi) = {
+    pos = mem[Flow.cursor:le32];
+    pos >= Flow.stopAt => 0;
+    mem[pos:le32] -> op;
+    mem[pos + 4:le32] -> left;
+    mem[pos + 8:le32] -> right;
+    mem[pos + 12:le32] -> lo;
+    mem[pos + 16:le32] -> hi;
+    mem[pos + 20:le32] -> 0;
+    mem[pos + 24:le32] -> 0;
+    mem[pos + 28:le32] -> 0;
+    mem[Flow.cursor:le32] -> pos + 32;
+    pos;
+}
+flowLiteral(value) [p = Flow.nodes] = {
+    p == mem[Flow.cursor:le32] => flowNode(1, 0, 0, value, value);
+    mem[p:le32] == 1 and mem[p + 12:le32] == value => p;
+    next p + 32;
+}
+flowSlot(slotNo) = Flow.slots + slotNo * 12;
+flowGet(slotNo) = {
+    slotNo == 0 or slotNo > 255 or slotNo == mem[Flow.index:le32] => 0;
+    s = flowSlot(slotNo);
+    mem[s + 4:le32] != 0 => mem[s + 4:le32];
+    input = flowNode(2, slotNo, 0, 0, 0xffff_ffff);
+    mem[s:le32] -> input;
+    mem[s + 4:le32] -> input;
+    input;
+}
+flowSet(slotNo, value) = {
+    value == 0 or slotNo == 0 or slotNo > 255 => false;
+    slotNo == mem[Flow.index:le32] or slotNo == mem[Flow.bound:le32] => false;
+    slotNo -% mem[Flow.receiver:le32] < mem[Flow.width:le32] => false;
+    s = flowSlot(slotNo);
+    mem[s + 4:le32] -> value;
+    mem[s + 8:le32] -> 1;
+    true;
+}
+flowUnary(bits, src, lo, hi) = {
+    src == 0 => 0;
+    flowNode(bits, src, 0, lo, hi);
+}
+flowImmediate(op, value) = {
+    op == 43 or op == 45 => {
+        offset = armOffset(value);
+        offset == 0xffff_ffff => 0;
+        op == 43 => 0x11000000 + offset;
+        0x51000000 + offset;
+    }
+    op == 38 or op == 94 or op == 124 => {
+        mask = armMask(value);
+        mask == 0xffff_ffff => 0;
+        op == 38 => 0x12000000 + mask;
+        op == 94 => 0x52000000 + mask;
+        0x32000000 + mask;
+    }
+    op == 5 => 0x53000000 + ((0 -% value) & 31) * 65536 + (31 - (value & 31)) * 1024;
+    op == 6 => 0x53007c00 + (value & 31) * 65536;
+    op == 42 and value != 0 and (value & (value - 1)) == 0 => {
+        shift = armBitIndex(value);
+        0x53000000 + ((0 -% shift) & 31) * 65536 + (31 - shift) * 1024;
+    }
+    0;
+}
+// Reserve opcodes 256..511 for x64 binary operations. For immediate
+// operations the high bits hold a literal node address. This avoids
+// allocating a register to a constant used solely as an immediate.
+flowXStep(op, a, b, lo, hi) = {
+    b == 0 => 0;
+    // A - k*x can consume two immediates instead of a live register
+    // for A. Only this use is changed if k*x has other consumers.
+    previous = mem[b:le32];
+    op == 45 and mem[a:le32] == 1 and previous >= 512 and previous < 0x0100_0000 and (previous & 255) == 42 => {
+        negated = flowLiteral(0 -% mem[(previous >> 8) + 12:le32]);
+        negated == 0 => 0;
+        product = flowNode((negated << 8) + 42, mem[b + 4:le32], 0, 0, 0xffff_ffff);
+        product == 0 => 0;
+        flowNode((a << 8) + 43, product, 0, lo, hi);
+    }
+    mem[b:le32] == 1 => flowNode((b << 8) + op, a, 0, lo, hi);
+    op == 5 or op == 6 => 0;
+    flowNode(256 + op, a, b, lo, hi);
+}
+flowBinary(tag, first, second) = {
+    first == 0 or second == 0 => 0;
+    checked = tag >= 141 and tag <= 146;
+    op = { tag >= 144 and checked => wordOperator(tag - 3); checked => wordOperator(tag); tag; };
+    !regOperation(op) => 0;
+    swap = mem[first:le32] == 1 and op != 45 and op != 5 and op != 6;
+    a = { swap => second; first; };
+    b = { swap => first; second; };
+    low = mem[a + 12:le32];
+    high = mem[a + 16:le32];
+    minB = mem[b + 12:le32];
+    maxB = mem[b + 16:le32];
+    overflow = { op == 45 => low < maxB; integerOverflow(op, high, maxB); };
+    overflow and checked => 0;
+    fixed = mem[b:le32] == 1;
+    when fixed {
+        mem[a:le32] == 1 => flowLiteral(constantOp(op, low, minB));
+        minB == 0 and (op == 43 or op == 45 or op == 94 or op == 124 or op == 5 or op == 6) => a;
+        op == 42 and minB == 1 => a;
+        minB == 0 and (op == 42 or op == 38) => b;
+    }
+    lo = {
+        overflow => 0;
+        op == 43 => low + minB;
+        op == 45 => low - maxB;
+        op == 42 => low * minB;
+        0;
+    };
+    hi = {
+        overflow => 0xffff_ffff;
+        op == 43 => high + maxB;
+        op == 45 => high - minB;
+        op == 42 => high * maxB;
+        op == 38 => { high < maxB => high; maxB; }
+        op == 6 and fixed => high >> (minB & 31);
+        0xffff_ffff;
+    };
+    mem[Flow.x86] != 0 => flowXStep(op, a, b, lo, hi);
+    when fixed {
+        bits = flowImmediate(op, minB);
+        bits != 0 => flowUnary(bits, a, lo, hi);
+        op == 42 and minB > 1 and ((minB - 1) & (minB - 2)) == 0 =>
+            flowNode(0x0b000000 + armBitIndex(minB - 1) * 1024, a, a, lo, hi);
+    }
+    // S - (x << k) and S + (x << k) need no intermediate register.
+    when (op == 45 or op == 43) and (mem[b:le32] & 0xffe0_0000) == 0x5300_0000 {
+        shift = (0 -% (mem[b:le32] >> 16)) & 31;
+        ((mem[b:le32] >> 10) & 63) == 31 - shift =>
+            flowNode(armOpBits(op) + 1024 * shift, a, mem[b + 4:le32], lo, hi);
+    }
+    flowNode(armOpBits(op), a, b, lo, hi);
+}
+flowStep(value, packed) = {
+    op = {
+        packed < 8192 => 43;
+        packed < 16384 => 45;
+        packed < 24576 => 42;
+        packed < 32768 => 38;
+        packed < 40960 => 124;
+        packed < 49152 => 94;
+        (packed >> 13) - 1;
+    };
+    flowBinary(op, value, flowLiteral(packed & 8191));
+}
+flowPacked(value, op, pair) = {
+    left = { op == 130 => flowBinary((pair >> 8) & 127, value, flowGet(pair & 255));
+        flowStep(value, pair & 65535); };
+    op == 130 and (pair & 32768) != 0 =>
+        flowBinary(pair >> 24, left, flowGet((pair >> 16) & 255));
+    flowStep(left, pair >> 16);
+}
+
+// Keep values live on the next iteration in the same register. If an
+// update needs the old value later in the body, defer its final move.
+// The allocator can fail without modifying a label or an output byte.
+flowTie(s) = {
+    out = mem[s + 4:le32];
+    input = mem[s:le32];
+    when input != 0 and input != out {
+        when mem[out:le32] < 5 or mem[out + 28:le32] != 0 {
+            copyValue = flowUnary(0x2a0003e0, out, 0, 0xffff_ffff);
+            copyValue == 0 => false;
+            mem[copyValue + 8:le32] -> out;
+            mem[copyValue + 4:le32] -> 0;
+            mem[s + 4:le32] -> copyValue;
+        }
+        mem[mem[s + 4:le32] + 28:le32] -> input;
+    }
+    mem[mem[s + 4:le32] + 24:le32] -> 0xffff_ffff;
+    true;
+}
+flowUse(value, last) = {
+    when value != 0 and mem[value + 24:le32] == 0 { mem[value + 24:le32] -> last; }
+    0;
+}
+flowExternal(i) = mem[Flow.opaque] != 0 or mem[Flow.outside + i] != 0;
+flowMark() = {
+    each i in 1..256 {
+        s = flowSlot(i);
+        when mem[s + 8:le32] != 0 {
+            when !flowExternal(i) { mem[s + 8:le32] -> 0; }
+            (mem[s + 8:le32] != 0 or mem[s:le32] != 0) and !flowTie(s) => false;
+        }
+    }
+    count = (mem[Flow.cursor:le32] - Flow.nodes) / 32;
+    each i < count {
+        node = Flow.nodes + (count - 1 - i) * 32;
+        word = mem[node:le32];
+        when word >= 4 and (word == 4 or mem[node + 24:le32] != 0) {
+            do flowUse(mem[node + 4:le32], node);
+            do flowUse(mem[node + 8:le32], node);
+            old = mem[node + 28:le32];
+            old != 0 and mem[old + 24:le32] > node => false;
+        }
+    }
+    true;
+}
+// On a two-address target, let a chain of dying left operands write
+// the loop-carried register directly. Propagate the tie backwards only
+// to the last read of the old value. No value with another consumer
+// may be clobbered, including a second use later in this iteration.
+flowXLinks(count) = {
+    each i < count {
+        node = Flow.nodes + (count - 1 - i) * 32;
+        old = mem[node + 28:le32];
+        when old != 0 {
+            a = mem[node + 4:le32];
+            when a != 0 and a >= mem[old + 24:le32] and mem[a:le32] > 4
+                and mem[a + 24:le32] == node and mem[a + 28:le32] == 0 {
+                mem[a + 28:le32] -> old;
+            }
+        }
+    }
+    0;
+}
+flowFree(src, at) = {
+    src == 0 or mem[src + 24:le32] != at or mem[src + 28:le32] != 0 => 0;
+    mem[src:le32] == 3 and mem[Flow.x86] != 0 => 1;
+    mem[src:le32] < 5 => 0;
+    1 << mem[src + 20:le32];
+}
+flowAllocate() = {
+    !flowMark() => false;
+    x86 = mem[Flow.x86] != 0;
+    free := { x86 => 0x3cc6; 0x3f8fe; };
+    count = (mem[Flow.cursor:le32] - Flow.nodes) / 32;
+    when x86 { do flowXLinks(count); }
+    // W0 is the current byte. X8, W9 and X10 are the data pointer,
+    // remaining count and frame-address scratch. W18 is platform owned.
+    each i < count {
+        node = Flow.nodes + i * 32;
+        kindCode = mem[node:le32];
+        when kindCode <= 2 and (mem[node + 24:le32] != 0 or kindCode == 2) {
+            zero = !x86 and kindCode == 1 and mem[node + 12:le32] == 0;
+            when zero { mem[node + 20:le32] -> 31; }
+            when !zero {
+                free == 0 => false;
+                bit = free & (0 -% free);
+                mem[node + 20:le32] -> armBitIndex(bit);
+                free -> free ^ bit;
+            }
+        }
+    }
+    each i < count {
+        node = Flow.nodes + i * 32;
+        kindCode = mem[node:le32];
+        when kindCode >= 4 and (kindCode == 4 or mem[node + 24:le32] != 0) {
+            dropped = flowFree(mem[node + 4:le32], node) | flowFree(mem[node + 8:le32], node);
+            free -> free | dropped;
+            when kindCode != 4 {
+                old = mem[node + 28:le32];
+                when old != 0 { mem[node + 20:le32] -> mem[old + 20:le32]; }
+                when old == 0 {
+                    free == 0 => false;
+                    // Keep a dying operand in its register on two-address machines.
+                    left = flowFree(mem[node + 4:le32], node);
+                    options = { x86 and left != 0 => left; x86 and dropped != 0 => dropped; free; };
+                    bit = options & (0 -% options);
+                    mem[node + 20:le32] -> armBitIndex(bit);
+                    free -> free ^ bit;
+                }
+            }
+        }
+    }
+    true;
+}
+flowReg(value) = { value == 0 => 0; mem[value + 20:le32]; }
+flowEmit(index, bound, size, base) = {
+    do armLocal(103, index, 3);
+    when bound != 0 { do armLocal(103, bound, 4); }
+    when bound == 0 { do armLiteral(4, size); }
+    do word32(0x6b04007f);
+    empty = position();
+    do word32(0);
+    when bound != 0 { do armBounds(4, size + 1); }
+    do armAddress(8, base);
+    do word32(0x8b030108);
+    do word32(0x4b030089);
+    count = (mem[Flow.cursor:le32] - Flow.nodes) / 32;
+    each i < count {
+        node = Flow.nodes + i * 32;
+        word = mem[node:le32];
+        reg = flowReg(node);
+        when word == 2 and mem[node + 24:le32] != 0 { do armLocal(103, mem[node + 4:le32], reg); }
+        when word == 1 and reg != 0 and reg != 31 { do armLiteral(reg, mem[node + 12:le32]); }
+    }
+    body = position();
+    do word32(0x38401500);
+    each i < count {
+        node = Flow.nodes + i * 32;
+        word = mem[node:le32];
+        when word == 4 { do word32(mem[node + 12:le32] + flowReg(mem[node + 4:le32]) * 32); }
+        when word > 4 and mem[node + 24:le32] != 0 {
+            a = flowReg(mem[node + 4:le32]);
+            b = flowReg(mem[node + 8:le32]);
+            do word32(word + flowReg(node) + a * 32 + b * 65536);
+        }
+    }
+    do word32(0x71000529);
+    do word32(0x54000001 + (((body -% position()) >> 2) & 0x7ffff) * 32);
+    each i in 1..256 {
+        s = flowSlot(i);
+        when mem[s + 8:le32] != 0 { do armLocal(115, i, flowReg(mem[s + 4:le32])); }
+    }
+    when flowExternal(index) {
+        when bound != 0 { do armLocal(103, bound, 4); }
+        when bound == 0 { do armLiteral(4, size); }
+        do armLocal(115, index, 4);
+    }
+    image32(empty, 0x54000002 + (position() - empty) * 8);
+}
+
+// Prove a closed set of receiver states for a small integer argument.
+// Only accept complete straight-line checked equations. Their bodies
+// contain no I/O, escaping views, mutable references or hidden calls.
+// The initial tuple must dominate this loop, including the empty edge.
+flowInitial(head, first, width) [p = head - 5] = {
+    p <= mem[8472:le32] or head - p > 400 or mem[labelBase() + 4 + p] == 1 => false;
+    op = opcode(p);
+    op == 115 => {
+        slotNo = operand(p);
+        slotNo -% first >= width => next p - 5;
+        slotNo != first or p < mem[8472:le32] + 10 * width => false;
+        start = p + 5 - 10 * width;
+        each i < width {
+            lit = start + i * 5;
+            store = p - i * 5;
+            opcode(lit) != 105 or opcode(store) != 115 or operand(store) != first + i => false;
+            i != 0 and mem[labelBase() + 4 + lit] == 1 => false;
+            mem[labelBase() + 4 + store] == 1 => false;
+            mem[Flow.initial + 4 * i:le32] -> operand(lit);
+        }
+        true;
+    }
+    op == 103 or op == 105 or op == 108 or op == 111 or op == 72 or op == 147 or
+        op == 130 or op == 97 or inlineOperator(op) => next p - 5;
+    false;
+}
+flowTrial(previous, value, width) = {
+    mem[Flow.locals + 516:le32] -> value;
+    each i < width {
+        mem[Flow.locals + 516 + (width - i) * 4:le32] -> mem[previous + 4 * i:le32];
+    }
+    values = mem[Flow.returns:le32];
+    status [p = mem[Flow.method:le32] + 5, error = 0] = {
+        p == values => 0;
+        op = opcode(p);
+        op == 105 => { error != 0 => operand(p + 20); next p + 30, 0; }
+        op != 139 or error != 0 => next p + 5, error;
+        arg = operand(p);
+        left = mem[Flow.locals + ((arg >> 16) & 255) * 4:le32];
+        right = mem[Flow.locals + ((arg >> 8) & 255) * 4:le32];
+        code = arg >> 24;
+        code != 42 and code != 43 and code != 45 and code != 47 => 65536;
+        failStep = { code == 47 => right == 0 or left % right != 0;
+            integerOverflow(code, left, right); };
+        failStep => next p + 5, 1;
+        dest = Flow.locals + 4 * (arg & 255);
+        word = { code == 47 => left / right; constantOp(code, left, right); };
+        mem[dest:le32] -> word;
+        next p + 5, 0;
+    };
+    status != 0 => status;
+    each i < width {
+        mem[Flow.result + 4 * i:le32] -> mem[Flow.locals + 4 * operand(values + i * 5):le32];
+    }
+    0;
+}
+// Each entry holds one status and up to five result words. A rejection
+// does not create a new state. The initial state and every reachable
+// success must produce identical results for each possible argument.
+flowStates(value, width) = {
+    low = mem[value + 12:le32];
+    high = mem[value + 16:le32];
+    high < low or high - low >= 64 => 0;
+    count = high - low + 1;
+    work = count * (count + 1);
+    work > mem[Flow.fuel:le32] => 0;
+    mem[Flow.fuel:le32] -> mem[Flow.fuel:le32] - work;
+    accepted := 0;
+    error := 0;
+    each i < count {
+        status = flowTrial(Flow.initial, low + i, width);
+        status > 65535 => 0;
+        rowAt = Flow.row + 24 * i;
+        mem[rowAt:le32] -> status;
+        when status == 0 {
+            error != 0 => 0;
+            accepted -> accepted + 1;
+            each j < width { mem[rowAt + 4 + j * 4:le32] -> mem[Flow.result + 4 * j:le32]; }
+        }
+        when status != 0 {
+            error != 0 and status != error => 0;
+            error -> status;
+        }
+    }
+    accepted < 2 => 0;
+    each i < accepted {
+        previous = Flow.row + 4 + 24 * i;
+        each j < count {
+            status = flowTrial(previous, low + j, width);
+            rowAt = Flow.row + 24 * j;
+            status != mem[rowAt:le32] => 0;
+            when status == 0 {
+                each k < width {
+                    mem[Flow.result + 4 * k:le32] != mem[rowAt + 4 + 4 * k:le32] => 0;
+                }
+            }
+        }
+    }
+    accepted;
+}
+flowAffine(input, scale, intercept) = {
+    scale == 0 => flowLiteral(intercept);
+    scale == 1 and intercept == 0 => input;
+    mem[Flow.x86] != 0 => {
+        scaled = flowBinary(42, input, flowLiteral(scale));
+        flowBinary(43, scaled, flowLiteral(intercept));
+    }
+    subtract = scale > 0x8000_0000;
+    step = { subtract => 0 -% scale; scale; };
+    product = flowBinary(42, input, flowLiteral(step));
+    op = { subtract => 45; 43; };
+    flowBinary(op, flowLiteral(intercept), product);
+}
+
+// A failed guard leaves the old word unchanged and reports its original
+// code. CSEL preserves the comparison flags for both consumers.
+flowChoice(value, old, maximum, reason, dest, status) = {
+    value == 0 or dest == status => false;
+    mem[value + 16:le32] <= maximum =>
+        flowSet(dest, value) and flowSet(status, flowLiteral(0));
+    old == 0 => false;
+    mem[value + 12:le32] > maximum => flowSet(status, flowLiteral(reason));
+    // An in-range x + 1 <= limit is x < limit. CSINC performs the
+    // increment only on success, eliminating a dependent instruction.
+    increment = mem[value:le32] == 0x11000400 and mem[value + 12:le32] != 0;
+    test = { increment => mem[value + 4:le32]; value; };
+    choose = { increment => 0x1a802400; 0x1a808000; };
+    select = { increment => 0x1a802000; 0x1a808000; };
+    off = { mem[Flow.x86] != 0 => maximum; armOffset(maximum); };
+    off == 0xffff_ffff or mem[Flow.flags:le32] != 0 => false;
+    mem[Flow.flags:le32] -> 1;
+    cmpWord = { mem[Flow.x86] != 0 => off; 0x7100001f + off; };
+    flowNode(4, test, 0, cmpWord, 0) == 0 => false;
+    accepted = flowNode(choose, old, test, 0, 0xffff_ffff);
+    error = flowLiteral(reason);
+    zero = flowLiteral(0);
+    error == 0 or zero == 0 => false;
+    code = flowNode(select, error, zero, 0, reason);
+    flowSet(dest, accepted) and flowSet(status, code);
+}
+flowGuard(at, value, threshold) = {
+    at + 50 > mem[Flow.back:le32] or mem[threshold:le32] != 1 => false;
+    opcode(at + 5) != 90 or (operand(at + 5) & 0x7fff_ffff) != at + 25 => false;
+    opcode(at + 10) != 105 or opcode(at + 15) != 115 => false;
+    opcode(at + 20) != 74 or (operand(at + 20) & 0x7fff_ffff) != at + 50 => false;
+    opcode(at + 25) != 103 or flowGet(operand(at + 25)) != value or opcode(at + 30) != 115 => false;
+    opcode(at + 35) != 105 or operand(at + 35) != 0 => false;
+    opcode(at + 40) != 115 or operand(at + 40) != operand(at + 15) => false;
+    opcode(at + 45) != 74 or (operand(at + 45) & 0x7fff_ffff) != at + 50 => false;
+    dest = operand(at + 30);
+    old = flowGet(dest);
+    flowChoice(value, old, mem[threshold + 12:le32], operand(at + 10), dest, operand(at + 15));
+}
+// If a field is exactly the new argument, try reconstructing all other
+// fields from it. Check the initial state as well, so retaining the old
+// argument on a rejected edit reconstructs the untouched object.
+flowSolve(first, width, value, status) = {
+    accepted = flowStates(value, width);
+    accepted == 0 => false;
+    low = mem[value + 12:le32];
+    last = low + (accepted - 1);
+    rejected = last < mem[value + 16:le32];
+    rejected and status == 0 => false;
+    values = mem[Flow.returns:le32];
+    pivot [i = 0] = {
+        i == width => width;
+        operand(values + 5 * i) == 129 => i;
+        next i + 1;
+    };
+    pivot == width => false;
+    slotNo = first + pivot;
+    when status != 0 {
+        reason = { rejected => mem[Flow.row + accepted * 24:le32]; 0; };
+        old = { rejected => flowGet(slotNo); 0; };
+        !flowChoice(value, old, last, reason, slotNo, status) => false;
+    }
+    selected = { status != 0 => flowGet(slotNo); value; };
+    initial = mem[Flow.initial + 4 * pivot:le32];
+    each j < width {
+        col = Flow.row + 4 + 4 * j;
+        top = mem[col:le32];
+        scale = mem[col + 24:le32] -% top;
+        intercept = top -% scale *% low;
+        intercept +% scale *% initial != mem[Flow.initial + 4 * j:le32] => false;
+        each i in 2..accepted {
+            top +% scale *% i != mem[col + 24 * i:le32] => false;
+        }
+        !flowSet(first + j, flowAffine(selected, scale, intercept)) => false;
+    }
+    mem[Flow.receiver:le32] -> first;
+    mem[Flow.width:le32] -> width;
+    true;
+}
+// An edit argument and an ordinary expression use the same value stack.
+// Only pure operations with a proved-in-range result may be speculated.
+flowValue(op, arg, top) = {
+    op == 103 or op == 105 => {
+        node = { op == 105 => flowLiteral(arg); flowGet(arg); };
+        node == 0 => 0;
+        mem[top:le32] -> node;
+        top + 4;
+    }
+    top <= Flow.stack => 0;
+    rhs = mem[top - 4:le32];
+    op == 97 or op == 130 or op == 147 => {
+        node = {
+            op == 147 and mem[Flow.x86] != 0 => flowXStep(147, rhs, flowLiteral(arg & 31), 0, 0xffff_ffff);
+            op == 147 => flowNode(0x13800000 + (arg & 31) * 1024, rhs, rhs, 0, 0xffff_ffff);
+            flowPacked(rhs, op, arg);
+        };
+        node == 0 => 0;
+        mem[top - 4:le32] -> node;
+        top;
+    }
+    top < Flow.stack + 8 => 0;
+    lhs = mem[top - 8:le32];
+    node = flowBinary(op, lhs, rhs);
+    node == 0 => 0;
+    mem[top - 8:le32] -> node;
+    top - 4;
+}
+// Catch temporaries may disappear only if no other instruction can
+// observe them, including a packed step or a later loop iteration.
+flowPrivate(start, end, slotNo, count) [p = mem[8472:le32] + 5] = {
+    p >= here() or opcode(p) == 70 => true;
+    p - mem[8472:le32] > 8192 => false;
+    p == start => next end;
+    op = opcode(p);
+    arg = operand(p);
+    op == 103 or op == 115 or op == 71 or op == 83 or op == 121 => {
+        arg -% slotNo < count => false;
+        next p + 5;
+    }
+    op == 130 or op == 65 => {
+        (arg & 255) -% slotNo < count => false;
+        op == 130 and (arg & 32768) != 0 and ((arg >> 16) & 255) -% slotNo < count => false;
+        next p + 5;
+    }
+    op == 128 or op == 129 => {
+        a = arg & 255;
+        a < slotNo + count and a + ((arg >> 8) & 255) > slotNo => false;
+        next p + 5;
+    }
+    // Record operands name buffers. Printing consumes only its argument.
+    op == 68 or op == 75 or op == 86 or op == 113 or simpleOperator(op) or op >= 141 and op <= 147
+        or op == 105 or op == 97 or op == 72 or op == 99
+        or op == 74 or op == 90 or op == 108 or op == 111 or op == 118 or op == 112 or op == 73
+        or op == 79 or op == 119 or op == 82 or op == 120 or op == 100 or op == 126 => next p + 5;
+    false;
+}
+flowCatch(p, first, width, value) = {
+    g = p + 5 + 5 * width;
+    jump = g + 20 + 10 * width;
+    failed = jump + 5;
+    ok = failed + 15;
+    end = ok + 15;
+    end > mem[Flow.back:le32] - 5 or opcode(p) != 115 => 0;
+    err = operand(p);
+    err == 0 or err + width > 128 => 0;
+    opcode(g) != 103 or operand(g) != err or opcode(g + 5) != 105 or operand(g + 5) != 0 => 0;
+    opcode(g + 10) != 1 or opcode(g + 15) != 90 or (operand(g + 15) & 0x7fff_ffff) != failed => 0;
+    each i < width {
+        opcode(g - 5 - i * 5) != 115 or operand(g - 5 - i * 5) != err + 1 + i => 0;
+        opcode(g + 20 + i * 5) != 103 or operand(g + 20 + i * 5) != err + 1 + i => 0;
+        opcode(jump - 5 - i * 5) != 115 or operand(jump - 5 - i * 5) != first + i => 0;
+    }
+    opcode(jump) != 74 or (operand(jump) & 0x7fff_ffff) != ok => 0;
+    opcode(failed) != 103 or operand(failed) != err or opcode(failed + 5) != 115 => 0;
+    status = operand(failed + 5);
+    status == 0 or status -% first < width or status -% err <= width => 0;
+    opcode(ok) != 105 or operand(ok) != 0 or opcode(ok + 5) != 115 or operand(ok + 5) != status => 0;
+    opcode(failed + 10) != 74 or (operand(failed + 10) & 0x7fff_ffff) != end => 0;
+    opcode(ok + 10) != 74 or (operand(ok + 10) & 0x7fff_ffff) != end => 0;
+    !flowPrivate(p, end, err, width + 1) or !flowSolve(first, width, value, status) => 0;
+    end;
+}
+flowTransition(at, arg) = {
+    first = arg & 255;
+    width = (arg >> 8) & 255;
+    arg >= 131072 or first == 0 or width < 2 or width > 5 or first + width > 129 => 0;
+    mem[Flow.width:le32] != 0 or at + 25 > mem[Flow.back:le32] - 5 => 0;
+    each i < width { mem[flowSlot(first + i) + 8:le32] != 0 => 0; }
+    call [q = at + 5, top = Flow.stack] = {
+        q + 15 > mem[Flow.back:le32] - 5 or top >= Flow.slots - 4 => 0;
+        opcode(q) == 99 => { top == Flow.stack + 4 => q; 0; }
+        height = flowValue(opcode(q), operand(q), top);
+        height == 0 => 0;
+        next q + 5, height;
+    };
+    call == 0 => 0;
+    value = mem[Flow.stack:le32];
+    frame = operand(call);
+    frame >= here() or opcode(frame) != 70 => 0;
+    shape = operand(frame);
+    shape >> 8 != width * 256 + width + 1 => 0;
+    values = armLawPlan(frame, width + 1, shape & 255);
+    values == 0 or !flowInitial(mem[Flow.head:le32], first, width) => 0;
+    mem[Flow.method:le32] -> frame;
+    mem[Flow.returns:le32] -> values;
+    p = call + 5;
+    opcode(p) == 115 => flowCatch(p, first, width, value);
+    opcode(p) != 126 or opcode(p + 5) != 129 or operand(p + 5) != arg => 0;
+    !flowSolve(first, width, value, 0) => 0;
+    p + 10;
+}
+flowBody(first, end) [at = first, top = Flow.stack] = {
+    at == end => top == Flow.stack;
+    at > end or top >= Flow.slots - 4 => false;
+    op = opcode(at);
+    arg = operand(at);
+    op == 128 and top == Flow.stack => {
+        after = flowTransition(at, arg);
+        after == 0 => false;
+        next after, top;
+    }
+    op == 115 and top > Flow.stack => {
+        !flowSet(arg, mem[top - 4:le32]) => false;
+        next at + 5, top - 4;
+    }
+    op == 62 and top == Flow.stack + 8 => {
+        !flowGuard(at, mem[top - 8:le32], mem[top - 4:le32]) => false;
+        next at + 50, Flow.stack;
+    }
+    height = flowValue(op, arg, top);
+    height == 0 => false;
+    next at + 5, height;
+}
+// Record all slots observable outside the loop. Unknown operations
+// conservatively preserve every store. A value needed on a back edge
+// remains pinned even if its stack home has no external reader.
+flowObserve(op, arg) = {
+    op == 103 or op == 71 or op == 121 => { mem[Flow.outside + (arg & 255)] -> 1; 0; }
+    op == 123 => { mem[Flow.outside + ((arg >> 16) & 255)] -> 1; 0; }
+    op == 65 or op == 130 => {
+        mem[Flow.outside + (arg & 255)] -> 1;
+        when op == 130 and (arg & 32768) != 0 { mem[Flow.outside + ((arg >> 16) & 255)] -> 1; }
+        0;
+    }
+    op == 128 => {
+        each i < ((arg >> 8) & 255) { mem[Flow.outside + ((arg + i) & 255)] -> 1; }
+        0;
+    }
+    op == 139 => {
+        mem[Flow.outside + ((arg >> 8) & 255)] -> 1;
+        mem[Flow.outside + ((arg >> 16) & 255)] -> 1;
+        0;
+    }
+    op == 0 or simpleOperator(op) or op >= 141 and op <= 147 or op == 105 or op == 97 or op == 72
+        or op == 99 or op == 74 or op == 90 or op == 108 or op == 111 or op == 118 or op == 112
+        or op == 73 or op == 79 or op == 113 or op == 114 or op == 119 or op == 82 or op == 120 or op == 100 or op == 126
+        or op == 129 or op == 115 or op == 83 => 0;
+    mem[Flow.opaque] -> 1;
+    0;
+}
+// Every external path must enter through the original header. Internal
+// branches are accepted only as part of a fully validated guard.
+flowClosed(first, back) [p = mem[8472:le32] + 5] = {
+    p >= here() or opcode(p) == 70 => true;
+    p == first => next back + 5;
+    mem[Flow.visits:le32] == 0 => false;
+    mem[Flow.visits:le32] -> mem[Flow.visits:le32] - 1;
+    do flowObserve(opcode(p), operand(p));
+    when opcode(p) == 74 or opcode(p) == 90 {
+        dest = operand(p) & 0x7fff_ffff;
+        dest >= first and dest <= back => false;
+    }
+    next p + 5;
+}
+
+// x64 byte reductions. R8D is the cursor, R9D the exclusive end,
+// and EAX the current byte. R15 addresses buffers. Keep R14, RBP,
+// RBX and the stack pointer unchanged, also in a pinned entry frame.
+xFlowLocal(op, reg, index) = {
+    when reg >= 8 { do byte8(0x44); }
+    xLocal(op, reg & 7, index);
+}
+xFlowPair(code, dst, src) = {
+    prefix = 64 + (dst >> 3) * 4 + (src >> 3);
+    when prefix != 64 { do byte8(prefix); }
+    when code >= 256 { do byte8(15); }
+    do byte8(code & 255);
+    byte8(192 + (dst & 7) * 8 + (src & 7));
+}
+xFlowMove(dst, src) = {
+    dst == src => 0;
+    xFlowPair(0x8b, dst, src);
+}
+xFlowLiteral(reg, value) = {
+    value == 0 => xFlowPair(0x33, reg, reg);
+    when reg >= 8 { do byte8(0x41); }
+    do byte8(0xb8 + (reg & 7));
+    word32(value);
+}
+xFlowImmediate(op, reg, value) = {
+    op == 5 or op == 6 or op == 147 => {
+        when reg >= 8 { do byte8(0x41); }
+        group = { op == 147 => 1; op == 5 => 4; 5; };
+        do word16(0xc0c1 + group * 2048 + (reg & 7) * 256);
+        byte8(value & 31);
+    }
+    field = { op == 43 => 0; op == 45 => 5; op == 38 => 4; op == 124 => 1; 6; };
+    xRegImm(reg, field, value);
+}
+xFlowMultiply(dst, src, value) = {
+    value +% 128 < 256 => {
+        do xFlowPair(0x6b, dst, src);
+        byte8(value);
+    }
+    do xFlowPair(0x69, dst, src);
+    word32(value);
+}
+// A tied destination may reuse either last operand. For right-hand
+// subtraction, reverse the sign of the difference. The range proof
+// has already excluded a trap and the low word is exact either way.
+xFlowOperation(node, word, dst) = {
+    a = flowReg(mem[node + 4:le32]);
+    b = flowReg(mem[node + 8:le32]);
+    word == 0x2a0003e0 => xFlowMove(dst, b);
+    word == 0x1a808000 => {
+        dst == b => xFlowPair(0x147, dst, a);
+        do xFlowMove(dst, a);
+        xFlowPair(0x146, dst, b);
+    }
+    op = word & 255;
+    word >= 512 => {
+        value = mem[(word >> 8) + 12:le32];
+        op == 42 => xFlowMultiply(dst, a, value);
+        do xFlowMove(dst, a);
+        xFlowImmediate(op, dst, value);
+    }
+    code = { op == 43 => 3; op == 45 => 0x2b; op == 42 => 0x1af;
+        op == 38 => 0x23; op == 124 => 0x0b; 0x33; };
+    dst == b => {
+        do xFlowPair(code, dst, a);
+        op == 45 => xFlowMultiply(dst, dst, 0xffff_ffff);
+        0;
+    }
+    do xFlowMove(dst, a);
+    xFlowPair(code, dst, b);
+}
+xFlowEmit(index, bound, size, base) = {
+    do xFlowLocal(0x8b, 8, index);
+    when bound != 0 { do xFlowLocal(0x8b, 9, bound); }
+    when bound == 0 { do xFlowLiteral(9, size); }
+    do word16(0x3945); do byte8(0xc8);
+    do word16(0x830f);
+    empty = position();
+    do word32(0);
+    when bound != 0 {
+        do xRegImm(9, 7, size + 1);
+        do xBoundsTrap();
+    }
+    count = (mem[Flow.cursor:le32] - Flow.nodes) / 32;
+    each i < count {
+        node = Flow.nodes + i * 32;
+        word = mem[node:le32];
+        reg = flowReg(node);
+        when word == 2 and mem[node + 24:le32] != 0 { do xFlowLocal(0x8b, reg, mem[node + 4:le32]); }
+        when word == 1 and reg != 0 { do xFlowLiteral(reg, mem[node + 12:le32]); }
+    }
+    body = position();
+    // MOVZX EAX, byte [R15 + R8 + base].
+    when base == 0 { do word32(0x04b60f43); do byte8(7); }
+    when base != 0 and base < 128 { do word32(0x44b60f43); do byte8(7); do byte8(base); }
+    when base >= 128 { do word32(0x84b60f43); do byte8(7); do word32(base); }
+    each i < count {
+        node = Flow.nodes + i * 32;
+        word = mem[node:le32];
+        when word == 4 { do xRegImm(flowReg(mem[node + 4:le32]), 7, mem[node + 12:le32]); }
+        when word > 4 and mem[node + 24:le32] != 0 {
+            do xFlowOperation(node, word, flowReg(node));
+        }
+    }
+    do word16(0xff41); do byte8(0xc0);
+    do word16(0x3945); do byte8(0xc8);
+    near = position() + 2 - body <= 128;
+    when near { do byte8(0x72); do byte8(body -% position() -% 1); }
+    when !near { do word16(0x820f); do word32(body -% position() -% 4); }
+    each i in 1..256 {
+        s = flowSlot(i);
+        when mem[s + 8:le32] != 0 { do xFlowLocal(0x89, flowReg(mem[s + 4:le32]), i); }
+    }
+    when flowExternal(index) { do xFlowLocal(0x89, 8, index); }
+    image32(empty, position() - empty - 4);
+}
+
+flowLoop(at, index, arm:bool) = {
+    mem[Flow.visits:le32] == 0 or mem[8705] != 0 or at + 70 >= here() or opcode(at + 10) != 60 or opcode(at + 15) != 90 => false;
+    opcode(at + 20) != 103 and opcode(at + 20) != 121 or operand(at + 20) != index => false;
+    opcode(at + 25) != 108 or opcode(at + 30) != 115 => false;
+    region = operand(at + 25);
+    region >= 32 or stride(region) != 1 or isList(region) => false;
+    size = bufferSize(region);
+    test = opcode(at + 5);
+    limit = operand(at + 5);
+    test != 103 and (test != 105 or limit != size) => false;
+    bound = { test == 103 => limit; 0; };
+    bound == index => false;
+    exit = operand(at + 15) & 0x7fff_ffff;
+    exit < at + 90 or exit > here() or exit - at > 600 => false;
+    back = exit - 5;
+    opcode(back) != 74 or (operand(back) & 0x7fff_ffff) != at => false;
+    opcode(back - 5) != 65 or operand(back - 5) != 256 + index => false;
+    mem[Flow.opaque] -> 0;
+    each i < 64 { mem[Flow.outside + 4 * i:le32] -> 0; }
+    !flowClosed(at, back) => false;
+    each i < 256 * 3 { mem[Flow.slots + i * 4:le32] -> 0; }
+    mem[Flow.cursor:le32] -> Flow.nodes;
+    mem[Flow.head:le32] -> at;
+    mem[Flow.back:le32] -> back;
+    mem[Flow.index:le32] -> index;
+    mem[Flow.bound:le32] -> bound;
+    mem[Flow.receiver:le32] -> 0;
+    mem[Flow.width:le32] -> 0;
+    mem[Flow.flags:le32] -> 0;
+    flavor = { arm => 0; 1; };
+    mem[Flow.x86] -> flavor;
+    item = flowNode(3, 0, 0, 0, 255);
+    !flowSet(operand(at + 30), item) => false;
+    !flowBody(at + 35, back - 5) or !flowAllocate() => false;
+    when mem[Flow.width:le32] != 0 { do foldedCall(mem[Flow.method:le32]); }
+    when arm { do flowEmit(index, bound, size, bufferBase(region)); }
+    when !arm { do xFlowEmit(index, bound, size, bufferBase(region)); }
+    do combine((back - at) / 5);
+    true;
+}
+
+// In-place little-endian u32 maps. Each lane reads one distinct word,
+// applies a chain of total operations with invariant right operands,
+// then writes the same word. Temporaries have to die in the loop.
+flowWordCode(op) = {
+    op == 43 => 0x4ea08400;
+    op == 45 => 0x6ea08400;
+    op == 42 => 0x4ea09c00;
+    op == 38 => 0x4e201c00;
+    op == 124 => 0x4ea01c00;
+    op == 94 => 0x6e201c00;
+    0;
+}
+flowWordSteps(at, end, address) [p = at, count = 0, saving = 0] = {
+    p >= end => 0;
+    p == at => {
+        opcode(p) != 103 or operand(p) != address => 0;
+        opcode(p + 5) == 103 => {
+            opcode(p + 10) != 111 or operand(p + 5) != address => 0;
+            next p + 15, 0, 1;
+        }
+        opcode(p + 5) != 111 => 0;
+        next p + 10, 0, 0;
+    }
+    opcode(p) == 115 => {
+        temp = operand(p);
+        saving != 0 or temp <= address or temp > 128 or flowExternal(temp) => 0;
+        opcode(p + 5) != 103 => 0;
+        operand(p + 5) == address => {
+            opcode(p + 10) != 103 or operand(p + 10) != temp => 0;
+            next p + 15, count, 1;
+        }
+        operand(p + 5) != temp => 0;
+        next p + 10, count, 0;
+    }
+    // The target was pushed either before the first read or after a temporary.
+    opcode(p) == 112 => {
+        p + 5 != end or saving == 0 => 0;
+        count;
+    }
+    count >= 16 or p + 10 >= end => 0;
+    tag = opcode(p);
+    tag != 103 and tag != 105 => 0;
+    slotNo = operand(p);
+    tag == 103 and slotNo >= address - 2 and slotNo <= 128 => 0;
+    code = flowWordCode(opcode(p + 5));
+    code == 0 => 0;
+    mem[Flow.stack + count * 8:le32] -> p;
+    mem[Flow.stack + count * 8 + 4:le32] -> code;
+    next p + 10, count + 1, saving;
+}
+
+// Accept a tree of total word operations rooted in one in-place load.
+// Zero on the expression stack denotes only the exact current address.
+// A local above that address must be defined in this iteration, and no
+// store may touch a slot visible after the map or on the next iteration.
+flowWordValue(slotNo, address) = {
+    slotNo == 0 or slotNo > 255 => 0;
+    slotNo < address - 2 or slotNo > 128 => flowGet(slotNo);
+    slotNo <= address => 0;
+    mem[flowSlot(slotNo) + 4:le32];
+}
+flowWordOp(op, a, b) = {
+    a == 0 or b == 0 => 0;
+    op == 5 or op == 6 => {
+        mem[b:le32] != 1 => 0;
+        shift = mem[b + 12:le32];
+        shift > 31 => 0;
+        shift == 0 => a;
+        code = { op == 5 => 0x4f205400 + (shift << 16); 0x6f000400 + ((64 - shift) << 16); };
+        flowNode(code, a, 0, 0, 0);
+    }
+    code = flowWordCode(op);
+    code == 0 => 0;
+    flowNode(code, a, b, 0, 0);
+}
+flowWordTree(first, end, address) = {
+    mem[Flow.cursor:le32] -> Flow.nodes;
+    mem[Flow.index:le32] -> address - 1;
+    each i < 256 { mem[flowSlot(i) + 4:le32] -> 0; }
+    data = flowNode(3, 0, 0, 0, 0);
+    result [p = first, top = Flow.stack, nRead = 0, opCount = 0] = {
+        p >= end or top >= Flow.slots or opCount > 16 => 0;
+        op = opcode(p);
+        arg = operand(p);
+        op == 103 and arg == address => {
+            mem[top:le32] -> 0;
+            next p + 5, top + 4, nRead, opCount;
+        }
+        op == 103 or op == 105 => {
+            value = { op == 105 => flowLiteral(arg); flowWordValue(arg, address); };
+            value == 0 => 0;
+            mem[top:le32] -> value;
+            next p + 5, top + 4, nRead, opCount;
+        }
+        top == Flow.stack => 0;
+        last = mem[top - 4:le32];
+        op == 111 => {
+            last != 0 or nRead != 0 => 0;
+            mem[top - 4:le32] -> data;
+            next p + 5, top, 1, opCount;
+        }
+        last == 0 => 0;
+        op == 147 => {
+            arg == 0 or arg >= 32 => 0;
+            rightPart = flowNode(0x6f000400 + ((64 - arg) << 16), last, 0, 0, 0);
+            leftPart = flowNode(0x4f205400 + ((32 - arg) << 16), last, 0, 0, 0);
+            combined = flowWordOp(124, leftPart, rightPart);
+            combined == 0 => 0;
+            mem[top - 4:le32] -> combined;
+            next p + 5, top, nRead, opCount + 3;
+        }
+        op == 115 => {
+            arg <= address or arg > 128 or flowExternal(arg) => 0;
+            mem[flowSlot(arg) + 4:le32] -> last;
+            next p + 5, top - 4, nRead, opCount;
+        }
+        top < Flow.stack + 8 => 0;
+        left = mem[top - 8:le32];
+        op == 112 => {
+            left != 0 or top != Flow.stack + 8 or p + 5 != end => 0;
+            nRead != 1 or opCount == 0 => 0;
+            last;
+        }
+        value = flowWordOp(op, left, last);
+        value == 0 => 0;
+        mem[top - 8:le32] -> value;
+        next p + 5, top - 4, nRead, opCount + 1;
+    };
+    result;
+}
+// Reserve V0..V7 as four volatile pairs. Constants and invariant slots
+// use one broadcast each in V16..V31. A source pair becomes available
+// on its last use, before the destination is assigned. Never spill.
+flowWordAllocate(result) = {
+    do flowUse(result, Flow.stopAt);
+    end = mem[Flow.cursor:le32];
+    n = (end - Flow.nodes) / 32;
+    each i < n {
+        p = end - 32 - i * 32;
+        when mem[p:le32] > 3 and mem[p + 24:le32] != 0 {
+            do flowUse(mem[p + 4:le32], p);
+            do flowUse(mem[p + 8:le32], p);
+        }
+    }
+    mem[Flow.nodes + 24:le32] == 0 => false;
+    free := 0x54;
+    broadcast := 16;
+    each i < n {
+        p = Flow.nodes + i * 32;
+        op = mem[p:le32];
+        when mem[p + 24:le32] != 0 {
+            when op < 3 {
+                broadcast == 32 => false;
+                mem[p + 20:le32] -> broadcast;
+                broadcast -> broadcast + 1;
+            }
+            when op > 3 {
+                a = mem[p + 4:le32];
+                b = mem[p + 8:le32];
+                expired = flowFree(a, p) | flowFree(b, p);
+                free -> free | expired;
+                when mem[Flow.nodes + 24:le32] == p { free -> free | 1; }
+                free == 0 => false;
+                bit = free & (0 -% free);
+                mem[p + 20:le32] -> armBitIndex(bit);
+                free -> free ^ bit;
+            }
+        }
+    }
+    true;
+}
+armFlowSpan(first, region, words) = {
+    limit = bufferSize(region) - words * 4 + 1;
+    opcode(first) == 105 and operand(first) < limit => armAddress(8, bufferBase(region) + operand(first));
+    when opcode(first) == 103 { do armLocal(103, operand(first), 4); }
+    when opcode(first) == 105 { do armLiteral(4, operand(first)); }
+    do armBounds(4, limit);
+    do armAddress(8, bufferBase(region));
+    word32(0x8b040108);
+}
+armFlowNext(loop, words, reg) = {
+    do word32(0xac810500 + reg * 1025);
+    words == 8 => 0;
+    do word32(0x710004e7);
+    word32(0x54000001 + (((loop -% position()) >> 2) & 0x7ffff) * 32);
+}
+armFlowWordTree(first, region, words, result) = {
+    do armFlowSpan(first, region, words);
+    when words > 8 { do armLiteral(7, words >> 3); }
+    n = (mem[Flow.cursor:le32] - Flow.nodes) / 32;
+    each i < n {
+        p = Flow.nodes + i * 32;
+        op = mem[p:le32];
+        when op < 3 and mem[p + 24:le32] != 0 {
+            when op == 1 { do armLiteral(3, mem[p + 12:le32]); }
+            when op == 2 { do armLocal(103, mem[p + 4:le32], 3); }
+            do word32(0x4e040c60 + flowReg(p));
+        }
+    }
+    loop = position();
+    do word32(0xad400500);
+    each i < n {
+        p = Flow.nodes + i * 32;
+        op = mem[p:le32];
+        when op > 3 and mem[p + 24:le32] != 0 {
+            a = flowReg(mem[p + 4:le32]);
+            rhs = mem[p + 8:le32];
+            b = flowReg(rhs);
+            code = op + (b << 16) + a * 32 + flowReg(p);
+            left = { a < 8 => 32; 0; };
+            right = { rhs != 0 and b < 8 => 65536; 0; };
+            do word32(code);
+            do word32(code + 1 + left + right);
+        }
+    }
+    armFlowNext(loop, words, flowReg(result));
+}
+// V0 and V1 cover eight consecutive words. The V16..V31 constants
+// are replicated once. All used registers are volatile on every ABI.
+armFlowWords(first, region, words, count) = {
+    do armFlowSpan(first, region, words);
+    when words > 8 { do armLiteral(7, words >> 3); }
+    each i < count {
+        p = mem[Flow.stack + i * 8:le32];
+        when opcode(p) == 103 { do armLocal(103, operand(p), 3); }
+        when opcode(p) == 105 { do armLiteral(3, operand(p)); }
+        do word32(0x4e040c70 + i);
+    }
+    loop = position();
+    do word32(0xad400500);
+    each i < count {
+        code = mem[Flow.stack + i * 8 + 4:le32] + ((i + 16) << 16);
+        do word32(code);
+        do word32(code + 33);
+    }
+    armFlowNext(loop, words, 0);
+}
+
+// SSE2 on all three x64 systems. Reserve XMM0 and XMM1 for data.
+// Keep XMM6 and above intact on Windows. Multiplication falls back
+// because PMULLD is not part of the minimum instruction set.
+flowSseCode(op) = {
+    op == 43 => 0xfe;
+    op == 45 => 0xfa;
+    op == 38 => 0xdb;
+    op == 124 => 0xeb;
+    op == 94 => 0xef;
+    0;
+}
+flowSseWords(first, region, words, count, windows:bool) = {
+    count > 14 or windows and count > 4 => false;
+    each i < count {
+        p = mem[Flow.stack + i * 8:le32];
+        code = flowSseCode(opcode(p + 5));
+        code == 0 => false;
+        mem[Flow.stack + i * 8 + 4:le32] -> code;
+    }
+    when opcode(first) == 103 { do xLocal(0x8b, 0, operand(first)); }
+    when opcode(first) == 105 { do byte8(0xb8); do word32(operand(first)); }
+    do byte8(0x3d);
+    do word32(bufferSize(region) - words * 4 + 1);
+    do xBoundsTrap();
+    do word32(0x07848d49); do word32(bufferBase(region));
+    do byte8(0xb9); do word32(words >> 3);
+    each i < count {
+        p = mem[Flow.stack + i * 8:le32];
+        when opcode(p) == 103 { do xLocal(0x8b, 2, operand(p)); }
+        when opcode(p) == 105 { do byte8(0xba); do word32(operand(p)); }
+        reg = (i + 2) & 7;
+        do byte8(0x66);
+        when i >= 6 { do byte8(0x44); }
+        do word16(0x6e0f); do byte8(0xc2 + reg * 8);
+        do byte8(0x66);
+        when i >= 6 { do byte8(0x45); }
+        do word16(0x700f); do word16(0xc0 + reg * 9);
+    }
+    batch = position();
+    do word32(0x006f0ff3); do word32(0x486f0ff3); do byte8(16);
+    each i < count {
+        op = mem[Flow.stack + i * 8 + 4:le32];
+        reg = (i + 2) & 7;
+        each j < 2 {
+            do byte8(0x66);
+            when i >= 6 { do byte8(0x41); }
+            do word16(0x0f + (op << 8)); do byte8(0xc0 + reg + 8 * j);
+        }
+    }
+    do word32(0x007f0ff3); do word32(0x487f0ff3); do byte8(16);
+    do word32(0x20c08348); do word16(0xc9ff);
+    position() + 2 - batch <= 128 => {
+        do byte8(0x75); do byte8(batch -% position() -% 1);
+        true;
+    }
+    do word16(0x850f); do word32(batch -% position() -% 4);
+    true;
+}
+flowWordMap(at, index, arm:bool, windows:bool) = {
+    at < mem[8472:le32] + 25 or at + 80 >= here() or mem[8705] != 0 => false;
+    index < 2 or index > 127 or opcode(at + 5) != 103 or operand(at + 5) + 1 != index => false;
+    opcode(at + 10) != 60 or opcode(at + 15) != 90 => false;
+    opcode(at - 20) != 105 or opcode(at - 15) != 115 or operand(at - 15) + 1 != index => false;
+    opcode(at - 10) != 105 or operand(at - 10) != 0 or opcode(at - 5) != 115 or operand(at - 5) != index => false;
+    // x64 branch relaxation marks short displacements in bit 31.
+    exit = operand(at + 15) & 0x7fff_ffff;
+    exit < at + 85 or exit > here() or exit - at > 480 => false;
+    opcode(exit - 5) != 74 or (operand(exit - 5) & 0x7fff_ffff) != at => false;
+    opcode(exit - 10) != 65 or operand(exit - 10) != 256 + index => false;
+    start = at + 20;
+    opcode(start) != 103 and opcode(start) != 105 => false;
+    opcode(start) == 103 and operand(start) >= index - 1 and operand(start) <= 128 => false;
+    opcode(start + 5) != 103 or operand(start + 5) != index => false;
+    opcode(start + 10) != 105 or operand(start + 10) != 2 or opcode(start + 15) != 5 => false;
+    opcode(start + 20) != 43 or opcode(start + 25) != 115 or operand(start + 25) != index + 1 => false;
+    load = { opcode(start + 35) == 111 => start + 35; start + 40; };
+    opcode(load) != 111 => false;
+    region = operand(load);
+    region >= 32 or stride(region) != 1 or isList(region) or operand(exit - 15) != region => false;
+    words = operand(at - 20);
+    (words < 16 and (!arm or words != 8)) or (words & 7) != 0 or words > bufferSize(region) >> 2 => false;
+    mem[Flow.opaque] -> 0;
+    each i < 64 { mem[Flow.outside + 4 * i:le32] -> 0; }
+    // A branch to the first count literal still executes both initializers.
+    !flowClosed(at - 15, exit - 5) or flowExternal(index) or flowExternal(index + 1) => false;
+    count = flowWordSteps(start + 30, exit - 10, index + 1);
+    count == 0 => {
+        !arm => false;
+        result = flowWordTree(start + 30, exit - 10, index + 1);
+        result == 0 or !flowWordAllocate(result) => false;
+        do armFlowWordTree(start, region, words, result);
+        do combine((exit - at - 5) / 5);
+        true;
+    }
+    words == 8 and count < 2 => false;
+    when arm { do armFlowWords(start, region, words, count); }
+    !arm and !flowSseWords(start, region, words, count, windows) => false;
+    do combine((exit - at - 5) / 5);
+    true;
+}
+
+// A tail recurrence may start with tests of immutable arguments and
+// constants. On any back edge those tests have already succeeded once.
+// Skip only through an existing join, reached with an empty value stack.
+// Keep the initial evaluation, including short circuiting and all traps.
+flowInvariantTarget(targetIR,back) = {
+    first = targetIR & 0x7fff_ffff;
+    first >= back => targetIR;
+    flowInvariant(first,back) | (targetIR & 0x8000_0000);
+}
+flowInvariant(first,back) = {
+    frame = mem[8472:le32];
+    first <= frame or back < first+40 or back > frame+960 or operand(frame) >= 65536
+        or back+5 < here() and opcode(back+5) != 70 or opcode(first) != 103 or operand(first) <= 128 => first;
+    // Entry must dominate the loop. Restrict this pass to argument-only
+    // leaves with a single final back edge and immutable parameter slots.
+    each i in 1..(back-frame)/5 {
+        at = frame+i*5;
+        op = opcode(at);
+        op == 99 or op == 74 or op == 90 and (at < first or (operand(at) & 0x7fff_ffff) <= at)
+            or (op == 115 or op == 83) and operand(at) > 128 or op == 65 and (operand(at) & 255) > 128 => first;
+    }
+    skip [p=first,height=0,furthest=first,best=first] = {
+        p >= back or height != 0 and mem[labelBase()+4+p] == 1 => best;
+        op = opcode(p);
+        arg = operand(p);
+        op == 105 or op == 103 and arg > 128 => next p+5,height+1,furthest,best;
+        height >= 2 and (simpleOperator(op) or op >= 141 and op <= 143) => next p+5,height-1,furthest,best;
+        height != 1 => best;
+        op == 90 => {
+            dest = arg & 0x7fff_ffff;
+            goal = { dest > furthest => dest; furthest; };
+            next p+5,0,goal,best;
+        }
+        op == 82 and arg < 256 and furthest >= p+5 => {
+            join = { furthest == p+5 => furthest; best; };
+            next p+5,0,furthest,join;
+        }
+        best;
+    };
+    skip;
+}

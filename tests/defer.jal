@@ -1,0 +1,75 @@
+// Every byte emitted here is part of the expected order of events.
+mark(n) noalloc = { write n; n; }
+
+pair(a, b) noalloc = {
+    write a;
+    write b;
+    0;
+}
+
+attempt(n)? noalloc = {
+    defer mark(n);
+    fail 65;
+}
+
+trace(mode)? noalloc = {
+    defer mark(10);
+    mode == 0 => {
+        defer mark(11);
+        mark(12);
+    }
+    mode == 1 => {
+        n := 20;
+        defer pair(mark(n), mark(n + 1));
+        n -> 22;
+        defer mark(n);
+        mark(23);
+    }
+    mode == 2 => {
+        each i < 5 {
+            defer mark(30 + i);
+            i == 2 => mark(39);
+        }
+        99;
+    }
+    mode == 3 => {
+        defer mark(40);
+        fail 66;
+    }
+    mode == 4 => {
+        defer mark(50);
+        defer pair(mark(51), attempt(52)?);
+        99;
+    }
+    mode == 5 => {
+        defer mark(60);
+        stop 67;
+    }
+    mode == 6 => {
+        defer mark(70);
+        value [i = 0] = {
+            defer mark(71 + i);
+            i == 2 => mark(74);
+            next i + 1;
+        };
+        value;
+    }
+    mode == 7 => {
+        n = attempt(80) catch code => mark(code);
+        defer mark(81);
+        n;
+    }
+    each i < mode - 8 {
+        defer mark(i);
+        when i == 0 { defer mark(90); }
+        write 91;
+    }
+    92;
+}
+
+main noalloc = {
+    defer mark(1);
+    n = trace(read)?;
+    write n;
+    0;
+}

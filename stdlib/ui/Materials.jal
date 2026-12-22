@@ -1,0 +1,149 @@
+module UI.Materials {
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Theme;
+    // LayerOnAcrylicFillColorDefault and LayerOnMicaBaseAltFillColorDefault.
+    darkLayer = 0xe62c2c2e;
+    lightLayer = 0xe6ffffff;
+    layer(light:bool,opaque:bool) noalloc = {
+        value = { light => lightLayer; darkLayer; };
+        opaque => value | 0xff000000;
+        value;
+    }
+    ink(light:bool) noalloc = {
+        light => 0xff192239;
+        0xfffafbff;
+    }
+
+    gaussian=1;
+    box=2;
+    frosted=3;
+    glass=4;
+    shadow=5;
+    words=44;
+    off=65535;
+    rounded=0;
+    superellipse=4;
+    // Reusable parameter storage. Intensities are thousandths. Positions,
+    // blur support, corner radius and refraction are logical pixels.
+    init(edit m:[u32],kind,blur,tint)? noalloc = {
+        m.size<words => fail 75;
+        kind<1 or kind>shadow or blur>64 => fail 65;
+        each i<words {m[i] -> 0;}
+        m[0] -> kind;
+        m[1] -> tint;
+        m[2] -> 1000;
+        m[3] -> blur;
+        m[5] -> 1000;
+        m[6] -> 1000;
+        m[7] -> 1000;
+        m[12] -> 1000;
+        m[15] -> off;
+        m[16] -> off;
+        when kind==glass {m[13] -> 60;m[19] -> 30;}
+        when kind==frosted {m[4] -> 35;}
+        0;
+    }
+    acrylic(edit m:[u32],light:bool)? noalloc = {
+        tint={light=>0xbaffffff;0xc32c2c2e;};
+        do init(edit m,frosted,24,tint)?;
+        m[7] -> 1450;
+        0;
+    }
+    mica(edit m:[u32],light:bool)? noalloc = {
+        do init(edit m,gaussian,40,layer(light,false))?;
+        m[7] -> 650;
+        m[4] -> 12;
+        0;
+    }
+    liquid(edit m:[u32])? noalloc = init(edit m,glass,8,0x4d141414)?;
+    blurRadius(edit m:[u32],radius)? noalloc = {
+        m.size<words or radius>64 => fail 65;
+        m[3] -> radius;
+        0;
+    }
+    tintColor(edit m:[u32],color)? noalloc = {
+        m.size<words => fail 75;
+        m[1] -> color;
+        0;
+    }
+    finish(edit m:[u32],opacity,noise,seed,sigma)? noalloc = {
+        m.size<words or opacity>1000 or noise>1000 or sigma>64000 => fail 65;
+        m[2] -> opacity;
+        m[4] -> noise;
+        m[20] -> seed;
+        m[23] -> sigma;
+        0;
+    }
+    filters(edit m:[u32],brightness,contrast,saturation,hue,gray,sepia,invert,luminosity)? noalloc = {
+        m.size<words or brightness>4000 or contrast>4000 or saturation>4000 or hue>360 => fail 65;
+        gray>1000 or sepia>1000 or invert>1000 or luminosity>4000 => fail 65;
+        m[5] -> brightness;
+        m[6] -> contrast;
+        m[7] -> saturation;
+        m[8] -> hue;
+        m[9] -> gray;
+        m[10] -> sepia;
+        m[11] -> invert;
+        m[12] -> luminosity;
+        0;
+    }
+    optics(edit m:[u32],refraction,dispersion,exponent,fusion)? noalloc = {
+        m.size<words or m[0]!=glass or refraction>128 or dispersion>1000 or exponent==1 or exponent>8 or fusion>128 => fail 65;
+        m[13] -> refraction;
+        m[14] -> dispersion;
+        m[18] -> exponent;
+        m[19] -> fusion;
+        0;
+    }
+    lightAt(edit m:[u32],x,y,boost)? noalloc = {
+        m.size<words or m[0]!=glass or x>off or y>off or boost>1000 => fail 65;
+        m[15] -> x;
+        m[16] -> y;
+        m[17] -> boost;
+        0;
+    }
+    rotate(edit m:[u32],degrees)? noalloc = {
+        m.size<words or degrees>360 => fail 65;
+        m[22] -> degrees;
+        0;
+    }
+    neighbor(edit m:[u32],b:Layout.Box,r)? noalloc = {
+        m.size<words or m[0]!=glass or m[21]>=4 or b.width==0 or b.height==0 => fail 65;
+        (b.x|b.y|b.width|b.height|r)>65535 => fail 65;
+        p=24+5*m[21];
+        m[p] -> b.x;
+        m[p+1] -> b.y;
+        m[p+2] -> b.width;
+        m[p+3] -> b.height;
+        m[p+4] -> r;
+        m[21] -> m[21]+1;
+        m[21];
+    }
+    _append(edit dst:[u8],b:Layout.Box,r,m:[u32],opaque:bool,fallback)? noalloc = {
+        m.size<words or dst.size<16 or m[0]<1 or m[0]>shadow or m[21]>4 or b.width==0 or b.height==0 => fail 65;
+        m[2]>1000 or m[3]>64 or m[4]>1000 or m[5]>4000 or m[6]>4000 or m[7]>4000 or m[8]>360 => fail 65;
+        m[9]>1000 or m[10]>1000 or m[11]>1000 or m[12]>4000 or m[13]>128 or m[14]>1000 => fail 65;
+        m[15]>off or m[16]>off or m[17]>1000 or m[18]==1 or m[18]>8 or m[19]>128 or m[22]>360 or m[23]>64000 => fail 65;
+        m[0]!=glass and m[21]!=0 => fail 65;
+        each i<m[21] {
+            at=24+5*i;
+            m[at+2]==0 or m[at+3]==0 or (m[at]|m[at+1]|m[at+2]|m[at+3]|m[at+4])>65535 => fail 65;
+        }
+        (b.x|b.y|b.width|b.height|r)>65535 => fail 65;
+        p=dst[0:le32];
+        p<16 or p>dst.size => fail 75;
+        m[2]==0 => p;
+        opaque => Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,r,fallback|0xff000000)?;
+        n=22+m[21]*5;
+        dst.size-p<32+n*4 => fail 75;
+        base=Drawing.command(edit dst,7,b.x,b.y,b.width,b.height,m[1],m[0],r)?;
+        each i<n {dst[base+4*i:le32] -> m[2+i];}
+        dst[0:le32] -> base+n*4;
+        base+n*4;
+    }
+    draw(edit dst:[u8],b:Layout.Box,r,m:[u32])? noalloc =
+        _append(edit dst,b,r,m,false,0)?;
+    surface(edit dst:[u8],b:Layout.Box,r,m:[u32],flags,fallback)? noalloc =
+        _append(edit dst,b,r,m,Theme.opaque(flags),fallback)?;
+}

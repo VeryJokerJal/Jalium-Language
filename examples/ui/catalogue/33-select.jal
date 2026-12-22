@@ -1,0 +1,123 @@
+treeChoice() noalloc = isType("TreeSelector") or isType("TreeSelectorItem") or isType("TreeSelectorSelectionItem");
+listGroup() noalloc = isType("List") or isType("ListItem") or isType("GroupItem") or isType("HeaderedItemsControl") or isType("ItemsControl") or isType("ItemsPresenter") or isType("ListBoxItem");
+grouped() noalloc = isType("GroupItem") or isType("HeaderedItemsControl");
+selectionAction(id)? noalloc = {
+    when id==200 {model[0] -> model[0]^1;}
+    when id==201 {model[1] -> model[1]^1;}
+    when id==202 {model[2] -> 0;}
+    when id==203 and model[12]<12 {model[0] -> 0;model[12] -> model[12]+1;options[11] -> model[12];}
+    when id==204 and model[12]>0 {model[0] -> 0;model[12] -> model[12]-1;model[2] -> model[2]&((1<<model[12])-1);}
+    when id>=210 and id<222 {
+        bit=1<<(id-210);
+        when isType("ListBoxItem") or isType("ComboBoxItem") {model[2] -> 0;}
+        model[2] -> model[2]^bit;
+    }
+    0;
+}
+selector(b:L.Box,s:W.Style)? noalloc = {
+    h=min(42,b.height/5);
+    header=L.Box(b.x,b.y,b.width-62,h);
+    do V.treeItem(edit tree,edit frame,200,1,header,s,0,false,model[0]==0,"选择模块")?;
+    do button(202,L.Box(b.x+b.width-58,b.y,58,h),s,false,"清空")?;
+    when model[0]==0 {
+        each i<3 {
+            cell=L.Box(b.x+12,b.y+(i+1)*h,b.width-12,h);
+            active=(model[2]&(1<<i))!=0;
+            when i==0 {do item(210,cell,s,active,"Std.UI")?;}
+            when i==1 {do item(211,cell,s,active,"Std.Text")?;}
+            when i==2 {do item(212,cell,s,active,"Std.Math")?;}
+        }
+    }
+    strip=L.Box(b.x,b.y+b.height-h,b.width,h);
+    when (model[2]&1)!=0 {do button(215,L.row(strip,3,0,3)?,s,false,"UI ×")?;}
+    when (model[2]&2)!=0 {do button(216,L.row(strip,3,1,3)?,s,false,"Text ×")?;}
+    when (model[2]&4)!=0 {do button(217,L.row(strip,3,2,3)?,s,false,"Math ×")?;}
+    0;
+}
+itemList(b:L.Box,s:W.Style)? noalloc = {
+    n=model[12];
+    line=L.Box(b.x,b.y,b.width,36);
+    when grouped() {do V.treeItem(edit tree,edit frame,200,1,L.Box(b.x,b.y,b.width-104,36),s,0,false,model[0]==0,"阅读清单")?;}
+    when !grouped() {do num(2200,L.Box(b.x,b.y,64,36),18,s.text,n)?;}
+    do W.button(edit tree,edit frame,204,1,pick(n==0,A.disabled,0),L.Box(b.x+b.width-92,b.y,42,36),s,false,"−","删除末项")?;
+    do W.button(edit tree,edit frame,203,1,pick(n>=12,A.disabled,0),L.Box(b.x+b.width-44,b.y,44,36),s,false,"+","添加项目")?;
+    model[67] -> 0;
+    grouped() and model[0]!=0=>0;
+    body=L.Box(b.x,b.y+42,b.width,b.height-42);
+    n==0=>caption(241,body,15,s.secondary,"清单为空")?;
+    count=min(n,body.height/28);
+    model[67] -> n-count;
+    start=min(n-count,options[11]);
+    options[11] -> start;
+    each i<count {
+        row=L.column(body,count,i,2)?;
+        pos=start+i;
+        active=(model[2]&(1<<pos))!=0;
+        when isType("List") or isType("ListItem") {do dot(row.x+10,row.y+row.height/2,4,pick(active,s.accent,s.border))?;}
+        when grouped() {do rect(row.x+5,row.y,2,row.height,s.track)?;}
+        cell=L.Box(row.x+24,row.y,row.width-24,row.height);
+        digits[0] -> 'A'+pos;
+        when pos==0 {do item(210,cell,s,active,"山海之间")?;}
+        when pos==1 {do item(211,cell,s,active,"潮汐")?;}
+        when pos==2 {do item(212,cell,s,active,"归航")?;}
+        when pos>=3 {do item(210+pos,cell,s,active,digits[0..1])?;}
+    }
+    0;
+}
+galleryMenu() noalloc = isType("RibbonGallery") or isType("RibbonGalleryCategory") or isType("RibbonGalleryItem");
+flyout() noalloc = isType("ContextMenu") or isType("Popup") or isType("FlyoutPresenter") or isType("MenuFlyoutSubItem") or isType("RibbonApplicationMenu") or isType("RibbonApplicationMenuItem") or isType("RibbonMenuButton") or isType("RibbonMenuItem") or isType("MenuFlyoutItem") or isType("MenuItem");
+applicationMenu() noalloc = isType("RibbonApplicationMenu") or isType("RibbonApplicationMenuItem");
+flyAction(id)? noalloc = {
+    when id==200 {options[12] -> options[12]^1;model[1] -> 0;}
+    when id==210 or id==211 {model[0] -> id-210;}
+    when id>=220 and id<=225 {model[2] -> model[0]*6+id-220;}
+    when id==231 {model[1] -> model[1]^1;}
+    when id==230 or id==232 or id==233 or id==234 {model[3] -> id;options[12] -> 0;}
+    0;
+}
+galleryView(b:L.Box,s:W.Style)? noalloc = {
+    bar=L.Box(b.x,b.y,b.width,34);
+    do U.tabs(edit tree,edit frame,210,1,bar,s,"浅色\n深色",model[0])?;
+    tiles=L.Box(b.x,b.y+42,b.width,b.height-84);
+    each i<6 {
+        box=L.grid(tiles,3,2,i,5)?;
+        tint=Anim.color(colorData[i],pick(model[0]==0,0xffffffff,0xff000000),310)?;
+        do pill(box,6,tint)?;
+        n=Convert.formatInto(edit digits,i+1)?;
+        on=model[2]==model[0]*6+i;
+        when on {do pill(center(box,24,24),12,s.control)?;}
+        do node(220+i,A.button,A.centered|A.selectable|pick(on,A.selected,0),box,13,pick(on,s.text,pick(model[0]==0,0xff061826,0xffffffff)),digits[0..n],"色样")?;
+    }
+    active=Anim.color(colorData[model[2]%6],pick(model[2]<6,0xffffffff,0xff000000),310)?;
+    pill(L.Box(b.x,b.y+b.height-34,b.width,34),7,active)?;
+}
+popupView(b:L.Box,s:W.Style)? noalloc = {
+    anchor=L.Box(b.x,b.y,b.width,34);
+    open=options[12]!=0;
+    when isType("FlyoutPresenter") {do X.border(edit frame,b,2,8,s.accent,s.control)?;}
+    when isType("Popup") {do pill(center(b,116,70),8,s.track)?;}
+    when applicationMenu() {do button(200,anchor,s,open,"文件")?;}
+    when !applicationMenu() and isType("ContextMenu") {do button(200,anchor,s,open,"打开上下文菜单")?;}
+    when !applicationMenu() and !isType("ContextMenu") {do button(200,anchor,s,open,"展开操作")?;}
+    !open => {
+        c=center(b,b.width,34);
+        model[3]==230=>caption(260,c,15,s.accent,"已新建")?;
+        model[3]==232=>caption(260,c,15,s.accent,"已关闭")?;
+        model[3]==233=>caption(260,c,15,s.accent,"已选择文本格式")?;
+        model[3]==234=>caption(260,c,15,s.accent,"已选择表格格式")?;
+        0;
+    }
+    above=L.Box(anchor.x,anchor.y,anchor.width,anchor.height+4);
+    box=U.popup(above,b,min(b.width,288),min(b.height-38,136))?;
+    do pill(box,8,s.base)?;
+    nested=model[1]==1;
+    width=pick(nested,box.width/2-3,box.width);
+    area=L.Box(box.x,box.y,width,box.height);
+    do U.menu(edit tree,edit frame,230,1,area,s,"新建\n导出 ›\n关闭")?;
+    when nested {
+        sub=L.Box(box.x+width+6,box.y,width,box.height);
+        do pill(sub,7,s.track)?;
+        do U.menu(edit tree,edit frame,233,1,sub,s,"文本\n表格")?;
+    }
+    0;
+}

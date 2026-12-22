@@ -1,0 +1,181 @@
+// Literal descriptors grow down from the end of the instruction area.
+// +0 byte count, +4 next hash collision (later the next live literal),
+// +8 final offset plus one. Store the bytes in reverse as we scan so
+// there is no separate token buffer or pessimistic allocation.
+textCursor() = mem[8392:le32];
+textBytes() = mem[8396:le32];
+textBase() = mem[8256:le32];
+nativeTables() = isRelease() and mem[8706] != 0;
+tableBase() = { nativeTables() => 0; textBase(); };
+textHead() = mem[8400:le32];
+textBuckets = Layout.image - 1024;
+
+resetTexts() = {
+    mem[316:le32] -> Layout.image;
+    mem[8392:le32] -> Layout.image;
+    mem[8396:le32] -> 0;
+    mem[8400:le32] -> 0;
+    mem[8408:le32] -> Layout.lastInstruction;
+    0;
+}
+
+sameText(a, b, n) = {
+    mem[b:le32] != n => false;
+    each i < n { mem[a + 12 + i] != mem[b + 12 + i] => false; }
+    true;
+}
+
+internText(node, hash, n) = {
+    bucket = textBuckets + (hash & 255) * 4;
+    previous = mem[bucket:le32];
+    found [other = previous] = {
+        other == 0 => 0;
+        sameText(node, other, n) => other;
+        next mem[other + 4:le32];
+    };
+    found != 0 => {
+        // Even a duplicate used scratch below the last live descriptor.
+        when node + 12 < mem[316:le32] { mem[316:le32] -> node + 12; }
+        found;
+    }
+    mem[node:le32] -> n;
+    mem[node + 4:le32] -> previous;
+    mem[node + 8:le32] -> 0;
+    mem[bucket:le32] -> node;
+    mem[8392:le32] -> node;
+    mem[8408:le32] -> node - Layout.instructions - 5;
+    node;
+}
+
+readText() = {
+    mem[1160] -> 1;
+    bottom = Layout.instructions + here() + 128;
+    when textCursor() == Layout.image {
+        bottom + 12 > textBuckets => failTooLarge();
+        each i < 256 { mem[textBuckets + i * 4:le32] -> 0; }
+        mem[8392:le32] -> textBuckets;
+    }
+    top = textCursor();
+    node [at = cursor(), n = 0, hash = 0] = {
+        bottom + 12 + n > top => failTooLarge();
+        c = mem[at];
+        c == 0 or c == 10 or c == 13 => failBadString();
+        c == '"' => {
+            mem[128:le32] -> at + 1;
+            do advance();
+            when mem[204] != 0 and top - n <= Layout.instructions + mem[332:le32] + 140 {
+                do invalidateTail();
+            }
+            internText(top - n - 12, hash, n);
+        }
+        byte = { c == '\\' => decodeEscape(at + 1); c; };
+        byte == 256 => failBadString();
+        mem[top - n - 1] -> byte;
+        step = { c == '\\' => escapeWidth(at + 1); 1; };
+        next at + step, n + 1, hash *% 31 +% byte;
+    };
+    node;
+}
+
+literalBinding(id, node) = {
+    mem[id + 4:le32] -> 5;
+    mem[id + 8:le32] -> textView;
+    mem[id + 12:le32] -> node;
+    id;
+}
+isText(id) = kind(id) == 5 and slot(id) == textView;
+textStart(node) = {
+    mem[1160] -> 1;
+    emit(106, node);
+}
+textSpan(node) = {
+    do textStart(node);
+    do emit(107, node);
+    mem[380:le32] -> 0x8000_ff00;
+    5;
+}
+
+// Literal sources of range operations and nested subscript expressions
+// need separate transient bindings. Their pointers never escape parsing.
+sequenceSource() = {
+    token() == '"' => literalBinding(8428, readText());
+    id = referenceName();
+    do advance();
+    id;
+}
+
+// A direct output statement has no range or operator after the quote.
+// Tiny literals save an initialization loop. An inline Wasm byte costs
+// 4 or 5 bytes with its call, versus one byte of data plus a shared
+// 52-byte setup in a standalone writer. Native code switches at 4.
+directOutput(wasm:bool) [at = cursor(), cost = 0] = {
+    c = mem[at];
+    c == 0 or c == 10 or c == 13 => 1;
+    c == '"' => {
+        after = mem[gap(at + 1, false)];
+        after != ';' and after != '}' and after != 0 => 0;
+        wasm and cost < 52 or !wasm and cost < 76 => 1;
+        2;
+    }
+    byte = { c == '\\' => decodeEscape(at + 1); c; };
+    byte == 256 => 1;
+    step = { c == '\\' => escapeWidth(at + 1); 1; };
+    extra = { !wasm => 19; byte >= 64 => 4; 3; };
+    next at + step, cost + extra;
+}
+
+// Only references surviving release pruning occupy bytes in the image.
+// Keep fixed data at its original offsets. Literals occupy the gap
+// after fixed data and list headers, before the first growing list.
+placeTexts() = {
+    textCursor() == Layout.image => 0;
+    base = { mem[1144:le32] != 0 => mem[1148:le32]; capacity(); };
+    mem[8256:le32] -> base;
+    // Native private tables already have a dedicated base register.
+    // Keep the writable extent in textBase and address tables from zero.
+    origin = { nativeTables() => 0; base; };
+    each i in codeOrigin() / 5 + 2..here() / 5 {
+        at = 5 * i;
+        op = opcode(at);
+        when op == 106 or op == 107 or op == 109 {
+            node = operand(at);
+            length = mem[node:le32] & 0x7fff_ffff;
+            when mem[node + 8:le32] == 0 {
+                mem[node + 8:le32] -> textBytes() + 1;
+                mem[8396:le32] -> textBytes() + length + (mem[node:le32] >> 31);
+                mem[node + 4:le32] -> textHead();
+                mem[8400:le32] -> node;
+            }
+            extra = { op == 107 => length; op == 109 => length + 1; 0; };
+            mem[Layout.instructions + at] -> 105;
+            address = origin + mem[node + 8:le32] - 1 + extra;
+            do fix(at, address);
+            when mem[204] != 0 { do cacheTextAddress(at, address); }
+        }
+    }
+    count = textBytes();
+    count == 0 => 0;
+    each i < bufferCount() {
+        when automatic(i) {
+            mem[1280 + i * 16:le32] -> mem[1280 + i * 16:le32] + count;
+        }
+    }
+    mem[1148:le32] -> mem[1148:le32] + count;
+    mem[192:le32] -> capacity() + count;
+    0;
+}
+
+putTexts() = {
+    start = position();
+    when mem[204] != 0 { mem[textState() + 4:le32] -> start; }
+    start + textBytes() > Layout.imageBytes => failTooLarge();
+    done [node = textHead()] = {
+        node == 0 => 0;
+        n = mem[node:le32] & 0x7fff_ffff;
+        dest = Layout.image + start + mem[node + 8:le32] - 1;
+        each i < n { mem[dest + i] -> mem[node + 11 + n - i]; }
+        when mem[node:le32] >> 31 != 0 { mem[dest + n] -> 10; }
+        next mem[node + 4:le32];
+    };
+    seek(start + textBytes());
+}

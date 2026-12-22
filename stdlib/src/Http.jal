@@ -1,0 +1,285 @@
+module Net.Http {
+    use System;
+    use Tasks;
+    use Net.Tcp;
+    use Convert;
+    use Memory;
+
+    // One HTTP/1.1 message per connection. status=0 denotes a request.
+    record Message(status,body,length);
+    maxHeader = 16384;
+    _space(c) noalloc = c==32 or c==9;
+    _token(c) noalloc = (c|32)>=97 and (c|32)<=122 or c>=48 and c<=57 or c==45 or c==95;
+    _same(a:[u8],b:[u8]) noalloc = {
+        a.size!=b.size => false;
+        each i,c in a { (c|32)!=(b[i]|32) => false; }
+        true;
+    }
+    _visible(text:[u8]) noalloc = {
+        text.size==0 => false;
+        each c in text { c<33 or c>126 => false; }
+        true;
+    }
+    _host(name:[u8]) noalloc = {
+        !_visible(name) => false;
+        each c in name { !_token(c) and c!='.' and c!=':' and c!='[' and c!=']' => false; }
+        true;
+    }
+    _target(path:[u8]) noalloc = _visible(path) and path[0]=='/';
+    _method(verb:[u8]) noalloc = verb=="GET" or verb=="POST" or verb=="PUT" or verb=="DELETE" or verb=="PATCH";
+    _find(src:[u8],start,c) noalloc = {
+        each i in start..src.size { src[i]==c => i; }
+        src.size;
+    }
+    _line(src:[u8],start)? noalloc = {
+        each i in start..src.size {
+            i>=maxHeader-1 => fail System.exhausted;
+            c=src[i];
+            when c==13 {
+                i+1==src.size => fail System.retry;
+                src[i+1]!=10 => fail 65;
+                true => i;
+            }
+            c<32 and c!=9 or c==127 => fail 65;
+        }
+        fail System.retry;
+    }
+    _first(line:[u8])? noalloc = {
+        line.size<12 => fail 65;
+        line[0..9]=="HTTP/1.1 " => {
+            line.size<13 or line[12]!=32 => fail 65;
+            status=Convert.parseU32(line[9..12])?;
+            status<200 or status>599 => fail 65;
+            status;
+        }
+        split=_find(line,0,32);
+        split+10>=line.size or line[line.size-9..line.size]!=" HTTP/1.1" => fail 65;
+        !_method(line[0..split]) or !_target(line[split+1..line.size-9]) => fail 65;
+        0;
+    }
+    _trimStart(src:[u8],start,end) noalloc = {
+        each i in start..end { !_space(src[i]) => i; }
+        end;
+    }
+    _trimEnd(src:[u8],start,end) noalloc = {
+        each i < end-start { !_space(src[end-1-i]) => end-i; }
+        start;
+    }
+    header(src:[u8])? noalloc = {
+        line=_line(src,0)?;
+        status=_first(src[0..line])?;
+        at:=line+2;
+        seen:=false;
+        hostSeen:=false;
+        size:=0;
+        each i < 101 {
+            end=_line(src,at)?;
+            when at==end {
+                status==0 and !hostSeen => fail 65;
+                status!=0 and status!=204 and status!=304 and !seen => fail System.unsupported;
+                (status==204 or status==304) and size!=0 => fail 65;
+                size>0x7fffffff-end-2 => fail System.exhausted;
+                true => Message(status,end+2,size);
+            }
+            colon=_find(src[0..end],at,58);
+            colon==end or colon==at => fail 65;
+            each j in at..colon { !_token(src[j]) => fail 65; }
+            begin=_trimStart(src,colon+1,end);
+            stopAt=_trimEnd(src,begin,end);
+            field=src[at..colon];
+            value=src[begin..stopAt];
+            _same(field,"transfer-encoding") or _same(field,"expect") or _same(field,"upgrade") => fail System.unsupported;
+            when _same(field,"content-length") {
+                seen => fail 65;
+                n=Convert.parseU32(value)?;
+                size -> n;
+                seen -> true;
+            }
+            when _same(field,"host") {
+                hostSeen or !_host(value) => fail 65;
+                hostSeen -> true;
+            }
+            at -> end+2;
+        }
+        fail System.exhausted;
+    }
+    parse(src:[u8])? noalloc = {
+        m=header(src)?;
+        src.size<m.body+m.length => fail System.retry;
+        src.size!=m.body+m.length => fail 65;
+        m;
+    }
+    _put(edit dst:[u8],at,src:[u8])? noalloc = at+Memory.copy(edit dst[at..dst.size],src)?;
+    _body(edit dst:[u8],at,body:[u8])? noalloc = {
+        n=_put(edit dst,at,"\r\nConnection: close\r\nContent-Length: ")?;
+        end=n+Convert.formatInto(edit dst[n..dst.size],body.size)?;
+        end+4>maxHeader => fail System.exhausted;
+        begin=_put(edit dst,end,"\r\n\r\n")?;
+        _put(edit dst,begin,body)?;
+    }
+    requestInto(edit dst:[u8],verb:[u8],hostName:[u8],path:[u8],body:[u8])? noalloc = {
+        !_host(hostName) or !_target(path) or !_method(verb) => fail System.invalid;
+        a=_put(edit dst,0,verb)?;
+        b=_put(edit dst,a," ")?;
+        c=_put(edit dst,b,path)?;
+        d=_put(edit dst,c," HTTP/1.1\r\nHost: ")?;
+        end=_put(edit dst,d,hostName)?;
+        _body(edit dst,end,body)?;
+    }
+    responseInto(edit dst:[u8],status,body:[u8])? noalloc = {
+        status<200 or status>599 or (status==204 or status==304) and body.size!=0 => fail System.invalid;
+        at=_put(edit dst,0,"HTTP/1.1 ")?;
+        end=at+Convert.formatInto(edit dst[at..dst.size],status)?;
+        reason=_put(edit dst,end," ")?;
+        _body(edit dst,reason,body)?;
+    }
+    // Search only the new bytes plus the possible CRLF boundary.
+    _ready(src:[u8],prior) noalloc = {
+        start={ prior>3 => prior-3; 0; };
+        each i in start..src.size { i+4<=src.size and src[i:le32]==0x0a0d0a0d => true; }
+        false;
+    }
+    _size(src:[u8],prior,capacity)? noalloc = {
+        !_ready(src,prior) => {
+            src.size>=maxHeader => fail System.exhausted;
+            0;
+        }
+        m=header(src)?;
+        n=m.body+m.length;
+        n>capacity => fail System.exhausted;
+        n<src.size => fail 65;
+        n;
+    }
+    receive(s:Tcp.Socket,edit dst:[u8],limit:Tasks.Deadline)? noalloc [at=0,total=0] = {
+        at==dst.size => fail System.exhausted;
+        do Tcp.wait(s,Tcp.readable,limit)?;
+        end={ total==0 => dst.size; total; };
+        n=Tcp.readInto(s,edit dst[at..end]) catch e=>e;
+        n==System.retry => next at,total;
+        n==System.ended and at!=0 => fail System.truncated;
+        n>=0x80000000 => fail n;
+        size={ total!=0 => total; _size(dst[0..at+n],at,dst.size)?; };
+        size==at+n => size;
+        next at+n,size;
+    }
+    exchange(address,port,request:[u8],edit reply:[u8],limit:Tasks.Deadline)? noalloc = {
+        q=parse(request)?;
+        q.status!=0 => fail System.invalid;
+        s=Tcp.connect(address,port,limit)?;
+        defer Tcp.dispose(s);
+        do Tcp.writeAll(s,request,limit)?;
+        n=receive(s,edit reply,limit)?;
+        m=parse(reply[0..n])?;
+        m.status==0 => fail 65;
+        n;
+    }
+    _failure(code) noalloc = {
+        code==65 => System.invalid;
+        code==75 => System.exhausted;
+        code;
+    }
+    get(address,port,request:[u8],edit reply:[u8],limit:Tasks.Deadline,retries)? noalloc [attempt=0] = {
+        request.size<4 or request[0..4]!="GET " or retries>8 => fail System.invalid;
+        n=exchange(address,port,request,edit reply,limit) catch e=>_failure(e);
+        n<0x80000000 => n;
+        attempt>=retries => fail n;
+        n!=System.ended and n!=System.truncated and n!=System.ioError => fail n;
+        next attempt+1;
+    }
+
+    // One row per connection: key, phase, position, total, start, duration.
+    // State is separate from caller-owned request and response buffers.
+    slotWords = 6;
+    receiving = 1;
+    ready = 2;
+    sending = 3;
+    done = 4;
+    admit(server:Tcp.Socket,edit slots:[u32],limit:Tasks.Deadline)? noalloc = {
+        slots.size%slotWords!=0 => fail System.invalid;
+        Tasks.left(limit)?==0 => fail Tasks.timedOut;
+        each i < slots.size/slotWords {
+            at=i*slotWords;
+            when slots[at]==0 {
+                s=Tcp.accept(server)?;
+                slots[at] -> s.key;
+                slots[at+1] -> receiving;
+                slots[at+2] -> 0;
+                slots[at+3] -> 0;
+                slots[at+4] -> limit.start;
+                slots[at+5] -> limit.duration;
+                true => i;
+            }
+        }
+        fail System.exhausted;
+    }
+    active(slots:[u32])? noalloc = {
+        slots.size%slotWords!=0 => fail System.invalid;
+        n:=0;
+        each i < slots.size/slotWords {
+            when slots[i*slotWords]!=0 { n -> n+1; }
+        }
+        n;
+    }
+    drop(edit row:[u32])? noalloc = {
+        row.size!=slotWords or row[0]==0 => fail System.closed;
+        key=row[0];
+        row[0] -> 0;
+        row[1] -> 0;
+        Tcp.close(Tcp.Socket(key))?;
+    }
+    abortAll(edit slots:[u32])? noalloc = {
+        n=active(slots)?;
+        each i < slots.size/slotWords {
+            at=i*slotWords;
+            when slots[at]!=0 { do drop(edit slots[at..at+slotWords]) catch e=>e; }
+        }
+        n;
+    }
+    respond(edit row:[u32],frame:[u8])? noalloc = {
+        row.size!=slotWords or row[1]!=ready => fail System.invalid;
+        m=parse(frame)?;
+        m.status==0 => fail System.invalid;
+        row[1] -> sending;
+        row[2] -> 0;
+        row[3] -> frame.size;
+        frame.size;
+    }
+    _take(s:Tcp.Socket,edit row:[u32],edit frame:[u8])? noalloc = {
+        at=row[2];
+        end={ row[3]==0 => frame.size; row[3]; };
+        end>frame.size or at>=end => fail System.exhausted;
+        n=Tcp.readInto(s,edit frame[at..end]) catch e=>e;
+        n==System.retry => receiving;
+        n==System.ended and at!=0 => fail System.truncated;
+        n>=0x80000000 => fail n;
+        used=at+n;
+        when row[3]==0 {
+            total=_size(frame[0..used],at,frame.size)?;
+            row[3] -> total;
+        }
+        row[2] -> used;
+        row[3]!=used => receiving;
+        m=parse(frame[0..used])?;
+        m.status!=0 => fail 65;
+        row[1] -> ready;
+        ready;
+    }
+    // At most one nonblocking transfer per turn. Wait for the final
+    // asynchronous write to drain before announcing completion.
+    step(edit row:[u32],edit frame:[u8],now)? noalloc = {
+        row.size!=slotWords or row[0]==0 => fail System.closed;
+        Tasks.remaining(Tasks.Deadline(row[4],row[5]),now)?==0 => fail Tasks.timedOut;
+        s=Tcp.Socket(row[0]);
+        row[1]==receiving => _take(s,edit row,edit frame)?;
+        row[1]==ready => ready;
+        row[1]!=sending or row[3]>frame.size or row[2]>row[3] => fail System.invalid;
+        Tcp.poll(s,Tcp.writable,0)?==0 => sending;
+        row[2]==row[3] => done;
+        at=row[2];
+        n=Tcp.writeSome(s,frame[at..row[3]]) catch e=>e;
+        n==System.retry => sending;
+        n>=0x80000000 => fail n;
+        row[2] -> at+n;
+        sending;
+    }
+}

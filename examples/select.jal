@@ -1,0 +1,50 @@
+// Read (keep, code, value) triples. Keep nonzero rows in their input
+// order, writing (code, original zero-based index, value) for each.
+record Reading(index, value);
+list selected[256]:bool;
+list codes[256];
+list readings[256]:Reading;
+
+module Filter[T] {
+    compact(edit column:[T], mask:[bool])? noalloc = {
+        column.size != mask.size => fail 65;
+        n := 0;
+        each i, flag in mask {
+            when flag {
+                column[n] -> column[i];
+                n -> n + 1;
+            }
+        }
+        n;
+    }
+}
+
+use Filter[u8] as Codes;
+use Filter[Reading] as Readings;
+
+load()? noalloc [i = 0] = {
+    flag = read;
+    flag == 256 => i;
+    i == selected.limit => fail 75;
+    code = read;
+    value = read;
+    value == 256 => fail 65;
+    selected[] -> flag != 0;
+    codes[] -> code;
+    readings[] -> Reading(i, value);
+    next i + 1;
+}
+
+main noalloc = {
+    do load()?;
+    n = Codes.compact(edit codes, selected)?;
+    count = Readings.compact(edit readings, selected)?;
+    codes.size -> n;
+    readings.size -> count;
+    each i, row in readings {
+        write codes[i];
+        write row.index;
+        write row.value;
+    }
+    0;
+}

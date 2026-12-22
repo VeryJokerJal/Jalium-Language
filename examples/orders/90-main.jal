@@ -1,0 +1,22 @@
+use Orders;
+
+// Read the initial stock byte, then "+" ID quantity or "-" ID.
+// The single reader commits one complete request before the next one.
+serve() [op = read] = {
+    op == 256 => { print stock[0].available(); print stock[0].booked(); 0; }
+    id = read;
+    id == 256 => 65;
+    op == '-' => { print cancel(id); next read; }
+    op != '+' => 65;
+    amount = read;
+    amount == 256 => 65;
+    print reserve(Request(id, amount));
+    next read;
+}
+
+main = {
+    initial = read;
+    initial == 256 => 65;
+    stock[0] -> Stock(initial, 0);
+    serve();
+}

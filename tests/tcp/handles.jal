@@ -1,0 +1,27 @@
+buffer data[16];
+main = {
+    tcp.listen(tcp.loopback, 65536) != tcp.error => 1;
+    tcp.close(0) != tcp.error or tcp.port(1) != tcp.error => 2;
+    server = tcp.listen(tcp.loopback, 45678);
+    tcp.port(server) != 45678 => 3;
+    tcp.listen(tcp.loopback, 45678) != tcp.error => 4;
+    tcp.poll(server, 0, 0) != tcp.error => 5;
+    tcp.poll(server, tcp.readable, 0xffff_ffff) != tcp.error => 6;
+    tcp.poll(server, tcp.readable, 0x7fff_ffff) != 1 => 7;
+    client = tcp.accept(server);
+    tcp.port(client) != 45678 => 8;
+    tcp.accept(server) != tcp.again => 9;
+    tcp.poll(server, tcp.readable, 3001) != 0 => 10;
+    tcp.recv(client, edit data[4..4]) != 0 => 11;
+    tcp.send(client, "") != 0 => 12;
+    tcp.recv(client, edit data[3..9]) != 3 => 13;
+    data[2] != 0 or data[6] != 0 or data[3..6] != "ABC" => 14;
+    tcp.send(client, "Jal") != 3 => 15;
+    tcp.send(client, data[4..6]) != 2 => 16;
+    tcp.close(client) != 0 or tcp.close(client) != tcp.error => 17;
+    replacement = tcp.listen(tcp.loopback, 0);
+    replacement == client or tcp.port(client) != tcp.error => 18;
+    tcp.close(client) != tcp.error or tcp.port(replacement) != 47564 => 19;
+    tcp.close(replacement) != 0 or tcp.close(server) != 0 => 20;
+    42;
+}

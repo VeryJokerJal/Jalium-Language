@@ -1,0 +1,37 @@
+// Exercise register spills, both frame directions and packed updates.
+// Print independent results so a later mask cannot hide an earlier error.
+buffer data[128];
+
+sample() = data[4:le32];
+mark() = data[9];
+wide(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r) = {
+    a * 37 + r * 23 + c * 17 + q * 3;
+}
+walk(x) = {
+    y := x;
+    y -> (y ^ 251) + 4095;
+    y -> ((y << 37) -% 6789) *% 7331;
+    print y;
+    y -> ((y >> 35) | 4016) & 8191;
+    print y;
+    y -> (y - 2) * 4097;
+    when x > 65 { y -> (y ^ 7021) -% 4999; }
+    y -> (y +% 17) *% 421;
+    print y;
+    data[4:le32] -> y;
+    data[9] -> x;
+    print sample() +% mark();
+    t0 = x; t1 = x + 1; t2 = x + 2; t3 = x + 3; t4 = x + 4;
+    t5 = x + 5; t6 = x + 6; t7 = x + 7; t8 = x + 8; t9 = x + 9;
+    u0 = x + 10; u1 = x + 11; u2 = x + 12; u3 = x + 13; u4 = x + 14;
+    u5 = x + 15; u6 = x + 16; u7 = x + 17;
+    print wide(t0,t1,t2,t3,t4,t5,t6,t7,t8,t9,u0,u1,u2,u3,u4,u5,u6,u7);
+    print t0 ^ (t1 + (t2 ^ (t3 + (t4 ^ (t5 + (t6 ^ (t7 + (t8 ^ u7))))))));
+    0;
+}
+
+main [x = read] = {
+    x == 256 => 0;
+    do walk(x);
+    next read;
+}

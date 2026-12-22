@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# Host adapter. No target code generation, hashing or signing lives in this file.
+set -euo pipefail
+export LC_ALL=C
+root=${0%/*}
+[[ "$root" != "$0" ]] || root=.
+if [[ "$root" != /* ]]; then root=$(CDPATH= cd -- "${root:-/}" && pwd -P); fi
+j0="$root/bin/j0"
+[[ -x "$j0" ]] || j0="$root/bin/j0-self"
+compiler="$root/bin/jalc.j0"
+native="$root/bin/jalc"
+usage() {
+    printf '%s\n' 'jal ui check|build|package FILE_OR_PROJECT [BUILD_OPTIONS]' 'jal ui desktop PROJECT [--app NEW.app]' 'jal run FILE_OR_PROJECT [--release] [-- ARG ...]' 'jal check FILE_OR_PROJECT' 'jal build FILE_OR_PROJECT -o NEW_FILE [--target TARGET] [--release]' \
+        'jal asm FILE -o NEW_FILE' 'jal eval FILE.j0 [INPUT]' \
+        'Targets: macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64, windows-arm64, wasm32, macos-system, macos-arm64-4k-test' >&2
+    exit 64
+}
+packageName=Std
+if [[ ${1-} == ui ]]; then
+    packageName=Std.UI
+    shift
+    if [[ ${1-} == desktop ]]; then
+        shift
+        if [[ ${JALIUM_DESKTOP_SELF_CONTAINED:-0} == 1 && -f "$root/compat/desktop/tools/ui-desktop.py" && -d "${1-}" ]] &&
+           grep -Eq '^[[:space:]]*use[[:space:]]+Std\.UI\.Desktop[;[:space:]]' "$1"/*.jal; then
+            exec python3 -IB "$root/compat/desktop/tools/ui-desktop.py" "$@"
+        fi
+        exec python3 -IB "$root/tools/ui-desktop.py" "$@"
+    fi
+    if [[ ${1-} == package ]]; then
+        shift
+        exec node "$root/tools/ui-package.mjs" "$@"
+    fi
+    [[ -r "$root/stdlib/Std.UI.jalpkg" ]] || { echo "Missing Std.UI.jalpkg. Install the optional UI package." >&2; exit 66; }
+    [[ ${1-} == build || ${1-} == check ]] || { echo "Use jal ui check or jal ui build. Run builds with the UI host." >&2; exit 64; }
+fi
+[[ $# -ge 2 ]] || usage
+action=$1; file=$2; shift 2
+if [[ "$action" == asm || "$action" == eval ]]; then
+    [[ -x "$j0" ]] || { echo "Run $root/bootstrap/build first" >&2; exit 69; }
+elif [[ ! -x "$native" && ( ! -x "$j0" || ! -f "$compiler" ) ]]; then
+    echo "Run $root/bootstrap/self first" >&2; exit 69
+fi
+inputs=("$file")
+if [[ -d "$file" && ( "$action" = check || "$action" = run || "$action" = build ) ]]; then
+    shopt -s nullglob
+    inputs=("$file"/*.jal)
+    [[ ${#inputs[@]} -gt 0 ]] || { echo "No .jal files in $file" >&2; exit 66; }
+elif [[ "$file" == *.jalproj && ( "$action" = check || "$action" = run || "$action" = build ) ]]; then
+    [[ -f "$file" && -r "$file" ]] || { echo "Cannot read $file" >&2; exit 66; }
+    inputs=()
+    folder=${file%/*}
+    [[ "$folder" != "$file" ]] || folder=.
+    portable='^([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*\.jal$'
+    prefix=$'\xef\xbb\xbf'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${line#"$prefix"}; prefix=
+        line=${line%$'\r'}
+        [[ -n "$line" ]] || continue
+        [[ "$line" =~ $portable ]] || { echo "Invalid project entry in $file" >&2; exit 65; }
+        inputs+=("$folder/$line")
+    done < "$file"
+    [[ ${#inputs[@]} -gt 0 ]] || { echo "No .jal files in $file" >&2; exit 66; }
+fi
+for part in "${inputs[@]}"; do
+    [[ -f "$part" && -r "$part" ]] || { echo "Cannot read $part" >&2; exit 66; }
+done
+source_bytes() {
+    local part sep="$root/bootstrap/line-feed" boundary= first used=0
+    # The one-byte input is reused between units. Keep the streaming
+    # fallback for minimal installations and very long argument lists.
+    if [[ ${#inputs[@]} -gt 1 && -f "$sep" && -r "$sep" ]] &&
+       { IFS= read -r first && [[ -z "$first" ]] && ! IFS= read -rn1 first; } < "$sep"; then
+        local -a batch=()
+        for part in "${inputs[@]}"; do
+            [[ "$part" != -* ]] || part="./$part"
+            if [[ -n "$boundary" ]]; then batch+=("$sep"); fi
+            batch+=("$part")
+            used=$((used+${#part}+${#sep}+16))
+            if ((used>=32768)); then
+                cat "${batch[@]}" || { printf '\0'; return 66; }
+                batch=()
+                used=0
+            fi
+            boundary=1
+        done
+        if ((used)); then cat "${batch[@]}" || { printf '\0'; return 66; }; fi
+        return 0
+    fi
+    for part in "${inputs[@]}"; do
+        printf '%s' "$boundary"
+        cat < "$part" || { printf '\0'; return 66; }
+        boundary=$'\n'
+    done
+}
+# The self-hosted compiler checks for possible Std references in memory.
+# Keep the original prefilter for the seed and for malformed oversized
+# packages, so these cannot reject an unrelated source file.
+standard_header() {
+    local part package="$root/stdlib/$packageName.jalpkg" size=0
+    if [[ "$packageName" == Std.UI && -n "${JALIUM_COMPAT_PACKAGE:-}" ]]; then package="$JALIUM_COMPAT_PACKAGE"; fi
+    [[ "$action" != asm ]] || return 0
+    if [[ -f "$package" && -r "$package" ]]; then size=$(wc -c < "$package"); fi
+    if [[ ! -x "$native" ]] || ((size>262144)); then
+        local found=
+        for part in "${inputs[@]}"; do
+            if grep -Eq 'Std|Big|Dec|[0-9a-fA-F_]{32}' < "$part"; then found=1; break; fi
+        done
+        [[ -n "$found" ]] || return 0
+    fi
+    printf 'S%d\n' "$size"
+    if ((size)); then cat < "$package" || return 66; fi
+}
+# Feed one compiler process directly, including the bootstrap request
+# prefix if needed. Avoid a shell waiting on a second nested pipeline.
+driver="$native"
+if [[ "$action" == asm || ! -x "$native" ]]; then driver="$j0"; fi
+request() {
+    if [[ "$driver" == "$j0" ]]; then cat < "$compiler"; printf '\0'; fi
+    standard_header
+    printf '%s' "$1"
+    source_bytes
+}
+case "$action" in
+    run) if [[ ${1-} == --release ]]; then
+             [[ $# -eq 1 || ${2-} == -- ]] || usage
+         else
+             [[ $# -eq 0 || ${1-} == -- ]] || usage
+         fi
+         command -v node >/dev/null || { echo 'jal run needs a Node Wasm host' >&2; exit 69; }
+         exec node "$root/web/run.mjs" "$file" "$@" ;;
+    check) [[ $# -eq 0 ]] || usage; request '?' | "$driver" >&2; exit ;;
+    eval) [[ $# -le 1 ]] || usage
+          if [[ $# -eq 1 ]]; then
+              { cat < "$file"; printf '\0'; cat < "$1"; } | "$j0"
+          else
+              "$j0" < "$file"
+          fi
+          exit ;;
+    asm|build) ;;
+    *) usage ;;
+esac
+dest=; target=; release=
+while [[ $# -gt 0 ]]; do
+    if [[ "$1" == --release ]]; then
+        [[ "$action" == build && -z "$release" ]] || usage
+        release=R; shift; continue
+    fi
+    [[ $# -ge 2 ]] || usage
+    case "$1" in
+        -o) dest=$2 ;;
+        --target) target=$2 ;;
+        *) usage ;;
+    esac
+    shift 2
+done
+[[ -n "$dest" ]] || usage
+if [[ -e "$dest" || -L "$dest" ]]; then
+    echo "Destination already exists: $dest" >&2; exit 73
+fi
+[[ "$dest" != -* ]] || dest="./$dest"
+tag=
+if [[ "$action" = asm ]]; then
+    [[ -z "$target" ]] || usage
+    compiler="$root/bootstrap/assembler.j0"
+else
+    if [[ -z "$target" ]]; then
+        # Use Bash's read-only platform tuple on native hosts. Keep the
+        # kernel query for unfamiliar tuples.
+        case "${BASH_VERSINFO[5]-}" in
+            arm64-apple-darwin*|aarch64-apple-darwin*) target=macos-arm64 ;;
+            x86_64-apple-darwin*) target=macos-x64 ;;
+            x86_64-*-linux*) target=linux-x64 ;;
+            aarch64-*-linux*|arm64-*-linux*) target=linux-arm64 ;;
+            *) case "$(uname -sm)" in
+                "Darwin arm64") target=macos-arm64 ;;
+                "Darwin x86_64") target=macos-x64 ;;
+                "Linux x86_64") target=linux-x64 ;;
+                "Linux aarch64"|"Linux arm64") target=linux-arm64 ;;
+                *) usage ;;
+            esac ;;
+        esac
+    fi
+    case "$target" in
+        macos-arm64) tag=m ;;
+        macos-x64) tag=d ;;
+        wasm32) tag=b ;;
+        macos-system) tag=j ;;
+        windows-arm64) tag=v ;;
+        macos-arm64-4k-test) tag=s ;;
+        linux-x64) tag=l ;;
+        linux-arm64) tag=a ;;
+        windows-x64) tag=w ;;
+        *) usage ;;
+    esac
+fi
+# Both compilers buffer the complete image before emission. The self-hosted
+# driver also sends diagnostics on this stream. A binary always begins with
+# ELF, MZ, Mach-O or Wasm magic. A system script starts with #!.
+set -C
+copy_output() {
+    # With NUL as the delimiter, an empty first byte is Wasm magic.
+    if [[ -n "$1" ]]; then printf '%s' "$1"; else printf '\0'; fi
+    if [[ ${2-} == final ]] && ! shopt -q lastpipe 2>/dev/null; then exec cat; fi
+    cat
+}
+save() {
+    local first
+    IFS= read -r -d '' -n 1 first || return 0
+    if [[ "$action" == build ]]; then
+        case "$tag/$first" in
+            l/$'\x7f'|a/$'\x7f'|w/M|v/M|m/$'\xcf'|d/$'\xcf'|s/$'\xcf'|b/|j/'#') ;;
+            *) copy_output "$first" >&2; return 65 ;;
+        esac
+    fi
+    copy_output "$first" final > "$dest"
+}
+request "$release$tag" | "$driver" | save
+[[ -s "$dest" ]] || { echo 'Empty output' >&2; exit 65; }
+if [[ "$action" = build && "$tag" != b ]]; then exec chmod +x "$dest"; fi

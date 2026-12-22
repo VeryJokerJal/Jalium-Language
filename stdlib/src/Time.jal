@@ -1,0 +1,104 @@
+module Time {
+    use System;
+
+    // Elapsed times use a 31-bit ring with half the period unambiguous.
+    milliseconds()? noalloc = System.checked(host(20,0))?;
+    unixSeconds()? noalloc = {
+        value = host(21,0);
+        value >= 0xffffff00 => fail value;
+        value;
+    }
+    utcDay(seconds) noalloc = seconds / 86400;
+    secondOfDay(seconds) noalloc = seconds % 86400;
+    elapsed(start,now)? noalloc = {
+        start > 0x7fffffff or now > 0x7fffffff => fail System.invalid;
+        delta = (now -% start) & 0x7fffffff;
+        delta >= 0x40000000 => fail System.invalid;
+        delta;
+    }
+    expired(start,now,duration)? noalloc = {
+        duration >= 0x40000000 => fail System.invalid;
+        elapsed(start,now)? >= duration;
+    }
+
+    // UTC Gregorian calendar over all unsigned 32-bit Unix timestamps.
+    record DateTime(year,month,day,hour,minute,second);
+    record Duration(seconds,millis);
+    leap(year) noalloc = year%4==0 and (year%100!=0 or year%400==0);
+    daysInMonth(year,month)? noalloc = {
+        month<1 or month>12 => fail System.invalid;
+        month==2 and leap(year) => 29;
+        month==2 => 28;
+        month==4 or month==6 or month==9 or month==11 => 30;
+        31;
+    }
+    _days(year) noalloc = { leap(year) => 366; 365; }
+    fromUnix(seconds) noalloc = {
+        days=utcDay(seconds);
+        year [y=1970,left=days] = {
+            n=_days(y);
+            left<n => y;
+            next y+1,left-n;
+        };
+        start:=0;
+        each i in 1970..year { n=_days(i); start -> start+n; }
+        date [month=1,day=days-start] = {
+            size=daysInMonth(year,month) catch e=>31;
+            day<size => DateTime(year,month,day+1,seconds/3600%24,seconds/60%60,seconds%60);
+            next month+1,day-size;
+        };
+        date;
+    }
+    toUnix(t:DateTime)? noalloc = {
+        t.year<1970 or t.year>2106 or t.day==0 or t.day>daysInMonth(t.year,t.month)? => fail System.invalid;
+        t.hour>23 or t.minute>59 or t.second>59 => fail System.invalid;
+        days:=t.day-1;
+        each y in 1970..t.year { n=_days(y); days -> days+n; }
+        each m in 1..t.month { n=daysInMonth(t.year,m)?; days -> days+n; }
+        part=t.hour*3600+t.minute*60+t.second;
+        days>(0xffffffff-part)/86400 => fail 75;
+        days*86400+part;
+    }
+    duration(ms) noalloc = Duration(ms/1000,ms%1000);
+    plus(a:Duration,b:Duration)? noalloc = {
+        a.millis>=1000 or b.millis>=1000 => fail System.invalid;
+        fraction=a.millis+b.millis;
+        carry=fraction/1000;
+        a.seconds>0xffffffff-b.seconds or a.seconds+b.seconds>0xffffffff-carry => fail 75;
+        Duration(a.seconds+b.seconds+carry,fraction%1000);
+    }
+    _two(edit dst:[u8],at,n) noalloc = {
+        dst[at] -> 48+n/10;
+        dst[at+1] -> 48+n%10;
+        0;
+    }
+    formatUtcInto(edit dst:[u8],seconds)? noalloc = {
+        dst.size<20 => fail 75;
+        t=fromUnix(seconds);
+        do _two(edit dst,0,t.year/100);
+        do _two(edit dst,2,t.year%100);
+        dst[4] -> '-';
+        do _two(edit dst,5,t.month);
+        dst[7] -> '-';
+        do _two(edit dst,8,t.day);
+        dst[10] -> 'T';
+        do _two(edit dst,11,t.hour);
+        dst[13] -> ':';
+        do _two(edit dst,14,t.minute);
+        dst[16] -> ':';
+        do _two(edit dst,17,t.second);
+        dst[19] -> 'Z';
+        20;
+    }
+    _pair(src:[u8],at)? noalloc = {
+        a=src[at];
+        b=src[at+1];
+        a<48 or a>57 or b<48 or b>57 => fail 65;
+        (a-48)*10+(b-48);
+    }
+    parseUtc(src:[u8])? noalloc = {
+        src.size!=20 or src[4]!='-' or src[7]!='-' or src[10]!='T' or src[13]!=':' or src[16]!=':' or src[19]!='Z' => fail 65;
+        y=_pair(src,0)?*100+_pair(src,2)?;
+        toUnix(DateTime(y,_pair(src,5)?,_pair(src,8)?,_pair(src,11)?,_pair(src,14)?,_pair(src,17)?))?;
+    }
+}

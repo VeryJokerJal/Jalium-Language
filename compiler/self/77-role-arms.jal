@@ -1,0 +1,237 @@
+// A closed role returning one word can dispatch without an indirect
+// branch. Verify every branch and every concrete method first. Only
+// total, effect-free word expressions may run for an inactive variant.
+// The normal ABI puts 1..6 arguments in W3..W8. W14..W17 are private
+// expression temporaries. Reuse the floating leaf buffer while staging
+// code, never touching the output image until the entire plan is valid.
+// Inlined calls may read stable loop homes directly. Index i is
+// zero-based in push order, regardless of object field order.
+roleArmInput(i) = { mem[DoubleFrame.stack+39] == 0 => 3+i; mem[DoubleFrame.stack+40+i]; }
+roleRegister(i) = { i < 3 => i; i + 6; }
+roleWord(op) = {
+    op == 43 => 0x0b00_0000;
+    op == 45 => 0x4b00_0000;
+    op == 42 => 0x1b00_7c00;
+    op == 94 => 0x4a00_0000;
+    op == 38 => 0x0a00_0000;
+    op == 124 => 0x2a00_0000;
+    op == 5 => 0x1ac0_2000;
+    op == 6 => 0x1ac0_2400;
+    0;
+}
+// Share the ALU encodings between register loops and role arms.
+// Zero means that the operation requires a materialized constant.
+armPinAluImmediate(op,value) = {
+    base = {
+        op == 43 => 0x1100_0000;
+        op == 45 => 0x5100_0000;
+        op == 38 => 0x1200_0000;
+        op == 124 => 0x3200_0000;
+        op == 94 => 0x5200_0000;
+        0;
+    };
+    base == 0 => 0;
+    bits = {
+        op == 43 or op == 45 => armOffset(value);
+        armMask(value);
+    };
+    bits == 0xffff_ffff => 0;
+    base + bits;
+}
+armPinStepOp(packed) = {
+    packed < 8192 => 43;
+    packed < 16384 => 45;
+    packed < 24576 => 42;
+    packed < 32768 => 38;
+    packed < 40960 => 124;
+    packed < 49152 => 94;
+    (packed >> 13) - 1;
+}
+armPinRoleStep(op,value,src,dst) = {
+    bits = src*32+dst;
+    op == 42 and value == 0 => 0x0a1f_0000 + bits;
+    op == 5 or op == 6 or op == 42 and (value & (value-1)) == 0 => {
+        n = { op == 42 => armBitIndex(value); value & 31; };
+        op == 6 or n == 0 => 0x5300_7c00 + n*65536 + bits;
+        0x5300_0000 + (32-n)*65536 + (31-n)*1024 + bits;
+    }
+    op == 42 and ((value-1) & (value-2)) == 0 =>
+        0x0b00_0000 + src*65536 + armBitIndex(value-1)*1024 + bits;
+    base = armPinAluImmediate(op,value);
+    base == 0 or src == 31 and (op == 43 or op == 45) => 0;
+    base + bits;
+}
+roleArmValue(call,inputs,count,dst,method) [p = method + 5,h = 0] = {
+    p >= call or p >= here() or p - method > 80 => false;
+    op = opcode(p);
+    arg = operand(p);
+    // A register-window caller has its own state in the first
+    // 32 bytes of the planner's stack.
+    stackAt = DoubleFrame.stack + 32 + h;
+    op == 82 => {
+        h != 1 or arg != inputs => false;
+        reg = mem[stackAt - 1];
+        // Change the last result register in place. A method returning
+        // one of its arguments needs only a register copy.
+        reg == 14 => {
+            last = mem[DoubleFrame.code:le32] - 4;
+            mem[last:le32] -> mem[last:le32] - 14 + dst;
+            true;
+        }
+        do fpPut(0x2a00_03e0 + reg * 65536 + dst);
+        true;
+    }
+    op == 103 => {
+        h >= 4 or arg < 129 or arg > 128 + inputs => false;
+        slotNo = operand(call - 5 * (arg - 128));
+        mem[stackAt] -> roleArmInput(128 + count - slotNo);
+        next p + 5,h + 1;
+    }
+    // Encode an immediate right shift directly. A following XOR
+    // can also consume the shifted operand in a single instruction.
+    op == 105 and h != 0 and arg < 32 and p + 5 < call and opcode(p + 5) == 6 => {
+        src = mem[stackAt - 1];
+        h >= 2 and p + 10 < call and opcode(p + 10) == 94 => {
+            do fpPut(0x4a40_0000 + src * 65536 + arg * 1024 + mem[stackAt - 2] * 32 + 12 + h);
+            mem[stackAt - 2] -> 12 + h;
+            next p + 15,h - 1;
+        }
+        do fpPut(0x5300_7c00 + arg * 65536 + src * 32 + 13 + h);
+        mem[stackAt - 1] -> 13 + h;
+        next p + 10,h;
+    }
+    op == 105 and h != 0 and arg == 0xffff_ffff and p + 5 < call and opcode(p + 5) == 94 => {
+        do fpPut(0x2a20_03e0 + mem[stackAt - 1] * 65536 + 13 + h);
+        mem[stackAt - 1] -> 13 + h;
+        next p + 10,h;
+    }
+    op == 97 and h != 0 => {
+        // Both packed steps act on the same running word. No spare
+        // argument or pending expression is available for a temporary.
+        targetReg = 13+h;
+        each j < 2 {
+            step = (arg >> (16*j)) & 65535;
+            source = mem[stackAt-1];
+            instruction = armPinRoleStep(armPinStepOp(step),step & 8191,source,targetReg);
+            instruction == 0 => false;
+            when step != 0 or source != targetReg {
+                do fpPut(instruction);
+                mem[stackAt-1] -> targetReg;
+            }
+        }
+        next p+5,h;
+    }
+    when op == 105 and h != 0 and p+5 < call {
+        instruction = armPinRoleStep(opcode(p+5),arg,mem[stackAt-1],13+h);
+        instruction != 0 => {
+            do fpPut(instruction);
+            mem[stackAt-1] -> 13+h;
+            next p+10,h;
+        }
+    }
+    op == 105 => {
+        h >= 4 or (arg > 65535 and arg < 0xffff_0000) => false;
+        code = { arg <= 65535 => 0x5280_0000 + arg * 32; 0x1280_0000 + (0xffff_ffff - arg) * 32; };
+        do fpPut(code + 14 + h);
+        mem[stackAt] -> 14 + h;
+        next p + 5,h + 1;
+    }
+    op == 147 and h != 0 and arg < 32 => {
+        reg = mem[stackAt - 1];
+        when p + 10 < call and opcode(p+5) == 103 and operand(p+5) > 128 and operand(p+5) <= 128+inputs {
+            op2 = opcode(p+10);
+            op2 == 94 or op2 == 38 or op2 == 124 => {
+                idx = 128+count-operand(call-5*(operand(p+5)-128));
+                do fpPut(roleWord(op2) + 0x00c0_0000 + reg*65536 + arg*1024 + roleArmInput(idx)*32 + 13+h);
+                mem[stackAt-1] -> 13+h;
+                next p+15,h;
+            }
+        }
+        do fpPut(0x1380_0000 + reg * 65568 + arg * 1024 + 13 + h);
+        mem[stackAt - 1] -> 13 + h;
+        next p + 5,h;
+    }
+    inst = roleWord(op);
+    h < 2 or inst == 0 => false;
+    do fpPut(inst + mem[stackAt - 2] * 32 + mem[stackAt - 1] * 65536 + 12 + h);
+    mem[stackAt - 2] -> 12 + h;
+    next p + 5,h - 1;
+}
+// Pair adjacent results, then pairs of pairs. The final arm is also
+// the default for a tag beyond the last variant.
+roleArmChoose(n,tag) [strideSize = 1] = {
+    strideSize >= n => 0;
+    // For three pairs, choose between the outer two first. The
+    // middle pair, which may still be waiting for a multiply, then
+    // needs only one more select. Reuse the comparison with two.
+    // CCMP tests tag < 4 for tag >= 2, setting carry otherwise.
+    // This also covers arbitrary tags in user-defined selectors.
+    n == 6 and strideSize == 2 => {
+        do fpPut(0x7100_081f + tag*32);
+        do fpPut(0x1a8a_3000);
+        do fpPut(0x7a44_2802 + tag*32);
+        do fpPut(0x1a80_3040);
+        0;
+    }
+    each i < n {
+        when i % (strideSize * 2) == 0 and i + strideSize < n {
+            left = roleRegister(i);
+            right = roleRegister(i + strideSize);
+            // Lower complete pairs share a bit test. Keep an unsigned
+            // comparison on the final pair to select the default for
+            // any tag at or above n.
+            shared = strideSize == 1 and i + 2 < n and n > 4;
+            when shared and i == 0 {
+                do fpPut(0x7200_001f + tag*32);
+            }
+            when !shared { do fpPut(0x7100_001f + tag*32 + (i+strideSize)*1024); }
+            select = { shared => 0x1a80_0000; 0x1a80_3000; };
+            do fpPut(select + left*33 + right*65536);
+        }
+    }
+    next strideSize * 2;
+}
+roleArmPlan(frame,shape) = {
+    shape < 256 or shape > 1536 or (shape & 255) != 0 or frame == entry()
+        or frame + 30 >= here() or opcode(frame + 5) != 103 or opcode(frame + 10) != 105
+        or opcode(frame + 15) != 1 or opcode(frame + 20) != 90 => false;
+    count = shape >> 8;
+    tag = operand(frame + 5);
+    tag < 129 or tag > 128 + count => false;
+    end [at = frame + 5,i = 0] = {
+        i >= 8 or at + 10 >= here() => 0;
+        branch = at + 20 < here() and opcode(at) == 103 and operand(at) == tag
+            and opcode(at + 5) == 105 and operand(at + 5) == i
+            and opcode(at + 10) == 1 and opcode(at + 15) == 90;
+        start = { branch => at + 20; at; };
+        call [q = start] = {
+            q + 5 >= here() or q - start > 30 => 0;
+            opcode(q) == 103 and operand(q) >= 129 and operand(q) <= 128 + count => next q + 5;
+            opcode(q) == 99 and opcode(q + 5) == 82 and operand(q + 5) == count => q;
+            0;
+        };
+        call == 0 => 0;
+        method = operand(call);
+        inputs = (call - start) / 5;
+        method >= frame or opcode(method) != 70 or operand(method) != inputs * 256
+            or !roleArmValue(call,inputs,count,roleRegister(i),method) => 0;
+        branch and operand(at + 15) != call + 10 => 0;
+        branch => next call + 10,i + 1;
+        i == 0 or (call + 10 < here() and opcode(call + 10) != 70) => 0;
+        mem[DoubleFrame.count:le32] -> i + 1;
+        call + 10;
+    };
+    end == 0 => false;
+    do roleArmChoose(mem[DoubleFrame.count:le32],roleArmInput(128 + count - tag));
+    mem[DoubleFrame.begin:le32] -> end;
+    true;
+}
+roleArmLeaf(frame,shape) = {
+    mem[DoubleFrame.stack+39] -> 0;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    !roleArmPlan(frame,shape) => false;
+    each i in DoubleFrame.first / 4..mem[DoubleFrame.code:le32] / 4 { do word32(mem[i * 4:le32]); }
+    do word32(0xd65f_03c0);
+    do combine((mem[DoubleFrame.begin:le32] - frame) / 5 - 1);
+    true;
+}

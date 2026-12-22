@@ -1,0 +1,176 @@
+use Std.UI.Window;
+use Std.UI.Controls as C;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Drawing as D;
+use Std.UI.Theme;
+use Std.UI.Accessibility as A;
+use Std.UI.Animation as T;
+use Std.Memory;
+use Std.Convert;
+buffer frame[262144];
+buffer tree[385]:u32;
+buffer caption[4096];
+buffer digits[12];
+buffer capture[1]:u32;
+// mode, amplitude, grid, phase, running, appearance, focused ID, caption bytes
+buffer state[8]:u32;
+choose(flag:bool,a,b) noalloc = {flag=>a;b;}
+min(a,b) noalloc = {a<b=>a;b;}
+max(a,b) noalloc = {a>b=>a;b;}
+reset()? noalloc = {
+    state[0] -> 0;
+    state[1] -> 70;
+    state[2] -> 1;
+    state[3] -> 0;
+    state[4] -> 0;
+    n=Memory.copy(edit caption,"潮汐")?;
+    state[7] -> n;
+    capture[0] -> 0;
+    0;
+}
+update(e:Window.Event)? noalloc = {
+    when e.state==0 {do reset()?;}
+    when e.kind==Window.changed {
+        n=Window.readText(e,edit caption)?;
+        state[7] -> n;
+    }
+    when e.kind==Window.focusIn {state[6] -> e.x;}
+    when e.kind==Window.focusOut and state[6]==e.x {state[6] -> 0;}
+    when e.kind==Window.action and C.accepts(tree,e.x)? {
+        when e.x==3 {state[5] -> choose(Theme.isDark(state[5],e.flags),Theme.light,Theme.dark);}
+        when e.x==7 {state[4] -> state[4]^1;}
+        when e.x==8 {do reset()?;}
+        when e.x>=12 and e.x<=14 {state[0] -> e.x-12;}
+        when e.x==20 {state[2] -> state[2]^1;}
+    }
+    when Theme.reduced(e.flags) or e.kind==Window.suspended {state[4] -> 0;}
+    when e.kind==Window.tick and state[4]!=0 {state[3] -> (state[3]+e.x%4800)%4800;}
+    v=W.slide(tree,edit capture,17,e,state[1],100,5,state[6])?;
+    state[1] -> v;
+    0;
+}
+node(id,role,flags,b:L.Box,pt,color,text:[u8])? noalloc = {
+    do C.add(edit tree,id,1,role,flags,b)?;
+    C.emit(tree,edit frame,id,pt,color,text,"")?;
+}
+// Half-cycle in 200 units. The rational sine approximation stays in u32.
+sample(phase,a,mid) noalloc = {
+    t=phase%200;
+    p=t*(200-t);
+    d={state[0]==2=>a;state[0]==1=>a*min(t,200-t)/100;4*p*a/(50000-p);};
+    phase%400<200 => mid-d;
+    mid+d;
+}
+wave(b:L.Box,mid,amp,delay,color,weight)? noalloc = {
+    phase=delay+state[3]/12;
+    each i<b.width {
+        y=sample(phase+i*800/b.width,amp,mid);
+        z=sample(phase+(i+1)*800/b.width,amp,mid);
+        do D.rect(edit frame,b.x+i,min(y,z),1,max(y,z)-min(y,z)+weight,color)?;
+    }
+    0;
+}
+display(b:L.Box,s:W.Style,len)? noalloc = {
+    pad={b.width>380=>26;16;};
+    x=b.x+pad;
+    w=b.width-pad*2;
+    compact=b.height<168;
+    y=b.y+choose(compact,7,18);
+    do D.rounded(edit frame,b.x,b.y,b.width,b.height,20,0xff0b3029)?;
+    head=L.Box(x,y,w-70,28);
+    when state[7]>0 {do node(4,A.label,A.bold,head,18,0xfff0fff6,caption[0..state[7]])?;}
+    when state[7]==0 {do node(4,A.label,A.bold,head,18,0xfff0fff6,"未命名")?;}
+    status=L.Box(x+w-46,y,46,28);
+    do D.rounded(edit frame,x+w-59,y+10,8,8,4,0xff8de6b0)?;
+    when state[4]==0 {do node(5,A.status,0,status,14,0xffc9eadd,"已暂停")?;}
+    when state[4]!=0 {do node(5,A.status,0,status,14,0xffc9eadd,"演示中")?;}
+    plot=L.Box(x,y+32,w,b.height-choose(compact,58,90));
+    mid=plot.y+plot.height/2;
+    when state[2]!=0 {
+        each j<9 {do D.rect(edit frame,x+w*j/8,plot.y,1,plot.height,0xff1a483d)?;}
+        each j<7 {do D.rect(edit frame,x,plot.y+plot.height*j/6,w,1,0xff1a483d)?;}
+    }
+    do D.rect(edit frame,x,mid,w,1,0xff50796b)?;
+    a=(plot.height-6)*state[1]/200;
+    each j<4 {
+        do wave(plot,mid,a*(6+j)/10,80-j*18,0xff236858+j*0x0006190e,1)?;
+    }
+    do wave(plot,mid,a,0,0xff95ffbd,3)?;
+    bar=W.Style(s.text,s.secondary,s.control,s.base,0xff8cefb2,s.onAccent,s.border,0xff366357);
+    do W.progressBar(edit tree,edit frame,6,1,0,L.Box(x,b.y+b.height-choose(compact,13,22),w,4),bar,state[1],100,"振幅",digits[0..len])?;
+    0;
+}
+paint(e:Window.Event)? noalloc = {
+    do update(e)?;
+    s=W.style(state[5],e.flags)?;
+    night=Theme.isDark(state[5],e.flags);
+    wide=e.width>=690 or e.height<480;
+    width=min(e.width,1100);
+    height=min(e.height,choose(wide,640,800));
+    gap={width>=760 and height>=460=>26;12;};
+    top=(e.height-height)/2;
+    x=(e.width-width)/2+gap;
+    w=width-2*gap;
+    header={height>=555=>72;52;};
+    y=top+header;
+    small=height<500;
+    size={small=>34;42;};
+    bottom=top+height-gap;
+    formW={wide=>min(358,w*45/100);w;};
+    formH={wide=>bottom-y;small=>222;min(350,height/2);};
+    fx=x+w-formW;
+    fy=bottom-formH;
+    pw={wide=>w-formW-gap;w;};
+    endY={wide=>bottom;fy-10;};
+    preview=L.Box(x,y,pw,endY-y-size-10);
+    do D.beginFrame(edit frame,1,s.base)?;
+    do C.begin(edit tree)?;
+    do C.add(edit tree,1,0,A.group,0,L.Box(0,0,e.width,e.height))?;
+    do C.emit(tree,edit frame,1,16,s.text,"Jalium · 波形实验室","")?;
+    center=top+header/2;
+    each j<5 {
+        a={j==1=>11;j==3=>14;j==2=>8;5;};
+        do D.rounded(edit frame,x+j*6,center-a,4,2*a,2,s.accent)?;
+    }
+    do node(2,A.heading,A.bold,L.Box(x+36,center-18,w-166,36),choose(w<340,17,21),s.text,"波形实验室")?;
+    do W.toggleSwitch(edit tree,edit frame,3,1,0,L.Box(x+w-126,center-20,126,40),s,night,"深色模式")?;
+    n=Convert.formatInto(edit digits,state[1])?;
+    digits[n] -> '%';
+    do display(preview,s,n+1)?;
+    actions=L.Box(x,endY-size,pw,size);
+    play=L.row(actions,2,0,10)?;
+    reduced={Theme.reduced(e.flags)=>A.disabled;0;};
+    when state[4]==0 {do W.button(edit tree,edit frame,7,1,reduced,play,s,true,"开始演示","")?;}
+    when state[4]!=0 {do W.button(edit tree,edit frame,7,1,0,play,s,true,"暂停演示","")?;}
+    do W.button(edit tree,edit frame,8,1,0,L.row(actions,2,1,10)?,s,false,"重置","")?;
+    pad={wide and width>=700 and height>=400=>22;wide=>10;0;};
+    when wide {do D.rounded(edit frame,fx,fy,formW,formH,18,s.control)?;}
+    bx=fx+pad;
+    by=fy+pad;
+    bw=formW-2*pad;
+    stride=(formH-2*pad-size)/3;
+    labelH=min(30,stride-size);
+    do node(9,A.label,A.bold,L.Box(bx,by,bw,labelH),14,s.secondary,"信号名称")?;
+    do W.textBox(edit tree,edit frame,10,1,0,L.Box(bx,by+labelH,bw,size),s,"信号名称",caption[0..state[7]])?;
+    do node(11,A.label,A.bold,L.Box(bx,by+stride,bw,labelH),14,s.secondary,"波形")?;
+    choices=L.Box(bx,by+stride+labelH,bw,size);
+    do W.segment(edit tree,edit frame,12,1,0,choices,s,3,0,state[0],"正弦波")?;
+    do W.segment(edit tree,edit frame,13,1,0,choices,s,3,1,state[0],"三角波")?;
+    do W.segment(edit tree,edit frame,14,1,0,choices,s,3,2,state[0],"方波")?;
+    ay=by+stride*2;
+    do node(15,A.label,A.bold,L.Box(bx,ay,bw-55,labelH),14,s.secondary,"振幅")?;
+    do node(16,A.status,A.centered|A.bold,L.Box(bx+bw-54,ay,54,labelH),15,s.accent,digits[0..n+1])?;
+    do W.slider(edit tree,edit frame,17,1,0,L.Box(bx,ay+labelH,bw,size),s,state[1],100,"振幅","减小振幅","增大振幅")?;
+    do W.toggleSwitch(edit tree,edit frame,20,1,0,L.Box(bx,bottom-pad-size,bw,size),s,state[2]!=0,"显示网格")?;
+    when state[4]!=0 {do T.request(edit frame)?;}
+    Window.present(frame)?;
+}
+main noalloc [running=0] = {
+    e=Window.receive()?;
+    e.kind==0 and running==0 => 69;
+    e.kind==0 or e.kind==Window.closing => 0;
+    e.width<280 or e.height<306 or e.width<520 and e.height<480 => 65;
+    do paint(e)?;
+    next 1;
+}

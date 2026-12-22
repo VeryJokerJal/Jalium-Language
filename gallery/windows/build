@@ -1,0 +1,43 @@
+#!/bin/bash
+# Cross-publish both Windows packages from the native Jalium toolchain.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+mkdir -p bin
+stage=$(mktemp -d "$PWD/bin/gallery-package.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+project="$PWD/gallery/windows"
+nuget=${NUGET_PACKAGES:-"$HOME/.nuget/packages"}
+opts=()
+if [[ "${GALLERY_OFFLINE:-0}" == 1 ]]; then
+    opts=(--source "$nuget" -p:NuGetAudit=false)
+fi
+mkdir "$stage/data"
+for source in gallery/works/*.jal; do
+    ./jal build "$source" -o "$stage/data/$(basename "$source" .jal)"
+done
+dotnet build "$project/Check" -c Release "${opts[@]}"
+check="$project/Check/bin/Release/net10.0/Check.dll"
+dotnet "$check" "$stage/data" "$project/Gallery.ico"
+for arch in x64 arm64; do
+    name="Jalium-Gallery-Windows-$arch"
+    dest="$stage/$name"
+    dotnet publish "$project" -c Release --self-contained -r "win-$arch" -o "$dest" "${opts[@]}"
+    for source in gallery/works/*.jal; do
+        ./jal build "$source" --target "windows-$arch" -o "$dest/works/$(basename "$source" .jal).exe"
+    done
+    cp "$stage/data/"*.zip "$dest/works/"
+    find "$dest" -type f -name '*.pdb' -delete
+    mkdir "$dest/licenses"
+    version=$(node -p "require(process.argv[1]).runtimeOptions.includedFrameworks[0].version" "$dest/JaliumGallery.runtimeconfig.json")
+    for package in "microsoft.netcore.app.runtime.win-$arch/$version" "microsoft.windowsdesktop.app.runtime.win-$arch/$version" skiasharp/3.119.4 skiasharp.nativeassets.win32/3.119.4; do
+        directory="$dest/licenses/${package%/*}"
+        mkdir "$directory"
+        find "$nuget/$package" -maxdepth 1 \( -iname 'license*' -o -iname 'third-party-notices*' \) -exec cp {} "$directory/" \;
+        test -n "$(ls "$directory")"
+    done
+    cp "$project/使用说明.txt" "$dest/"
+    dotnet "$check" verify "$dest" "win-$arch"
+    (cd "$stage"; zip -qrX "$name.zip" "$name"; unzip -tq "$name.zip")
+    mv "$stage/$name.zip" bin/
+done
+(cd bin; shasum -a 256 Jalium-Gallery-Windows-{x64,arm64}.zip > Jalium-Gallery-Windows-SHA256.txt)

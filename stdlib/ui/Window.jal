@@ -1,0 +1,77 @@
+module UI.Window {
+    use Text;
+    action = 6;
+    changed = 7;
+    focusIn = 8;
+    focusOut = 9;
+    keyDown = 10;
+    pointerDown = 11;
+    pointerUp = 12;
+    cancelled = 13;
+    scroll = 14;
+    resized = 15;
+    pointerMove = 16;
+    tick = 17;
+    suspended = 18;
+    resumed = 19;
+    opened = 20;
+    documentResult = 21;
+    documents = 32;
+    touch = 64;
+    reducedMotion = 8;
+    darkMode = 16;
+    redraw = 1;
+    click = 2;
+    activate = 3;
+    closing = 4;
+    focused = 1;
+    solid = 2;
+    contrast = 4;
+    record Event(kind,width,height,x,y,scale,flags,state);
+    // The primary active contact owns the pointer stream until up/cancel.
+    isTouch(e:Event) noalloc = (e.flags&touch)!=0;
+    // Synchronous little-endian events. scale is in thousandths of a DIP.
+    word()? noalloc = {
+        a=read;
+        b=read;
+        c=read;
+        d=read;
+        (a|b|c|d)>255 => fail 65;
+        a | b<<8 | c<<16 | d<<24;
+    }
+    receive()? noalloc = {
+        tag=read;
+        tag==256 => Event(0,0,0,0,0,0,0,0);
+        tag<1 or tag==5 or tag>21 => fail 65;
+        read!=74 or read!=85 or read!=49 => fail 65;
+        w=word()?;
+        h=word()?;
+        x=word()?;
+        y=word()?;
+        scale=word()?;
+        flags=word()?;
+        state=word()?;
+        w==0 or h==0 or w>16384 or h>16384 or scale==0 or scale>8000 => fail 65;
+        Event(tag,w,h,x,y,scale,flags,state);
+    }
+    // changed and opened carry UTF-8 bytes. Consume before requesting a new event.
+    readText(e:Event,edit dst:[u8])? noalloc = {
+        (e.kind!=changed and e.kind!=opened) or e.y>4096 => fail 65;
+        each i<e.y {
+            c=read;
+            c==0 or c>255 => fail 65;
+            when i<dst.size { dst[i] -> c; }
+        }
+        e.y>dst.size => fail 75;
+        !Text.validateUtf8(dst[0..e.y]) => fail 65;
+        e.y;
+    }
+    hit(e:Event,x,y,w,h) noalloc = e.kind==click and e.x>=x and e.x-x<w and e.y>=y and e.y-y<h;
+    present(batch:[u8])? noalloc = {
+        batch.size<16 => fail 65;
+        n=batch[0:le32];
+        n<16 or n>batch.size or n>262144 => fail 75;
+        write batch[0..n];
+        n;
+    }
+}

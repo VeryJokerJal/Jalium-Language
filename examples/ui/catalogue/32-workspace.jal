@@ -1,0 +1,178 @@
+hasJournal() noalloc = isType("Frame") or isType("Page") or isType("PageContent") or isType("NavigationWindow") or isType("TransitioningContentControl");
+swipe() noalloc = isType("SwipeControl") or isType("SwipeActionButton");
+dockTabs() noalloc = isType("DockTabPanel") or isType("DockTabChrome") or isType("DockTabLayoutPanel") or isType("DockItem") or isType("TabItem") or isType("TabPanel");
+dockPoint() noalloc = isType("DockLayout") or isType("DockPanel") or isType("DockIndicatorVisual");
+paneEvent(id,flags)? noalloc = {
+    when hasJournal() {
+        when id==91 or id==92 {
+            p=X.navigate(edit model[48..66],id==91)?;
+            model[0] -> p;
+        }
+        when id>=200 and id<=202 {
+            p=X.visit(edit model[48..66],id-200)?;
+            model[0] -> p;
+        }
+        when id==205 {model[6] -> model[6]^(1<<model[0]);}
+        do Anim.start(edit clock,260,1,false,Theme.reduced(flags))?;
+    }
+    when swipe() {
+        when id==200 {model[0] -> model[0]^1;}
+        when id==201 {model[0] -> 0;model[1] -> model[1]^1;}
+    }
+    when dockPoint() {model[0] -> id-200;}
+    when dockTabs() {
+        when id>=200 and id<206 {
+            k=(id-200)/2;
+            when id%2==0 {model[0] -> k;}
+            when id%2!=0 {
+                model[11] -> model[11]&(7^(1<<k));
+                when model[0]==k {
+                    each j<3 {when (model[11]&(1<<j))!=0 {model[0] -> j;}}
+                }
+            }
+        }
+        when id==210 {model[11] -> 7;}
+        when id==211 {model[12] -> model[12]^(1<<model[0]);}
+        when id==212 {
+            at:=0;
+            each i<3 {when model[32+i]==model[0] {at -> i;}}
+            nextAt=(at+1)%3;
+            to=pick((model[11]&(1<<model[32+nextAt]))!=0,nextAt,(nextAt+1)%3);
+            do X.reorder(edit model[32..35],at,to)?;
+        }
+    }
+    0;
+}
+navJournal(b:L.Box,s:W.Style)? noalloc = {
+    tabsArea=L.Box(b.x,b.y,b.width,36);
+    pos=model[0];
+    do U.tabs(edit tree,edit frame,200,1,tabsArea,s,"项目\n文档\n设置",pos)?;
+    p={isType("TransitioningContentControl")=>Anim.progress(clock,Anim.smooth)?;1000;};
+    when p!=1000 {do Anim.request(edit frame)?;}
+    dy=(1000-p)*12/1000;
+    area=L.Box(b.x,b.y+42+dy,b.width,b.height-42-dy);
+    do pill(area,9,Anim.color(s.control,s.base,p)?)?;
+    body=L.inset(area,10)?;
+    checked=(model[6]&(1<<pos))!=0;
+    when isType("Frame") {do X.border(edit frame,area,2,10,s.accent,s.base)?;}
+    when isType("NavigationWindow") or isType("Frame") {
+        do label(221,L.Box(body.x,body.y,body.width-46,22),13,s.secondary,"导航历史")?;
+        do num(222,L.Box(body.x+body.width-40,body.y,40,22),14,s.text,model[48]+1)?;
+    }
+    cell=L.Box(body.x,body.y+body.height-38,body.width,38);
+    pos==0 => F.choice(edit tree,edit frame,205,1,0,cell,s,F.checkBox,checked,"启动时打开项目")?;
+    pos==1 => F.choice(edit tree,edit frame,205,1,0,cell,s,F.toggleSwitch,checked,"自动保存文档")?;
+    F.choice(edit tree,edit frame,205,1,0,cell,s,F.toggleButton,checked,"紧凑视图")?;
+}
+swipeRow(b:L.Box,s:W.Style)? noalloc = {
+    box=center(b,390,60);
+    w=pick(model[0]==1,82,0);
+    when w!=0 {
+        r=L.Box(box.x+box.width-w+4,box.y,w-4,box.height);
+        when model[1]==0 {do button(201,r,s,true,"归档")?;}
+        when model[1]!=0 {do button(201,r,s,false,"还原")?;}
+    }
+    left=L.Box(box.x,box.y,box.width-w,box.height);
+    when model[1]==0 {do button(200,left,s,false,"收件箱  ‹")?;}
+    when model[1]!=0 {do button(200,left,s,false,"已归档  ‹")?;}
+    caption(222,L.Box(b.x,box.y+36+box.height/2,b.width,24),13,s.secondary,"向左滑动或点击展开操作")?;
+}
+dockStrip(b:L.Box,s:W.Style)? noalloc = {
+    open=model[11];
+    n:=(open&1)+((open>>1)&1)+((open>>2)&1);
+    strip=L.Box(b.x,b.y,b.width,38);
+    footerBox=L.Box(b.x,b.y+b.height-36,b.width,36);
+    do W.button(edit tree,edit frame,210,1,pick(open==7,A.disabled,0),L.row(footerBox,3,0,4)?,s,false,"恢复","")?;
+    n==0 => caption(231,center(b,b.width,40),15,s.secondary,"没有打开的标签页")?;
+    close=!isType("TabPanel") and !isType("DockTabLayoutPanel");
+    at:=0;
+    each j<3 {
+        k=model[32+j];
+        when (open&(1<<k))!=0 {
+            tab=L.row(strip,n,at,3)?;
+            hot=model[0]==k;
+            id=200+k*2;
+            when k==0 {do X.dockTab(edit tree,edit frame,id,1,tab,s,hot,close,"代码")?;}
+            when k==1 {do X.dockTab(edit tree,edit frame,id,1,tab,s,hot,close,"调试")?;}
+            when k==2 {do X.dockTab(edit tree,edit frame,id,1,tab,s,hot,close,"输出")?;}
+            at -> at+1;
+        }
+    }
+    pinned=(model[12]&(1<<model[0]))!=0;
+    do button(211,L.row(footerBox,3,1,4)?,s,pinned,"固定")?;
+    do W.button(edit tree,edit frame,212,1,pick(n<2,A.disabled,0),L.row(footerBox,3,2,4)?,s,false,"右移","")?;
+    c=L.Box(b.x,b.y+44,b.width,b.height-86);
+    do pill(c,8,s.base)?;
+    when pinned {do dot(c.x+12,c.y+12,4,s.accent)?;}
+    model[0]==0=>caption(233,c,15,s.text,"main = { 0; }")?;
+    model[0]==1=>caption(233,c,15,s.text,"断点 · 0")?;
+    caption(233,c,15,s.text,"构建成功")?;
+}
+dockView(b:L.Box,s:W.Style)? noalloc = {
+    line=L.Box(b.x,b.y,b.width,34);
+    when isType("DockLayout") {do X.border(edit frame,b,2,8,s.accent,s.control)?;}
+    edge=model[0];
+    do U.tabs(edit tree,edit frame,200,1,line,s,"左\n右\n上\n下",edge)?;
+    box=L.Box(b.x,b.y+40,b.width,b.height-40);
+    amount=pick(edge<2,box.width,box.height)*max(30,min(64,options[2]))/100;
+    a=V.dock(box,edge,amount,4,false)?;
+    c=V.dock(box,edge,amount,4,true)?;
+    do pill(c,7,s.base)?;
+    do caption(220,c,15,s.text,"正文")?;
+    when isType("DockIndicatorVisual") {do X.border(edit frame,a,2,8,s.accent,s.track)?;}
+    when !isType("DockIndicatorVisual") {do pill(a,7,s.track)?;}
+    caption(221,a,14,s.text,"工具")?;
+}
+splitGrip() noalloc = isType("ResizeGrip") or isType("DockSplitPanel") or isType("Split") or isType("GridSplitter");
+gripBox(b:L.Box) noalloc = {
+    w=b.width*model[9]/100;
+    h=b.height*model[10]/100;
+    isType("ResizeGrip")=>L.Box(b.x+w-18,b.y+h-18,24,24);
+    isType("DockSplitPanel")=>L.Box(b.x,b.y+h-10,b.width,20);
+    L.Box(b.x+w-10,b.y,20,b.height);
+}
+splitView(b:L.Box,s:W.Style)? noalloc = {
+    grip=gripBox(b);
+    when isType("ResizeGrip") {
+        do pill(L.Box(b.x,b.y,grip.x+18-b.x,grip.y+18-b.y),6,s.track)?;
+        each i<3 {do stroke(grip.x+3+4*i,grip.y+14,grip.x+14,grip.y+3+4*i,2,s.accent)?;}
+    }
+    isType("ResizeGrip")=>0;
+    axis=isType("DockSplitPanel");
+    h=pick(axis,b.height*model[10]/100,b.width*model[9]/100);
+    edge=pick(axis,2,0);
+    a=V.dock(b,edge,h-5,10,false)?;
+    c=V.dock(b,edge,h-5,10,true)?;
+    do pill(a,7,s.track)?;
+    do pill(c,7,s.base)?;
+    when isType("Split") {do rect(grip.x+8,b.y,4,b.height,s.border)?;}
+    do pill(center(grip,pick(axis,46,4),pick(axis,4,46)),2,s.accent)?;
+    do caption(220,a,14,s.text,"目录")?;
+    caption(221,c,14,s.text,"内容")?;
+}
+paneDrag(e:Window.Event,b:L.Box)? noalloc = {
+    swipe() => {
+        when e.kind==Window.pointerDown and L.contains(center(b,390,60),e.x,e.y) {model[15] -> e.x+1;}
+        when e.kind==Window.pointerUp and model[15]>0 {
+            x=model[15]-1;
+            when e.x+24<x {model[0] -> 1;}
+            when e.x>x+24 {model[0] -> 0;}
+            model[15] -> 0;
+        }
+        when e.kind==Window.cancelled or e.kind==Window.resized {model[15] -> 0;}
+        0;
+    }
+    grip=gripBox(b);
+    both=isType("ResizeGrip");
+    when both or !isType("DockSplitPanel") {
+        width=b.width*model[9]/100;
+        w=X.drag(edit model[66..69],e,grip,false,width,b.width/4,b.width*85/100)?;
+        when e.kind==Window.pointerMove or e.kind==Window.pointerUp {model[9] -> (w*100+b.width/2)/b.width;}
+    }
+    when both or isType("DockSplitPanel") {
+        height=b.height*model[10]/100;
+        h=X.drag(edit model[69..72],e,grip,true,height,b.height/4,b.height*85/100)?;
+        when e.kind==Window.pointerMove or e.kind==Window.pointerUp {model[10] -> (h*100+b.height/2)/b.height;}
+    }
+    0;
+}

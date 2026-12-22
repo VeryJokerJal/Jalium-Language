@@ -1,0 +1,212 @@
+
+// ELF64. The first segment is read/execute. A second, zero-file-size
+// load segment backs the buffer when present. The stack is never executable.
+elfImage() = {
+    do image32(0, 0x464c457f); do image32(4, 0x00010102); do image32(16, 0x003e0002);
+    do image32(20, 1); do image32(32, 64);
+    do image32(52, 0x00380040); do image32(56, 2); do image32(64, 1);
+    do image32(68, 5); do image32(80, 0x00400000); do image32(88, 0x00400000);
+    do image32(112, 0x00010000); do image32(120, 0x6474e551); do image32(124, 6);
+    do image32(168, 16);
+    when isArm() {
+        do image32(16, 0x00b70002);
+        // A CPU dispatch stub needs the final writable segment address
+        // even if its ADRP is on another page than the usual entry.
+        start = read32(24) - 0x0040_0000;
+        when start != codeStart() { do image32(start,armDataPage(start,dataOffset())); }
+    }
+    do image32(96, position());
+    do image32(104, position());
+    when capacity() != 0 {
+        do image32(56, 3);
+        do image32(120, 1); do image32(124, 6);
+        do image32(136, 0x400000 + dataOffset());
+        do image32(144, 0x400000 + dataOffset());
+        do image32(160, capacity());
+        do image32(168, 65536);
+        do image32(176, 0x6474e551); do image32(180, 6);
+        do image32(224, 16);
+    }
+    position();
+}
+
+// PE32+ console image. Both architectures import the same five kernel32
+// services. There is no C startup routine, library or import object file.
+// One more descriptor and two 13-entry tables for WS2_32. The two
+// address tables remain contiguous, starting at offset 96. Move the old
+// kernel32 lookup table out of the descriptor area when sockets are used.
+winsockImports(base, rva) = {
+    do image32(160, 1024);
+    do image32(276, 60);
+    do image32(364, 152);
+    do image32(440, 1024);
+    do image32(448, 1024);
+    do image32(base + 20, rva + 696);
+    do image32(base + 32, rva + 344);
+    do image32(base + 36, rva + 144);
+    copy "WS2_32.dll" into mem[Layout.image + base + 344];
+    copy "WSAStartup" into mem[Layout.image + base + 362];
+    copy "socket" into mem[Layout.image + base + 386];
+    copy "ioctlsocket" into mem[Layout.image + base + 410];
+    copy "bind" into mem[Layout.image + base + 434];
+    copy "listen" into mem[Layout.image + base + 458];
+    copy "getsockname" into mem[Layout.image + base + 482];
+    copy "accept" into mem[Layout.image + base + 506];
+    copy "closesocket" into mem[Layout.image + base + 530];
+    copy "WSAPoll" into mem[Layout.image + base + 554];
+    copy "recv" into mem[Layout.image + base + 578];
+    copy "send" into mem[Layout.image + base + 602];
+    copy "WSAGetLastError" into mem[Layout.image + base + 626];
+    each i < 12 {
+        hint = rva + 360 + i * 24;
+        do image32(base + 696 + i * 8, hint);
+        do image32(base + 144 + i * 8, hint);
+    }
+    0;
+}
+// Extra KERNEL32 descriptor for the system dispatcher. The socket
+// table ends at 800. Keep its offsets fixed even in mixed applications.
+systemImports(base,rva) = {
+    do image32(160,1536);
+    do image32(440,1536);
+    do image32(448,1536);
+    do image32(364,792);
+    slotAt = 20 + socketUsed() * 20;
+    do image32(276,slotAt + 40);
+    do image32(base + slotAt,rva + 1024);
+    do image32(base + slotAt + 12,rva + 248);
+    do image32(base + slotAt + 16,rva + 800);
+    do image32(base + 800,rva + 1464);
+    do image32(base + 1024,rva + 1464);
+    copy "MultiByteToWideChar" into mem[Layout.image + base + 1466];
+    do image32(base + 808,rva + 1140);
+    do image32(base + 1032,rva + 1140);
+    copy "CreateFileW" into mem[Layout.image + base + 1142];
+    do image32(base + 816,rva + 1176);
+    do image32(base + 1040,rva + 1176);
+    copy "CloseHandle" into mem[Layout.image + base + 1178];
+    do image32(base + 824,rva + 1212);
+    do image32(base + 1048,rva + 1212);
+    copy "GetTickCount64" into mem[Layout.image + base + 1214];
+    do image32(base + 832,rva + 1248);
+    do image32(base + 1056,rva + 1248);
+    copy "GetSystemTimeAsFileTime" into mem[Layout.image + base + 1250];
+    do image32(base + 840,rva + 1284);
+    do image32(base + 1064,rva + 1284);
+    copy "WaitForSingleObject" into mem[Layout.image + base + 1286];
+    do image32(base + 848,rva + 1320);
+    do image32(base + 1072,rva + 1320);
+    copy "FlushFileBuffers" into mem[Layout.image + base + 1322];
+    do image32(base + 856,rva + 1356);
+    do image32(base + 1080,rva + 1356);
+    copy "SetFilePointerEx" into mem[Layout.image + base + 1358];
+    do image32(base + 864,rva + 1392);
+    do image32(base + 1088,rva + 1392);
+    do image32(base + 872,rva + 1428);
+    do image32(base + 1096,rva + 1428);
+    copy "MoveFileExW" into mem[Layout.image + base + 1430];
+    copy "GetFileInformationByHandleEx" into mem[Layout.image + base + 1394];
+    // Grow the Winsock IAT in place. Relocate the two overlapping names.
+    when (mem[23140:le32] & 4) != 0 {
+        do image32(base + 248,0);
+        do image32(base + 252,0);
+        do image32(base + 256,0);
+        do image32(base + 260,0);
+        do image32(base + 264,0);
+        do image32(base + 268,0);
+        do image32(base + 12,rva + 1490);
+        do image32(base + 52,rva + 1490);
+        do image32(base + 648,rva + 1504);
+        do image32(base + 96,rva + 1504);
+        copy "KERNEL32.dll" into mem[Layout.image + base + 1490];
+        copy "GetStdHandle" into mem[Layout.image + base + 1506];
+        do image32(base + 20,rva + 896);
+        do image32(base + 896,rva + 360);
+        do image32(base + 904,rva + 384);
+        do image32(base + 912,rva + 408);
+        do image32(base + 920,rva + 432);
+        do image32(base + 928,rva + 456);
+        do image32(base + 936,rva + 480);
+        do image32(base + 944,rva + 504);
+        do image32(base + 952,rva + 528);
+        do image32(base + 960,rva + 552);
+        do image32(base + 968,rva + 576);
+        do image32(base + 976,rva + 600);
+        do image32(base + 984,rva + 624);
+        do image32(base + 992,rva + 1104);
+        do image32(base + 240,rva + 1104);
+        copy "connect" into mem[Layout.image + base + 1106];
+        do image32(base + 1000,rva + 1114);
+        do image32(base + 248,rva + 1114);
+        copy "getsockopt" into mem[Layout.image + base + 1116];
+        do image32(base + 1008,rva + 1128);
+        do image32(base + 256,rva + 1128);
+        copy "shutdown" into mem[Layout.image + base + 1130];
+    }
+    0;
+}
+peImports(base, rva) = {
+    extra = { tcpUsed() != 0 => 104; 0; };
+    names = base + extra;
+    lookup = { tcpUsed() != 0 => 648; 48; };
+    do image32(names + 144, 0x4e52454b); do image32(names + 148, 0x32334c45);
+    do image32(names + 152, 0x6c6c642e); do image32(names + 160, 0x65470000);
+    do image32(names + 164, 0x64745374); do image32(names + 168, 0x646e6148);
+    do image32(names + 172, 0x0000656c); do image32(names + 176, 0x65520000);
+    do image32(names + 180, 0x69466461); do image32(names + 184, 0x0000656c);
+    do image32(names + 192, 0x72570000); do image32(names + 196, 0x46657469);
+    do image32(names + 200, 0x00656c69); do image32(names + 208, 0x78450000);
+    do image32(names + 212, 0x72507469); do image32(names + 216, 0x7365636f);
+    do image32(names + 220, 115); do image32(names + 224, 0x65470000);
+    do image32(names + 228, 0x73614c74); do image32(names + 232, 0x72724574);
+    do image32(names + 236, 0x0000726f);
+    do image32(base, rva + lookup);
+    do image32(base + 12, rva + extra + 144);
+    do image32(base + 16, rva + 96);
+    each i < 5 {
+        name = rva + extra + 160 + i * 16;
+        do image32(base + lookup + i * 8, name);
+        do image32(base + 96 + i * 8, name);
+    }
+    0;
+}
+peImage() = {
+    do image32(0, 0x00005a4d); do image32(60, 128); do image32(128, 0x00004550);
+    do image32(132, 0x00028664); do image32(148, 0x002300f0); do image32(152, 523);
+    do image32(160, 512); do image32(168, 0x00001000); do image32(172, 0x00001000);
+    do image32(176, 0x40000000); do image32(180, 1); do image32(184, 0x00001000);
+    do image32(188, 512); do image32(192, 6); do image32(200, 6);
+    do image32(212, 512); do image32(220, 0x81000003); do image32(224, 0x00100000);
+    do image32(232, 0x00001000); do image32(240, 0x00100000); do image32(248, 0x00001000);
+    do image32(260, 16); do image32(276, 40); do image32(364, 48);
+    do image32(392, 0x7865742e); do image32(396, 116); do image32(404, 0x00001000);
+    do image32(412, 512); do image32(428, 0x60000020); do image32(432, 0x6164692e);
+    do image32(436, 0x00006174); do image32(440, 512); do image32(448, 512);
+    do image32(468, 0xc0000040);
+    when isArm() { do image32(132, 0x0002aa64); }
+    code = position() - 512;
+    raw = align(code, 512);
+    rva = importOffset() - 512 + 4096;
+    do image32(156, raw); do image32(208, rva + 4096);
+    do image32(272, rva); do image32(360, rva + 96);
+    do image32(400, code); do image32(408, raw);
+    do image32(444, rva); do image32(452, raw + 512);
+    when capacity() != 0 {
+        do image32(132, read32(132) + 65536);
+        do image32(164, capacity());
+        do image32(208, dataOffset() + align(capacity(), 4096));
+        do image32(472, 0x7373622e); do image32(480, capacity());
+        do image32(484, dataOffset()); do image32(508, 0xc0000080);
+    }
+    raw + 1536 + systemUsed() * 512 > Layout.imageBytes => failTooLarge();
+    // Section alignment and unused import slots must not expose any
+    // old data from the analysis window.
+    do clearLabels(Layout.image + position(), raw + 1536 + systemUsed() * 512 - position());
+    do peImports(raw + 512, rva);
+    tcpUsed() != 0 => {
+        when socketUsed() != 0 { do winsockImports(raw + 512, rva); }
+        when systemUsed() != 0 { do systemImports(raw + 512, rva); }
+        seek(raw + 1536 + systemUsed() * 512);
+    }
+    seek(raw + 1024);
+}

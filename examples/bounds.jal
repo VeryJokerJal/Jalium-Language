@@ -1,0 +1,29 @@
+// First byte is the key. The rest are sorted bytes. Print the first
+// insertion position and the number of equal bytes, including zero.
+record Span(begin, end);
+buffer input[4096];
+
+bound(values:[u8], key, after:bool) [span = Span(0, values.size)] = {
+    span.begin == span.end => span.begin;
+    mid = (span.begin + span.end) / 2;
+    x = values[mid];
+    x < key or x == key and after => next Span(mid + 1, span.end);
+    next Span(span.begin, mid);
+}
+
+matches(values:[u8], key) = Span(bound(values, key, false), bound(values, key, true));
+
+main = {
+    key = read;
+    key == 256 => stop 65;
+    n = read into input[0..input.size];
+    n == input.size and read != 256 => stop 65;
+    sorted = input[0..n];
+    each i in 1..sorted.size {
+        sorted[i - 1] > sorted[i] => stop 65;
+    }
+    hit = matches(sorted, key);
+    print hit.begin;
+    print hit.end - hit.begin;
+    0;
+}

@@ -1,0 +1,177 @@
+// Row identity is independent from the sort order and column position.
+gridStart()? noalloc = {
+    each i<16 {model[32+i] -> i;}
+    do X.editCell(edit recordsData,64,0,"排版")?;
+    do X.editCell(edit recordsData,64,1,"插图")?;
+    do X.editCell(edit recordsData,64,2,"校对")?;
+    do X.editCell(edit recordsData,64,3,"装订")?;
+    model[2] -> 5;
+    model[3] -> 1;
+    model[5] -> 1;
+    model[6] -> 1;
+    model[8] -> 1;
+    model[9] -> 50;
+    model[10] -> 50;
+    model[11] -> 7;
+    model[12] -> 3;
+    model[13] -> 1;
+    do X.visit(edit model[48..66],0)?;
+    0;
+}
+gridEdit() noalloc = isType("DataGridTextColumn") or isType("DataGridCell") or isType("TableCell") or isType("PropertyGridEditor") or isType("PropertyGridRow");
+gridMove() noalloc = isType("DataGridDropLocationIndicator") or isType("DataGridColumnDragIndicator") or isType("DataGridCellsPanel") or isType("DataGridColumnHeadersPresenter") or isType("GridViewHeaderRowPresenter");
+treeGridPart() noalloc = isType("TreeDataGridCellPresenter") or isType("TreeDataGridRow");
+rowPanel() noalloc = isType("DataGridRowHeader") or isType("DataGridRow") or isType("DataGridRowsPresenter") or isType("TableRow") or isType("TableRowGroup") or isType("GridViewRowPresenter");
+gridAction(id)? noalloc = {
+    id==200 => {model[0] -> model[0]^1;0;}
+    id==201 => {model[5] -> model[5]^1;0;}
+    id==202 => {
+        idx=model[1];
+        when indexState[10]>0 and indexState[10]<64 {
+            do X.editCell(edit recordsData,64,idx,value[0..indexState[10]])?;
+            model[7] -> 0;
+        }
+        when indexState[10]==0 or indexState[10]>=64 {model[7] -> 1;}
+        0;
+    }
+    id==203 => {model[6] -> model[6]^1;0;}
+    id==204 or id==205 => {
+        cur=model[4];to=V.move(3,cur,id==204,false);
+        do X.reorder(edit model[32..35],cur,to)?;
+        model[4] -> to;0;
+    }
+    id>=210 and id<214 => {
+        row={isType("DataGridCell") or isType("TableCell")=>(model[1]+id-210)%4;id-210;};
+        model[1] -> row;
+        model[7] -> 0;
+        when gridEdit() {
+            n=X.cellText(edit digits,recordsData,64,row)?;
+            do setValue(digits[0..n])?;
+        }
+        when rowPanel() {model[11] -> model[11]^(1<<row);}
+        when isType("DataGridHyperlinkColumn") {model[14] -> 1;}
+        0;
+    }
+    id>=220 and id<224 => {model[2] -> model[2]^(1<<(id-220));0;}
+    id>=230 and id<234 => {
+        pos=16+id-230;
+        model[pos] -> (model[pos]+1)%3;0;
+    }
+    id>=240 and id<243 => {
+        when model[4]==id-240 {model[0] -> model[0]^1;}
+        model[4] -> id-240;0;
+    }
+    id==250 or id==251 => {
+        model[9] -> E.step(model[9],30,70,5,id==250)?;0;
+    }
+    0;
+}
+gridPart(b:L.Box,s:W.Style)? noalloc = {
+    editing=gridEdit();
+    moving=gridMove();
+    treeMode=treeGridPart();
+    details=isType("DataGridDetailsPresenter") or isType("DataGridHyperlinkColumn");
+    multi=rowPanel();
+    resize=isType("TableColumn") or isType("DataGridCellsPresenter");
+    link=isType("DataGridHyperlinkColumn");
+    check=isType("DataGridCheckBoxColumn");
+    choice=isType("DataGridComboBoxColumn");
+    template=isType("DataGridTemplateColumn");
+    group=isType("TableRowGroup") or treeMode;
+    when link and model[14]!=0 {
+        do button(201,L.Box(b.x,b.y,94,36),s,false,"‹ 返回")?;
+        n=X.cellText(edit digits,recordsData,64,model[1])?;
+        do caption(270,center(b,b.width,36),21,s.accent,digits[0..n])?;
+        do num(271,L.Box(b.x,b.y+b.height-40,b.width,36),17,s.text,plotData[model[1]])?;
+    }
+    link and model[14]!=0=>0;
+    bottom=L.Box(b.x,b.y+b.height-36,b.width,36);
+    foot=editing or moving or details or resize or multi;
+    h=b.height-pick(foot,42,0);
+    count=min(4,h/26-1);
+    do V.order(edit scratch,plotData[0..count],model[0]==1)?;
+    bar=L.Box(b.x,b.y,b.width,30);
+    do pill(bar,5,s.base)?;
+    when isType("Table") {do X.border(edit frame,b,2,3,s.border,s.control)?;}
+    when isType("DataGridCellsPanel") {do B.ticks(edit frame,L.Box(b.x,b.y+h-6,b.width,6),12,4,s.accent)?;}
+    when group {do button(203,bar,s,model[6]==1,"出版计划")?;}
+    when !group {
+        each j<3 {
+            t=model[32+j];
+            cell=L.row(bar,3,j,3)?;
+            hot=model[4]==j;
+            when t==0 {do item(240+j,cell,s,hot,"项目")?;}
+            when t==1 {do item(240+j,cell,s,hot,"进度 ↕")?;}
+            when t==2 {do item(240+j,cell,s,hot,"状态")?;}
+        }
+    }
+    when moving {
+        x=b.x+b.width*model[4]/3;
+        when isType("DataGridColumnDragIndicator") {do rect(x,b.y+29,b.width/3,3,s.accent)?;}
+        when !isType("DataGridColumnDragIndicator") {do rect(x,b.y,2,h,s.accent)?;}
+        do button(204,L.row(bottom,2,0,6)?,s,false,"左移")?;
+        do button(205,L.row(bottom,2,1,6)?,s,false,"右移")?;
+    }
+    when editing {
+        do field(209,L.Box(bottom.x,bottom.y,bottom.width-78,36),s,"编辑选中项")?;
+        save=L.Box(bottom.x+bottom.width-72,bottom.y,72,36);
+        when model[7]==0 {do button(202,save,s,true,"保存")?;}
+        when model[7]!=0 {do button(202,save,s,false,"1–63 B")?;}
+    }
+    when resize {
+        when isType("TableColumn") {do rect(b.x+b.width*model[9]/100,b.y+30,2,h-30,s.accent)?;}
+        do button(250,L.row(bottom,2,0,6)?,s,false,"缩小首列")?;
+        do button(251,L.row(bottom,2,1,6)?,s,false,"加宽首列")?;
+    }
+    when details and !link {
+        do caption(270,L.row(bottom,2,0,4)?,14,s.secondary,"选中项进度")?;
+        do num(271,L.row(bottom,2,1,4)?,18,s.accent,plotData[model[1]])?;
+    }
+    when multi {
+        selected:=0;
+        each i<count {when (model[11]&(1<<i))!=0 {selected -> selected+1;}}
+        do caption(270,L.row(bottom,2,0,4)?,14,s.secondary,"已选择")?;
+        do num(271,L.row(bottom,2,1,4)?,17,s.text,selected)?;
+    }
+    group and model[6]==0 => 0;
+    body=L.Box(b.x,b.y+32,b.width,h-32);
+    each i<count {
+        row=L.column(body,count,i,1)?;
+        pos={model[32+model[4]]==1=>scratch[i];model[0]!=0=>count-1-i;i;};
+        chosen={multi=>(model[11]&(1<<pos))!=0;model[1]==pos;};
+        when chosen {do pill(row,4,s.track)?;}
+        do rect(row.x,row.y+row.height-1,row.width,1,s.border)?;
+        each j<3 {
+            col=model[32+j];
+            w=b.width*model[9]/100;
+            unit=L.row(row,3,j,2)?;
+            cell={resize and j==0=>L.Box(row.x,row.y,w,row.height);resize=>L.row(L.Box(row.x+w,row.y,row.width-w,row.height),2,j-1,1)?;unit;};
+            when col==0 {
+                when treeMode {do dot(cell.x+6,cell.y+cell.height/2,3,s.accent)?;}
+                when isType("DataGridRowHeader") {do num(290+i,L.Box(cell.x,cell.y,20,cell.height),11,s.secondary,i+1)?;}
+                n=X.cellText(edit digits,recordsData,64,pos)?;
+                do node(210+pos,A.button,A.selectable|A.centered|pick(chosen,A.selected,0),cell,14,pick(link,s.accent,s.text),digits[0..n],"")?;
+                when link {do rect(cell.x+cell.width/2-14,cell.y+cell.height/2+9,28,1,s.accent)?;}
+            }
+            when col==1 and !template {do num(260+pos,cell,14,s.text,plotData[pos])?;}
+            when col==1 and template {
+                do pill(center(cell,cell.width-8,6),3,s.base)?;
+                do pill(L.Box(cell.x+4,cell.y+cell.height/2-3,(cell.width-8)*plotData[pos]/100,6),3,s.accent)?;
+            }
+            when col==2 and choice {
+                v=model[16+pos];
+                when v==0 {do item(230+pos,cell,s,false,"待办 ▾")?;}
+                when v==1 {do item(230+pos,cell,s,true,"进行 ▾")?;}
+                when v==2 {do item(230+pos,cell,s,false,"完成 ▾")?;}
+            }
+            when col==2 and !choice {
+                on=(model[2]&(1<<pos))!=0;
+                when check and on {do item(220+pos,cell,s,true,"☑")?;}
+                when check and !on {do item(220+pos,cell,s,false,"☐")?;}
+                when !check and on {do item(220+pos,cell,s,true,"发布")?;}
+                when !check and !on {do item(220+pos,cell,s,false,"草稿")?;}
+            }
+        }
+    }
+    0;
+}

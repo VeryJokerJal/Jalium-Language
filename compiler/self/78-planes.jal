@@ -1,0 +1,583 @@
+// Parallel prefix lowering for long byte recurrences on AArch64.
+//
+// Let q = (v+x)&mask. One transition is
+//   v' = ((v ^ L(q)) + x + term) ^ R(q).
+// L and R affect only one byte. For bit k, the difference v' XOR v
+// depends on the kth bit of G = L XOR R, x+term, and the carry out
+// of lower bits. If G[k] ignores q[k..] and L[k] ignores q[k+1..],
+// this difference can be computed for a whole block before we know
+// ANY of its v[k] bits. Prefix XOR then recovers all those bits. The
+// truth tables below check both implications for every possible q.
+//
+// V0..7 hold the eight incoming bit masks. V8..15 are the transposed
+// input, V16..19 the low bits of q, V20..22 the three carry planes,
+// V23 all ones, V24 the active positions, V25 overflow counters,
+// V26 zero and V27..31 expression temporaries. There is no call, no
+// spill and no SIMD value that survives a Jalium call in the caller.
+module Planes {
+    portable = ByteRun.work + 60;
+    left = BytePattern.end;
+    changes = left + 32;
+    area = changes + 32;
+    lead = area + 4;
+    mixed = area + 8;
+    tails = area + 12;
+    bias = area + 16;
+    length = area + 20;
+    period = area + 24;
+    encoded = area + 28;
+    // AdvSIMD logical operations on 16 byte lanes.
+    both = 0x4e20_1c00;
+    clear = 0x4e60_1c00;
+    either = 0x4ea0_1c00;
+    invertOr = 0x4ee0_1c00;
+    flip = 0x6e20_1c00;
+    insert = 0x6ee0_1c00;
+}
+planeTable() = {
+    mask = mem[ByteRun.mask:le32];
+    mask > 15 => false;
+    each i < 16 {
+        axis = mem[ByteRun.shift:le32] + (i & mask);
+        left = byteRunColumn(mem[ByteRun.left:le32],axis);
+        right := 0;
+        each j < mem[ByteRun.fields:le32] {
+            when (mem[ByteRun.right:le32] & (1 << j)) != 0 {
+                field = byteRunColumn(j,axis);
+                right -> right ^ field;
+            }
+        }
+        (left | right) > 255 => false;
+        mem[Chain.mixes+i*2] -> left;
+        mem[Chain.mixes+i*2+1] -> left ^ right;
+        each j < 4 {
+            bit = 1 << j;
+            when (i & bit) != 0 {
+                prev = Chain.mixes+(i-bit)*2;
+                ((mem[prev] ^ left) & (bit-1)) != 0
+                    or ((mem[prev+1] ^ left ^ right) & (2*bit-1)) != 0 => false;
+            }
+        }
+    }
+    each b < 8 {
+        u := 0; v := 0;
+        each i < 16 {
+            u -> u | (((mem[Chain.mixes+2*i] >> b) & 1) << i);
+            v -> v | (((mem[Chain.mixes+2*i+1] >> b) & 1) << i);
+        }
+        mem[Planes.left+4*b:le32] -> u;
+        mem[Planes.changes+4*b:le32] -> v;
+    }
+    true;
+}
+planePlan() = {
+    size = mem[ByteRun.size:le32];
+    // Two carries per step total at most 65534. Store transposed data
+    // beyond user storage with a private BSS marker.
+    size < 4096 or size > 32767 or capacity() == 0 or textBytes() != 0
+        or mem[1144:le32] != 0 or tcpUsed() != 0 or (mem[ByteRun.add:le32] & 255) != 0 => false;
+    !planeTable() => false;
+    // Optional scalar tails may precede a suffix of ordinary groups.
+    // A prefix increment divisible by 256 commutes with every update.
+    tails := 0;
+    bias := 0;
+    each i < mem[ByteRun.count:le32] {
+        p = ByteRun.groupFlags + 2*i;
+        when mem[p] != 0 { bias -> bias +% mem[ByteRun.add:le32]; }
+        when mem[p+1] != 0 {
+            i != tails => false;
+            tails -> tails+1;
+        }
+    }
+    n = mem[ByteRun.length:le32];
+    lead = (0 -% size) & 127;
+    length = lead + size;
+    mixed = (lead + tails*(n+1) + 127) & 0xffff_ff80;
+    alignment = { target() == 97 => 65; 64; };
+    area = (capacity()+alignment) & 0xffff_ffc0;
+    area + length + 2*mixed > Layout.addressSpace => false;
+    period = byteRunPeriod(size,n);
+    encoded = patternPlan(period);
+    // Bound both the embedded literals and the activation mask.
+    encoded + tails + mixed/8 > 6144 => false;
+    mem[Planes.area:le32] -> area;
+    mem[Planes.lead:le32] -> lead;
+    mem[Planes.mixed:le32] -> mixed;
+    mem[Planes.tails:le32] -> tails;
+    mem[Planes.bias:le32] -> bias;
+    mem[Planes.length:le32] -> length;
+    mem[Planes.period:le32] -> period;
+    mem[Planes.encoded:le32] -> encoded;
+    true;
+}
+planeOp(code,dst,x,y) = {
+    do word32(code + y*65536 + x*32 + dst);
+    dst;
+}
+planeXor3(dst,x,y,z) = {
+    mem[Planes.portable] == 0 => planeOp(0xce00_0000+z*1024,dst,x,y);
+    // Keep an aliased operand until the instruction that consumes it.
+    z != dst => {
+        do planeOp(Planes.flip,dst,x,y);
+        planeOp(Planes.flip,dst,dst,z);
+    }
+    y == dst => planeOp(Planes.either,dst,x,x);
+    do planeOp(Planes.flip,dst,x,z);
+    planeOp(Planes.flip,dst,dst,y);
+}
+// Split on q[n-1], folding constant, identical and opposite cofactors.
+// At most four nested temporaries. V26 and V23 are immutable constants.
+planeLogic(table,n,r) = {
+    table == 0 => 26;
+    table == 65535 => 23;
+    bit = n-1;
+    q = 16+bit;
+    shift = 1 << bit;
+    mask = 65535/((1 << shift)+1);
+    a = table & mask;
+    b = (table >> shift) & mask;
+    lo = a | (a << shift);
+    hi = b | (b << shift);
+    lo == hi => planeLogic(lo,bit,r);
+    // Three-input mux. Split on the least significant variable
+    // when its two branches are just the two higher variables.
+    when n == 3 {
+        even = table & 0x5555;
+        odd = table & 0xaaaa;
+        (even == 0x1111 or even == 0x0505) and (odd == 0x8888 or odd == 0xa0a0) => {
+            prev = { even == 0x1111 => 17; 18; };
+            nextReg = { odd == 0x8888 => 17; 18; };
+            do word32(0x6e20_5800+prev*32+r);
+            planeOp(0x6ea0_1c00,r,nextReg,16);
+        }
+    }
+    // Factor one shared input from opposite high and low cofactors.
+    when bit >= 2 {
+        lower = 1 << (bit-1);
+        bits = 65535/((1 << lower)+1);
+        a0 = lo & bits;
+        a1 = (lo >> lower) & bits;
+        b0 = hi & bits;
+        b1 = (hi >> lower) & bits;
+        a0 == b1 and a1 == b0 and (a0 == 0 or a1 == 0) => {
+            keep = { a0 == 0 => a1; a0; };
+            op = { a0 == 0 => Planes.both; Planes.clear; };
+            value = planeLogic(keep | (keep << lower),bit-1,r);
+            do planeOp(Planes.flip,r+1,q-1,q);
+            planeOp(op,r,value,r+1);
+        }
+    }
+    lo == 0 and hi == 65535 => q;
+    lo == 65535 and hi == 0 => { do word32(0x6e20_5800+q*32+r); r; }
+    lo == 0 => planeOp(Planes.both,r,planeLogic(hi,bit,r),q);
+    hi == 0 => planeOp(Planes.clear,r,planeLogic(lo,bit,r),q);
+    lo == 65535 => planeOp(Planes.invertOr,r,planeLogic(hi,bit,r),q);
+    hi == 65535 => planeOp(Planes.either,r,planeLogic(lo,bit,r),q);
+    lo == (hi ^ 65535) => planeOp(Planes.flip,r,planeLogic(lo,bit,r),q);
+    x = planeLogic(lo,bit,r);
+    // Insert the high cofactor where q is true. A constant or q plane
+    // cannot be the destructive destination.
+    when x != r { do planeOp(Planes.either,r,x,x); }
+    y = planeLogic(hi,bit,r+1);
+    planeOp(0x6ea0_1c00,r,y,q);
+}
+planeStart() = { !planePlan() => 0; do planeBody(); 1; }
+
+// Eight vectors of input bytes become eight vectors of bits in time
+// order. LD4 and UZP gather offsets modulo eight. The three butterfly
+// stages exchange nibbles, bit pairs and finally individual bits.
+planeSplit(ptr) = {
+    do word32(0x4cdf_0008+ptr*32); do word32(0x4cdf_000c+ptr*32);
+    each i in 8..12 {
+        do planeOp(0x4e00_1800,16,i,i+4);
+        do planeOp(0x4e00_5800,i+4,i,i+4);
+        do planeOp(Planes.either,i,16,16);
+        do word32(0x6f0c_5400+(i+4)*32+i);
+        do word32(0x6f0c_4400+16*32+i+4);
+    }
+    each j < 2 {
+        d = 2-j;
+        mask = { j == 0 => 0x4f01_e660; 0x4f02_e6a0; };
+        do word32(mask+18);
+        each i in 8..16 {
+            when (i & d) == 0 {
+                do word32(0x6f10_0400-d*65536+i*32+16);
+                do word32(0x4f08_5400+d*65536+(i+d)*32+17);
+                do planeOp(0x6ea0_1c00,i+d,16,18);
+                do planeOp(Planes.insert,i,17,18);
+            }
+        }
+    }
+    0;
+}
+// AArch64 targets without optional PMULL and EOR3 use ordinary
+// AdvSIMD. First take inclusive XOR prefixes within every byte. Each
+// top bit is now the parity of one byte. A prefix over those byte masks
+// supplies the carry into every other byte. V27 remains the original
+// delta, V28 the inclusive result. Once its incoming mask is consumed,
+// Vi is scratch until we broadcast the last bit for the next block.
+planeBytePrefix(i) = {
+    each k < 3 {
+        src = { k == 0 => 27; 28; };
+        do word32(0x4f08_5400+(65536 << k)+src*32+29);
+        do planeOp(Planes.flip,28,src,29);
+    }
+    do word32(0x4f09_0400+28*32+29);
+    do planeOp(Planes.flip,28,28,i);
+    each k < 4 {
+        do planeOp(0x6e00_8000-(2048 << k),i,26,29);
+        do planeOp(Planes.flip,29,29,i);
+    }
+    do planeOp(0x6e00_7800,i,26,29);
+    planeOp(Planes.flip,28,28,i);
+}
+// A carryless product by 64 ones puts the inclusive prefix XOR of
+// the first 64 bits in the low half. The high half differs from it
+// by the parity of all 64 input bits. Use this to seed the second
+// half, then XOR the incoming block mask into both halves.
+planePrefix(i) = {
+    when mem[Planes.portable] == 0 {
+        do planeOp(0x0ee0_e000,28,27,23);
+        do planeOp(0x4ee0_e000,29,27,23);
+        do planeOp(Planes.flip,29,28,29);
+        do planeOp(0x6e00_4000,29,26,29);
+        do planeXor3(28,28,29,i);
+    }
+    when mem[Planes.portable] != 0 { do planeBytePrefix(i); }
+    do word32(0x4e1f_0400+28*32+i);
+    do word32(0x4f09_0400+i*33);
+    0;
+}
+// For the lowest bit, y = v XOR L(v+x) is either x or NOT x.
+// The sum x+y+term therefore has a single carry, x or term. Pass
+// that carry directly to bit one and avoid producing two half sums.
+planeEarly(extra:bool) = {
+    extra or mem[Planes.changes:le32] != 0 or mem[Planes.changes+4:le32] != 0 => false;
+    left = mem[Planes.left:le32];
+    left != 0xaaaa and left != 0x5555 => false;
+    second = mem[Planes.left+4:le32];
+    second != 0xcccc and second != 0x6666 => false;
+    // V30,V31 are terms, V20,V21 the carries into bit two.
+    do word32(0xad40_7c3e);
+    do planeOp(Planes.flip,27,8,30);
+    do planePrefix(0);
+    do planeOp(Planes.flip,16,28,30);
+    do planeOp(Planes.clear,22,8,16);
+    carry = { left == 0xaaaa => 8; 30; };
+    do planeXor3(27,9,31,carry);
+    do planeOp(Planes.both,20,9,31);
+    do planeOp(Planes.flip,31,9,31);
+    do planeOp(Planes.either,21,carry,carry);
+    // Carry of v+x is x AND NOT q. XOR with q becomes x OR q.
+    offset = { second == 0xcccc => 22; planeOp(Planes.either,29,8,16); };
+    do planeXor3(29,9,offset,31);
+    do planeOp(Planes.insert,21,31,29);
+    do planePrefix(1);
+    do planeXor3(27,28,27,9);
+    do planeOp(Planes.flip,17,27,22);
+    do planeOp(Planes.insert,22,9,27);
+    true;
+}
+planeBit(i,extra:bool) = {
+    x = 8+i;
+    leftTable = mem[Planes.left+4*i:le32];
+    deltaTable = mem[Planes.changes+4*i:le32];
+    // When bit zero of L follows q (or its complement), v XOR L
+    // collapses to x or ~x. With zero net flip, q itself is the
+    // inclusive prefix XOR term. Derive the next carry as x AND ~q.
+    i == 0 and !extra and deltaTable == 0 and (leftTable == 0xaaaa or leftTable == 0x5555) => {
+        do word32(0x3dc0_003f);
+        do planeOp(Planes.both,20,x,31);
+        do planeOp(Planes.flip,27,x,31);
+        when leftTable == 0xaaaa { do planeOp(Planes.clear,21,x,31); }
+        when leftTable == 0x5555 { do planeOp(Planes.clear,21,31,x); }
+        do planePrefix(i);
+        do planeOp(Planes.flip,16,28,31);
+        do planeOp(Planes.clear,22,x,16);
+        0;
+    }
+    // Sum x + term. If two bits differ the carry is unchanged.
+    do word32(0x3dc0_003f+i*1024);
+    when i == 0 {
+        do planeOp(Planes.both,20,x,31);
+        do planeOp(Planes.flip,31,x,31);
+    }
+    when i != 0 {
+        do planeOp(Planes.flip,30,x,31);
+        do planeOp(Planes.flip,31,30,20);
+        do planeOp(Planes.insert,20,x,30);
+    }
+    // In an ordinary low plane, v XOR L may be independent
+    // of v[i]. Compute it from x, the incoming q carry, and
+    // L XOR q instead of waiting for a prefix result.
+    shift = 1 << i;
+    selector = { i < 4 => 65535 / ((1 << shift)+1); 0; };
+    remainder = leftTable ^ (selector ^ 65535);
+    independent = !extra and i < 4 and ((remainder ^ (remainder >> shift)) & selector) == 0;
+    when independent {
+        diff = planeLogic(remainder,i,27);
+        when i == 0 {
+            code = { diff == 26 => Planes.both; Planes.clear; };
+            do planeOp(code,21,31,x);
+        }
+        when i != 0 { do planeXor3(30,x,22,diff); }
+    }
+    reuse = i >= 4 and leftTable == 0;
+    temp = { reuse => 8; 27; };
+    g = planeLogic(deltaTable,4,temp);
+    // At scalar tails or padding, substitute (v XOR flip) + term.
+    // Padding has both quantities zero and is the identity.
+    active = {
+        !extra or g == 26 => g;
+        g == 23 => 24;
+        planeOp(Planes.both,temp,g,24);
+    };
+    when extra { do word32(0x3dc0_00fe+i*1024); }
+    carry = { i == 0 => 26; 21; };
+    when extra and active == 26 { do planeXor3(27,31,carry,30); }
+    when !extra or active != 26 {
+        do planeXor3(27,31,carry,active);
+        when extra { do planeOp(Planes.flip,27,27,30); }
+    }
+    when independent and i != 0 {
+        do planeOp(Planes.flip,30,30,31);
+        do planeOp(Planes.insert,21,31,30);
+    }
+    do planePrefix(i);
+    // V28 XOR V27 is v just before each transition. Recover q and
+    // propagate the carry of v + x only up to the last mask bit.
+    when i < 4 {
+        when i == 0 {
+            do planeOp(Planes.flip,27,28,27);
+            do planeOp(Planes.flip,16,27,x);
+            do planeOp(Planes.both,22,27,x);
+        }
+        when i > 0 and i < 3 {
+            do planeXor3(27,28,27,x);
+            do planeOp(Planes.flip,16+i,27,22);
+            do planeOp(Planes.insert,22,x,27);
+        }
+        when i == 3 {
+            do planeXor3(27,28,27,x);
+            do planeOp(Planes.flip,19,27,22);
+        }
+        independent => 0;
+    }
+    // a XOR z = next XOR R XOR incoming carry. The scalar
+    // substitute has no final XOR. R[k] uses q[0..k], so
+    // its temporaries fit in the retired input lanes V8..V(8+k).
+    r = { reuse => active; planeLogic(leftTable ^ deltaTable,4,8); };
+    right = {
+        reuse => active;
+        !extra or r == 26 => r;
+        r == 23 => 24;
+        planeOp(Planes.both,27,r,24);
+    };
+    do planeXor3(27,28,carry,right);
+    when i == 0 { do planeOp(Planes.clear,21,31,27); }
+    when i != 0 { do planeOp(Planes.insert,21,31,27); }
+    0;
+}
+planeBack(loopAt) = {
+    do word32(0x7100_054a);
+    word32(0x5500_0001-(position()-loopAt)*8);
+}
+planeBlocks(ptr,bytes,extra:bool) = {
+    bytes == 0 => 0;
+    do armLiteral(10,bytes/128);
+    start = position();
+    do planeSplit(ptr);
+    when extra { do word32(0x3cc1_04d8); }
+    first = { planeEarly(extra) => 2; 0; };
+    each i in first..8 { do planeBit(i,extra); }
+    // Each bit set in either carry out of bit 7 adds 256 to the
+    // result. Neither XOR can change any higher bit.
+    do word32(0x4e20_5800+20*33); do word32(0x4e20_5800+21*33);
+    do planeOp(0x4e20_8400,20,20,21);
+    do word32(0x6e20_6800+20*32+25);
+    do word32(0x9102_0021);
+    when extra { do word32(0x9102_00e7); }
+    planeBack(start);
+}
+
+planeAdr(reg,dest) = {
+    offset = dest -% position();
+    word32(0x1000_0000 + ((offset & 3) << 29) + (((offset >> 2) & 0x7ffff) << 5) + reg);
+}
+planeBytes(count) = {
+    do armLiteral(10,count);
+    at = position();
+    do word32(0x3840_142b);
+    do word32(0x3800_144b);
+    planeBack(at);
+}
+// Cache only transposed constants, never data or answers. An unused
+// byte before the aligned private suffix is zero until setup finishes.
+planeInit(area,lead,length,mixed) = {
+    tails = mem[Planes.tails:le32];
+    width = mem[ByteRun.length:le32]+1;
+    period = mem[Planes.period:le32];
+    encoded = mem[Planes.encoded:le32];
+    size = mem[ByteRun.size:le32];
+    do armAddress(2,area);
+    do word32(0x385f_f04a);
+    branch = position(); do word32(0);
+    do word32(0x1000_0041);
+    jump = position(); do word32(0);
+    do byteLiterals(period,encoded);
+    values = position();
+    each i < tails { do byte8(mem[ByteRun.groupFlags+2*i+1]); }
+    masks = position();
+    each i < mixed/8 {
+        bits := 0;
+        each j < 8 {
+            k = 8*i+j;
+            when k >= lead and (k-lead >= tails*width or (k-lead)%width != width-1) {
+                bits -> bits | (1 << j);
+            }
+        }
+        do byte8(bits);
+    }
+    each i < ((0 -% position()) & 3) { do byte8(0); }
+    do image32(jump,0x1400_0000+(position()-jump)/4);
+    do armAddress(2,area+lead);
+    when period != encoded { do armByteDecode(period,encoded); }
+    when period == encoded { do planeBytes(period); }
+    when size > period {
+        do armAddress(1,area+lead);
+        do armAddress(2,area+lead+period);
+        do planeBytes(size-period);
+    }
+    when tails != 0 {
+        do planeAdr(6,values);
+        do armAddress(7,area+length+lead+width-1);
+        do armLiteral(10,tails);
+        scatter = position();
+        do word32(0x3840_14cb);
+        do word32(0x3800_04eb+width*4096);
+        do planeBack(scatter);
+    }
+    do armAddress(1,area);
+    do word32(0xaa01_03e2);
+    do armLiteral(10,(length+mixed)/128);
+    split = position();
+    do planeSplit(1);
+    do word32(0x4c9f_2048); do word32(0x4c9f_204c);
+    do planeBack(split);
+    do armAddress(2,area);
+    do word32(0x5280_002a); do word32(0x381f_f04a);
+    do image32(branch,0x3500_000a+(position()-branch)*8);
+    masks;
+}
+// X0 always advances by the precise number of source bytes. Leave
+// the zero byte for the scalar tail untouched, even on repeated use.
+planeCopy(bytes) = {
+    each j < bytes/16 {
+        do word32(0x3cc1_0408);
+        do word32(0x3c81_0508);
+    }
+    when (bytes & 8) != 0 {
+        do word32(0xfc40_8408);
+        do word32(0xfc00_8508);
+    }
+    each j in 1..4 {
+        amount = 1 << (3-j);
+        when (bytes & amount) != 0 {
+            base = 0x3800_040b + ((3-j) << 30) + amount*4096;
+            do word32(base+0x0040_0000);
+            do word32(base+8*32);
+        }
+    }
+    0;
+}
+// Only programs with a reachable dual loop need CPU dispatch. At the
+// Linux entry point SP still points to argc, argv and envp. Walk to
+// AT_HWCAP, stopping at AT_NULL. The spare BSS byte at area-2 remains
+// zero unless PMULL *and* SHA3 (EOR3) are present. area-1 is the
+// separate first-use marker for the transposed constants.
+planeLinuxStart(area) = {
+    do image32(24,0x0040_0000+position());
+    do word32(0); // elfImage fixes ADRP X19 when the data offset is known
+    do armAddress(9,area);
+    do word32(0xf940_03ea); do word32(0x9100_43eb); do word32(0x8b0a_0d6b);
+    do word32(0xf840_856a); do word32(0xb5ff_ffea);
+    do word32(0xa8c1_316a); do word32(0xb400_00ca);
+    do word32(0xf100_415f); do word32(0x54ff_ffa1);
+    do word32(0x3620_006c); do word32(0x3688_004c);
+    do word32(0x381f_e12a);
+    word32(0x1800_0000-(position()-codeStart())/4);
+}
+planeLoops(length,mixed) = {
+    do planeBlocks(8,mixed,true);
+    planeBlocks(0,length-mixed,false);
+}
+planeDispatch(length,mixed) = {
+    // X1 still points to the first private column. Both paths use
+    // the same setup, invariant constants and scalar epilogue.
+    mem[Planes.portable] -> 0;
+    target() == 109 => planeLoops(length,mixed);
+    when target() == 97 {
+        do word32(0x385f_e02a);
+        skip = position(); do word32(0);
+        do planeLoops(length,mixed);
+        end = position(); do word32(0);
+        do image32(skip,0x3400_000a+(position()-skip)*8);
+        mem[Planes.portable] -> 1;
+        do planeLoops(length,mixed);
+        do image32(end,0x1400_0000+(position()-end)/4);
+    }
+    when target() != 97 {
+        mem[Planes.portable] -> 1;
+        do planeLoops(length,mixed);
+    }
+    0;
+}
+planeBody() = {
+    area = mem[Planes.area:le32];
+    length = mem[Planes.length:le32];
+    lead = mem[Planes.lead:le32];
+    mixed = mem[Planes.mixed:le32];
+    tails = mem[Planes.tails:le32];
+    n = mem[ByteRun.length:le32];
+    mem[348:le32] -> area - capacity() + length + mixed*2;
+    masks = planeInit(area,lead,length,mixed);
+    do armAddress(0,mem[ByteRun.first:le32]);
+    when mixed != 0 {
+        do planeAdr(6,masks);
+        do armAddress(7,area+length);
+        do armAddress(8,area+length+mixed+lead);
+        when tails != 0 {
+            do armLiteral(10,tails);
+            at = position();
+            do planeCopy(n);
+            do word32(0x9100_0508);
+            do planeBack(at);
+        }
+        do planeCopy(mixed-lead-tails*(n+1));
+        do armAddress(8,area+length+mixed);
+    }
+    do armAddress(1,area);
+    each i < 8 {
+        do word32(0x5300_006a+i*66560);
+        do word32(0x4b0a_03ea);
+        do word32(0x4e01_0d40+i);
+    }
+    do word32(0x4f07_e7f7); do word32(0x4f00_0419); do word32(0x4f00_041a);
+    do planeDispatch(length,mixed);
+    do word32(0x6e70_3b3a); do word32(0x0e04_3f4a);
+    do word32(0x5308_7c63);
+    do word32(0x0b0a_0063);
+    do word32(0x5318_5c63);
+    bias = mem[Planes.bias:le32];
+    when bias != 0 {
+        do armLiteral(10,bias);
+        do word32(0x0b0a_0063);
+    }
+    each i < 8 {
+        do word32(0x0e01_3c0a+i*32);
+        do word32(0x3300_0143+((32-i) & 31)*65536);
+    }
+    do word32(0x5280_0004); do word32(0xd65f_03c0);
+    when target() == 97 { do planeLinuxStart(area); }
+    0;
+}

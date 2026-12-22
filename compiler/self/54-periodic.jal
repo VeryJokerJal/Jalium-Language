@@ -1,0 +1,1975 @@
+// A complete word has the form H + i, where H is any multiple of 256
+// and i ranges over every low byte. A cell has one of these exact forms.
+//   0     a constant
+//   15    value[i & 15]
+//   255   value[i]
+//   511   H + value[i], value preserves congruence modulo 16
+//   1023  H + value[i], no such guarantee (all addition modulo 2^32)
+// Never sample the high bits. If a result cannot be represented exactly,
+// leave the original program intact. Before code emission the unused
+// output window holds all symbolic state, even when a session still
+// needs the entire source for future edits.
+module Residue {
+    cell = 1028;
+    scratch = Layout.image + 9 * Layout.MiB;
+    first = scratch + 4096;
+    calls = Layout.addressSpace - Layout.MiB;
+    memo = calls - 68 * 4096;
+    limit = memo - 256 * cell;
+    budget = 6_000_000;
+    chain = scratch + 768;
+    identity = scratch + 1024;
+    roots = scratch + 2112;
+    upper = scratch + 2144;
+    needRange = scratch + 2148;
+    guard = scratch + 2152;
+    retry = scratch + 2153;
+    propagates = scratch + 2154;
+    pendingPeak = scratch + 2172;
+    peaks = scratch + 2176;
+    changed = scratch + 2155;
+    catches = scratch + 2156;
+    feedback = scratch + 2157;
+    frames = scratch + 3200;
+    weights = scratch + 3584;
+    split = scratch + 3840;
+    repetition = scratch + 3841;
+    bound = scratch + 3844;
+    edgeCount = scratch + 3848;
+    active = scratch + 3852;
+    baseFrame = scratch + 3856;
+}
+// A long run of unary calls forwards its input down the stack before
+// doing any work on the way out. Evaluate groups of continuations as
+// independent maps of H+i. Retain only a bounded JIR snapshot and the
+// 256 answers per group. A session can always discard this information.
+module Pieces {
+    snapshot = Layout.image + 3 * Layout.MiB;
+    maxBytes = 11 * Layout.MiB / 2;
+    size = snapshot + maxBytes;
+    blocks = size + 32;
+    rowBytes = 2080;
+    width = 8 * 12;
+    // The last 240 bytes of scalar proof scratch are not lane storage.
+    tracking = Residue.scratch + 3860;
+    detached = tracking + 1;
+    rejected = tracking + 2;
+    enabled = tracking + 3;
+    lower = tracking + 4;
+    through = tracking + 8;
+    remaining = tracking + 12;
+    usable = tracking + 16;
+    guard = tracking + 17;
+    propagates = tracking + 18;
+    aggregate = blocks + 128 * rowBytes;
+    maxima = aggregate + Residue.cell;
+    edits = aggregate + 2 * Residue.cell;
+}
+
+// Byte equality is essential. A matching spelling or a hash alone is
+// insufficient for choosing the old map.
+sameInstructions(start, end) = {
+    n = end - start;
+    oldBase = Pieces.snapshot - codeOrigin();
+    each i < n / 4 {
+        p = start +% (i << 2);
+        mem[Layout.instructions +% p:le32] != mem[oldBase +% p:le32] => false;
+    }
+    each j < (n & 3) {
+        p = end - 1 - j;
+        mem[Layout.instructions + p] != mem[oldBase + p] => false;
+    }
+    true;
+}
+// Editing a template saves an inverse correction list. Compare the
+// restored templates in full before allowing any other frame to keep
+// its summary. Toggle both copies back even on a mismatch.
+sameTemplate(a, b, begin, end) = {
+    liveAddr = Layout.instructions + begin;
+    priorAddr = Pieces.snapshot + begin - codeOrigin();
+    do toggleReference(directory(), a, liveAddr);
+    do toggleReference(oldDirectory(), b, priorAddr);
+    ok = sameInstructions(begin, end);
+    do toggleReference(oldDirectory(), b, priorAddr);
+    do toggleReference(directory(), a, liveAddr);
+    ok;
+}
+// Verify every byte outside the edited frames, including the shape of
+// each new frame and the correction lists of unchanged templates. A
+// layout change can invalidate many disjoint regions. Report only exact
+// frame boundaries. A zero count here means re-evaluate every block.
+pieceChanges() = {
+    layout = editIndex() == 0xffff_fffe;
+    mem[204] == 0 or mem[346] != 2 or mem[232:le32] != cacheIndex()
+        or !layout and editIndex() >= cacheIndex() or here() != mem[Pieces.size:le32] => 0;
+    count := 0;
+    prevEnd := codeOrigin();
+    packet := directory() + Layout.patchStart;
+    layout and mem[508:le32] == 0 => 0;
+    each i < cacheIndex() {
+        a = bodyEntry(i);
+        b = oldEntry(i);
+        begin = bodyStart(a);
+        end = bodyEnd(a);
+        tag = mem[a + 23];
+        begin != bodyStart(b) or end != bodyEnd(b) => 0;
+        change = { layout => packet < mem[508:le32] and mem[packet:le32] == begin; i == editIndex(); };
+        adjusted = change and (tag == 2 or tag >= 4);
+        when adjusted {
+            oldTag = mem[b + 23];
+            oldTag != 2 and oldTag < 4 or !sameTemplate(a, b, begin, end) => 0;
+        }
+        !adjusted and tag != mem[b + 23] => 0;
+        when !adjusted and tag >= 4 {
+            curr = corrections(directory(), a);
+            prev = corrections(oldDirectory(), b);
+            each j < tag - 3 { mem[curr + 4 * j:le32] != mem[prev + 4 * j:le32] => 0; }
+        }
+        when change {
+            count == 128 or begin < codeOrigin() + 10 or begin < prevEnd or end < begin + 5
+                or end > here() or opcode(begin) != 70 or frameEnd(begin) != end
+                or !sameInstructions(prevEnd, begin + 5) => 0;
+            when layout {
+                mem[packet + 4:le32] != end => 0;
+                packet -> packet + 8 + end - begin;
+            }
+            mem[Pieces.edits + 4 * count:le32] -> begin;
+            count -> count + 1;
+            prevEnd -> end;
+        }
+    }
+    layout and packet != mem[508:le32] or !sameInstructions(prevEnd, here()) => 0;
+    count;
+}
+pieceMerge(table) = {
+    // All non-wrapping high parts have coefficient one. A block has
+    // proved its local upper bound with H=0 and every possible low byte.
+    high = mem[Pieces.aggregate:le32] & 0xffff_ff00;
+    value = mem[table + 12:le32];
+    value > 0xffff_ffff - high => false;
+    mem[Pieces.aggregate:le32] -> high + value;
+    activeTag = mem[Pieces.guard];
+    when activeTag != 0 {
+        tag = mem[table + 24];
+        when tag != 1 {
+            activeTag != 1 and tag != activeTag => false;
+            mem[Pieces.guard] -> tag;
+        }
+        when mem[table + 25] == 0 { mem[Pieces.propagates] -> 0; }
+        // Intermediate failures can precede a later value with a lower
+        // high part. Compose the largest checked prefix from each block
+        // with the full high part entering that block, for every residue.
+        each i < 256 {
+            p = Pieces.aggregate + 4 + 4 * i;
+            x = mem[p:le32];
+            lane = 4 * (x & 255);
+            prefix = mem[table + 1056 + lane:le32];
+            prior = Pieces.maxima + 4 * i;
+            base = x & 0xffff_ff00;
+            prefix > 0xffff_ffff - base => false;
+            when prefix != 0 and base + prefix > mem[prior:le32] {
+                mem[prior:le32] -> base + prefix;
+            }
+            mem[p:le32] -> base +% mem[table + 32 + lane:le32];
+        }
+    }
+    activeTag != 0 => true;
+    each i < 256 {
+        p = Pieces.aggregate + 4 + 4 * i;
+        x = mem[p:le32];
+        mem[p:le32] -> (x & 0xffff_ff00) +% mem[table + 32 + 4 * (x & 255):le32];
+    }
+    true;
+}
+pieceUse(table, first, last, count, words) = {
+    (mem[table + 24] == 0) != (mem[Pieces.guard] == 0) => false;
+    count == 0 or mem[table:le32] != first or mem[table + 4:le32] != last
+        or mem[table + 20:le32] != words => false;
+    // A cached block has no access to a successor's original argument.
+    // Every explicit call and every folded object method also contributed
+    // an upper bound for the addresses of its external dependencies.
+    through = mem[table + 8:le32];
+    each i < count {
+        changed = mem[Pieces.edits + 4 * i:le32];
+        changed <= through or changed >= first and changed <= last => false;
+    }
+    true;
+}
+
+resLiteral(dest, value) = {
+    mem[dest:le32] -> 0;
+    mem[dest + 4:le32] -> value;
+    0;
+}
+resCopy(to, from) = {
+    size = 8 + 4 * (mem[from:le32] & 255);
+    copy mem[from..from + size] into mem[to];
+    0;
+}
+resZero(cell) = {
+    mask = mem[cell:le32];
+    mask > 255 => false;
+    each i < mask + 1 { mem[cell + 4 + i * 4:le32] != 0 => false; }
+    true;
+}
+resOctet(cell) = {
+    mask = mem[cell:le32];
+    mask > 255 => false;
+    each i < mask + 1 { mem[cell + 4 + i * 4:le32] > 255 => false; }
+    true;
+}
+resMask(cell) = {
+    each i in 16..256 {
+        mem[cell + 4 + i * 4:le32] != mem[cell + 4 + (i & 15) * 4:le32] => 255;
+    }
+    15;
+}
+// A checked operation may join the symbolic evaluation only if every
+// argument at every call site is covered. A branch directly to a call
+// bypasses the preceding producer. In that case keep the full domain.
+// A read includes the 256 EOF sentinel. The input producer stays in
+// place, including its bounds check and any traps. Only the result's
+// unsigned upper bound is needed. Unknown producers cover every u32.
+resProducerLimit(call) = {
+    source = opcode(call - 5);
+    source == 114 => 256;
+    source == 108 => 255;
+    source == 105 => operand(call - 5);
+    call < 20 or opcode(call - 10) != 105 => 0xffff_ffff;
+    amount = operand(call - 10);
+    source == 38 => amount;
+    source == 6 => 0xffff_ffff >> (amount & 31);
+    source == 37 and amount != 0 => amount - 1;
+    source == 47 and amount != 0 => 0xffff_ffff / amount;
+    0xffff_ffff;
+}
+// Classification, input bound and loop shape share one walk. An
+// unbounded caller still contributes its table layout requirements.
+resCallerFacts(root) = {
+    maximum := 0;
+    seen := false;
+    mem[Residue.split] -> 0;
+    mem[Residue.repetition] -> 0;
+    mem[Residue.catches] -> 0;
+    mem[Residue.feedback] -> 0;
+    when mem[Residue.needRange] == 0 { maximum -> 0xffff_ffff; }
+    // The first candidate can read the sparse edge list from the
+    // preceding scoring pass. Evaluation reuses that page for memoized
+    // values and may rewrite the graph. Later candidates scan fresh JIR.
+    indexed = mem[Residue.edgeCount:le32];
+    mem[Residue.edgeCount:le32] -> 0;
+    count = { indexed == 0 => here() / 5 - 2; indexed; };
+    each i < count {
+        at = { indexed != 0 => mem[Residue.memo +% (i << 2):le32]; 10 +% 5 *% i; };
+        op = opcode(at);
+        when op == 99 and operand(at) == root {
+            seen -> true;
+            when !isWasm() and at + 5 < here() and opcode(at + 5) == 115 { mem[Residue.catches] -> 1; }
+            value = resProducerLimit(at);
+            when value > maximum { maximum -> value; }
+            when at >= 25 and opcode(at - 25) == 103 and (opcode(at - 10) == 90 or opcode(at - 10) == 87) {
+                mem[Residue.repetition] -> 1;
+            }
+            when !isWasm() {
+                mix = { at >= 35 and opcode(at - 5) == 38 and opcode(at - 10) == 105 => at - 10; at; };
+                prior = mix >= 25 and opcode(mix - 5) == 94 and opcode(mix - 10) == 103
+                    and opcode(mix - 15) == 103 and opcode(mix - 20) == 115 and opcode(mix - 25) == 111;
+                when prior and mix == at { mem[Residue.feedback] -> 1; }
+                when opcode(at - 10) == 90 or at >= 20 and opcode(at - 20) == 90 or prior {
+                    mem[Residue.split] -> 1;
+                }
+            }
+        }
+        when op == 74 or op == 90 {
+            dest = operand(at) & 0x7fff_ffff;
+            when dest >= here() or opcode(dest) == 99 and operand(dest) == root {
+                maximum -> 0xffff_ffff;
+            }
+            // A jump may supply a different operand to a binary producer.
+            when dest + 5 < here() and opcode(dest + 5) == 99 and operand(dest + 5) == root {
+                opAt = opcode(dest);
+                when opAt == 38 or opAt == 6 or opAt == 37 or opAt == 47 { maximum -> 0xffff_ffff; }
+            }
+        }
+    }
+    when !seen { maximum -> 0xffff_ffff; }
+    mem[Residue.bound:le32] -> maximum;
+    0;
+}
+
+// If the input cannot be bounded statically, a second proof can retain
+// one checked exit. Write x=H+i where H is a multiple of 256. For each
+// residue, the maximum prefix reached by a checked sum determines exactly
+// which H overflows. High-dependent wrapping arithmetic, mixed exits
+// and intercepted failures fall back to ordinary code generation.
+resGuardKind(tag) = {
+    tag != 141 and tag != 144 => false;
+    activeTag = mem[Residue.guard];
+    activeTag == 1 => { mem[Residue.guard] -> tag; true; }
+    activeTag == tag;
+}
+resObserve(cell) = {
+    each i < 256 {
+        p = Residue.peaks + 4 * i;
+        value = mem[cell + 4 + 4 * i:le32];
+        when value > mem[p:le32] { mem[p:le32] -> value; }
+    }
+    0;
+}
+// For a fallible edit the checked result is still on the stack. Before
+// any commit, its status must be saved, tested and returned unchanged.
+// In particular a catch that transforms the error must not match.
+resStatusReturn(frame, pos) = {
+    pos + 25 >= here() or opcode(pos) != 115 => false;
+    status = operand(pos);
+    status == 0 or status > (operand(frame) & 255) or status > 128 => false;
+    opcode(pos + 5) == 103 and operand(pos + 5) == status
+        and opcode(pos + 10) == 90 and operand(pos + 10) == pos + 30
+        and opcode(pos + 15) == 89 and operand(pos + 15) == 1
+        and opcode(pos + 20) == 103 and operand(pos + 20) == status
+        and opcode(pos + 25) == 82 and operand(pos + 25) == operand(frame) >> 8;
+}
+resCheckPath(frame, child, ret) = {
+    // A failure must return unchanged through every nested caller.
+    // Packed result records can have their own recovery paths.
+    when operand(child) >= 65536 and (operand(child) >> 16 != 1
+            or operand(frame) >> 16 != 1 or ret >= here() or opcode(ret) != 126 and !resStatusReturn(frame, ret)) {
+        mem[Residue.propagates] -> 0;
+    }
+    0;
+}
+
+// A monotonically increasing upper bound is shared by all H-dependent
+// values. Ordinary wrapping operations can widen it to the full domain.
+// Unknown arithmetic must never be allowed to hide an observable failure.
+resAdvance(amount, checked:bool) = {
+    bound = mem[Residue.upper:le32];
+    amount > 0xffff_ffff - bound => {
+        checked => { mem[Residue.retry] -> 1; false; }
+        mem[Residue.upper:le32] -> 0xffff_ffff;
+        true;
+    }
+    mem[Residue.upper:le32] -> bound + amount;
+    true;
+}
+resAdvanceHigh(lhs, rhs, op, checked:bool) = {
+    full = mem[Residue.upper:le32] == 0xffff_ffff;
+    full and !checked => true;
+    op == 38 => true;
+    op == 94 or op == 124 => {
+        mem[Residue.upper:le32] -> mem[Residue.upper:le32] | 255;
+        true;
+    }
+    op == 43 => {
+        other = { mem[lhs:le32] > 255 => rhs; lhs; };
+        mask = mem[other:le32];
+        mask > 255 => false;
+        largest := 0;
+        each i < mask + 1 {
+            value = mem[other + 4 + 4 * i:le32];
+            when value > largest { largest -> value; }
+        }
+        resAdvance(largest, checked);
+    }
+    checked => false;
+    mem[Residue.upper:le32] -> 0xffff_ffff;
+    true;
+}
+// The two arrays may be identical. Only overwrite the left argument,
+// after the last use of any broadcast value.
+resApply(lhs, rhs, tag) = {
+    checked = tag >= 141 and tag <= 146;
+    op = { checked and tag > 143 => wordOperator(tag - 3); checked => wordOperator(tag); tag; };
+    a = mem[lhs:le32];
+    b = mem[rhs:le32];
+    left = a & 255;
+    right = b & 255;
+    high = {
+        a <= 255 and b <= 255 => 0;
+        op == 43 and ((a ^ b) & 256) != 0 => 256;
+        op == 45 and a > 255 => (a ^ b) & 256;
+        (op == 38 or op == 94 or op == 124)
+            and (a > 255 and resOctet(rhs) or b > 255 and resOctet(lhs)) => {
+            op == 38 => 0;
+            256;
+        }
+        1;
+    };
+    high == 1 => false;
+    symbolic = a > 255 or b > 255;
+    when symbolic and mem[Residue.guard] != 0 {
+        op == 45 or op == 43 and !resGuardKind(tag) => false;
+    }
+    symbolic and !resAdvanceHigh(lhs, rhs, op, checked) => false;
+    checkLane = checked and !symbolic;
+    end = left | right;
+    // Walk down so that an expanded broadcast cannot alias a later read.
+    each k < end + 1 {
+        i = end - k;
+        x = mem[lhs + 4 + (i & left) * 4:le32];
+        y = mem[rhs + 4 + (i & right) * 4:le32];
+        (op == 47 or op == 37) and y == 0 => false;
+        checkLane and integerOverflow(op, x, y) => false;
+        value = {
+            op == 43 => x +% y;
+            op == 94 => x ^ y;
+            op == 38 => x & y;
+            op == 42 => x *% y;
+            op == 45 => x -% y;
+            op == 124 => x | y;
+            op == 47 => x / y;
+            op == 37 => x % y;
+            op == 5 => x << (y & 31);
+            op == 6 => x >> (y & 31);
+            op == 1 and x == y or op == 2 and x != y or op == 3 and x <= y
+                or op == 4 and x >= y or op == 60 and x < y or op == 62 and x > y => 1;
+            0;
+        };
+        mem[lhs + 4 + i * 4:le32] -> value;
+    }
+    width = {
+        end == 255 and op == 38 and high == 0 => resMask(lhs);
+        end;
+    };
+    // A 256-lane fixed operand can distinguish equal low nibbles.
+    wide = high != 0 and (a == 255 or b == 255 or a > 511 or b > 511);
+    flag = { wide => 512; 0; };
+    mem[lhs:le32] -> flag + high + width;
+    when symbolic and checked and mem[Residue.guard] != 0 { do resObserve(lhs); }
+    true;
+}
+resLocal(base, slotNo) = {
+    slotNo > 128 => {
+        // A detached continuation must use its child's result alone.
+        // Access to the original input invalidates the partition.
+        when base == Residue.first + Residue.cell and mem[Pieces.tracking] != 0
+            and mem[Pieces.detached] != 0 { mem[Pieces.rejected] -> 1; }
+        base - (slotNo - 128) * Residue.cell;
+    }
+    base + (slotNo - 1) * Residue.cell;
+}
+resImmediate(cell, packed) = {
+    op = {
+        packed < 8192 => 43;
+        packed < 2 * 8192 => 45;
+        packed < 3 * 8192 => 42;
+        packed < 4 * 8192 => 38;
+        packed < 5 * 8192 => 124;
+        packed < 6 * 8192 => 94;
+        (packed >> 13) - 1;
+    };
+    do resLiteral(Residue.scratch, packed & 8191);
+    resApply(cell, Residue.scratch, op);
+}
+resSlot(cell, base, packed) = {
+    op = (packed >> 8) & 127;
+    simpleOperator(op) and resApply(cell, resLocal(base, packed & 255), op);
+}
+// Addition and XOR with constants preserve the coefficient of H and
+// congruence modulo 16. Decode short runs once, outside the lane loop.
+resPair(code) = (code & 0xe000_ff00) == 0xa000;
+resFourBound(p, q, r, s) = {
+    (p & 255) + (q & 255) + (r & 255) + (s & 255)
+        + (p >> 16) + (q >> 16) + (r >> 16) + (s >> 16);
+}
+resFour(cell, p, q, r, s) = {
+    m0 = p & 255;
+    m1 = q & 255;
+    m2 = r & 255;
+    m3 = s & 255;
+    n0 = p >> 16;
+    n1 = q >> 16;
+    n2 = r >> 16;
+    n3 = s >> 16;
+    base = cell +% 4;
+    each i < 256 {
+        offset = base +% (i << 2);
+        a = (mem[offset:le32] ^ m0) +% n0;
+        b = (a ^ m1) +% n1;
+        c = (b ^ m2) +% n2;
+        mem[offset:le32] -> (c ^ m3) +% n3;
+    }
+    0;
+}
+// Read one complete update without modifying its source or the bound.
+// The low tag bit beyond the XOR operand distinguishes a zero pair.
+resCheckedPair(at, slotNo) = {
+    opcode(at) != 103 or operand(at) != slotNo or opcode(at + 5) != 105 => 0;
+    operand(at + 5) > 255 or opcode(at + 10) != 94 or opcode(at + 15) != 105 => 0;
+    operand(at + 15) > 65535 => 0;
+    op = opcode(at + 20);
+    op != 141 and op != 144 or opcode(at + 25) != 115 or operand(at + 25) != slotNo => 0;
+    operand(at + 5) | 256 | (operand(at + 15) << 16);
+}
+// After single-use locals disappear, an update may consume and leave
+// its value on the expression stack. Group at most four adjacent pairs
+// with the same failure convention. A byte XOR preserves the high part
+// and adding an unsigned term can only raise it before overflow. The
+// final sum therefore suffices for the pending carry check.
+resStackPair(at,tag) = {
+    opcode(at) != 105 or operand(at) > 255 or opcode(at+5) != 94
+        or opcode(at+10) != 105 or operand(at+10) > 65535 or opcode(at+15) != tag => 0;
+    operand(at) | 256 | (operand(at+10) << 16);
+}
+resStackRun(at,cell,fuel) = {
+    at+15 >= here() or opcode(at+5) != 94 or (mem[cell:le32] & 511) != 511 => 0;
+    tag = opcode(at+15);
+    tag != 141 and tag != 144 => 0;
+    p = resStackPair(at,tag);
+    p == 0 => 0;
+    q = { fuel >= 8 and at+35 < here() => resStackPair(at+20,tag); 0; };
+    r = { q != 0 and fuel >= 12 and at+55 < here() => resStackPair(at+40,tag); 0; };
+    s = { r != 0 and fuel >= 16 and at+75 < here() => resStackPair(at+60,tag); 0; };
+    mem[Residue.guard] != 0 and !resGuardKind(tag) => 0;
+    step = resFourBound(p, q, r, s);
+    !resAdvance(step,true) => 0;
+    // Missing pairs are zero and act as the identity in resFour.
+    do resFour(cell,p,q,r,s);
+    when mem[Residue.guard] != 0 { mem[Residue.pendingPeak:le32] -> cell; }
+    q == 0 => 4;
+    r == 0 => 8;
+    s == 0 => 12;
+    16;
+}
+// One to three trailing updates do not need two full binary-operator
+// passes per literal. Decode once and visit four independent lanes.
+resCheckedStep(at, base, slotNo) = {
+    at + 25 >= here() or opcode(at + 5) != 105 => false;
+    cell = resLocal(base, slotNo);
+    mem[cell:le32] <= 255 => false;
+    pair = resCheckedPair(at, slotNo);
+    pair == 0 => false;
+    mem[Residue.guard] != 0 and !resGuardKind(opcode(at + 20)) => false;
+    mask = pair & 255;
+    term = pair >> 16;
+    !resAdvance(term + mask, true) => false;
+    each i < 64 {
+        p = cell +% 4 +% i *% 16;
+        mem[p:le32] -> (mem[p:le32] ^ mask) +% term;
+        mem[p +% 4:le32] -> (mem[p +% 4:le32] ^ mask) +% term;
+        mem[p +% 8:le32] -> (mem[p +% 8:le32] ^ mask) +% term;
+        mem[p +% 12:le32] -> (mem[p +% 12:le32] ^ mask) +% term;
+    }
+    when mem[Residue.guard] != 0 { mem[Residue.pendingPeak:le32] -> cell; }
+    true;
+}
+resCheckedRun(at, base, slotNo) = {
+    at + 115 >= here() or opcode(at + 5) != 105 => false;
+    cell = resLocal(base, slotNo);
+    mem[cell:le32] <= 255 => false;
+    p = resCheckedPair(at, slotNo);
+    p == 0 => false;
+    q = resCheckedPair(at + 30, slotNo);
+    r = resCheckedPair(at + 60, slotNo);
+    s = resCheckedPair(at + 90, slotNo);
+    q == 0 or r == 0 or s == 0 => false;
+    // Each XOR can increase the value by at most its mask. All
+    // increments are nonnegative, so this also bounds each prefix.
+    step = resFourBound(p, q, r, s);
+    when mem[Residue.guard] != 0 {
+        tag = opcode(at + 20);
+        tag != opcode(at + 50) or tag != opcode(at + 80) or tag != opcode(at + 110) or !resGuardKind(tag) => false;
+    }
+    !resAdvance(step, true) => false;
+    do resFour(cell, p, q, r, s);
+    // XOR affects only the low byte and unsigned addition cannot
+    // decrease the high part. The last sum dominates this group.
+    when mem[Residue.guard] != 0 { mem[Residue.pendingPeak:le32] -> cell; }
+    true;
+}
+// Two destinations may alternate across adjacent proposals.
+// The last sum dominates all earlier checked prefixes in its group.
+// Reconstruct both the proposed XOR and the other committed object,
+// including the scratch value, even if a later statement reads them.
+resJointResult(a, b, t, p, q, r, s) = {
+    do resFour(a, p, q, r, s);
+    do resCopy(b, a);
+    start = b +% 4;
+    term = s >> 16;
+    each i < 256 {
+        dest = start +% (i << 2);
+        mem[dest:le32] -> mem[dest:le32] -% term;
+    }
+    do resCopy(t, b);
+    when mem[Residue.guard] != 0 { mem[Residue.pendingPeak:le32] -> a; }
+    0;
+}
+resJointPair(at, x, y, proposal) = {
+    opcode(at) != 103 or operand(at) != x or opcode(at + 5) != 105 => 0;
+    operand(at + 5) > 255 or opcode(at + 10) != 94 or opcode(at + 15) != 115 => 0;
+    operand(at + 15) != proposal or opcode(at + 20) != 103 or operand(at + 20) != proposal => 0;
+    opcode(at + 25) != 105 or operand(at + 25) > 65535 => 0;
+    op = opcode(at + 30);
+    op != 141 and op != 144 or opcode(at + 35) != 115 or operand(at + 35) != y => 0;
+    opcode(at + 40) != 103 or operand(at + 40) != proposal => 0;
+    opcode(at + 45) != 115 or operand(at + 45) != x => 0;
+    operand(at + 5) | 256 | (operand(at + 25) << 16);
+}
+resJointRun(at, base, x) = {
+    at + 195 >= here() or opcode(at + 15) != 115 or opcode(at + 35) != 115 => false;
+    y = operand(at + 35);
+    t = operand(at + 15);
+    x == y or y == t or x == t or y == 0 or y > 128 or t == 0 or t > 128 => false;
+    a = resLocal(base, x);
+    mem[a:le32] <= 255 => false;
+    p = resJointPair(at, x, y, t);
+    p == 0 => false;
+    q = resJointPair(at + 50, y, x, t);
+    r = resJointPair(at + 100, x, y, t);
+    s = resJointPair(at + 150, y, x, t);
+    q == 0 or r == 0 or s == 0 => false;
+    step = resFourBound(p, q, r, s);
+    when mem[Residue.guard] != 0 {
+        tag = opcode(at + 30);
+        tag != opcode(at + 80) or tag != opcode(at + 130) or tag != opcode(at + 180) or !resGuardKind(tag) => false;
+    }
+    !resAdvance(step, true) => false;
+    do resJointResult(a, resLocal(base, y), resLocal(base, t), p, q, r, s);
+    true;
+}
+// Do not cross a wrapping add when checking prefix carries. A run of
+// pure byte XORs changes only the low byte and has no observable checks.
+resXors(at, cell, limit) = {
+    count [pos = at, mask = 0] = {
+        when pos < here() and pos - at < limit {
+            op = opcode(pos);
+            arg = operand(pos);
+            (op == 80 or op == 97) and (arg & 0xffff_ff00) == 0xa000 =>
+                next pos + 5, mask ^ (arg & 255);
+        }
+        when mask != 0 {
+            each i < 256 {
+                p = cell + 4 + i * 4;
+                mem[p:le32] -> mem[p:le32] ^ mask;
+            }
+            mem[Residue.upper:le32] -> mem[Residue.upper:le32] | 255;
+        }
+        pos;
+    };
+    count;
+}
+resPairs(at, cell, limit) = {
+    count [pos = at] = {
+        pos >= here() or pos - at >= limit => pos;
+        op = opcode(pos);
+        op != 80 and op != 97 or !resPair(operand(pos)) => pos;
+        next pos + 5;
+    };
+    block [cursorAt = at] = {
+        cursorAt + 20 > count => cursorAt;
+        p = operand(cursorAt);
+        q = operand(cursorAt + 5);
+        r = operand(cursorAt + 10);
+        s = operand(cursorAt + 15);
+        do resFour(cell, p, q, r, s);
+        next cursorAt + 20;
+    };
+    each i < (count - block) / 5 {
+        code = operand(block + 5 * i);
+        each j < 256 {
+            offset = cell + 4 + 4 * j;
+            mem[offset:le32] -> (mem[offset:le32] ^ (code & 255)) +% (code >> 16);
+        }
+    }
+    count;
+}
+
+// A low mask after an addition ignores all other bits, including carry.
+// With a congruent input there are only 16 distinct lanes to evaluate.
+resNarrow(at, cell, add) = {
+    at + 15 >= here() or opcode(at + 10) != 105 or opcode(at + 15) != 38 => false;
+    op = opcode(at + 5);
+    op != 43 and op != 141 and op != 144 => false;
+    op != 43 and (mem[Residue.guard] != 0 or add > 0xffff_ffff - mem[Residue.upper:le32]) => false;
+    mask = operand(at + 10);
+    mask > 15 or mem[cell:le32] != 511 => false;
+    each i < 16 {
+        p = cell + 4 + i * 4;
+        mem[p:le32] -> (mem[p:le32] +% add) & mask;
+    }
+    mem[cell:le32] -> 15;
+    true;
+}
+
+// The checked and wrapping paths can share the lane loop after the
+// interval proof. An XOR by a byte cannot change any higher bit.
+resBlendTerms(cell, base, arg, pair, checked:bool) = {
+    !checked and mem[Residue.guard] != 0 => false;
+    (pair & 0xff00_ff00) != 0x5e00_de00 or mem[cell:le32] != 511 => false;
+    x = resLocal(base, arg & 255);
+    y = resLocal(base, pair & 255);
+    z = resLocal(base, (pair >> 16) & 255);
+    mem[x:le32] != 15 or mem[y:le32] != 15 or mem[z:le32] != 15 => false;
+    !resOctet(x) or !resOctet(y) or !resOctet(z) => false;
+    add = arg >> 16;
+    mem[Residue.upper:le32] -> mem[Residue.upper:le32] | 255;
+    !resAdvance(add, checked) => false;
+    mem[Residue.upper:le32] -> mem[Residue.upper:le32] | 255;
+    // All lanes with the same low nibble use exactly the same three
+    // operands. Each row is disjoint from the byte-valued sources.
+    each lane < 16 {
+        j = 4 + 4 * lane;
+        beforeAdd = mem[x + j:le32];
+        afterAdd = mem[y + j:le32] ^ mem[z + j:le32];
+        each block < 4 {
+            p = cell +% j +% block *% 256;
+            mem[p:le32] -> ((mem[p:le32] ^ beforeAdd) +% add) ^ afterAdd;
+            mem[p +% 64:le32] -> ((mem[p +% 64:le32] ^ beforeAdd) +% add) ^ afterAdd;
+            mem[p +% 128:le32] -> ((mem[p +% 128:le32] ^ beforeAdd) +% add) ^ afterAdd;
+            mem[p +% 192:le32] -> ((mem[p +% 192:le32] ^ beforeAdd) +% add) ^ afterAdd;
+        }
+    }
+    when mem[Residue.guard] != 0 { mem[Residue.pendingPeak:le32] -> cell; }
+    true;
+}
+resBlend(at, cell, base, arg) = {
+    (arg & 0xe000_ff00) != 0x5e00 or at + 5 >= here() or opcode(at + 5) != 130 => false;
+    resBlendTerms(cell, base, arg, operand(at + 5), false);
+}
+resBlendChecked(at, base, slotNo) = {
+    at + 40 >= here() or opcode(at + 5) != 103 or opcode(at + 10) != 94 => false;
+    opcode(at + 15) != 105 or operand(at + 15) > 65535 => false;
+    op = opcode(at + 20);
+    op != 141 and op != 144 => false;
+    opcode(at + 25) != 115 or operand(at + 25) != slotNo => false;
+    opcode(at + 30) != 103 or operand(at + 30) != slotNo or opcode(at + 35) != 130 => false;
+    opcode(at + 40) != 115 or operand(at + 40) != slotNo => false;
+    // The paired reads occur after a store to slotNo. Each must refer
+    // to a separate nibble-valued cell, never the H-dependent destination.
+    mem[Residue.guard] != 0 and !resGuardKind(op) => false;
+    arg = operand(at + 5) | (operand(at + 15) << 16);
+    resBlendTerms(resLocal(base, slotNo), base, arg, operand(at + 35), true);
+}
+// A pure call can recur with the same arguments in a different lane.
+// Index by the callee and every argument word. The hash is only a hint,
+// every hit compares the complete key. The cache lives in consumed input.
+resMemo(frame, shape, top, results) = {
+    inputs = (shape >> 8) & 255;
+    outputs = 1 + (shape >> 16);
+    inputs < 2 or inputs > 8 or outputs > 8 => false;
+    start = top - inputs * Residue.cell;
+    span := 0;
+    each i < inputs {
+        mask = mem[start + i * Residue.cell:le32];
+        mask != 0 and mask != 15 => false;
+        span -> span | mask;
+    }
+    span == 0 => false;
+    keys = Residue.scratch + 32;
+    each i < 16 { mem[keys + 36 * i:le32] -> frame; }
+    each j < inputs {
+        cell = start + j * Residue.cell;
+        mask = mem[cell:le32];
+        column = 4 + 4 * j;
+        // Broadcast constants without reading uninitialized padding.
+        // A mask of 15 selects four consecutive words per group.
+        stride4 = mask & 12;
+        each k < 4 {
+            row = k *% 4;
+            ptr = keys +% row *% 36;
+            q = cell +% 4 +% 4 *% (row & mask);
+            a = mem[q:le32];
+            b = mem[q +% (stride4 & 4):le32];
+            c = mem[q +% (stride4 & 8):le32];
+            d = mem[q +% stride4:le32];
+            mem[ptr:le32] -> (mem[ptr:le32] ^ a) *% 16777619;
+            mem[ptr +% 36:le32] -> (mem[ptr +% 36:le32] ^ b) *% 16777619;
+            mem[ptr +% 72:le32] -> (mem[ptr +% 72:le32] ^ c) *% 16777619;
+            mem[ptr +% 108:le32] -> (mem[ptr +% 108:le32] ^ d) *% 16777619;
+            out = ptr +% column;
+            mem[out:le32] -> a;
+            mem[out +% 36:le32] -> b;
+            mem[out +% 72:le32] -> c;
+            mem[out +% 108:le32] -> d;
+        }
+    }
+    hits = Residue.scratch + 608;
+    each i < 16 {
+        key = keys + 36 * i;
+        hash = mem[key:le32];
+        first = (hash ^ (hash >> 16)) & 4095;
+        row [n = 0] = {
+            n == 8 => 0;
+            p = Residue.memo +% 68 *% ((first +% n) & 4095);
+            owner = mem[p:le32];
+            owner == 0 => { results == 0 => 0; p; }
+            owner != frame => next n + 1;
+            same [j = 4] = {
+                j > inputs *% 4 => true;
+                mem[p +% j:le32] != mem[key +% j:le32] => false;
+                next j +% 4;
+            };
+            same => p;
+            next n + 1;
+        };
+        row == 0 => false;
+        when results == 0 { mem[hits + 4 * i:le32] -> row + 36; }
+        when results != 0 {
+            mem[row:le32] -> frame;
+            copy mem[key + 4..key + 4 + 4 * inputs] into mem[row + 4];
+            each j < outputs {
+                cell = results + j * Residue.cell;
+                mem[row +% 36 +% 4 *% j:le32] -> mem[cell +% 4 +% 4 *% (i & mem[cell:le32]):le32];
+            }
+        }
+    }
+    // Leave every input intact on a partial miss. Only after all sixteen
+    // keys match may the output cells replace the argument cells.
+    when results == 0 {
+        each j < outputs {
+            cell = start + j * Residue.cell;
+            mem[cell:le32] -> 15;
+            each k < 4 {
+                p = cell +% 4 +% k *% 16;
+                q = hits +% k *% 16;
+                field = j *% 4;
+                mem[p:le32] -> mem[mem[q:le32] +% field:le32];
+                mem[p +% 4:le32] -> mem[mem[q +% 4:le32] +% field:le32];
+                mem[p +% 8:le32] -> mem[mem[q +% 8:le32] +% field:le32];
+                mem[p +% 12:le32] -> mem[mem[q +% 12:le32] +% field:le32];
+            }
+        }
+    }
+    true;
+}
+// A compressed body refers to an earlier straight-line template. At
+// most one template needs to be materialized at a time. Its logical
+// frame remains distinct for backward edges, memoization and returns.
+// A nested ordinary function can leave an unrelated template open.
+resOpen(frame) = {
+    directory() == 0 => frame;
+    prev = mem[Residue.active:le32];
+    frame != 0 and prev == frame => mem[Residue.baseFrame:le32];
+    packed = frame != 0 and frame + 5 < here() and opcode(frame + 5) == 131;
+    !packed and frame != 0 and frame != mem[Residue.baseFrame:le32] => frame;
+    when prev != 0 {
+        header = operand(prev + 5);
+        do toggleBody(prev + 5, bodyEntry(header & 65535), header >> 16);
+        mem[Residue.active:le32] -> 0;
+    }
+    !packed => frame;
+    arg = operand(frame + 5);
+    item = bodyEntry(arg & 65535);
+    addr = bodyStart(item);
+    do toggleBody(frame + 5, item, arg >> 16);
+    mem[Residue.active:le32] -> frame;
+    mem[Residue.baseFrame:le32] -> addr;
+    addr;
+}
+
+// Execute only a closed, forward path of scalar operations. Incoming
+// calls must point strictly backwards, jumps strictly forwards. A status
+// check is discharged only when it succeeds for every possible input.
+// The explicit call stack also handles very long chains without recursion.
+// A chain of unary calls often forwards the initial argument before
+// touching a single local. Delay allocating those frames until return.
+// Parents can still read the original argument, including after a call.
+resChain(root) [frame = root, link = Residue.calls] = {
+    mem[Residue.chain:le32] -> link;
+    begin = resOpen(frame);
+    head = { directory() != 0 and isWasm() and opcode(begin + 5) == 78 => begin + 5; begin; };
+    link + 12 > Layout.addressSpace or head + 10 >= here() => frame;
+    opcode(head + 5) != 103 or operand(head + 5) != 129 or opcode(head + 10) != 99 => frame;
+    child = operand(head + 10);
+    child >= frame or opcode(child) != 70 or ((operand(child) >> 8) & 255) != 1 => frame;
+    when mem[Residue.guard] != 0 { do resCheckPath(frame, child, head + 15); }
+    mem[link:le32] -> head + 15;
+    mem[link + 4:le32] -> frame;
+    mem[link + 8:le32] -> 0;
+    next child, link + 12;
+}
+
+// Inverting multiplication requires a nonzero factor and an exact
+// quotient. A failed lane must leave the original runtime guard in place.
+resQuotient(to, a, b) = {
+    left = mem[a:le32];
+    right = mem[b:le32];
+    end = left | right;
+    end > 255 => false;
+    each i < end + 1 {
+        x = mem[a + 4 + 4 * (i & left):le32];
+        y = mem[b + 4 + 4 * (i & right):le32];
+        y == 0 or x % y != 0 => false;
+        mem[to + 4 + 4 * i:le32] -> x / y;
+    }
+    mem[to:le32] -> end;
+    true;
+}
+resWalk(begin, parentFrame, stack, top, bottom, allowance) = {
+    initial = Residue.first;
+    first = initial + Residue.cell;
+    done [at = begin, frame = parentFrame, base = first, sp = stack, link = top, fuel = allowance] = {
+        fuel == 0 or at >= here() or sp >= Residue.limit => false;
+        op = opcode(at);
+        arg = operand(at);
+        below = sp - Residue.cell;
+        follow = at + 5;
+        left = fuel - 1;
+        // A byte XOR and a nonnegative checked add cannot lower the
+        // high 24 bits. Defer each prefix scan while the very next
+        // update consumes the same complete sum. Flush before any
+        // other instruction can read, replace or discard that cell.
+        peakCell = mem[Residue.pendingPeak:le32];
+        when op == 103 and arg > 0 and arg <= 128 and mem[Residue.upper:le32] != 0xffff_ffff {
+            when peakCell != 0 and peakCell != resLocal(base, arg) {
+                do resObserve(peakCell);
+                mem[Residue.pendingPeak:le32] -> 0;
+            }
+            when isWasm() and at + 5 < here() and opcode(at + 5) == 128 {
+                end = resEditRun(at, frame, base, operand(at + 5), fuel);
+                end != 0 => next end, frame, base, sp, link, fuel - (end - at) / 5;
+            }
+            fuel >= 9 and resBlendChecked(at, base, arg) =>
+                next at + 45, frame, base, sp, link, fuel - 9;
+            fuel >= 40 and resJointRun(at, base, arg) =>
+                next at + 200, frame, base, sp, link, fuel - 40;
+            fuel >= 24 and resCheckedRun(at, base, arg) =>
+                next at + 120, frame, base, sp, link, fuel - 24;
+            fuel >= 6 and resCheckedStep(at, base, arg) =>
+                next at + 30, frame, base, sp, link, fuel - 6;
+        }
+        when op == 105 and sp > base and fuel >= 4 and (peakCell == 0 or peakCell == below) {
+            used = resStackRun(at,below,fuel);
+            used != 0 => next at+5*used, frame, base, sp, link, fuel-used;
+        }
+        when mem[Residue.pendingPeak:le32] != 0 {
+            do resObserve(peakCell);
+            mem[Residue.pendingPeak:le32] -> 0;
+        }
+        op == 103 or op == 71 => {
+            do resCopy(sp, resLocal(base, arg));
+            next follow, frame, base, sp + Residue.cell, link, left;
+        }
+        op == 115 or op == 83 => {
+            arg > 128 => false;
+            do resCopy(resLocal(base, arg), below);
+            next follow, frame, base, below, link, left;
+        }
+        op == 105 and left >= 3 and sp > base and resNarrow(at, below, arg) =>
+            next at + 20, frame, base, sp, link, left - 3;
+        op == 105 => {
+            do resLiteral(sp, arg);
+            next follow, frame, base, sp + Residue.cell, link, left;
+        }
+        (op == 80 or op == 97) and resPair(arg) and mem[below:le32] > 255 => {
+            arg <= 65535 => {
+                stopAt = resXors(at, below, fuel * 5);
+                next stopAt, frame, base, sp, link, fuel - (stopAt - at) / 5;
+            }
+            mem[Residue.guard] != 0 => false;
+            mem[Residue.upper:le32] -> 0xffff_ffff;
+            end = resPairs(at, below, fuel * 5);
+            next end, frame, base, sp, link, fuel - (end - at) / 5;
+        }
+        op == 80 or op == 97 => {
+            !resImmediate(below, arg & 65535) or !resImmediate(below, arg >> 16) => false;
+            next follow, frame, base, sp, link, left;
+        }
+        op == 130 and left > 0 and resBlend(at, below, base, arg) =>
+            next at + 10, frame, base, sp, link, left - 1;
+        op == 130 => {
+            !resSlot(below, base, arg) => false;
+            success = {
+                (arg & 32768) != 0 => resSlot(below, base, arg >> 16);
+                resImmediate(below, arg >> 16);
+            };
+            !success => false;
+            next follow, frame, base, sp, link, left;
+        }
+        op == 65 => {
+            (arg & 255) > 128 => false;
+            packed = ((arg >> 8) & 4095) + (arg >> 20) * 8192;
+            !resImmediate(resLocal(base, arg & 255), packed) => false;
+            next follow, frame, base, sp, link, left;
+        }
+        simpleOperator(op) or op >= 141 and op <= 146 => {
+            !resApply(below - Residue.cell, below, op) => false;
+            next follow, frame, base, below, link, left;
+        }
+        op == 99 => {
+            arg >= frame or opcode(arg) != 70 or link + 12 > Layout.addressSpace => false;
+            when mem[Pieces.tracking] != 0 and arg < mem[Pieces.lower:le32] and arg > mem[Pieces.through:le32] {
+                mem[Pieces.through:le32] -> arg;
+            }
+            called = operand(arg);
+            // A callee needs an unchanged error path only if it can
+            // observe an arbitrary high part. The remaining calls receive
+            // exact arguments on every lane, including checked methods
+            // that return multiple fields and a separate status word.
+            when mem[Residue.guard] != 0 {
+                each i < ((called >> 8) & 255) {
+                    when mem[sp - (i + 1) * Residue.cell:le32] > 255 {
+                        do resCheckPath(frame, arg, follow);
+                    }
+                }
+            }
+            resMemo(arg, called, sp, 0) => {
+                params = (called >> 8) & 255;
+                dest = sp - params * Residue.cell + (1 + (called >> 16)) * Residue.cell;
+                next follow, frame, base, dest, link, left;
+            }
+            mem[link:le32] -> follow;
+            mem[link + 4:le32] -> frame;
+            mem[link + 8:le32] -> base;
+            next resOpen(arg) + 5, arg, sp, sp + (operand(arg) & 255) * Residue.cell, link + 12, left;
+        }
+        op == 82 => {
+            shape = operand(frame);
+            arg != shape >> 8 => false;
+            words = 1 + (shape >> 16);
+            start = base - ((shape >> 8) & 255) * Residue.cell;
+            source = sp - words * Residue.cell;
+            source != base + (shape & 255) * Residue.cell => false;
+            link > bottom and mem[link - 4:le32] == 0 => {
+                parent = mem[link - 8:le32];
+                dest = first + (operand(parent) & 255) * Residue.cell;
+                // Follow memmove order if the result and new locals overlap.
+                each j < words {
+                    i = { dest > source => words - 1 - j; j; };
+                    do resCopy(dest + i * Residue.cell, source + i * Residue.cell);
+                }
+                do resCopy(initial, Residue.identity);
+                do resOpen(parent);
+                next mem[link - 12:le32], parent, first, dest + words * Residue.cell, link - 12, left;
+            }
+            do resMemo(frame, shape, base, source);
+            each i < words { do resCopy(start + i * Residue.cell, source + i * Residue.cell); }
+            link == bottom => {
+                mem[Pieces.remaining:le32] -> left;
+                words == 1 or resZero(start + Residue.cell);
+            }
+            last = link - 12;
+            do resOpen(mem[last + 4:le32]);
+            next mem[last:le32], mem[last + 4:le32], mem[last + 8:le32],
+                start + words * Residue.cell, last, left;
+        }
+        op == 139 => {
+            x = resLocal(base, (arg >> 16) & 255);
+            y = resLocal(base, (arg >> 8) & 255);
+            dest = resLocal(base, arg & 255);
+            mem[Residue.guard] != 0 and (mem[x:le32] > 255 or mem[y:le32] > 255) => false;
+            kindOp = arg >> 24;
+            tag = { kindOp == 43 => 141; kindOp == 45 => 142; 143; };
+            // Only remove a guard after every lane has proved successful.
+            when kindOp != 47 {
+                do resCopy(dest, x);
+                !resApply(dest, y, tag) => false;
+            }
+            kindOp == 47 and !resQuotient(dest, x, y) => false;
+            do resLiteral(sp, 1);
+            next follow, frame, base, sp + Residue.cell, link, left;
+        }
+        when op == 128 and !isWasm() {
+            end = resEditRun(at, frame, base, arg, fuel);
+            end != 0 => next end, frame, base, sp, link, fuel - (end - at) / 5;
+        }
+        op == 128 or op == 129 => {
+            op == 129 and (arg & 255) > 128 => false;
+            width = (arg >> 8) & 255;
+            local = resLocal(base, arg & 255);
+            dest = { op == 128 => sp; local; };
+            from = { op == 128 => local; sp - width * Residue.cell; };
+            each i < width { do resCopy(dest + i * Residue.cell, from + i * Residue.cell); }
+            cursorAt = { op == 128 => sp + width * Residue.cell; from; };
+            next follow, frame, base, cursorAt, link, left;
+        }
+        op == 126 => {
+            !resZero(below) => false;
+            isWasm() and arg > 128 => false;
+            when isWasm() { do resLiteral(resLocal(base, arg), 0); }
+            next follow, frame, base, below, link, left;
+        }
+        op == 90 => {
+            arg <= at or !resZero(below) => false;
+            next arg, frame, base, below, link, left;
+        }
+        op == 100 => next follow, frame, base, below, link, left;
+        op == 0 or isWasm() and (op == 78 or op == 69) => next follow, frame, base, sp, link, left;
+        false;
+    };
+    do resOpen(0);
+    done;
+}
+
+pieceCompute(table, first, last, top, bottom, words, fuel) = {
+    mem[Pieces.lower:le32] -> first;
+    mem[Pieces.through:le32] -> 0;
+    mem[Pieces.detached] -> 0;
+    mem[Pieces.rejected] -> 0;
+    when mem[Pieces.guard] != 0 {
+        mem[Residue.guard] -> 1;
+        mem[Residue.propagates] -> 1;
+        each i < 256 { mem[Residue.peaks + 4 * i:le32] -> 0; }
+    }
+    mem[Residue.upper:le32] -> 255;
+    mem[Residue.pendingPeak:le32] -> 0;
+    do resCopy(Residue.first, Residue.identity);
+    locals = Residue.first + Residue.cell;
+    dest = locals + (operand(first) & 255) * Residue.cell;
+    start = resOpen(first);
+    when words != 0 {
+        // The preceding group returned successfully. Rebase the next
+        // group on that value, and supply its successful status if any.
+        mem[Pieces.detached] -> 1;
+        do resCopy(dest, Residue.identity);
+        when words == 2 { do resLiteral(dest + Residue.cell, 0); }
+    }
+    pc = { words == 0 => start + 5; mem[top - 12:le32]; };
+    head = { words == 0 => top; top - 12; };
+    !resWalk(pc, first, dest + words * Residue.cell, head, bottom, fuel) => false;
+    maximum = mem[Residue.upper:le32];
+    mem[Pieces.rejected] != 0 or maximum == 0xffff_ffff or mem[Residue.first:le32] <= 255 => false;
+    mem[table:le32] -> first;
+    mem[table + 4:le32] -> last;
+    mem[table + 8:le32] -> mem[Pieces.through:le32];
+    mem[table + 12:le32] -> maximum;
+    mem[table + 16:le32] -> fuel - mem[Pieces.remaining:le32];
+    mem[table + 20:le32] -> words;
+    mem[table + 24] -> mem[Residue.guard];
+    mem[table + 25] -> mem[Residue.propagates];
+    when mem[Pieces.guard] != 0 {
+        copy mem[Residue.peaks..Residue.peaks + 1024] into mem[table + 1056];
+    }
+    copy mem[Residue.first + 4..Residue.first + Residue.cell] into mem[table + 32];
+    true;
+}
+resPieces(leaf, top, budget) = {
+    top < Residue.calls + 2 * Pieces.width or top > Residue.calls + 128 * Pieces.width => false;
+    change = pieceChanges();
+    mem[Pieces.guard] -> mem[Residue.guard];
+    mem[Pieces.propagates] -> mem[Residue.propagates];
+    mem[Pieces.aggregate:le32] -> mem[Residue.upper:le32];
+    when mem[Pieces.guard] != 0 {
+        each i < 256 { mem[Pieces.maxima + 4 * i:le32] -> 0; }
+    }
+    each i < 256 { mem[Pieces.aggregate + 4 + 4 * i:le32] -> i; }
+    mem[Pieces.tracking] -> 1;
+    ok [at = top, n = 0, words = 0, fuel = budget] = {
+        at == Residue.calls => true;
+        words > 2 => false;
+        first = { words == 0 => leaf; mem[at - 8:le32]; };
+        bottom = { at > Residue.calls + Pieces.width => at - Pieces.width; Residue.calls; };
+        last = mem[bottom + 4:le32];
+        table = Pieces.blocks + n * Pieces.rowBytes;
+        when n >= mem[Pieces.size + 4:le32] or !pieceUse(table, first, last, change, words) {
+            !pieceCompute(table, first, last, at, bottom, words, fuel) => false;
+        }
+        used = mem[table + 16:le32];
+        used > fuel or !pieceMerge(table) => false;
+        next bottom, n + 1, 1 + (operand(last) >> 16), fuel - used;
+    };
+    mem[Pieces.tracking] -> 0;
+    !ok => false;
+    when mem[Pieces.guard] != 0 {
+        mem[Residue.guard] -> mem[Pieces.guard];
+        mem[Residue.propagates] -> mem[Pieces.propagates];
+        copy mem[Pieces.maxima..Pieces.maxima + 1024] into mem[Residue.peaks];
+    }
+    mem[Residue.first:le32] -> 1023;
+    copy mem[Pieces.aggregate + 4..Pieces.aggregate + Residue.cell] into mem[Residue.first + 4];
+    mem[Residue.upper:le32] -> mem[Pieces.aggregate:le32];
+    when mem[204] != 0 {
+        mem[Pieces.size:le32] -> here();
+        mem[Pieces.size + 4:le32] -> (top - Residue.calls + Pieces.width - 1) / Pieces.width;
+        base = Pieces.snapshot - codeOrigin();
+        when change == 0 {
+            copy mem[Layout.instructions + codeOrigin()..Layout.instructions + here()] into mem[Pieces.snapshot];
+        }
+        // Exact equality was already checked everywhere else.
+        each i < change {
+            start = mem[Pieces.edits + 4 * i:le32];
+            copy mem[Layout.instructions + start..Layout.instructions + frameEnd(start)] into mem[base + start];
+        }
+        mem[Pieces.usable] -> 1;
+    }
+    true;
+}
+
+resEvaluate(root) = {
+    mem[Pieces.tracking] -> 0;
+    do chainReset();
+    maxArg = { mem[Residue.guard] != 0 => 255; mem[Residue.bound:le32]; };
+    mem[Residue.upper:le32] -> maxArg;
+    mem[Residue.pendingPeak:le32] -> 0;
+    each i < 4096 { mem[Residue.memo + 68 * i:le32] -> 0; }
+    initial = Residue.first;
+    mem[initial:le32] -> 511;
+    each i < 256 { mem[initial + 4 + i * 4:le32] -> i; }
+    do resCopy(Residue.identity, initial);
+    first = initial + Residue.cell;
+    leaf = resChain(root);
+    chainTop = mem[Residue.chain:le32];
+    budget = { directory() == 0 => Residue.budget; 2 * Residue.budget; };
+    fuel = budget - (chainTop - Residue.calls) / 6;
+    mem[Pieces.enabled] != 0 and maxArg != 0xffff_ffff => {
+        do resOpen(0);
+        mem[Pieces.enabled] -> 0;
+        resPieces(leaf, chainTop, fuel) => true;
+        // No partial summary escapes. Repeat the complete proof with
+        // the original input and the normal call-stack boundaries.
+        do resOpen(0);
+        mem[Residue.retry] -> 0;
+        when mem[Residue.guard] != 0 {
+            mem[Residue.guard] -> 1;
+            mem[Residue.propagates] -> 1;
+            each i < 256 { mem[Residue.peaks + 4 * i:le32] -> 0; }
+        }
+        resEvaluate(root);
+    }
+    resWalk(resOpen(leaf) + 5, leaf, first + (operand(leaf) & 255) * Residue.cell, chainTop, Residue.calls, fuel);
+}
+
+// If the low bytes form disjoint cycles of power-of-two length, a pure
+// recurrence has a closed form. Let a cycle of length L advance the word
+// by D in one lap. D is divisible by 256, so rate = D/L is integral even
+// in u32 arithmetic. Store the difference between each prefix and its
+// linear part. Then f^n(x) = x + n*rate + prefix[end] - prefix[begin].
+// The two prefix indices differ by n modulo L, including when n wraps.
+resWord(node, offset, value) = {
+    pos = node + 8 + mem[node:le32] - offset;
+    mem[pos] -> value >> 24;
+    mem[pos + 1] -> value >> 16;
+    mem[pos + 2] -> value >> 8;
+    mem[pos + 3] -> value;
+    0;
+}
+resCycleTable(node) = {
+    visited = Residue.first + Residue.cell;
+    each i < 256 { mem[visited + i] -> 0; }
+    base := 0;
+    mem[node:le32] -> 3072;
+    mem[node + 8:le32] -> 0;
+    each i < 256 {
+        when mem[visited + i] == 0 {
+            delta := 0;
+            length [x = i, n = 0] = {
+                mem[visited + x] != 0 => { x == i => n; 0; }
+                mem[visited + x] -> 1;
+                y = mem[Residue.first + 4 + x * 4:le32];
+                delta -> delta +% y -% x;
+                next y & 255, n + 1;
+            };
+            length == 0 or (length & (length - 1)) != 0 or (delta & 255) != 0 => false;
+            rate = delta / length;
+            lane := i;
+            sum := 0;
+            each j < length {
+                info = j + (length - 1) * 256 + base * 65536;
+                do resWord(node, 4 * lane, info);
+                do resWord(node, 1024 + 4 * lane, rate);
+                do resWord(node, 2048 + 4 * (base + j), sum);
+                v = mem[Residue.first + 4 + lane * 4:le32];
+                sum -> sum +% v -% lane -% rate;
+                lane -> v & 255;
+            }
+            base -> base + length;
+        }
+    }
+    true;
+}
+resTableRead(node, extra) = {
+    do emit(105, 2); do simple(5);
+    do emit(106, node); do simple(43);
+    when extra != 0 { do emit(105, extra); do simple(43); }
+    emit(111, 0x8020);
+}
+// A helper takes the current value and iteration count and returns the
+// updated value twice plus the final loop counter. This preserves both
+// the temporary holding the last invocation and the assignment target.
+resRepeater(node) = {
+    frame = emit(70, 0x20205);
+    do emit(103, 130); do emit(105, 255); do simple(38); do emit(115, 1);
+    do emit(103, 1); do resTableRead(node, 0); do emit(115, 2);
+    do emit(103, 2); do emit(105, 255); do simple(38); do emit(115, 3);
+    do emit(103, 2); do emit(105, 16); do simple(6); do emit(115, 4);
+    do emit(103, 130); do emit(103, 129);
+    do emit(103, 1); do resTableRead(node, 1024); do simple(42); do simple(43);
+    do emit(103, 3); do emit(103, 129); do simple(43);
+    do emit(103, 2); do emit(105, 8); do simple(6); do emit(105, 255); do simple(38);
+    do simple(38); do emit(103, 4); do simple(43);
+    do resTableRead(node, 2048); do simple(43);
+    do emit(103, 3); do emit(103, 4); do simple(43);
+    do resTableRead(node, 2048); do simple(45);
+    do emit(115, 5);
+    do emit(103, 5); do emit(103, 5); do emit(103, 129); do emit(82, 514);
+    frame;
+}
+resEdges() = {
+    do clearLabels(labelBase(), here());
+    each i in 2..here() / 5 {
+        at = i * 5;
+        when opcode(at) == 74 or opcode(at) == 90 {
+            dest = operand(at);
+            link = { label(dest) == 0 => at; 1; };
+            do setLabel(dest, link);
+        }
+    }
+    0;
+}
+// Accept only a complete zero-based each loop with no other incoming
+// edges. Retain its empty-range guard and structured backedge. After the
+// first trip the index equals the bound, so the loop exits normally.
+resRepeatSite(callAt, frame) = {
+    callAt < 50 => false;
+    test = callAt - 25;
+    head = { isWasm() => test - 5; test; };
+    isWasm() and opcode(head) != 76 => false;
+    opcode(head - 10) != 105 or operand(head - 10) != 0 or opcode(head - 5) != 115 => false;
+    index = operand(head - 5);
+    opcode(test) != 103 or operand(test) != index or opcode(test + 5) != 103 => false;
+    opcode(test + 10) != 60 or opcode(callAt - 5) != 103 => false;
+    limit = operand(test + 5);
+    value = operand(callAt - 5);
+    index == limit or index == value or limit == value => false;
+    checked = operand(frame) > 65535;
+    store = { checked => callAt + 10; callAt + 5; };
+    jump = store + 20;
+    jump >= here() or opcode(store) != 115 => false;
+    temp = operand(store);
+    temp == index or temp == limit => false;
+    checked and (opcode(callAt + 5) != 126 or isWasm() and operand(callAt + 5) != temp) => false;
+    opcode(store + 5) != 103 or operand(store + 5) != temp => false;
+    opcode(store + 10) != 115 or operand(store + 10) != value => false;
+    opcode(store + 15) != 65 or operand(store + 15) != 256 + index => false;
+    opcode(jump) != 74 or operand(jump) != head => false;
+    isWasm() => opcode(test + 15) == 87;
+    opcode(test + 15) != 90 or operand(test + 15) != jump + 5 => false;
+    label(head) != jump or label(head - 5) != 0 => false;
+    each i < (jump - head) / 5 { label(head + 5 + 5 * i) != 0 => false; }
+    true;
+}
+resRewrite(at, op, value) = {
+    mem[Layout.instructions + at] -> op;
+    fix(at, value);
+}
+resRepeat(frame) = {
+    mem[Residue.first:le32] <= 255 => 0;
+    node = textCursor() - 3084;
+    node < Layout.instructions + here() + 512 => 0;
+    helper := 0;
+    edges := false;
+    end = here();
+    each i in 2..end / 5 {
+        at = i * 5;
+        when opcode(at) == 99 and operand(at) == frame {
+            when !edges and !isWasm() and at >= 25 and opcode(at - 10) == 90 and opcode(at - 25) == 103 {
+                do resEdges(); edges -> true;
+            }
+            when resRepeatSite(at, frame) {
+                when helper == 0 {
+                    !resCycleTable(node) => 0;
+                    mem[8392:le32] -> node;
+                    mem[8408:le32] -> node - Layout.instructions - 5;
+                    dest = resRepeater(node);
+                    helper -> dest;
+                }
+                checked = operand(frame) > 65535;
+                store = { checked => at + 10; at + 5; };
+                temp = operand(store);
+                do resRewrite(at, 103, operand(at - 20));
+                do resRewrite(at + 5, 99, helper);
+                do resRewrite(at + 10, 115, operand(at - 25));
+                do resRewrite(at + 15, 115, temp);
+                do resRewrite(at + 20, 115, operand(at - 5));
+                when checked { do resRewrite(at + 25, 0, 0); }
+            }
+        }
+    }
+    0;
+}
+
+// Rank live unary functions by the amount of arithmetic they and their
+// callees contain. A table must replace significantly more than its own
+// 1024 bytes. Use the temporary label map only until normal linking starts.
+resCandidates() = {
+    mem[Residue.needRange] -> 0;
+    do markReachable();
+    chosen := 0;
+    previous := 0;
+    unary := false;
+    best := 511;
+    end = here();
+    // Avoid a long predicate chain at every instruction. These bytes
+    // live only until the candidate pass finishes.
+    each op < 256 {
+        weight = {
+            op == 70 => 4;
+            op == 99 => 3;
+            op == 74 or op == 90 => 5;
+            op >= 141 and op <= 146 => 2;
+            simpleOperator(op) or op == 80 or op == 97 or op == 130 or op == 65 or op == 139 => 1;
+            0;
+        };
+        mem[Residue.weights + op] -> weight;
+    }
+    // Collect calls and jumps in the unused memo window. A full
+    // window falls back to a complete scan, never a partial list.
+    edge := Residue.memo;
+    liveFrame := false;
+    start := 0;
+    score := 0;
+    each i in 2..end / 5 + 1 {
+        at = i *% 5;
+        weight = { at == end => 4; mem[Residue.weights +% mem[Layout.instructions +% at]]; };
+        when weight >= 3 and weight != 4 and edge < Residue.calls {
+            mem[edge:le32] -> at;
+            edge -> edge +% 4;
+        }
+        when weight == 4 {
+            when score > Residue.budget { score -> Residue.budget; }
+            when liveFrame {
+                do setLabel(start, score);
+                when unary and score >= 512 and at - start >= 75 {
+                    do setLabel(start + 5, previous);
+                    previous -> start;
+                    when score > best {
+                        best -> score;
+                        chosen -> start;
+                    }
+                }
+            }
+            start -> at;
+            score -> 0;
+            retained = at != end and label(at) != 0;
+            liveFrame -> retained;
+            eligible = retained and start != entry() and ((operand(start) >> 8) & 255) == 1
+                and (operand(start) >> 16) <= 1;
+            unary -> eligible;
+        }
+        when weight != 0 and weight < 4 and liveFrame {
+            when weight == 3 {
+                callee = operand(at);
+                when callee < start {
+                    work = label(callee);
+                    score -> score + (work & 0x7fff_ffff);
+                    when score > Residue.budget { score -> Residue.budget; }
+                    when !unary { do setLabel(callee, work | 0x8000_0000); }
+                }
+            }
+            when weight < 3 {
+                when weight == 2 { mem[Residue.needRange] -> 1; }
+                // At most one point per instruction between calls.
+                score -> score +% 1;
+            }
+        }
+    }
+    chosen == 0 => 0;
+    mem[Residue.edgeCount:le32] -> 0;
+    when edge < Residue.calls { mem[Residue.edgeCount:le32] -> (edge - Residue.memo) >> 2; }
+    // Also try independent kernels called from the entry or a non-unary
+    // function. Do not re-evaluate a long sequence of internal prefixes.
+    mem[Residue.roots:le32] -> chosen;
+    total [p = previous, n = 1] = {
+        p == 0 or n >= 8 => n;
+        prior = label(p + 5);
+        p == chosen or label(p) < 0x8000_0000 => next prior, n;
+        mem[Residue.roots + 4 * n:le32] -> p;
+        next prior, n + 1;
+    };
+    total;
+}
+
+// A scalar caller does not need a second dependency chain for the
+// next index. Keep the split table for counted loops. Otherwise pack a
+// bounded output interval into bytes or halfwords and restore its bias.
+// A zero keeps the split image for a loop or short frame.
+resWidth(frame, mask) = {
+    mask != 255 or frameEnd(frame) - frame < 100 => 0;
+    mem[Residue.split] != 0 => 0;
+    smallest := 0xffff_ffff;
+    largest := 0;
+    delta = mem[Residue.first:le32] > 255;
+    each i < 256 {
+        y = mem[Residue.first + 4 + 4 * i:le32];
+        value = { delta => y -% i; y; };
+        when value < smallest { smallest -> value; }
+        when value > largest { largest -> value; }
+    }
+    width = { largest - smallest < 256 => 1; largest - smallest < 65536 => 2; 4; };
+    bias = { width == 1 and largest < 256 or width == 2 and largest < 65536 => 0; smallest; };
+    mem[Residue.scratch + 2160:le32] -> bias;
+    width;
+}
+resFinishFrame(end, shape) = {
+    mem[Residue.changed] -> 1;
+    when shape >= 65536 { do simple(105); }
+    do emit(82, shape >> 8);
+    erased [at = here()] = {
+        at >= end or opcode(at) == 70 => 0;
+        mem[Layout.instructions + at] -> 0;
+        next at + 5;
+    };
+    mem[152:le32] -> end;
+    true;
+}
+resEmit(frame) = {
+    data = Residue.first;
+    tag = mem[data:le32];
+    mask = tag & 255;
+    // For a native dependency chain, split out the low bytes so a
+    // single zero-extending byte load can produce the next index.
+    packed = resWidth(frame, mask);
+    width = { packed == 0 => 4; packed; };
+    offset = { width < 4 => mem[Residue.scratch + 2160:le32]; 0; };
+    lowBytes = tag > 255 and !isWasm() and packed == 0;
+    // A halfword is read as an unaligned little-endian word. Pad the
+    // final read explicitly and clear the two unused upper bytes.
+    n = { lowBytes => 1280; width == 2 => 516; width * (mask + 1); };
+    node = textCursor() - n - 12;
+    node < Layout.instructions + here() + 8 => false;
+    // Existing literal layout stores bytes in reverse order. The native
+    // and Wasm backends both read little-endian words at byte offsets.
+    mem[node:le32] -> n;
+    each i < mask + 1 {
+        y = mem[data + 4 + 4 * i:le32];
+        v = { packed != 0 and tag > 255 => y -% i; y; };
+        when width == 4 { do resWord(node, 4 * i, v); }
+        when width == 1 { mem[node + 11 + n - i] -> v - offset; }
+        when width == 2 {
+            half = v - offset;
+            pos = node + 11 + n - 2 * i;
+            mem[pos] -> half;
+            mem[pos - 1] -> half >> 8;
+        }
+        when lowBytes { mem[node + 267 - i] -> v; }
+    }
+    when width == 2 { do resWord(node, 512, 0); }
+    mem[node + 8:le32] -> 0;
+    mem[8392:le32] -> node;
+    mem[8408:le32] -> node - Layout.instructions - 5;
+    end = here();
+    shape = operand(frame) & 0xffff_ff00;
+    do fix(frame, shape);
+    mem[152:le32] -> frame + 5;
+    do emit(103, 129); do emit(105, mask); do simple(38);
+    when width != 1 { do emit(105, width / 2); do simple(5); }
+    do emit(106, node); do simple(43);
+    region = { lowBytes => 0x18020; 0x8020; };
+    load = { width == 1 => 108; 111; };
+    do emit(load, region);
+    when width == 2 { do emit(105, 65535); do simple(38); }
+    when offset != 0 { do emit(105, offset); do simple(43); }
+    when tag > 255 {
+        do emit(103, 129);
+        when packed == 0 { do emit(105, 0xffff_ff00); do simple(38); }
+        do simple(43);
+    }
+    resFinishFrame(end, shape);
+}
+// The first table holds complete images for H=0. If an earlier
+// temporary may carry farther than the returned value, emit a separate
+// checked sum with that peak's high part before computing the result.
+resGuardLoad(node, shift, extra, split:bool) = {
+    do emit(103, 129); do emit(105, 255); do simple(38);
+    do emit(105, shift); do simple(5);
+    do emit(106, node); do simple(43);
+    when extra != 0 { do emit(105, extra); do simple(43); }
+    key = { isWasm() => 0x8020; split => 0x38020; 0x28020; };
+    emit(111, key);
+}
+// Store the displacement in the low 15 or 24 bits. The remaining
+// bits count additional bands of 256 required by earlier checks.
+// Add those bands before the checked sum, then remove them. Four
+// padding bytes protect the final portable halfword load.
+resGuardPacked(frame, bias, tag, shared:bool, half:bool) = {
+    n = { half => 516; 1024; };
+    shift = { half => 15; 24; };
+    mask = (1 << shift) - 1;
+    node = textCursor() - n - 12;
+    node < Layout.instructions + here() + 8 => false;
+    mem[node:le32] -> n;
+    each i < 256 {
+        value = mem[Residue.first + 4 + 4 * i:le32];
+        peak = mem[Residue.peaks + i * 4:le32];
+        bits = value - bias + (((peak >> 8) - (value >> 8)) << shift);
+        when half {
+            pos = node + 11 + n - 2 * i;
+            mem[pos] -> bits;
+            mem[pos - 1] -> bits >> 8;
+        }
+        when !half { do resWord(node, 4 * i, bits); }
+    }
+    when half { do resWord(node, 512, 0); }
+    mem[node + 8:le32] -> 0;
+    mem[8392:le32] -> node;
+    mem[8408:le32] -> node - Layout.instructions - 5;
+    end = here();
+    shape = operand(frame) & 0xffff_ff00;
+    slots = { shared => 0; 2; };
+    do fix(frame, shape + slots);
+    mem[152:le32] -> frame + 5;
+    do emit(103, 129); do emit(105, 255); do simple(38);
+    scale = { half => 1; 2; };
+    do emit(105, scale); do simple(5);
+    do emit(106, node); do simple(43); do emit(111, 0x8020);
+    when !shared {
+        when half { do emit(105, 65535); do simple(38); }
+        do emit(115, 1);
+        do emit(103, 1); do emit(105, shift); do simple(6);
+        do emit(105, 8); do simple(5); do emit(115, 2);
+        do emit(103, 1);
+    }
+    do emit(105, mask); do simple(38);
+    when bias != 0 { do emit(105, bias); do simple(43); }
+    when !shared { do emit(103, 2); do simple(43); }
+    do emit(103, 129); do emit(105, 0xffff_ff00); do simple(38);
+    do simple(tag);
+    when !shared { do emit(103, 2); do simple(45); }
+    resFinishFrame(end, shape);
+}
+resGuardEmit(frame) = {
+    tag = mem[Residue.guard];
+    tag != 141 and tag != 144 => false;
+    tag == 144 and (operand(frame) >> 16 != 1 or mem[Residue.propagates] == 0) => false;
+    data = Residue.first;
+    mem[data:le32] <= 255 => false;
+    shared := true;
+    distance := 0;
+    smallest := 0xffff_ffff;
+    largest := 0;
+    each i < 256 {
+        value = mem[data + 4 + 4 * i:le32];
+        peak = mem[Residue.peaks + i * 4:le32];
+        when (value >> 8) != (peak >> 8) { shared -> false; }
+        extraBands = (peak >> 8) -% (value >> 8);
+        when extraBands > distance { distance -> extraBands; }
+        when value < smallest { smallest -> value; }
+        when value > largest { largest -> value; }
+    }
+    available = frameEnd(frame) - frame;
+    bias = smallest & 0xffff_ff00;
+    // At most 33 instructions including the frame and success result.
+    // For direct catch loops, the native backend loads the two words
+    // in parallel and uses the carry to select the answer or status.
+    when available >= 165 and mem[Residue.catches] == 0 {
+        distance <= 1 and largest - bias < 32768 => resGuardPacked(frame, bias, tag, shared, true);
+        !shared and distance <= 255 and largest - bias < 0x0100_0000 =>
+            resGuardPacked(frame, bias, tag, false, false);
+    }
+    // A checked ADD of the delta can guard the result itself only
+    // when every displacement is nonnegative. A smaller result needs
+    // its own prefix check even if input and output share a band.
+    when shared and smallest < 255 {
+        each i < 256 {
+            when mem[data + 4 + 4 * i:le32] < i { shared -> false; }
+        }
+    }
+    minSize = { shared => 65; 130; };
+    available < minSize => false;
+    // In a dependent word stream the next index needs only the
+    // preceding output byte. Keep that projection alongside the sums
+    // on ARM64 and use separate, independently indexed guard words.
+    bytes = { shared => 1024; 2048; };
+    split = isArm() and mem[Residue.feedback] != 0
+        and textCursor() >= Layout.instructions + here() + bytes + 276;
+    n = { split => bytes + 256; bytes; };
+    node = textCursor() - n - 12;
+    node < Layout.instructions + here() + 8 => false;
+    mem[node:le32] -> n;
+    each i < 256 {
+        value = mem[data + 4 + 4 * i:le32];
+        when split { mem[node + 267 - i] -> value; }
+        when shared { do resWord(node, 4 * i, value - i); }
+        when !shared {
+            // For input H+i, adding peak-i and testing carry is exact
+            // for any peak in this 256-wide band. Select its last byte
+            // to make the displacement non-negative even in band zero.
+            // Once the guard succeeds the result may use a modular delta.
+            peak = mem[Residue.peaks + 4 * i:le32] | 255;
+            slotAt = { split => 4 * i; 8 * i; };
+            offset = { split => 1024; 4; };
+            do resWord(node, slotAt, value -% i);
+            do resWord(node, slotAt + offset, peak - i);
+        }
+    }
+    mem[node + 8:le32] -> 0;
+    mem[8392:le32] -> node;
+    mem[8408:le32] -> node - Layout.instructions - 5;
+    end = here();
+    shape = operand(frame) & 0xffff_ff00;
+    do fix(frame, shape);
+    mem[152:le32] -> frame + 5;
+    when !shared {
+        scale = { split => 2; 3; };
+        offset = { split => 1024; 4; };
+        do resGuardLoad(node, scale, offset, split);
+        do emit(103, 129); do simple(tag); do simple(100);
+    }
+    shift = { shared or split => 2; 3; };
+    do resGuardLoad(node, shift, 0, split);
+    do emit(103, 129);
+    sum = { shared => tag; 43; };
+    do simple(sum);
+    resFinishFrame(end, shape);
+}
+resProve(frame) = {
+    do resCallerFacts(frame);
+    mem[Residue.guard] -> 0;
+    mem[Residue.retry] -> 0;
+    resEvaluate(frame) => 1;
+    mem[Residue.retry] == 0 => 0;
+    mem[Residue.guard] -> 1;
+    mem[Residue.propagates] -> 1;
+    each i < 256 { mem[Residue.peaks + 4 * i:le32] -> 0; }
+    resEvaluate(frame) => 2;
+    0;
+}
+resReduce(frame) = {
+    proof = resProve(frame);
+    when proof == 1 {
+        when resEmit(frame) and mem[Residue.repetition] != 0 { do resRepeat(frame); }
+    }
+    when proof == 2 { do resGuardEmit(frame); }
+    0;
+}
+
+// An entry can directly call several large unary functions. Do all
+// proofs against the original graph. If a helper also needs one of
+// them or an effect is unaccounted for, ordinary linking takes over.
+resRootIndex(frame, count) = {
+    each i < count { mem[Residue.roots + 4 * i:le32] == frame => i; }
+    count;
+}
+// Packed operations can make every link smaller than the standalone
+// threshold. Count an unconditional chain of unary calls as one unit.
+// This is only a cost estimate. resProve still checks every operation,
+// including the statements following a call. Never open a delta here.
+resLargeRoot(root) = {
+    frame := root;
+    size := 0;
+    each i < 32 {
+        frame + 5 >= here() => false;
+        opcode(frame + 5) == 131 => true;
+        end = frameEnd(frame);
+        size -> size + end - frame;
+        size >= 640 => true;
+        head = { isWasm() and opcode(frame + 5) == 78 => frame + 5; frame; };
+        head + 10 >= end or opcode(head + 5) != 103 or operand(head + 5) != 129
+            or opcode(head + 10) != 99 => false;
+        child = operand(head + 10);
+        child >= frame or opcode(child) != 70 or ((operand(child) >> 8) & 255) != 1 => false;
+        frame -> child;
+    }
+    false;
+}
+resEntryRoots(start, end) = {
+    count := 0;
+    each i in 1..(end - start) / 5 {
+        p = start + 5 * i;
+        op = opcode(p);
+        op == 131 => 0;
+        when op == 99 {
+            targetFrame = operand(p);
+            targetFrame == start or opcode(targetFrame) != 70 => 0;
+            shape = operand(targetFrame);
+            when ((shape >> 8) & 255) == 1 and shape >> 16 <= 1 and resRootIndex(targetFrame, count) == count
+                    and resLargeRoot(targetFrame) {
+                count == 8 => 0;
+                // Any following proof may write into the tail of a
+                // previous large output. Disable backend patches then.
+                when mem[204] != 0 and mem[328:le32] > Pieces.snapshot - Layout.image {
+                    mem[332:le32] -> 0;
+                }
+                mem[Residue.roots + 4 * count:le32] -> targetFrame;
+                count -> count + 1;
+            }
+        }
+    }
+    count;
+}
+resSharedTables(start, end, count, liveCount) = {
+    mem[Pieces.usable] -> 0;
+    mem[Pieces.enabled] -> 0;
+    when !isRelease() and count == 1 and here() - codeOrigin() <= Pieces.maxBytes {
+        mem[Pieces.enabled] -> 1;
+    }
+    mem[Residue.needRange] -> 1;
+    mem[Residue.active:le32] -> 0;
+    mem[Residue.baseFrame:le32] -> 0;
+    each j < count {
+        // Evaluation reuses this scratch space. All external edges
+        // originate in the entry, which passed the 64 KiB graph cap.
+        edge := Residue.memo;
+        each i in 1..(end - start) / 5 {
+            p = start + 5 * i;
+            op = opcode(p);
+            when op == 99 or op == 74 or op == 90 {
+                mem[edge:le32] -> p;
+                edge -> edge + 4;
+            }
+        }
+        mem[Residue.edgeCount:le32] -> (edge - Residue.memo) >> 2;
+        root = mem[Residue.roots + 4 * j:le32];
+        proof = resProve(root);
+        proof == 0 or here() + 165 > mem[8408:le32] => false;
+        // Reserve the largest replacement separately, even for a delta
+        // consisting of just a frame and a zero-correction record.
+        // A temporary literal may overlap the previous backend's labels.
+        // If a later proof fails, regenerate that image from intact JIR.
+        when mem[204] != 0 { mem[332:le32] -> 0; }
+        stub = here();
+        do emit(70, operand(root));
+        each k < 32 { do simple(0); }
+        fitted = { proof == 1 => resEmit(stub); resGuardEmit(stub); };
+        when proof != 1 { mem[Residue.repetition] -> 0; }
+        !fitted => false;
+        item = Residue.frames + 8 * (liveCount + j);
+        mem[item:le32] -> stub;
+        mem[item + 4:le32] -> stub + 165;
+    }
+    true;
+}
+resShared() = {
+    mem[8706] -> 0;
+    mem[1144:le32] != 0 => false;
+    start = entry();
+    end = frameEnd(start);
+    count = resEntryRoots(start, end);
+    count == 0 => false;
+    liveCount = resCollectFrames(count);
+    liveCount == 0 or liveCount + count > 48 => false;
+    original = here();
+    priorText = textCursor();
+    limit = mem[8408:le32];
+    !resSharedTables(start, end, count, liveCount) => {
+        mem[152:le32] -> original;
+        mem[8392:le32] -> priorText;
+        mem[8408:le32] -> limit;
+        false;
+    }
+    when priorText == Layout.image and !isWasm() and tcpUsed() == 0 { mem[8706] -> 1; }
+    when mem[204] != 0 { do devKeep(start, end); }
+    // Commit all calls at once. Preserve helpers such as the Wasm
+    // integer printer. The usual compactor remaps calls and branches.
+    each i in 1..(end - start) / 5 {
+        p = start + 5 * i;
+        when opcode(p) == 99 {
+            index = resRootIndex(operand(p), count);
+            when index < count { do fix(p, original + index * 165); }
+        }
+    }
+    mem[Layout.instructions] -> 99;
+    mem[Layout.instructions + 5] -> 120;
+    do fix(5, 0);
+    // Original labels can span 12 MiB. After the proof they may
+    // occupy the evaluation stack, beyond its first two cells.
+    labels = { mem[204] != 0 => Layout.image + 10 * Layout.MiB; Layout.singleLabels; };
+    mem[504:le32] -> labels;
+    mem[252:le32] -> 0;
+    do resCompactFrames(liveCount + count);
+    when mem[204] != 0 { mem[504:le32] -> Layout.instructions + 68 * 1024; }
+    // Only the last proof owns the live lane array. Revisit its loop
+    // after removing compressed frames, when every edge is explicit.
+    when count == 1 and mem[Residue.repetition] != 0 { do resRepeat(here() - 165); }
+    true;
+}
+
+// A table can replace a long transitive chain. With few reachable
+// functions, move just those whole frames before running the ordinary
+// native branch and stack passes. This worklist is bounded independently
+// of project size. Until all checks succeed only scratch words change.
+resQueueFrame(frame, count) = {
+    each i < count { mem[Residue.frames + 8 * i:le32] == frame => count; }
+    count == 48 or frame >= here() or opcode(frame) != 70 => 0;
+    mem[Residue.frames + 8 * count:le32] -> frame;
+    count + 1;
+}
+resCollectFrames(skip) = {
+    mem[Residue.frames:le32] -> entry();
+    result [i = 0, count = 1, total = 10] = {
+        i == count => count;
+        item = Residue.frames + 8 * i;
+        begin = mem[item:le32];
+        end = frameEnd(begin);
+        total + end - begin > 65536 => 0;
+        mem[item + 4:le32] -> end;
+        size := count;
+        each j in 1..(end - begin) / 5 {
+            p = begin + 5 * j;
+            op = opcode(p);
+            when op == 99 {
+                selected = skip != 0 and resRootIndex(operand(p), skip) < skip;
+                selected and begin != entry() => 0;
+                when !selected {
+                    nextSize = resQueueFrame(operand(p), size);
+                    size -> nextSize;
+                    size == 0 => 0;
+                }
+            }
+            when op == 74 or op == 90 {
+                operand(p) < begin or operand(p) >= end => 0;
+            }
+            op == 131 => 0;
+        }
+        next i + 1, size, total + end - begin;
+    };
+    result;
+}
+resCompact() = {
+    isWasm() or here() < 16384 => 0;
+    count = resCollectFrames(0);
+    count == 0 => 0;
+    resCompactFrames(count);
+}
+resCompactFrames(count) = {
+    // Move in increasing original address order. Calls and branches
+    // retain their original coordinates until the final address pass.
+    each i < count {
+        cur = Residue.frames + 8 * i;
+        each j < i {
+            prior = Residue.frames + 8 * j;
+            when mem[prior:le32] > mem[cur:le32] {
+                a = mem[cur:le32];
+                b = mem[cur + 4:le32];
+                mem[cur:le32] -> mem[prior:le32];
+                mem[cur + 4:le32] -> mem[prior + 4:le32];
+                mem[prior:le32] -> a;
+                mem[prior + 4:le32] -> b;
+            }
+        }
+    }
+    dest := 10;
+    each i < count {
+        item = Residue.frames + 8 * i;
+        begin = mem[item:le32];
+        end = mem[item + 4:le32];
+        do setLabel(begin, dest);
+        when begin != dest {
+            copy mem[Layout.instructions + begin..Layout.instructions + end] into mem[Layout.instructions + dest];
+        }
+        dest -> dest + end - begin;
+    }
+    each i < count {
+        item = Residue.frames + 8 * i;
+        begin = mem[item:le32];
+        start = label(begin);
+        adjust = begin - start;
+        each j in 1..(mem[item + 4:le32] - begin) / 5 {
+            p = start + 5 * j;
+            op = opcode(p);
+            when op == 99 { do fix(p, label(operand(p))); }
+            when op == 74 or op == 90 { do fix(p, operand(p) - adjust); }
+        }
+    }
+    do fix(0, label(entry()));
+    mem[168:le32] -> operand(0);
+    mem[152:le32] -> dest;
+    0;
+}
+reducePeriodic() = {
+    mem[Pieces.enabled] -> 0;
+    mem[8706] -> 0;
+    here() < 2560 or mem[204] != 0 or mem[1144:le32] != 0 => 0;
+    tablesOnly = textCursor() == Layout.image and !isWasm() and tcpUsed() == 0;
+    mem[Residue.changed] -> 0;
+    count = resCandidates();
+    each i < count {
+        frame = mem[Residue.roots + 4 * i:le32];
+        do resReduce(frame);
+    }
+    when mem[Residue.changed] != 0 {
+        when tablesOnly { mem[8706] -> 1; }
+        do resCompact();
+    }
+    0;
+}

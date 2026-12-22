@@ -1,0 +1,89 @@
+use Std.Binary;
+use Std.Encoding;
+use Std.IO.Path;
+use Std.Serialization.Json;
+use Std.Time;
+use Std.System;
+
+buffer bytes[256];
+buffer temp[256];
+buffer ctx[160];
+buffer small[3];
+roundTrip(doc:[u8])? noalloc = {
+    each i in 0..doc.size+1 {
+        do Json.begin(edit ctx)?;
+        do Json.writeChunk(edit ctx,edit bytes[0..i],doc[0..i])?;
+        do Json.writeChunk(edit ctx,edit bytes[i..doc.size],doc[i..doc.size])?;
+        do Json.finish(ctx)?;
+        each j<doc.size { bytes[j]!=doc[j] => fail 10; }
+    }
+    0;
+}
+main={
+    do Binary.write64LE(edit bytes,1,u64(0xfedcba9876543210))?;
+    Binary.read64BE(bytes,1)?!=u64(0x1032547698badcfe) => 11;
+    do Binary.write64BE(edit bytes,1,u64(0x1234567890abcdef))?;
+    Binary.read64LE(bytes,1)?!=u64(0xefcdab9078563412) => 12;
+    do Binary.write16BE(edit small,1,0x0102)?;
+    Binary.read16LE(small,1)?!=513 => 13;
+    short=Binary.write32LE(edit small,0,1) catch e=>e;
+    short!=75 or small[1]!=1 or small[2]!=2 => 14;
+    edge=Binary.read32LE(bytes,0xffffffff) catch e=>e;
+    edge!=75 => 15;
+    text="a🧭é中";
+    each format in 1..3 {
+        n=Encoding.transcode(edit bytes,text,0,format)?;
+        n!=12 => 16;
+        length=Encoding.transcode(edit temp,bytes[0..n],format,0)?;
+        length!=text.size => 17;
+        each i<length { temp[i]!=text[i] => 18; }
+        last=Encoding.sizeOf(bytes[0..n-1],format,0) catch e=>e;
+        last!=65 => 19;
+    }
+    bad=Encoding.transcode(edit small,"\x00\xd8",1,0) catch e=>e;
+    bad!=65 or small[1]!=1 or small[2]!=2 => 20;
+    failSize=Encoding.transcode(edit small,text,0,1) catch e=>e;
+    failSize!=75 or small[1]!=1 => 21;
+    Path.windowsRoot("C:\\dir\\x")?!=3 or Path.windowsRoot("C:dir")?!=2 => 22;
+    Path.windowsFileNameStart("\\\\host\\share\\a")?!=13 => 23;
+    invalid=Path.windowsRoot("//only") catch e=>e;
+    invalid!=65 => 24;
+    Time.toUnix(Time.fromUnix(0xffffffff))?!=0xffffffff => 25;
+    notLeap=Time.parseUtc("2100-02-29T00:00:00Z") catch e=>e;
+    notLeap!=System.invalid => 26;
+    t=Time.parseUtc("2000-02-29T23:59:59Z")?;
+    do Time.formatUtcInto(edit bytes,t+1)?;
+    write bytes[0..20];
+    write 10;
+    dur=Time.plus(Time.duration(1900),Time.duration(510))?;
+    dur.seconds!=2 or dur.millis!=410 => 27;
+    do roundTrip("{\"🧭\":[true,false,null,{},[],1.2e-13,\"\\uD834\\uDD1E\"]}")?;
+    do Json.begin(edit ctx)?;
+    do Json.feed(edit ctx,"[1e")?;
+    incomplete=Json.finish(ctx) catch e=>e;
+    incomplete!=System.truncated => 28;
+    rejected=Json.writeChunk(edit ctx,edit small,"-x") catch e=>e;
+    rejected!=65 or small[1]!=1 => 29;
+    do Json.feed(edit ctx,"-3]")?;
+    do Json.finish(ctx)?;
+    quoted=Json.quoteInto(edit bytes,"中\x00\n\"\\")?;
+    unquoted=Json.unquoteInto(edit ctx,edit temp,bytes[0..quoted])?;
+    unquoted!=7 or temp[3]!=0 or temp[6]!=92 => 30;
+    music=Json.unquoteInto(edit ctx,edit temp,"\"\\uD834\\uDD1E\"")?;
+    music!=4 => 31;
+    write temp[0..music];
+    write 10;
+    tooSmall=Json.unquoteInto(edit ctx,edit small,"\"abcd\"") catch e=>e;
+    tooSmall!=75 or small[1]!=1 => 32;
+    integer=Json.parseBigInt("-12345678901234567890123456789012345678901234567890")?;
+    len=Json.writeBigInt(edit bytes,integer)?;
+    write bytes[0..len];
+    write 10;
+    value=Json.parseDecimal("12345678901234567890.000000000001e-3")?;
+    cap=Json.writeDecimal(edit small,value) catch e=>e;
+    cap!=75 or small[1]!=1 => 33;
+    places=Json.writeDecimal(edit bytes,value)?;
+    write bytes[0..places];
+    write 10;
+    0;
+}

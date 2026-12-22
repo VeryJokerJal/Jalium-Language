@@ -1,0 +1,158 @@
+module Tasks {
+    use System;
+    use Time;
+
+    // One owner drives the loop. Each slot stores key, state, start, delay, payload.
+    waiting = 1;
+    running = 2;
+    parked = 3;
+    completed = 4;
+    cancelled = 5;
+    timedOut = 0xfffffff2;
+    record Deadline(start,duration);
+    after(now,ms)? noalloc = {
+        now>0x7fffffff or ms>=0x40000000 => fail System.invalid;
+        Deadline(now,ms);
+    }
+    timeout(ms)? noalloc = after(Time.milliseconds()?,ms)?;
+    remaining(limit:Deadline,now)? noalloc = {
+        limit.duration>=0x40000000 => fail System.invalid;
+        spent=Time.elapsed(limit.start,now)?;
+        spent>=limit.duration => 0;
+        limit.duration-spent;
+    }
+    left(limit:Deadline)? noalloc = remaining(limit,Time.milliseconds()?)?;
+    capacity(pool:[u32])? noalloc = {
+        pool.size<8 => fail System.invalid;
+        (pool.size-3)/5;
+    }
+    init(edit pool:[u32])? noalloc = {
+        n=capacity(pool)?;
+        each i < pool.size { pool[i] -> 0; }
+        n;
+    }
+    _slot(pool:[u32],key)? noalloc = {
+        n=capacity(pool)?;
+        key==0 => fail System.invalid;
+        each i < n {
+            at=3+i*5;
+            pool[at]==key => at;
+        }
+        fail System.closed;
+    }
+    schedule(edit pool:[u32],now,delay,value)? noalloc = {
+        n=capacity(pool)?;
+        now>0x7fffffff or delay>=0x40000000 => fail System.invalid;
+        pool[1]!=0 => fail System.closed;
+        pool[2]==0xffffffff => fail System.exhausted;
+        each i < n {
+            at=3+i*5;
+            when pool[at]==0 {
+                key=pool[2]+1;
+                pool[2] -> key;
+                pool[at] -> key;
+                pool[at+1] -> waiting;
+                pool[at+2] -> now;
+                pool[at+3] -> delay;
+                pool[at+4] -> value;
+                true => key;
+            }
+        }
+        fail System.exhausted;
+    }
+    state(pool:[u32],key)? noalloc = pool[_slot(pool,key)?+1];
+    check(pool:[u32],key)? noalloc = {
+        current=state(pool,key)?;
+        current==cancelled => fail System.cancelled;
+        current==completed => fail System.closed;
+        current;
+    }
+    payload(pool:[u32],key)? noalloc = pool[_slot(pool,key)?+4];
+    // Round robin even when a repeating timer immediately reschedules itself.
+    poll(edit pool:[u32],now)? noalloc = {
+        n=capacity(pool)?;
+        now>0x7fffffff or pool[0]>=n => fail System.invalid;
+        each i < n {
+            index=(pool[0]+i)%n;
+            at=3+index*5;
+            when pool[at+1]==waiting and Time.expired(pool[at+2],now,pool[at+3])? {
+                pool[at+1] -> running;
+                pool[0] -> (index+1)%n;
+                true => pool[at];
+            }
+        }
+        0;
+    }
+    delayUntilNext(pool:[u32],now,maximum)? noalloc = {
+        n=capacity(pool)?;
+        now>0x7fffffff or maximum>=0x40000000 => fail System.invalid;
+        delay:=maximum;
+        each i < n {
+            at=3+i*5;
+            when pool[at+1]==waiting {
+                ms=remaining(Deadline(pool[at+2],pool[at+3]),now)?;
+                when ms<delay { delay -> ms; }
+            }
+        }
+        delay;
+    }
+    reschedule(edit pool:[u32],key,now,delay)? noalloc = {
+        at=_slot(pool,key)?;
+        now>0x7fffffff or delay>=0x40000000 => fail System.invalid;
+        pool[at+1]!=running and pool[at+1]!=parked => fail System.closed;
+        pool[at+1] -> waiting;
+        pool[at+2] -> now;
+        pool[at+3] -> delay;
+        key;
+    }
+    park(edit pool:[u32],key)? noalloc = {
+        at=_slot(pool,key)?;
+        pool[at+1]!=running => fail System.closed;
+        pool[at+1] -> parked;
+        key;
+    }
+    wake(edit pool:[u32],key,now)? noalloc = {
+        state(pool,key)?!=parked => fail System.invalid;
+        reschedule(edit pool,key,now,0)?;
+    }
+    cancel(edit pool:[u32],key)? noalloc = {
+        at=_slot(pool,key)?;
+        pool[at+1]>=completed => 0;
+        pool[at+1] -> cancelled;
+        1;
+    }
+    complete(edit pool:[u32],key,value)? noalloc = {
+        at=_slot(pool,key)?;
+        pool[at+1]>=completed => 0;
+        pool[at+1]!=running => fail System.invalid;
+        pool[at+4] -> value;
+        pool[at+1] -> completed;
+        1;
+    }
+    result(pool:[u32],key)? noalloc = {
+        at=_slot(pool,key)?;
+        pool[at+1]==cancelled => fail System.cancelled;
+        pool[at+1]!=completed => fail System.retry;
+        pool[at+4];
+    }
+    release(edit pool:[u32],key)? noalloc = {
+        at=_slot(pool,key)?;
+        pool[at+1]<completed => fail System.retry;
+        pool[at] -> 0;
+        pool[at+1] -> 0;
+        0;
+    }
+    stop(edit pool:[u32],abort:bool)? noalloc = {
+        n=capacity(pool)?;
+        pool[1] -> 1;
+        pending:=0;
+        each i < n {
+            at=4+i*5;
+            when pool[at]>0 and pool[at]<completed {
+                pending -> pending+1;
+                when abort { pool[at] -> cancelled; }
+            }
+        }
+        pending;
+    }
+}

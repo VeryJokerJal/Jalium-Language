@@ -1,0 +1,99 @@
+module UI.Workspace {
+    use System;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.Window;
+    use UI.Accessibility;
+    use UI.DataViews;
+    use Text;
+    use Memory;
+
+    // A navigation journal contains [current index, count, page IDs...].
+    // Visiting from the middle discards forward history. Keep the latest
+    // entries when the caller's buffer is full.
+    visit(edit journal:[u32],page)? noalloc = {
+        journal.size<3 or journal[1]>journal.size-2 => fail System.invalid;
+        pos=journal[0];n=journal[1];
+        n!=0 and pos>=n => fail System.invalid;
+        n!=0 and journal[pos+2]==page => page;
+        slot={n==0=>0;pos+1;};
+        when slot==journal.size-2 {
+            each i<slot-1 {journal[i+2] -> journal[i+3];}
+        }
+        at={slot==journal.size-2=>slot-1;slot;};
+        journal[0] -> at;journal[1] -> at+1;journal[at+2] -> page;
+        page;
+    }
+    navigate(edit journal:[u32],back:bool)? noalloc = {
+        journal.size<3 or journal[1]>journal.size-2 or journal[0]>=journal[1] => fail System.invalid;
+        pos=DataViews.move(journal[1],journal[0],back,false);
+        journal[0] -> pos;
+        journal[pos+2];
+    }
+    reorder(edit items:[u32],from,to)? noalloc = {
+        from>=items.size or to>=items.size => fail System.invalid;
+        item=items[from];
+        when to>from {each i<to-from {items[from+i] -> items[from+i+1];}}
+        when from>to {each i<from-to {items[from-i] -> items[from-i-1];}}
+        items[to] -> item;to;
+    }
+    // state = capture, anchor, initial position. Handles both axes.
+    drag(edit state:[u32],e:Window.Event,handle:Layout.Box,vertical:bool,current,low,high)? noalloc = {
+        state.size<3 or low>high or high>65535 => fail System.invalid;
+        p={vertical=>e.y;e.x;};
+        when e.kind==Window.resized or e.kind==Window.suspended or e.kind==Window.cancelled {state[0] -> 0;}
+        when e.kind==Window.pointerDown {
+            state[0] -> 0;
+            when Layout.contains(handle,e.x,e.y) {
+                state[0] -> 1;state[1] -> p;state[2] -> current;
+            }
+        }
+        state[0]==0 or e.kind!=Window.pointerMove and e.kind!=Window.pointerUp => Layout.constrain(current,low,high)?;
+        when e.kind==Window.pointerUp {state[0] -> 0;}
+        origin=state[1];v=state[2];
+        p>=origin => {p-origin>=high or v>=high-(p-origin)=>high;Layout.constrain(v+(p-origin),low,high)?;}
+        origin-p>=v => low;
+        Layout.constrain(v-(origin-p),low,high)?;
+    }
+    // Independent field storage. Only committed, valid UTF-8 is stored.
+    editCell(edit cells:[u8],stride,index,text:[u8])? noalloc = {
+        stride<2 or stride>256 or index>=cells.size/stride => fail System.invalid;
+        text.size>=stride => fail System.exhausted;
+        !Text.validateUtf8(text) => fail System.invalid;
+        each c in text {c==0=>fail System.invalid;}
+        start=index*stride;
+        do Memory.copy(edit cells[start+1..start+stride],text)?;
+        cells[start] -> text.size;text.size;
+    }
+    cellText(edit dst:[u8],cells:[u8],stride,index)? noalloc = {
+        stride<2 or stride>256 or index>=cells.size/stride => fail System.invalid;
+        start=index*stride;n=cells[start];
+        n>=stride => fail System.invalid;
+        Memory.copy(edit dst,cells[start+1..start+n+1])?;
+    }
+    // A tab strip with an optional close button. IDs: base+2*i, base+2*i+1.
+    dockTab(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,active:bool,close:bool,name:[u8])? noalloc = {
+        b.width<56 or b.height<32 or id==0 or id>65534 => fail System.invalid;
+        gap={close=>32;0;};
+        fill={active=>s.control;s.base;};
+        flags={active=>Accessibility.selected|Accessibility.bold;0;};
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,6,fill)?;
+        when active {do Drawing.rect(edit frame,b.x+4,b.y+b.height-3,b.width-8,3,s.accent)?;}
+        do Controls.add(edit tree,id,parent,Accessibility.tab,flags|Accessibility.centered,Layout.Box(b.x,b.y,b.width-gap,b.height))?;
+        do Controls.emit(tree,edit frame,id,14,s.text,name,"")?;
+        when close {
+            do Controls.add(edit tree,id+1,parent,Accessibility.button,Accessibility.centered,Layout.Box(b.x+b.width-32,b.y,32,b.height))?;
+            do Controls.emit(tree,edit frame,id+1,16,s.secondary,"×","关闭标签页")?;
+        }
+        id;
+    }
+    border(edit frame:[u8],b:Layout.Box,weight,radius,edge,fill)? noalloc = {
+        weight==0 or weight>=b.width/2 or weight>=b.height/2 or radius>b.width/2 or radius>b.height/2 => fail System.invalid;
+        c=Layout.inset(b,weight)?;
+        inner={radius>weight=>radius-weight;0;};
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,radius,edge)?;
+        Drawing.rounded(edit frame,c.x,c.y,c.width,c.height,inner,fill)?;
+    }
+}

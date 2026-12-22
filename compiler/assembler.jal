@@ -1,0 +1,137 @@
+// JAS in Jalium. Addresses and chain heads are offsets plus one. A zero
+// means undefined or empty. Each name omits the one-byte token prefix.
+object Label(address, head, length) {
+    width() = length;
+    pending() = head;
+    target() = address;
+    define(at)? -> {
+        address != 0 => fail 65;
+        address -> at + 1;
+    }
+    refer(at) -> { head -> at + 1; }
+}
+maxName = 247;
+maxLabels = 4095;
+buffer spelling[maxName + 1];
+list labels[maxLabels]:Label;
+buffer names[maxName * maxLabels];
+buffer symbols[8192]:u32;
+buffer image[7 << 20];
+
+hexValue(ch)? = {
+    ch >= '0' and ch <= '9' => ch - '0';
+    lower = ch | 32;
+    lower >= 'a' and lower <= 'f' => lower - 'a' + 10;
+    fail 65;
+}
+
+first() [comment = 0] = {
+    ch = read;
+    ch == 256 => ch;
+    ch == '\n' => next 0;
+    comment == 1 => next 1;
+    ch <= ' ' => next 0;
+    ch == '#' => next 1;
+    ch;
+}
+
+token()? [ch = first(), length = 0] = {
+    ch < '!' or ch >= 256 => length;
+    length == spelling.size => fail 65;
+    spelling[length] -> ch;
+    next read, length + 1;
+}
+
+nameStart(slot) = slot * maxName;
+
+// Store slot+1 in a separate index. The table is always at most half
+// full. The hash chooses a starting position, never symbol identity.
+findSymbol(known:[Label], word:[u8]) = {
+    hash := 0;
+    each byte in word { hash -> hash *% 131 +% byte; }
+    probe [at = hash & (symbols.size - 1)] = {
+        entry = symbols[at];
+        entry == 0 => {
+            symbols[at] -> known.size + 1;
+            known.size;
+        }
+        slot = entry - 1;
+        when known[slot].width() == word.size + 1 {
+            start = nameStart(slot);
+            names[start..start + word.size] == word => slot;
+        }
+        next (at + 1) & (symbols.size - 1);
+    };
+    probe;
+}
+
+patch(edit output:[u8], slot) [ref = labels[slot].pending()] = {
+    ref == 0 => 0;
+    at = ref - 1;
+    link = output[at:le32];
+    address := labels[slot].target() - 1;
+    each i < 7 {
+        output[at + 6 - i] -> address % 10 + '0';
+        address -> address / 10;
+    }
+    next link;
+}
+
+assemble()? [cursor = 0] = {
+    length = token()?;
+    length == 0 => {
+        each slot, label in labels {
+            label.target() == 0 => fail 66;
+            do patch(edit image[0..cursor], slot);
+        }
+        write from image[0..cursor];
+        0;
+    }
+    op = spelling[0];
+    op == '\'' => {
+        cursor + length > image.size => fail 70;
+        copy spelling[1..length] into image[cursor];
+        image[cursor + length - 1] -> ' ';
+        next cursor + length;
+    }
+    length == 1 => fail 65;
+    op == '=' => {
+        length % 2 == 0 => fail 65;
+        count = length / 2;
+        cursor + count > image.size => fail 70;
+        each i < count {
+            high = hexValue(spelling[1 + 2 * i])?;
+            low = hexValue(spelling[2 + 2 * i])?;
+            image[cursor + i] -> high * 16 + low;
+        }
+        next cursor + count;
+    }
+
+    slot = findSymbol(labels, spelling[1..length]);
+    when slot == labels.size {
+        labels[] -> Label(0, 0, length) else fail 65;
+        copy spelling[1..length] into names[nameStart(slot)];
+    }
+    op == ':' => {
+        edit labels[slot].define(cursor)?;
+        next cursor;
+    }
+    cursor + 8 > image.size => fail 70;
+    suffix = {
+        op == '&' => '(';
+        op == '>' => '_';
+        op == '@' => ' ';
+        0;
+    };
+    suffix == 0 => fail 65;
+    image[cursor:le32] -> labels[slot].pending();
+    edit labels[slot].refer(cursor);
+    image[cursor + 7] -> suffix;
+    next cursor + 8;
+}
+
+main noalloc = {
+    labels.size -> 0;
+    each i < symbols.size { symbols[i] -> 0; }
+    assemble()?;
+}

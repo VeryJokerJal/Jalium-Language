@@ -1,0 +1,77 @@
+accessCode(b:L.Box,s:W.Style)? noalloc = {
+    box=center(b,296,min(b.height,260));
+    line=L.Box(box.x,box.y,box.width,30);
+    n=E.mask(edit masked,secret[0..options[20]])?;
+    when n==0 {do caption(110,line,14,s.secondary,"数字密码")?;}
+    when n!=0 {do caption(110,line,17,s.text,masked[0..n])?;}
+    isType("PasswordBoxView")=> {
+        do button(121,center(b,140,36),s,true,"输入一位")?;
+        button(131,L.Box(box.x,box.y+box.height-36,box.width,36),s,false,"退格")?;
+    }
+    keys=L.Box(box.x,box.y+34,box.width,box.height-34);
+    each i<10 {
+        digits[0] -> 48+i;
+        pos=pick(i==0,10,i+11)%12;
+        do button(120+i,L.grid(keys,3,4,pos,4)?,s,false,digits[0..1])?;
+    }
+    do button(130,L.grid(keys,3,4,9,4)?,s,false,"清空")?;
+    button(131,L.grid(keys,3,4,11,4)?,s,false,"退格")?;
+}
+terminal(b:L.Box,s:W.Style)? noalloc = {
+    body=L.Box(b.x,b.y,b.width,b.height-48);
+    do pill(body,10,0xff142c26)?;
+    inside=L.inset(body,8)?;
+    rows=inside.height/24;
+    seen:=0;start:=0;
+    each j<options[21] {
+        i=options[21]-j-1;
+        when scrollback[i]==10 {seen -> seen+1;}
+        when seen==rows+1 and start==0 {start -> i+1;}
+    }
+    at:=start;line:=0;
+    each i<options[21]-start {
+        end=start+i;
+        when scrollback[end]==10 {
+            when end>at {do label(150+line,L.Box(inside.x,inside.y+line*24,inside.width,24),14,0xffa1efc5,scrollback[at..end])?;}
+            at -> end+1;line -> line+1;
+        }
+    }
+    isType("TerminalView")=>num(224,L.Box(b.x,b.y+b.height-38,b.width,34),14,s.secondary,options[21])?;
+    do field(120,L.Box(b.x,b.y+b.height-38,b.width-70,38),s,"输入文本")?;
+    button(121,L.Box(b.x+b.width-64,b.y+b.height-38,64,38),s,true,"写入")?;
+}
+hexView(b:L.Box,s:W.Style)? noalloc = {
+    box=L.Box(b.x,b.y,b.width,b.height-46);
+    each i<16 {
+        do E.hexByte(edit digits,bufferBytes[i])?;
+        do item(130+i,L.grid(box,4,4,i,4)?,s,i==options[22],digits[0..2])?;
+    }
+    isType("HexEditorTextView")=> {
+        do E.hexByte(edit pair,bufferBytes[options[22]])?;
+        caption(244,L.Box(b.x,b.y+b.height-38,b.width,36),15,s.text,pair[0..2])?;
+    }
+    line=L.Box(b.x,b.y+b.height-38,b.width-88,38);
+    do field(120,line,s,"两位十六进制数")?;
+    ok=indexState[10]==2;
+    W.button(edit tree,edit frame,121,1,pick(ok,0,A.disabled),L.Box(b.x+b.width-82,line.y,82,38),s,ok,"写入字节","")?;
+}
+toolEvent(id)? noalloc = {
+    when isType("PasswordBox") or isType("PasswordBoxView") {
+        when id>=120 and id<=129 and options[20]<12 {secret[options[20]] -> 48+id-120;options[20] -> options[20]+1;}
+        when id==130 {do Memory.fill(edit secret,0)?;options[20] -> 0;}
+        when id==131 {n=E.eraseLast(edit secret,options[20])?;options[20] -> n;}
+    }
+    when (isType("Terminal") or isType("TerminalView")) and id==121 {
+        n=E.writeLine(edit scrollback,options[21],value[0..indexState[10]]) catch err=>options[21];
+        options[21] -> n;
+        do setValue("")?;
+    }
+    when isType("HexEditor") or isType("HexEditorTextView") {
+        when id>=130 and id<146 {options[22] -> id-130;do E.hexByte(edit pair,bufferBytes[id-130])?;do setValue(pair)?;}
+        when id==121 {
+            result=E.editByte(edit bufferBytes,options[22],value[0..indexState[10]]) catch err=>256;
+            when result==256 {do setValue("")?;}
+        }
+    }
+    0;
+}

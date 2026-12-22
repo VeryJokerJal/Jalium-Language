@@ -1,0 +1,53 @@
+module IO.Directory {
+    use System;
+    use IO.File;
+    use Binary;
+    use Encoding;
+
+    record Entry(after,start,end,format);
+    open(path:[u8])? noalloc = File._open(path,3)?;
+    close(dir:File.Handle)? noalloc = File.close(dir)?;
+    dispose(dir:File.Handle) noalloc = File.dispose(dir);
+    // A page is borrowed until the next read. Zero bytes means end.
+    readPage(dir:File.Handle,edit dst:[u8])? noalloc = {
+        dst.size<4096 => fail System.exhausted;
+        System.checked(host(29,dir.key,edit dst))?;
+    }
+    _record(page:[u8],at,os)? noalloc = {
+        at>page.size or page.size-at<4 => fail System.invalid;
+        left=page.size-at;
+        os==System.windows => {
+            left<104 => fail System.invalid;
+            step=page[at:le32];
+            bytes=page[at+60:le32];
+            span={ step==0 => left; step; };
+            span<104 or span>left or bytes>span-104 or bytes%2!=0 => fail System.invalid;
+            Entry(at+span,at+104,at+104+bytes,Encoding.utf16LE);
+        }
+        os==System.macOS or os==System.linux => {
+            left<20 => fail System.invalid;
+            size=Binary.read16LE(page,at+16)?;
+            skip={os==System.macOS => 21; 19;};
+            size<=skip or size>left => fail System.invalid;
+            end [i=at+skip] = {
+                i==at+size => fail System.invalid;
+                page[i]==0 => i;
+                next i+1;
+            };
+            Entry(at+size,at+skip,end,Encoding.utf8);
+        }
+        // Wasm adapters pack each name as u32 byte count + UTF-8.
+        len=page[at:le32];
+        len>left-4 => fail System.invalid;
+        Entry(at+4+len,at+4,at+4+len,Encoding.utf8);
+    }
+    entry(page:[u8],at)? noalloc = {
+        item=_record(page,at,System.platform())?;
+        item.end==item.start => fail System.invalid;
+        item;
+    }
+    nameInto(edit dst:[u8],page:[u8],item:Entry)? noalloc = {
+        item.start>item.end or item.end>page.size => fail System.invalid;
+        Encoding.transcode(edit dst,page[item.start..item.end],item.format,Encoding.utf8)?;
+    }
+}

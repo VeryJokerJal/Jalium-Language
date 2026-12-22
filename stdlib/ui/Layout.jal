@@ -1,0 +1,60 @@
+module UI.Layout {
+    use System;
+    record Box(x,y,width,height);
+    record Size(width,height);
+    record Range(first,end);
+    constrain(n,low,high)? noalloc = {
+        low>high => fail System.invalid;
+        n<low => low;
+        n>high => high;
+        n;
+    }
+    measure(w,h,minW,minH,maxW,maxH)? noalloc = Size(constrain(w,minW,maxW)?,constrain(h,minH,maxH)?);
+    inset(b:Box,pad)? noalloc = {
+        pad>b.width/2 or pad>b.height/2 => fail System.invalid;
+        Box(b.x+pad,b.y+pad,b.width-2*pad,b.height-2*pad);
+    }
+    contains(b:Box,x,y) noalloc = x>=b.x and y>=b.y and x-b.x<b.width and y-b.y<b.height;
+    intersect(a:Box,b:Box)? noalloc = {
+        x={a.x>b.x=>a.x;b.x;};
+        y={a.y>b.y=>a.y;b.y;};
+        right=constrain(a.x+a.width,0,b.x+b.width)?;
+        bottom=constrain(a.y+a.height,0,b.y+b.height)?;
+        x>=right or y>=bottom => Box(x,y,0,0);
+        Box(x,y,right-x,bottom-y);
+    }
+    // Round cumulative edges, so the last cell ends exactly at the far edge.
+    _axis(length,count,index,gap)? noalloc = {
+        length>65535 or count==0 or count>65535 or index>=count or gap>65535 => fail System.invalid;
+        used=gap*(count-1);
+        used>length => fail System.invalid;
+        free=length-used;
+        Range(index*gap+index*free/count,index*gap+(index+1)*free/count);
+    }
+    grid(b:Box,columns,rows,index,gap)? noalloc = {
+        columns==0 => fail System.invalid;
+        x=_axis(b.width,columns,index%columns,gap)?;
+        y=_axis(b.height,rows,index/columns,gap)?;
+        Box(b.x+x.first,b.y+y.first,x.end-x.first,y.end-y.first);
+    }
+    row(b:Box,count,index,gap)? noalloc = grid(b,count,1,index,gap)?;
+    column(b:Box,count,index,gap)? noalloc = grid(b,1,count,index,gap)?;
+    split(b:Box,position,gap,second:bool)? noalloc = {
+        position>b.width or gap>b.width-position => fail System.invalid;
+        second => Box(b.x+position+gap,b.y,b.width-position-gap,b.height);
+        Box(b.x,b.y,position,b.height);
+    }
+    scroll(count,item,viewport,offset)? noalloc = {
+        item==0 => fail System.invalid;
+        length=count*item;
+        viewport>=length => 0;
+        constrain(offset,0,length-viewport)?;
+    }
+    visible(count,item,viewport,offset)? noalloc = {
+        start=scroll(count,item,viewport,offset)?;
+        viewport==0 => Range(start/item,start/item);
+        end=constrain(start+viewport,0,count*item)?;
+        end%item==0 => Range(start/item,end/item);
+        Range(start/item,end/item+1);
+    }
+}

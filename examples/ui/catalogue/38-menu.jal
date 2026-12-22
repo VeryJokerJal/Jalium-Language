@@ -1,0 +1,105 @@
+soloMenu() noalloc = isType("MenuItem") or isType("MenuBarItem") or isType("MenuFlyoutItem") or isType("RibbonMenuItem") or isType("RibbonApplicationMenuItem") or isType("RibbonGalleryItem") or isType("RibbonGalleryCategory") or isType("RibbonTab") or isType("RibbonGroup") or isType("RibbonContextualTabGroup");
+specialMenu(b:L.Box,s:W.Style)? noalloc = {
+    on=model[0]!=0;
+    box=center(b,256,42);
+    isType("MenuItem")=>F.row(edit tree,edit frame,200,1,A.menuItem,pick(on,A.selected,0),box,s,0,"保存       Ctrl + S")?;
+    isType("MenuBarItem")=> {
+        bar=L.Box(b.x,b.y,90,36);
+        do button(200,bar,s,on,"文件")?;
+        when on {do U.menu(edit tree,edit frame,201,1,L.Box(b.x,b.y+40,148,min(100,b.height-40)),s,"新建\n打开")?;}
+        0;
+    }
+    isType("MenuFlyoutItem")=> {
+        do pill(box,6,s.track)?;
+        do dot(box.x+16,box.y+21,5,pick(on,s.accent,s.border))?;
+        F.row(edit tree,edit frame,200,1,A.menuItem,A.centered,box,s,0,"置顶")?;
+    }
+    isType("RibbonMenuItem")=> {
+        do mark(familyTable,box.x+6,box.y+21,s.accent,s.control)?;
+        item(200,L.Box(box.x+28,box.y,box.width-28,box.height),s,on,"插入表格")?;
+    }
+    isType("RibbonApplicationMenuItem")=>button(200,center(b,200,56),s,on,"另存副本")?;
+    isType("RibbonGalleryItem")=> {
+        patch=center(b,106,106);
+        do X.border(edit frame,patch,pick(on,5,1),10,s.accent,s.base)?;
+        do dot(patch.x+53,patch.y+38,20,0xffeab033)?;
+        node(200,A.button,A.centered|A.selectable|pick(on,A.selected,0),L.Box(patch.x,patch.y+62,patch.width,34),14,s.text,"琥珀","")?;
+    }
+    isType("RibbonGalleryCategory")=> {
+        do V.treeItem(edit tree,edit frame,200,1,L.Box(b.x,b.y,b.width,40),s,0,false,!on,"主题色")?;
+        when !on {
+            each i<5 {
+                tile=L.row(L.Box(b.x,b.y+50,b.width,56),5,i,6)?;
+                do pill(tile,5,colorData[i])?;
+                len=Convert.formatInto(edit digits,i+1)?;
+                do node(220+i,A.button,A.centered,tile,15,s.control,digits[0..len],"选择颜色")?;
+            }
+        }
+        do rect(b.x,b.y+b.height-16,b.width,12,colorData[model[8]%5])?;
+        0;
+    }
+    isType("RibbonTab")=>X.dockTab(edit tree,edit frame,200,1,center(b,124,42),s,on,false,"设计")?;
+    isType("RibbonGroup")=> {
+        do pill(center(b,204,120),7,s.base)?;
+        do F.choice(edit tree,edit frame,200,1,0,center(b,166,40),s,F.toggleButton,on,"对齐网格")?;
+        Z.divider(edit tree,edit frame,246,1,L.Box(b.x,b.y+b.height-32,b.width,26),s,"排列")?;
+    }
+    do F.choice(edit tree,edit frame,200,1,0,L.Box(b.x,b.y,b.width,40),s,F.checkBox,on,"选择图片")?;
+    when on {do U.tabs(edit tree,edit frame,220,1,L.Box(b.x,b.y+50,b.width,40),s,"格式\n裁切",model[8]%2)?;}
+    0;
+}
+menuParts(b:L.Box,s:W.Style)? noalloc = {
+    isType("CommandBarFlyout") => {
+        anchor=L.Box(b.x,b.y,min(142,b.width),34);
+        do button(200,anchor,s,model[0]==0,"文字格式")?;
+        model[0]!=0=>0;
+        popup=L.Box(b.x,b.y+38,min(336,b.width),min(138,b.height-38));
+        do X.border(edit frame,popup,1,8,s.border,s.base)?;
+        commandRow(L.inset(popup,8)?,s)?;
+    }
+    isType("ToolBarPanel") => commandRow(center(b,b.width,94),s)?;
+    isType("ToolBarLayoutPanel") => commandRow(center(b,264,132),s)?;
+    isType("ToolBarTray") => {
+        do Z.divider(edit tree,edit frame,290,1,L.Box(b.x,b.y,b.width,34),s,"文字工具")?;
+        commandRow(L.Box(b.x,b.y+40,b.width,b.height-40),s)?;
+    }
+    isType("WindowCommandBar")=> {
+        do pill(L.Box(b.x,b.y,b.width,46),6,s.track)?;
+        commandRow(L.inset(b,5)?,s)?;
+    }
+    isType("RibbonQuickAccessToolBar")=> {
+        box=center(b,215,40);
+        do button(120,L.row(box,3,0,3)?,s,(options[0]&1)!=0,"保存")?;
+        do button(121,L.row(box,3,1,3)?,s,(options[0]&2)!=0,"撤销")?;
+        button(124,L.row(box,3,2,3)?,s,false,"清除")?;
+    }
+    isType("ToolBar")=>commandRow(center(b,min(420,b.width),140),s)?;
+    isType("ToolBarOverflowPanel")=> {
+        do item(123,L.Box(b.x,b.y,b.width,36),s,(options[0]&4)!=0,"强调文字")?;
+        button(124,L.Box(b.x,b.y+40,b.width,36),s,false,"清除样式")?;
+    }
+    menus(b,s)?;
+}
+navPart(b:L.Box,s:W.Style)? noalloc = {
+    isType("NavigationViewItemHeader")=> {
+        do V.treeItem(edit tree,edit frame,200,1,L.Box(b.x,b.y,b.width,38),s,0,false,model[0]==0,"个人设置")?;
+        when model[0]==0 {do item(220,L.Box(b.x+20,b.y+42,b.width-20,38),s,model[8]==0,"常规")?;}
+        0;
+    }
+    isType("NavigationViewItemSeparator")=> {
+        do item(220,L.Box(b.x,b.y,b.width,36),s,model[8]==0,"文档")?;
+        do B.separator(edit frame,b,s.border,false)?;
+        item(221,L.Box(b.x,b.y+b.height-36,b.width,36),s,model[8]==1,"偏好设置")?;
+    }
+    isType("NavigationViewItem")=> {
+        box=center(b,240,44);
+        do mark(familyLayout,box.x+10,box.y+22,s.accent,s.control)?;
+        item(200,L.Box(box.x+36,box.y,box.width-36,44),s,model[0]==0,"工作区")?;
+    }
+    isType("TabItem")=>X.dockTab(edit tree,edit frame,200,1,center(b,172,42),s,model[11]!=0,false,"文档 1")?;
+    isType("DockTabChrome")=> {
+        model[11]==0=>button(210,center(b,108,36),s,true,"重新打开")?;
+        X.dockTab(edit tree,edit frame,200,1,center(b,188,40),s,true,true,"资源管理器")?;
+    }
+    tabs(b,s)?;
+}

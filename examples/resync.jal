@@ -1,0 +1,36 @@
+// First byte sets the input block size (1..255). Print accepted sequence IDs.
+// Each frame is A5, length (0..240), sequence ID, payload and an 8-bit sum.
+buffer bytes[512];
+
+scan(block) [lo = 0, hi = 0, eof = false] = {
+    lo == hi and eof => 0;
+    available = hi - lo;
+    available > 0 and bytes[lo] != 0xA5 => next lo + 1, hi, eof;
+
+    when available >= 2 {
+        size = bytes[lo + 1];
+        size > 240 => next lo + 1, hi, eof;
+        available >= size + 4 => {
+            id = bytes[lo + 2];
+            sum := size + id;
+            begin = lo + 3;
+            end = begin + size;
+            each i in begin..end { sum -> sum + bytes[i]; }
+            (sum & 255) != bytes[end] => next lo + 1, hi, eof;
+            print id;
+            next end + 1, hi, eof;
+        }
+    }
+
+    // A truncated candidate may contain another complete frame.
+    eof => next lo + 1, hi, eof;
+    copy bytes[lo..hi] into bytes;
+    n = read into bytes[available..available + block];
+    next 0, available + n, n < block;
+}
+
+main = {
+    block = read;
+    block == 0 or block == 256 => 65;
+    scan(block);
+}

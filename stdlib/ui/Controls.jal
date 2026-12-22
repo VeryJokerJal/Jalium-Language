@@ -1,0 +1,148 @@
+module UI.Controls {
+    use System;
+    use UI.Layout;
+    use UI.Accessibility;
+
+    // The caller owns one table per window. A row stores identity, parent row,
+    // role, inherited flags, geometry and the effective ancestor clip.
+    stride = 12;
+    begin(edit tree:[u32])? noalloc = {
+        tree.size<1+stride => fail System.exhausted;
+        tree[0] -> 0;
+        (tree.size-1)/stride;
+    }
+    count(tree:[u32])? noalloc = {
+        tree.size==0 or tree[0]>(tree.size-1)/stride => fail System.invalid;
+        tree[0];
+    }
+    find(tree:[u32],id)? noalloc = {
+        n=count(tree)?;
+        each i<n { tree[1+i*stride]==id => 1+i*stride; }
+        0;
+    }
+    _box(tree:[u32],at) noalloc = Layout.Box(tree[at],tree[at+1],tree[at+2],tree[at+3]);
+    _put(edit tree:[u32],at,b:Layout.Box) noalloc = {
+        tree[at] -> b.x;
+        tree[at+1] -> b.y;
+        tree[at+2] -> b.width;
+        tree[at+3] -> b.height;
+        0;
+    }
+    add(edit tree:[u32],id,parent,role,flags,b:Layout.Box)? noalloc = {
+        n=count(tree)?;
+        at=1+n*stride;
+        tree.size-at<stride or n>=512 => fail System.exhausted;
+        id==0 or id>65535 or role==0 or role>Accessibility.saveText or flags>255 => fail System.invalid;
+        find(tree,id)?!=0 => fail System.exists;
+        p=find(tree,parent)?;
+        parent!=0 and p==0 => fail System.missing;
+        inherited={p==0=>0;tree[p+3]&(Accessibility.hidden|Accessibility.disabled);};
+        clip={p==0=>b;Layout.intersect(b,_box(tree,p+8))?;};
+        tree[at] -> id;
+        tree[at+1] -> p;
+        tree[at+2] -> role;
+        tree[at+3] -> flags|inherited;
+        do _put(edit tree,at+4,b);
+        do _put(edit tree,at+8,clip);
+        tree[0] -> n+1;
+        at;
+    }
+    // Query geometry from the last completed layout during event dispatch.
+    bounds(tree:[u32],id)? noalloc = {
+        at=find(tree,id)?;
+        at==0 => fail System.missing;
+        _box(tree,at+4);
+    }
+    visibleBox(tree:[u32],id)? noalloc = {
+        at=find(tree,id)?;
+        at==0 => fail System.missing;
+        _box(tree,at+8);
+    }
+    flagsOf(tree:[u32],id)? noalloc = {
+        at=find(tree,id)?;
+        at==0 => fail System.missing;
+        tree[at+3];
+    }
+    parentOf(tree:[u32],id)? noalloc = {
+        at=find(tree,id)?;
+        at==0 => fail System.missing;
+        p=tree[at+1];
+        p==0 => 0;
+        tree[p];
+    }
+    _enabled(tree:[u32],at) noalloc = (tree[at+3]&65)==0 and tree[at+10]!=0 and tree[at+11]!=0;
+    accepts(tree:[u32],id)? noalloc = {
+        at=find(tree,id)?;
+        at!=0 and _enabled(tree,at) and Accessibility.focusable(tree[at+2]);
+    }
+    hit(tree:[u32],x,y)? noalloc = {
+        n=count(tree)?;
+        each i<n {
+            at=1+(n-1-i)*stride;
+            _enabled(tree,at) and Accessibility.focusable(tree[at+2]) and Layout.contains(_box(tree,at+8),x,y) => tree[at];
+        }
+        0;
+    }
+    traverse(tree:[u32],id,reverse:bool)? noalloc = {
+        n=count(tree)?;
+        p=find(tree,id)?;
+        start={p!=0=>(p-1)/stride;reverse=>0;n;};
+        each i<n {
+            index={reverse=>(start+n-1-i)%n;(start+i+1)%n;};
+            at=1+index*stride;
+            _enabled(tree,at) and Accessibility.focusable(tree[at+2]) => tree[at];
+        }
+        0;
+    }
+    emit(tree:[u32],edit frame:[u8],id,size,color,name:[u8],value:[u8])? noalloc = {
+        at=find(tree,id)?;
+        at==0 => fail System.missing;
+        (tree[at+3]&Accessibility.hidden)!=0 => 0;
+        Accessibility.node(edit frame,id,parentOf(tree,id)?,tree[at+2],tree[at+3],_box(tree,at+4),size,color,name,value)?;
+    }
+    // Virtualized list rows use viewport-relative slots, independent of
+    // the logical index. Only the half-open visible interval creates nodes.
+    list(edit tree:[u32],parent,baseId,items,itemHeight,offset,selected)? noalloc = {
+        p=find(tree,parent)?;
+        p==0 or baseId==0 or baseId>65535 => fail System.invalid;
+        box=_box(tree,p+4);
+        first=Layout.scroll(items,itemHeight,box.height,offset)?;
+        rows=Layout.visible(items,itemHeight,box.height,first)?;
+        total=rows.end-rows.first;
+        n=count(tree)?;
+        total>512-n or total>(tree.size-1)/stride-n or total>65536-baseId => fail System.exhausted;
+        each i<total {find(tree,baseId+i)?!=0 => fail System.exists;}
+        each i<total {
+            index=rows.first+i;
+            start=index*itemHeight;
+            top={start<first=>0;start-first;};
+            end=Layout.constrain(start+itemHeight-first,0,box.height)?;
+            flags={index==selected=>Accessibility.selected;0;};
+            do add(edit tree,baseId+i,parent,Accessibility.item,flags,Layout.Box(box.x,box.y+top,box.width,end-top))?;
+        }
+        rows;
+    }
+    // Branches use a parent ID for every entry and a parallel expanded bit.
+    // Parent indices are one-based and strictly precede children.
+    treeVisible(parents:[u32],expanded:[u32],index)? noalloc [i=index] = {
+        parents.size!=expanded.size or i>=parents.size => fail System.invalid;
+        p=parents[i];
+        p==0 => true;
+        p>i => fail System.invalid;
+        expanded[p-1]==0 => false;
+        next p-1;
+    }
+    // Wrap keyboard selection within a menu or tab group, skipping disabled entries.
+    adjacent(tree:[u32],id,backwards:bool)? noalloc = {
+        at=find(tree,id)?;
+        at==0 => fail System.missing;
+        n=count(tree)?;
+        index=(at-1)/stride;
+        each i<n {
+            pos={backwards=>(index+n-1-i)%n;(index+i+1)%n;};
+            target=1+pos*stride;
+            tree[target+1]==tree[at+1] and tree[target+2]==tree[at+2] and _enabled(tree,target) => tree[target];
+        }
+        0;
+    }
+}

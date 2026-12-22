@@ -1,0 +1,955 @@
+
+// Scratch is reused between statements. A monotonically increasing stamp
+// detects repeated reads/writes without clearing the slot tables each time.
+ruleMode() = mem[8196:le32];
+hole() = mem[8200:le32];
+pendingEnd() = mem[8208:le32];
+stamp() = mem[8224:le32];
+ruleEnd() = mem[8232:le32];
+
+beginRule(mode, looping) = {
+    mem[8196:le32] -> mode;
+    mem[8200:le32] -> 0;
+    mem[8204:le32] -> 12288;
+    mem[8208:le32] -> 9216;
+    mem[8212:le32] -> localCount();
+    mem[8216:le32] -> 16384;
+    mem[8220:le32] -> 0;
+    mem[8224:le32] -> stamp() + 1;
+    mem[8236:le32] -> looping;
+    0;
+}
+markWrite(id) = {
+    kind(id) == 0 => failUnknown();
+    kind(id) > 2 => failReadonly();
+    ctx = mem[8236:le32];
+    ctx != 0 and !stateMember(ctx, id) => failStateTarget();
+    ctx == 0 and flags(id) == 0 => {
+        owner = methodOwner();
+        when owner != 0 {
+            slot(id) > 128 + arity() - flags(owner) => failObjectAction();
+        }
+        failReadonly();
+    }
+    at = 10240 + slot(id) * 4;
+    mem[at:le32] == stamp() => failRuleTwice();
+    mem[at + 1024:le32] == stamp() => failRuleRead();
+    mem[at:le32] -> stamp();
+    slot(id);
+}
+markRead(index) = {
+    at = 10240 + index * 4;
+    mem[at:le32] == stamp() => failRuleRead();
+    mem[at + 1024:le32] -> stamp();
+    0;
+}
+pending(index, ref) = {
+    at = pendingEnd();
+    at >= 10240 => failTooLarge();
+    mem[at:le32] -> index;
+    mem[at + 4:le32] -> ref;
+    mem[8208:le32] -> at + 8;
+    0;
+}
+commit() = {
+    each i < (pendingEnd() - 9216) / 8 {
+        do emit(115, mem[pendingEnd() - (i + 1) * 8:le32]);
+    }
+    0;
+}
+
+// Fold only side-effect-free updates to the same slot with no intervening
+// instruction or control-flow boundary. A zero sum disappears entirely.
+foldUpdate(start, index, amount) = {
+    adjacent = mem[300:le32] == start and mem[304:le32] == index;
+    first = { adjacent => mem[308:le32]; start; };
+    delta = { adjacent => mem[312:le32] +% amount; amount; };
+    mem[152:le32] -> first;
+    mem[304:le32] -> index;
+    mem[308:le32] -> first;
+    mem[312:le32] -> delta;
+    when delta != 0 { do emitDelta(index, delta); }
+    mem[300:le32] -> here();
+    0;
+}
+emitDelta(index, delta) = {
+    delta < 4096 => emit(65, delta * 256 + index);
+    0 -% delta < 4096 => emit(65, (0 -% delta) * 256 + index + 1048576);
+    do emit(103, index);
+    do emit(105, delta);
+    do simple(43);
+    emit(115, index);
+}
+// A chain reading one local and applying only literal operations has no
+// other observers. Keep its value live until the final store. Each P holds
+// two 13-bit immediates with 3-bit operation selectors. Zero is an add of 0.
+stepWord(at) = {
+    opcode(at) != 105 or operand(at) > 8191 => 65536;
+    op = opcode(at + 5);
+    op == 43 => operand(at);
+    op == 45 => operand(at) + 8192;
+    op == 42 => operand(at) + 16384;
+    op == 38 => operand(at) + 24576;
+    op == 124 => operand(at) + 32768;
+    op == 94 => operand(at) + 40960;
+    op == 5 => operand(at) + 49152;
+    op == 6 => operand(at) + 57344;
+    65536;
+}
+packChain(start, index) = {
+    count = (here() - start - 5) / 10;
+    each i < count { stepWord(start + 5 + 10 * i) > 65535 => commit(); }
+    adjacent = mem[300:le32] == start and mem[304:le32] == index + 256;
+    mem[152:le32] -> start;
+    when adjacent { mem[152:le32] -> start - 5; }
+    when !adjacent { do emit(71, index); }
+    each i < (count + 1) / 2 {
+        at = start + 5 + i * 20;
+        a = stepWord(at);
+        b = { i * 2 + 1 < count => stepWord(at + 10); 0; };
+        do emit(80, a | (b << 16));
+    }
+    do emit(83, index);
+    mem[300:le32] -> here();
+    mem[304:le32] -> index + 256;
+    0;
+}
+// A separate slot (including an inlined object field) can feed the
+// accumulator directly. Never forward through a read of the updated slot.
+// Bit 15 distinguishes a second local operation from a literal step.
+packSlot(start, index, size) = {
+    size != 15 and size != 25 or methodOwner() != 0 => commit();
+    other = operand(start + 5);
+    op = opcode(start + 10);
+    other == index or op != 43 and op != 45 and op != 42 and op != 38
+        and op != 124 and op != 94 and op != 5 and op != 6 => commit();
+    extra = { size == 25 => stepWord(start + 15); 0; };
+    extra > 65535 => commit();
+    code = other + op * 256;
+    adjacent = mem[300:le32] == start and mem[304:le32] == index + 512;
+    mem[152:le32] -> start;
+    when adjacent { mem[152:le32] -> start - 5; }
+    when !adjacent { do emit(103, index); }
+    pair = adjacent and extra == 0 and opcode(start - 10) == 130 and operand(start - 10) < 32768;
+    when pair { do fix(start - 10, operand(start - 10) + 32768 + (code << 16)); }
+    when !pair { do emit(130, code + (extra << 16)); }
+    do emit(115, index);
+    mem[300:le32] -> here();
+    mem[304:le32] -> index + 512;
+    0;
+}
+// Two adjacent writes to the same local with no observer in between.
+// With unsigned monotone arithmetic a successful combined update proves
+// the earlier one succeeded. Keep separate checks if the literal itself
+// would overflow, or if a zero factor could hide an earlier failure.
+// Recoverable opcodes 144..146 only occur without a cleanup to unwind.
+foldMonotone(start,index,op,amount) = {
+    key = index + op * 256;
+    when mem[300:le32] == start and mem[304:le32] == key and start >= 20
+        and opcode(start - 20) == 103 and operand(start - 20) == index
+        and opcode(start - 15) == 105 and opcode(start - 10) == op
+        and opcode(start - 5) == 115 and operand(start - 5) == index {
+        prior = operand(start - 15);
+        product = op == 143 or op == 146;
+        !product and prior <= 0xffff_ffff - amount => {
+            do fix(start - 15,prior + amount);
+            mem[152:le32] -> start;
+            0;
+        }
+        product and amount != 0 and prior <= 0xffff_ffff / amount => {
+            do fix(start - 15,prior * amount);
+            mem[152:le32] -> start;
+            0;
+        }
+    }
+    do emit(115,index);
+    mem[304:le32] -> key;
+    mem[300:le32] -> here();
+    0;
+}
+commitChanges(start) = {
+    n = here() - start;
+    when pendingEnd() == 9224 and n >= 15 {
+        index = mem[9216:le32];
+        when opcode(start) == 103 and operand(start) == index {
+            opcode(start + 5) == 103 => packSlot(start, index, n);
+            opcode(start + 5) != 105 => commit();
+            when n == 15 {
+                op = opcode(start + 10);
+                delta = operand(start + 5);
+                op >= 141 and op <= 146 => foldMonotone(start,index,op,delta);
+                op == 43 => foldUpdate(start, index, delta);
+                op == 45 => foldUpdate(start, index, 0 -% delta);
+            }
+            (n - 5) % 10 == 0 => packChain(start, index);
+        }
+    }
+    commit();
+}
+// A single directly written method result has the same destination
+// descriptor as a one-slot change. Share packing and the fallback store.
+commitEdit(start, index) = {
+    mem[8208:le32] -> 9216;
+    do pending(index, 0);
+    commitChanges(start);
+}
+changeValues() = {
+    start = here();
+    do beginRule(0, 0);
+    mem[8192:le32] -> 1;
+    count [n = 0] = {
+        id = identifier();
+        index = markWrite(id);
+        do advance();
+        do need(7);
+        token() == '?' => failSolveArrow();
+        when target()=='Q' { do qContext(kind(id)); }
+        expression() != kind(id) => failType();
+        do pending(index, 0);
+        token() != ',' => n + 1;
+        do advance();
+        next n + 1;
+    };
+    mem[8192:le32] -> 0;
+    do commitChanges(start);
+    endStatement();
+}
+
+// References 1..255 name frame slots. A larger reference is a literal's
+// byte offset, and zero marks the unknown. Two references fit in one u32.
+literalRef(n) = {
+    at = mem[8216:le32];
+    at == 65536 => failTooLarge();
+    mem[at:le32] -> n;
+    mem[8216:le32] -> at + 4;
+    at;
+}
+valueOf(ref) = {
+    ref < 256 => emit(103, ref);
+    emit(105, mem[ref:le32]);
+}
+temporary() = {
+    index = mem[8212:le32] + 1;
+    index + arity() > 127 => failTooLarge();
+    mem[8212:le32] -> index;
+    do remember(index);
+    index;
+}
+predicate() = {
+    mem[8220:le32] != 0 => simple(38);
+    mem[8220:le32] -> 1;
+    0;
+}
+guard() = {
+    when mem[8220:le32] == 0 { do emit(105, 1); }
+    simple(90);
+}
+safeFactor(ref) = {
+    mem[ref:le32] == 0 => 1;
+    mem[ref:le32];
+}
+divisor(ref) = {
+    ref > 255 => emit(105, safeFactor(ref));
+    do valueOf(ref);
+    do valueOf(ref);
+    do emit(105, 0);
+    do simple(1);
+    simple(124);
+}
+productBound(ref) = {
+    ref > 255 => emit(105, 4294967295 / safeFactor(ref));
+    do emit(105, 4294967295);
+    do divisor(ref);
+    simple(47);
+}
+calculate(left, op, right) = {
+    result = temporary();
+    // Two slots and a fresh destination fit beside the operator. Save
+    // the low word and leave one success bit for the enclosing equation.
+    // A failed predicate still belongs to that equation's own error code.
+    left < 256 and right < 256 and (op == 42 or op == 43 or op == 45 or op == 47) => {
+        do emit(139, (op << 24) | (left << 16) | (right << 8) | result);
+        do predicate();
+        result;
+    }
+    do valueOf(left);
+    when op == 47 { do divisor(right); }
+    when op != 47 { do valueOf(right); }
+    do simple(op);
+    do emit(115, result);
+    when op == 43 {
+        do valueOf(result);
+        do valueOf(left);
+        do simple(4);
+        do predicate();
+    }
+    when op == 45 {
+        do valueOf(left);
+        do valueOf(right);
+        do simple(4);
+        do predicate();
+    }
+    when op == 42 {
+        do valueOf(left);
+        do productBound(right);
+        do simple(3);
+        do predicate();
+    }
+    when op == 47 {
+        when right < 256 {
+            do valueOf(right);
+            do emit(105, 0);
+            do simple(2);
+            do predicate();
+        }
+        when right >= 256 and mem[right:le32] == 0 {
+            do emit(105, 0);
+            do predicate();
+        }
+        do valueOf(result);
+        do valueOf(right);
+        do simple(42);
+        do valueOf(left);
+        do simple(1);
+        do predicate();
+    }
+    result;
+}
+
+appendPair(a, b) = {
+    at = ruleEnd();
+    at > 981736 => failTooLarge();
+    mem[at:le32] -> a;
+    mem[at + 4:le32] -> b;
+    mem[8232:le32] -> at + 8;
+    0;
+}
+ruleLeaf(ref) = {
+    ruleMode() == 1 or ruleMode() >= 5 => (ref << 16) | ref;
+    ref;
+}
+combineRule(left, op, right) = {
+    ruleMode() == 4 => appendPair(op, 0);
+    a = left >> 16;
+    b = right >> 16;
+    x = left & 65535;
+    y = right & 65535;
+    old = { a != 0 and b != 0 => calculate(a, op, b); 0; };
+    when ruleMode() == 6 {
+        mem[12288 + old * 8:le32] -> (a << 16) | b;
+        mem[12292 + old * 8:le32] -> op;
+    }
+    x != 0 and y != 0 => {
+        a == x and b == y => (old << 16) | old;
+        (old << 16) | calculate(x, op, y);
+    }
+    // Exactly one input is missing. Save the inverse for the way back.
+    inverse = {
+        op == 43 => 45;
+        op == 45 and y == 0 => 9;
+        op == 45 => 43;
+        op == 42 => 47;
+        94;
+    };
+    at = mem[8204:le32];
+    at == 16384 => failTooLarge();
+    mem[at:le32] -> inverse;
+    mem[at + 4:le32] -> x | y;
+    mem[8204:le32] -> at + 8;
+    old << 16;
+}
+// An object keep is recorded once in the same postfix form as a named
+// rule. Old temporaries are unique, so the inverse stack (idle during
+// a forward check) can index the tree. Record after named rules expand:
+// this preserves their parameter order and never resolves a name twice.
+recordEquation(ref) = {
+    ref > 255 => appendPair(105, mem[ref:le32]);
+    ref > 128 => {
+        // Count occurrences of scalar leaves after named rules expand.
+        law = functionName();
+        offset = mem[law + 20 + 8 * (ref - 129 - arity()):le32];
+        field = law + 16 + offset * 8;
+        clause = { mem[field:le32] > 255 => 1; mem[8236:le32]; };
+        mem[field:le32] -> (clause << 8) | mem[field];
+        appendPair(103, offset);
+    }
+    at = 12288 + 8 * ref;
+    pair = mem[at:le32];
+    mem[at + 4:le32] == 111 => appendPair(111, pair);
+    do recordEquation(pair >> 16);
+    do recordEquation(pair & 65535);
+    appendPair(mem[at + 4:le32], 0);
+}
+saveEquation(pair) = {
+    do appendPair(0, 0);
+    do recordEquation(pair >> 16);
+    appendPair(0, 0);
+}
+solveRule(value) [at = mem[8204:le32], ref = value] = {
+    hole() == 0 => failRuleHole();
+    at == 12288 => ref;
+    op = mem[at - 8:le32];
+    known = mem[at - 4:le32];
+    op == 9 => next at - 8, calculate(known, 45, ref);
+    next at - 8, calculate(ref, op, known);
+}
+
+formal() = {
+    token() == 'N' => { do appendPair(105, numberValue()); do advance(); 0; }
+    token() < 65536 => failFormalOnly();
+    id = referenceName();
+    kind(id) == 16 => { do appendPair(105, slot(id)); do advance(); 0; }
+    kind(id) != 7 => failFormalOnly();
+    flags(id) != 0 => failFormalOnce();
+    mem[id + 12:le32] -> 1;
+    do appendPair(103, slot(id));
+    do advance();
+    0;
+}
+defineRule() = {
+    do advance();
+    id = declarationName(identifier());
+    kind(id) != 0 => failDuplicate();
+    mem[id + 4:le32] -> 6;
+    mem[id + 8:le32] -> ruleEnd();
+    do advance();
+    do need('(');
+    mem[160:le32] -> 0;
+    mem[164:le32] -> 0;
+    count [n = 0] = {
+        arg = identifier();
+        do bind(arg, 7, 0, live());
+        do advance();
+        token() != ',' => n + 1;
+        do advance();
+        next n + 1;
+    };
+    do need(')');
+    do need('=');
+    mem[id + 12:le32] -> count;
+    mem[8196:le32] -> 4;
+    do ruleExpr(0, 0);
+    do appendPair(0, 0);
+    each i < count { flags(binding(i)) == 0 => failFormalOnce(); }
+    do popScope(0);
+    terminator();
+}
+
+// Actual arguments are already evaluated when replay begins. The postfix
+// stack at 8448 is private to that replay, including for nested rule calls.
+expandRule(id) = {
+    do advance();
+    do need('(');
+    base = ruleEnd();
+    count [n = 0] = {
+        n == 0 and token() == ')' => 0;
+        do appendPair(ruleExpr(0, 1), 0);
+        token() != ',' => n + 1;
+        do advance();
+        next n + 1;
+    };
+    do need(')');
+    count != flags(id) => failBadArgs();
+    mem[8232:le32] -> base;
+    replayRule(slot(id), base);
+}
+// Replay a public child observation on the entry snapshot and on the
+// current receiver. The solver can change a scalar sibling but never
+// assigns to the child through the observation.
+replayChild(base, arg) = {
+    member = arg & 0x00ff_ffff;
+    at = base + 8 * (arg >> 24);
+    count = flags(member) & 255;
+    start = here();
+    each i < count { do emit(103, mem[at + i * 8:le32] >> 16); }
+    old = observationRef(start, member);
+    again = here();
+    each i < count { do emit(103, mem[at + i * 8:le32] & 65535); }
+    proposed = observationRef(again, member);
+    (old << 16) | proposed;
+}
+replayRule(code, base) = {
+    result [at = code, sp = 8448] = {
+        op = mem[at:le32];
+        arg = mem[at + 4:le32];
+        op == 0 => mem[8448:le32];
+        op >= 100 => {
+            sp >= 9216 => failTooLarge();
+            value = {
+                op == 103 => mem[base + arg * 8:le32];
+                op == 111 => replayChild(base, arg);
+                ruleLeaf(literalRef(arg));
+            };
+            mem[sp:le32] -> value;
+            next at + 8, sp + 4;
+        }
+        mem[sp - 8:le32] -> combineRule(mem[sp - 8:le32], op, mem[sp - 4:le32]);
+        next at + 8, sp - 4;
+    };
+    result;
+}
+
+readHole(id) = {
+    hole() != 0 => failRuleHole();
+    mem[8200:le32] -> id;
+    0;
+}
+ruleAtom(group) = {
+    t = token();
+    t == 40 => {
+        do advance();
+        pair = ruleExpr(0, 1);
+        do need(')');
+        pair;
+    }
+    ruleMode() == 4 => formal();
+    t == 63 => {
+        ruleMode() != 2 => failRuleArrow();
+        do advance();
+        id = identifier();
+        kind(id) != 0 => failDuplicate();
+        do readHole(id);
+        do advance();
+        0;
+    }
+    t == 'N' => {
+        ref = literalRef(numberValue());
+        do advance();
+        ruleLeaf(ref);
+    }
+    t < 65536 => failRuleMath();
+    ruleMode() >= 5 and startsGroupSum() => groupSum();
+    name = referenceName();
+    kind(name) == 0 => failUnknown();
+    kind(name) == 6 => expandRule(name);
+    kind(name) == 16 => {
+        ref = literalRef(slot(name));
+        do advance();
+        ruleLeaf(ref);
+    }
+    ruleMode() == 5 and kind(name) >= 65536 => observedPair(name);
+    ruleMode() == 6 => {
+        kind(name) >= 65536 => {
+            do advance();
+            childPair(name, observerName());
+        }
+        kind(name) != 1 => failLawField();
+        do advance();
+        lawField(slot(name));
+    }
+    kind(t) != 1 => failRuleMath();
+    do advance();
+    token() == 7 => {
+        group == 0 or ruleMode() != 1 => failRuleArrow();
+        index = markWrite(t);
+        do advance();
+        token() == '?' => {
+            do readHole(index);
+            do advance();
+            token() != ')' and token() != ',' => failRuleArrow();
+            index << 16;
+        }
+        mem[8196:le32] -> 3;
+        ref = ruleExpr(0, 0) & 65535;
+        mem[8196:le32] -> 1;
+        token() != ')' and token() != ',' => failRuleMath();
+        do pending(index, ref);
+        (index << 16) | ref;
+    }
+    when ruleMode() == 1 { do markRead(slot(t)); }
+    ruleLeaf(slot(t));
+}
+ruleExpr(minimum, group) = {
+    do enter();
+    defer leave();
+    result [left = ruleAtom(group)] = {
+        op = token();
+        op == 47 or op == 37 or op == 38 or op == 124 or op == 5 or op == 6 => failRuleMath();
+        op != 43 and op != 45 and op != 42 and op != 94 => left;
+        mem[op] <= minimum => left;
+        do advance();
+        next combineRule(left, op, ruleExpr(mem[op], 0));
+    };
+    result;
+}
+
+// Reserve a normal pending write for each additional unknown. Zero is
+// never a valid expression reference. Keep the first one in hole() so the
+// ordinary single-field path can still specialize very small transitions.
+solveArguments(owner) = {
+    mem[8196:le32] -> 3;
+    count [n = 0] = {
+        id = identifier();
+        index = markWrite(id);
+        kind(id) != 1 or 128 + arity() - index >= flags(owner) => failSolveTarget();
+        do advance();
+        do need(7);
+        missing = token() == '?';
+        when missing {
+            when n == 0 { do readHole(index); }
+            when n != 0 { do pending(index, 0); }
+            do advance();
+        }
+        when !missing {
+            ref = ruleExpr(0, 0) & 65535;
+            do pending(index, ref);
+        }
+        after = { missing => n + 1; n; };
+        token() != ',' => after;
+        do advance();
+        next after;
+    };
+    count == 0 => failRuleHole();
+    count;
+}
+equationArguments(width, law) = {
+    base = ruleEnd();
+    // Each argument is an old snapshot slot paired with a proposed
+    // value. Reserve the vectors only while replaying this statement.
+    each i < width {
+        saved = mem[law + 16 + 8 * i];
+        index = 128 + arity() - i;
+        proposed = { index == hole() => 0; index; };
+        do appendPair(((saved -% 128 -% width) << 16) | proposed, 0);
+    }
+    each i < (pendingEnd() - 9216) / 8 {
+        index = mem[9216 + i * 8:le32];
+        at = base + 8 * (128 + arity() - index);
+        mem[at:le32] -> (mem[at:le32] & 0xffff_0000) | mem[9220 + i * 8:le32];
+        mem[at + 4:le32] -> 1;
+    }
+    base;
+}
+// Clear the marker only for destinations in a participating equation.
+// Otherwise an unrelated write could hide in the list.
+markEquation(base, clause) [at = clause + 8] = {
+    op = mem[at:le32];
+    op == 0 => at;
+    when op == 103 { mem[base + mem[at + 4:le32] * 8 + 4:le32] -> 0; }
+    next at + 8;
+}
+checkTargets(base, width) = {
+    each i < width { mem[base + 8 * i + 4:le32] != 0 => failSolveTarget(); }
+    0;
+}
+solveEquation(owner, law, clause) = {
+    base = equationArguments(flags(owner), law);
+    do markEquation(base, clause);
+    do checkTargets(base, flags(owner));
+    mem[8196:le32] -> 7;
+    mem[8232:le32] -> base;
+    replayRule(clause + 8, base);
+}
+// In a one-statement method all receiver words are still in their
+// original parameters. Keep the same arithmetic and overflow predicates,
+// but read the original words directly and close the gap in local slots.
+// This runs after allocating and checking the complete unoptimized plan.
+solutionSlot(law, n, index) = {
+    index > 128 => index;
+    index > n => index - n;
+    128 + arity() - mem[law + 20 + (index - 1) * 8:le32];
+}
+compactSolution(ctx, depth, law, clause, start, result) = {
+    mem[clause + 4:le32] == 0 or token() != '}' or depth != 0 or mem[ctx:le32] != 0 => result;
+    n = mem[law:le32];
+    size = n * 10;
+    start != slot(functionName()) + 5 + size or localCount() != n => result;
+    // A single equation is still straight-line code at this point.
+    remapSolution(law, n, start, size, result);
+}
+remapSolution(law, n, start, size, result) = {
+    each i < (here() - start) / 5 {
+        at = start + i * 5;
+        op = opcode(at);
+        index = operand(at);
+        mem[Layout.instructions + at - size] -> op;
+        when op == 103 or op == 115 {
+            do fix(at - size, solutionSlot(law, n, index));
+        }
+        when op == 139 {
+            left = solutionSlot(law, n, (index >> 16) & 255);
+            right = solutionSlot(law, n, (index >> 8) & 255);
+            out = solutionSlot(law, n, index & 255);
+            do fix(at - size, (index & 0xff00_0000) | (left << 16) | (right << 8) | out);
+        }
+        when op != 103 and op != 115 and op != 139 { do fix(at - size, index); }
+    }
+    mem[152:le32] -> here() - size;
+    mem[164:le32] -> mem[164:le32] - n;
+    each i < (pendingEnd() - 9216) / 8 {
+        at = 9220 + i * 8;
+        mem[at:le32] -> solutionSlot(law, n, mem[at:le32]);
+    }
+    solutionSlot(law, n, result);
+}
+proposedField(index, result) [at = 9216] = {
+    index == hole() => result;
+    at == pendingEnd() => index;
+    mem[at:le32] == index => mem[at + 4:le32];
+    next at + 8;
+}
+// Consult the proposal before any field stores. Only a terminal
+// update in the outer method suite can prove a complete policy.
+finishEquation(ctx, depth, law, tail, result) = {
+    tail == 0 or token() != '}' or depth != 0 or mem[ctx:le32] != 0 => applyKeep(result);
+    when tail != 1 {
+        index = operand(tail) + arity() - mem[law:le32] - flags(methodOwner());
+        do valueOf(proposedField(index, result));
+        do emit(105, operand(tail + 5));
+        do simple(opcode(tail + 10));
+        branch = simple(90);
+        start = emit(105, operand(tail + 25));
+        do returnFailure(start);
+        do closeArm(branch);
+    }
+    // Return in field order, even when the inverse was listed first
+    // or in the middle. No receiver stores or reloads are needed.
+    each i < flags(methodOwner()) {
+        do valueOf(proposedField(128 + arity() - i, result));
+    }
+    mem[law + 12:le32] -> flags(law) | 1;
+    0;
+}
+// For two terms in a conserved sum, increasing one by k forces a
+// decrease of k in the other (and conversely). Once the original sum
+// fits and k fits the debit, the credit cannot overflow. This replaces
+// three checked intermediate results. Restrict the rewrite to a single
+// terminal update with a literal or parameter amount and no earlier work.
+transferEquation(ctx, depth, law, clause, start, end) = {
+    mem[clause + 4:le32] != 1 or token() != '}' or depth != 0 or mem[ctx:le32] != 0 => false;
+    mem[law:le32] != 2 or localCount() != 2 or start != slot(functionName()) + 25 => false;
+    mem[clause + 8:le32] != 103 or mem[clause + 16:le32] != 103 => false;
+    mem[clause + 24:le32] != 43 or mem[clause + 32:le32] != 0 => false;
+    pendingEnd() != 9224 or end != start + 35 => false;
+    changed = mem[9216:le32];
+    opcode(start) != 103 or operand(start) != changed => false;
+    op = opcode(start + 10);
+    op != 43 and op != 45 => false;
+    load = opcode(start + 5);
+    value = operand(start + 5);
+    load != 105 and (load != 103 or value <= 128) => false;
+    debit = { op == 43 => hole(); changed; };
+    credit = { op == 43 => changed; hole(); };
+    mem[152:le32] -> start - 20;
+    mem[164:le32] -> 0;
+    do emit(103, debit);
+    do emit(103, credit);
+    do simple(43);
+    do emit(103, debit);
+    do simple(60);
+    zero = load == 105 and value == 0;
+    when !zero {
+        do emit(load, value);
+        do emit(103, debit);
+        do simple(62);
+        do simple(124);
+    }
+    branch = simple(90);
+    failure = emit(105, mem[clause:le32]);
+    do returnFailure(failure);
+    do closeArm(branch);
+    each i < flags(methodOwner()) {
+        index = 128 + arity() - i;
+        do emit(103, index);
+        when !zero and (index == debit or index == credit) {
+            do emit(load, value);
+            when index == debit { do simple(45); }
+            when index == credit { do simple(43); }
+        }
+    }
+    mem[law + 12:le32] -> flags(law) | 1;
+    true;
+}
+// Scan the saved postfix equation, after named rules have expanded.
+// A destination is an address in the candidate vector. Zero means no
+// unknown, one means two or more occurrences. Only a single occurrence
+// can use the checked inverse generator. This object never reaches the
+// user's program.
+object EquationSpan(endMark, missingAt) {
+    following() = endMark + 8;
+    affected() = missingAt != 0;
+    ready() = missingAt > 1;
+    destination() = missingAt;
+}
+equationSpan(base, clause) [at = clause + 8, missing = 0] = {
+    op = mem[at:le32];
+    op == 0 => EquationSpan(at, missing);
+    when op == 103 {
+        cell = base + 8 * mem[at + 4:le32];
+        (mem[cell:le32] & 65535) == 0 => {
+            missing == 0 => next at + 8, cell;
+            next at + 8, 1;
+        }
+    }
+    next at + 8, missing;
+}
+// Include every equation that mentions a selected unknown, once. A
+// second definition of the same unknown cannot silently win by order.
+collectEquations(law, width, base, count) = {
+    firstEquation = ruleEnd();
+    limit = flags(law) & 0x000f_fffc;
+    complete [at = law + 16 + width * 8, all = (flags(law) & 2) != 0] = {
+        at >= limit => all;
+        span = equationSpan(base, at);
+        !span.affected() => next span.following(), false;
+        when ruleEnd() >= firstEquation + count * 8 { do failSolveCount(); }
+        do markEquation(base, at);
+        do appendPair(at, 0);
+        next span.following(), all;
+    };
+    when ruleEnd() != firstEquation + count * 8 { do failSolveCount(); }
+    do checkTargets(base, width);
+    complete;
+}
+// The list is in declaration order. Revisit an earlier equation when
+// its last dependency becomes known. No runtime graph, loops or search.
+readyEquation(base, firstEquation, count) = {
+    each i < count {
+        at = firstEquation + i * 8;
+        clause = mem[at:le32];
+        when clause != 0 {
+            span = equationSpan(base, clause);
+            span.ready() => {
+                mem[at + 4:le32] -> span.destination();
+                at;
+            }
+        }
+    }
+    failSolveOrder();
+}
+checkInverse(code) = {
+    code == 0 => failSolveElse();
+    when mem[8220:le32] != 0 {
+        do emit(105, 0);
+        do simple(1);
+        branch = simple(90);
+        start = emit(105, code);
+        do returnFailure(start);
+        do closeArm(branch);
+        mem[8220:le32] -> 0;
+    }
+    0;
+}
+// Both build modes can omit snapshots if every law is accounted for.
+// In a group with individual error exits, reserve the final code
+// positions before generating any branch. Remap only the frame slots
+// afterwards, so both modes still check the same temporary slot limit.
+directEquations(ctx, depth, law, complete:bool) = {
+    !complete or depth != 0 or mem[ctx:le32] != 0 => false;
+    token() != '}' and (token() != ';' or mem[gap(cursor(), false)] != '}') => false;
+    n = mem[law:le32];
+    start = slot(functionName()) + 5;
+    here() != start + n * 10 or localCount() != n => false;
+    mem[152:le32] -> start;
+    true;
+}
+solveEquations(ctx, depth, law, width, count) = {
+    base = equationArguments(width, law);
+    firstEquation = ruleEnd();
+    complete = collectEquations(law, width, base, count);
+    direct = directEquations(ctx, depth, law, complete);
+    // Replay uses only the postfix stack. Restore the cleanup boundary
+    // before emitting any failure exit, leaving the plan live as scratch.
+    mem[8232:le32] -> base;
+    mem[8196:le32] -> 7;
+    each i < count {
+        item = readyEquation(base, firstEquation, count);
+        clause = mem[item:le32];
+        cell = mem[item + 4:le32];
+        mem[item:le32] -> 0;
+        mem[8204:le32] -> 12288;
+        pair = replayRule(clause + 8, base);
+        value = solveRule(pair >> 16);
+        mem[cell:le32] -> (mem[cell:le32] & 0xffff_0000) | value;
+        // An explicit else combines all checks into a single guard.
+        when token() != 'E' { do checkInverse(mem[clause:le32]); }
+    }
+    each i < (pendingEnd() - 9216) / 8 {
+        at = 9216 + 8 * i;
+        index = mem[at:le32];
+        mem[at + 4:le32] -> mem[base + (128 + arity() - index) * 8:le32] & 65535;
+    }
+    value = mem[base + (128 + arity() - hole()) * 8:le32] & 65535;
+    result = {
+        direct => remapSolution(law, mem[law:le32], slot(functionName()) + 5, 0, value);
+        value;
+    };
+    token() == 'E' => finishKeep(ctx, depth, 0, result);
+    do endStatement();
+    complete => finishEquation(ctx, depth, law, 1, result);
+    applyKeep(result);
+}
+objectKeep(ctx, depth) = {
+    owner = methodOwner();
+    owner == 0 or !transition(functionName()) => failSolveField();
+    law = objectLaw(owner);
+    law == 0 => failSolveField();
+    begin = here();
+    missing = solveArguments(owner);
+    missing > 1 => solveEquations(ctx, depth, law, flags(owner), missing);
+    end = here();
+    offset = 128 + arity() - hole();
+    clause = mem[law + 16 + 8 * offset:le32] >> 8;
+    clause <= 1 => failSolveField();
+    pair = solveEquation(owner, law, clause);
+    value = solveRule(pair >> 16);
+    token() == 'E' => finishKeep(ctx, depth, 0, value);
+    code = mem[clause:le32];
+    code == 0 => failSolveElse();
+    do endStatement();
+    transferEquation(ctx, depth, law, clause, begin, end) => 0;
+    result = compactSolution(ctx, depth, law, clause, begin, value);
+    do checkInverse(code);
+    finishEquation(ctx, depth, law, mem[clause + 4:le32], result);
+}
+applyKeep(result) = {
+    each i < (pendingEnd() - 9216) / 8 { do valueOf(mem[9220 + i * 8:le32]); }
+    do valueOf(result);
+    do emit(115, hole());
+    commit();
+}
+keepRule(ctx, depth, repeat) = {
+    owner = { repeat != 0 => ctx; 0; };
+    do beginRule(1, owner);
+    do advance();
+    when repeat == 0 and token() >= 65536 {
+        at = gap(cursor(), false);
+        mem[at] == '-' and mem[at + 1] == '>' => objectKeep(ctx, depth);
+    }
+    pair = ruleExpr(0, 0);
+    hole() == 0 => failRuleHole();
+    pendingEnd() == 9216 => failRuleChange();
+    token() != 'E' => failRuleElse();
+    finishKeep(ctx, depth, repeat, solveRule(pair >> 16));
+}
+finishKeep(ctx, depth, repeat, result) = {
+    branch = guard();
+    do applyKeep(result);
+    repeat != 0 => {
+        do jumpAgain(ctx, depth + 1);
+        do closeArm(branch);
+        parseTail(ctx, depth);
+    }
+    jump = simple(74);
+    do patch(branch);
+    do parseTail(ctx, depth + 1);
+    closeArm(jump);
+}
+fitRule(ctx, depth) = {
+    do beginRule(2, 0);
+    do advance();
+    left = ruleExpr(0, 0);
+    token() != 1 => failRuleEqual();
+    do advance();
+    right = ruleExpr(0, 0);
+    token() != 8 => failWantGuard();
+    result = solveRule((left | right) & 65535);
+    branch = guard();
+    base = live();
+    do bind(hole(), 1, 0, localCount() + 1);
+    do valueOf(result);
+    do emit(115, localCount());
+    do parseTail(ctx, depth + 1);
+    do popScope(base);
+    closeArm(branch);
+}

@@ -1,0 +1,120 @@
+module UI.QRCode {
+    use UI.Drawing;
+    use UI.Layout;
+    use Text;
+    use System;
+
+    // QR Model 2, version 1, level L. Scratch holds the 21x21 modules,
+    // 19 data bytes and 7 Reed-Solomon check bytes. 2 marks unused cells.
+    _product(a,b) noalloc = {
+        x:=a; y:=b; result:=0;
+        each i<8 {
+            when (y&1)!=0 {result -> result^x;}
+            y -> y>>1;
+            x -> x<<1;
+            when x>255 {x -> x^285;}
+        }
+        result;
+    }
+    _coefficient(i) noalloc = {i==0=>127;i==1=>122;i==2=>154;i==3=>164;i==4=>11;i==5=>68;117;}
+    _finder(edit a:[u8],x,y) noalloc = {
+        each i<7 {
+            each j<7 {
+                dark=i==0 or j==0 or i==6 or j==6 or i>=2 and i<=4 and j>=2 and j<=4;
+                v={dark=>1;0;};
+                a[(y+i)*21+x+j] -> v;
+            }
+        }
+        0;
+    }
+    encode(edit a:[u8],src:[u8])? noalloc = {
+        a.size<467 => fail System.exhausted;
+        !Text.validateUtf8(src) => fail System.invalid;
+        utf:=0;
+        each c in src {when c>127 {utf -> 1;}}
+        src.size>17 or utf==1 and src.size>16 => fail System.exhausted;
+        each i<441 {a[i] -> 2;}
+        each i<8 {
+            each j<8 {
+                a[i*21+j] -> 0;
+                a[i*21+13+j] -> 0;
+                a[(13+i)*21+j] -> 0;
+            }
+        }
+        do _finder(edit a,0,0);
+        do _finder(edit a,14,0);
+        do _finder(edit a,0,14);
+        each i<5 {
+            a[134+i] -> 1-i%2;
+            a[(8+i)*21+6] -> 1-i%2;
+        }
+        // Format bits for L and mask 0, least significant bit first.
+        each i<15 {
+            v=(0x77c4>>i)&1;
+            first={i<6=>i*21+8;i==6=>155;i==7=>176;i==8=>175;182-i;};
+            other={i<8=>188-i;(6+i)*21+8;};
+            a[first] -> v; a[other] -> v;
+        }
+        a[281] -> 1;
+        when utf==0 {
+            a[441] -> 64|(src.size>>4);
+            a[442] -> (src.size&15)<<4;
+            each i,c in src {
+                a[442+i] -> a[442+i]|(c>>4);
+                a[443+i] -> (c&15)<<4;
+            }
+        }
+        when utf!=0 {
+            a[441] -> 0x71; a[442] -> 0xa4; a[443] -> src.size;
+            each i,c in src {a[444+i] -> c;}
+        }
+        // ECI + byte-mode header ends on a byte boundary. Include the
+        // terminator and alignment zeros if the message did not fill the symbol.
+        stop=src.size+2+utf;
+        when utf==1 and stop<19 {a[441+stop] -> 0;}
+        used={utf==1 and stop<19=>stop+1;stop;};
+        each i<19-used {
+            v={i%2==0=>236;17;};
+            a[441+used+i] -> v;
+        }
+        each i<7 {a[460+i] -> 0;}
+        each i<19 {
+            factor=a[441+i]^a[460];
+            each j<7 {
+                prev={j==6=>0;a[461+j];};
+                nextByte=prev^_product(factor,_coefficient(j));
+                a[460+j] -> nextByte;
+            }
+        }
+        bit:=0;
+        each k<10 {
+            right={k<7=>20-2*k;19-2*k;};
+            each i<21 {
+                y={k%2==0=>20-i;i;};
+                each j<2 {
+                    x=right-j;
+                    at=y*21+x;
+                    when a[at]==2 {
+                        bit>=208 => fail System.invalid;
+                        a[at] -> ((a[441+bit/8]>>(7-bit%8))&1)^(1-(x+y)%2);
+                        bit -> bit+1;
+                    }
+                }
+            }
+        }
+        bit!=208 => fail System.invalid;
+        441;
+    }
+    draw(edit dst:[u8],b:Layout.Box,a:[u8],ink,paper)? noalloc = {
+        side={b.width<b.height=>b.width;b.height;};
+        side<29 or a.size<441 => fail System.invalid;
+        cell=side/29;
+        x=b.x+(b.width-cell*29)/2;
+        y=b.y+(b.height-cell*29)/2;
+        do Drawing.rect(edit dst,x,y,cell*29,cell*29,paper)?;
+        each i<441 {
+            when a[i]!=0 {do Drawing.rect(edit dst,x+(4+i%21)*cell,y+(4+i/21)*cell,cell,cell,ink)?;}
+        }
+        cell;
+    }
+}

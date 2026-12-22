@@ -1,0 +1,48 @@
+// Four concurrent connections. GET /stop closes admission, drains accepted
+// peers and exits. Each request and its reply share a two-second deadline.
+use Std;
+buffer slots[24]:u32;
+buffer frames[16384];
+
+advance(edit row:[u32],edit frame:[u8])? noalloc = {
+    phase=Http.step(edit row,edit frame,Time.milliseconds()?)?;
+    phase==Http.done => { do Http.drop(edit row)?; 0; }
+    phase!=Http.ready => 0;
+    stopping=frame[0..10]=="GET /stop ";
+    n=Http.responseInto(edit frame,200,"Jalium\n")?;
+    do Http.respond(edit row,frame[0..n])?;
+    stopping => 1;
+    0;
+}
+serve(server:Tcp.Socket)? noalloc [draining=false] = {
+    when !draining {
+        slot=Http.admit(server,edit slots,Tasks.timeout(2000)?) catch e=>e;
+        slot>=4 and slot!=System.retry and slot!=System.exhausted => fail slot;
+    }
+    shutdown:=draining;
+    each i < 4 {
+        at=i*6;
+        start=i*4096;
+        when slots[at]!=0 {
+            status=advance(edit slots[at..at+6],edit frames[start..start+4096]) catch e=>e;
+            when status==1 and !shutdown {
+                do Tcp.close(server)?;
+                shutdown -> true;
+            }
+            when status>1 and slots[at]!=0 { do Http.drop(edit slots[at..at+6])?; }
+        }
+    }
+    shutdown and Http.active(slots)?==0 => 0;
+    do System.wait(2)?;
+    next shutdown;
+}
+main noalloc = {
+    server=Tcp.listen(Tcp.loopback,0)?;
+    print Tcp.port(server)?;
+    status=serve(server) catch e=>e;
+    when status!=0 {
+        do Http.abortAll(edit slots)?;
+        do Tcp.dispose(server);
+    }
+    status;
+}

@@ -1,0 +1,51 @@
+use Orders as Ledger;
+
+dispatch(src:[u8])? noalloc = {
+    count = Text.splitInto(edit fields, src, ",")?;
+    op = src[0..fields[0].end];
+    op == "?" and count == 1 => 200;
+    !(op == "+" and count == 3 or op == "-" and count == 2) => fail 65;
+
+    // Validate the entire request before looking up an ID or editing stock.
+    do Collections.clear(edit args)?;
+    each i in 1..count {
+        r = fields[i];
+        n = Convert.parseU32(src[r.start..r.end])?;
+        Math.min(n, 255) != n => fail 75;
+        do Collections.append(edit args, n)?;
+    }
+    id = Collections.at(args, 0)?;
+    op == "-" => Ledger.cancel(id);
+    Ledger.reserve(Ledger.Request(id, Collections.at(args, 1)?));
+}
+
+reply(status) noalloc = {
+    do Console.writeU32(status);
+    do Console.write(",");
+    do Console.writeU32(stock[0].available());
+    do Console.write(",");
+    do Console.writeU32(stock[0].booked());
+    do Console.writeLine("");
+    0;
+}
+
+process()? noalloc = {
+    n = Console.readLineInto(edit line)?;
+    dispatch(line[0..n])?;
+}
+
+serve() noalloc [round = 0] = {
+    status = process() catch error => error;
+    status == 66 => 0;
+    status == 65 or status == 75 => { do reply(400); next round + 1; }
+    status < 100 => status;
+    do reply(status);
+    next round + 1;
+}
+
+main noalloc = {
+    do Memory.fill(edit states, 0)?;
+    do Memory.fill(edit quantities, 0)?;
+    stock[0] -> Stock(10, 0);
+    serve();
+}

@@ -1,0 +1,71 @@
+// Pass, return and copy values across differently aligned owners.
+// The read-only parameters carry bounds, including through next and calls.
+record Entry(id, score, count);
+buffer unused[31]:Entry;
+buffer pad[1];
+buffer bytes[8];
+buffer more[3];
+buffer words[8]:u32;
+buffer rows[8]:Entry;
+buffer dest[8]:Entry;
+buffer saved[8]:u32;
+
+tail(data:[u8], sum) = {
+    data.size == 0 => sum;
+    next data[1..data.size], sum + data[0];
+}
+part(data:[u8], lo, hi) = {
+    body = data[lo..hi];
+    write from body[0..body.size];
+    0;
+}
+word(data:[u8], at) = data[at:le32];
+pick(items:[Entry], index) = items[index];
+choose(items:[Entry], index) = pick(items[1..items.size], index);
+field(items:[Entry], index) = items[index].score;
+saveEntries(items:[Entry], lo, hi, at) = { copy items[lo..hi] into dest[at]; 0; }
+saveInts(data:[u32], at) = { copy data into saved[at]; 0; }
+inner(data:[u32], index) = data[index];
+outer(data:[u32], index) = {
+    view = data[1..4];
+    inner(view, index);
+}
+
+dump() = {
+    each i < 8 {
+        e = dest[i];
+        write e.id;
+        write e.score;
+        write e.count;
+        write saved[i];
+    }
+    0;
+}
+
+main = {
+    mode = read;
+    mode == 9 => dump();
+    pad[0] -> 173;
+    more[1] -> 194;
+    each i < 8 {
+        bytes[i] -> 31 + i;
+        words[i] -> 0x80000000 + i;
+        rows[i] -> Entry(i, 17 + i, 31 - i);
+        dest[i] -> Entry(100, 101, 102);
+        saved[i] -> 103;
+    }
+    mode == 0 => { do saveEntries(rows[2..7], read, read, read); dump(); }
+    mode == 1 => { do saveInts(words[2..7], read); dump(); }
+    mode == 2 => { print tail(bytes[1..7], 1); 0; }
+    mode == 3 => part(bytes[2..6], read, read);
+    mode == 4 => { print word(bytes[2..7], read); 0; }
+    mode == 5 => { e = choose(rows[2..7], read); write e.id; write e.score; write e.count; 0; }
+    mode == 6 => { write field(rows[2..7], read); 0; }
+    mode == 7 => { print outer(words[3..7], read); 0; }
+    mode == 8 => { do saveInts(words[2..7], 0x80000000); dump(); }
+    mode == 10 => { do saveEntries(rows, 0, 0, 0xffff_ffff); dump(); }
+    mode == 11 => { print word(bytes[2..4], 0); 0; }
+    mode == 12 => { print outer(words[1..6], 0xffff_ffff); 0; }
+    mode == 13 => { x = part(bytes[0..0], 0, 0); print pad[0]; print more[1]; x; }
+    stop 65;
+}

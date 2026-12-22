@@ -1,0 +1,37 @@
+// The same transition supports a forecast, a chain and a joint edit.
+object Stock(free, held) {
+    left() = free;
+    booked() = held;
+    total() = self.left() + self.booked();
+
+    reserve(n)? -> {
+        n == 0 => fail 40;
+        keep (free -> ?) + (held -> held + n) else fail 41;
+    }
+
+    release(n)? -> {
+        n > held => fail 42;
+        free -> free + n, held -> held - n;
+    }
+}
+
+main noalloc = {
+    bolts := Stock(10, 0);
+    boxes := Stock(2, 0);
+
+    print bolts.reserve(3)?.left();
+    print bolts.left();
+
+    result = {
+        edit bolts.reserve(3), boxes.reserve(4) catch code => code;
+        0;
+    };
+    print result;
+    print bolts.left();
+
+    edit bolts.reserve(3).release(1), boxes.reserve(1)?;
+    print bolts.left();
+    print boxes.left();
+    print bolts.total();
+    0;
+}

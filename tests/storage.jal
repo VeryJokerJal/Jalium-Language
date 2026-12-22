@@ -1,0 +1,29 @@
+// Test independent owners, range I/O and unaligned accesses at a large base.
+buffer left[3];
+buffer gap[65536];
+buffer right[4096];
+
+loadRight() = right[0:le32];
+
+main = {
+    mode = read;
+    mode == 1 => left[3];
+    mode == 2 => { write from left[0..4]; 0; }
+    mode == 3 => gap[65533:le32];
+    mode == 4 => { right[4294967295] -> 19; 0; }
+    mode == 5 => read into right[1..4097];
+
+    left[2] -> 0xAA;
+    view = left;
+    gap[65535] -> 0xBB;
+    right[0:le32] -> 0x1234_5678;
+    write view[2];
+    write gap[65535];
+    print loadRight();
+    n = read into right[1..4096];
+    write from right[1..n + 1];
+    write right[0];
+    write gap[65535];
+    write left[2];
+    0;
+}

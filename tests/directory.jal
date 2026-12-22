@@ -1,0 +1,22 @@
+use Std.IO.Directory;
+buffer page[8192];
+buffer name[1024];
+main noalloc={
+    dir=Directory.open(".")?;
+    defer Directory.dispose(dir);
+    count [n=0] = {
+        used=Directory.readPage(dir,edit page)?;
+        used==0 => n;
+        num [at=0,k=n] = {
+            at==used => k;
+            item=Directory.entry(page[0..used],at)?;
+            len=Directory.nameInto(edit name,page[0..used],item)?;
+            write name[0..len];
+            write 10;
+            next item.after,k+1;
+        };
+        next num;
+    };
+    count==0 => 1;
+    0;
+}

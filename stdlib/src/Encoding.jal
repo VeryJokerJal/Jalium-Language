@@ -1,0 +1,84 @@
+module Encoding {
+    use Text;
+    use Binary;
+
+    utf8 = 0;
+    utf16LE = 1;
+    utf16BE = 2;
+    // Pending UTF-16 bytes live above the scalar range. A high surrogate
+    // can itself be followed by one pending byte in the next chunk.
+    decode16(state,byte,big:bool)? noalloc = {
+        byte>255 => fail 65;
+        pending={ state<=0x10ffff => 0; state; };
+        (pending&0x80000000)==0 => pending|0x80000000|byte;
+        a=pending&255;
+        word={ big => a<<8|byte; byte<<8|a; };
+        high=(pending>>8)&65535;
+        high!=0 => {
+            high<0xd800 or high>=0xdc00 or word<0xdc00 or word>=0xe000 => fail 65;
+            65536+(high-0xd800)*1024+(word-0xdc00);
+        }
+        word<0xd800 or word>=0xe000 => word;
+        word>=0xdc00 => fail 65;
+        0x40000000|word<<8;
+    }
+    decode(state,byte,format)? noalloc = {
+        format==utf8 => Text.decode(state,byte)?;
+        format>utf16BE => fail 65;
+        decode16(state,byte,format==utf16BE)?;
+    }
+    finish(state)? noalloc = {
+        state>0x10ffff or state>=0xd800 and state<0xe000 => fail 65;
+        0;
+    }
+    width(cp,format)? noalloc = {
+        do finish(cp)?;
+        format==utf8 => Text.width(cp);
+        format>utf16BE => fail 65;
+        cp<65536 => 2;
+        4;
+    }
+    _word(edit dst:[u8],at,v,format)? noalloc = {
+        format==utf16LE => Binary.write16LE(edit dst,at,v)?;
+        Binary.write16BE(edit dst,at,v)?;
+    }
+    encode(edit dst:[u8],at,cp,format)? noalloc = {
+        n=width(cp,format)?;
+        at>dst.size or n>dst.size-at => fail 75;
+        format!=utf8 => {
+            n==2 => _word(edit dst,at,cp,format)?;
+            x=cp-65536;
+            do _word(edit dst,at,0xd800+(x>>10),format)?;
+            _word(edit dst,at+2,0xdc00+(x&1023),format)?;
+        }
+        when n==1 { dst[at] -> cp; }
+        when n>1 {
+            dst[at] -> (256-(256>>n))|(cp>>((n-1)*6));
+            each i in 1..n { dst[at+i] -> 128|((cp>>((n-1-i)*6))&63); }
+        }
+        at+n;
+    }
+    sizeOf(src:[u8],from,to)? noalloc = {
+        from>2 or to>2 => fail 65;
+        n:=0;
+        state:=0;
+        each c in src {
+            decoded=decode(state,c,from)?;
+            state -> decoded;
+            when state<=0x10ffff { k=width(state,to)?; n -> n+k; }
+        }
+        do finish(state)?;
+        n;
+    }
+    transcode(edit dst:[u8],src:[u8],from,to)? noalloc = {
+        sizeOf(src,from,to)?>dst.size => fail 75;
+        at:=0;
+        state:=0;
+        each c in src {
+            decoded=decode(state,c,from)?;
+            state -> decoded;
+            when state<=0x10ffff { end=encode(edit dst,at,state,to)?; at -> end; }
+        }
+        at;
+    }
+}

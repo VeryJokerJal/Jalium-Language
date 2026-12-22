@@ -1,0 +1,1828 @@
+
+// x86-64. Stack slots are 8 bytes, with a u32 in the low half.
+// Calls use a RIP-relative displacement. R15 is the optional buffer base.
+xImport(offset) = {
+    mem[283] == 1 => pendingImport(offset, false);
+    do word16(0x15ff);
+    word32(importOffset() + offset -% position() -% 4);
+}
+xExitTail() = {
+    isWindows() => { do word32(0xf0e48348); do word32(0x20ec8348); xImport(120); }
+    when isDarwin() { do byte8(0xb8); do word32(0x02000001); }
+    when isLinux() { do byte8(0xb8); do word32(60); }
+    word16(0x050f);
+}
+xExit() = {
+    when isWindows() { do word16(0xc189); }
+    when !isWindows() { do word16(0xc789); }
+    xExitTail();
+}
+xExitSize() = { isWindows() => 21; 14; }
+xIOError() = { do word32(0x000049b8); do byte8(0x00); xExit(); }
+xWindowsIO(op) = {
+    // Preserve the slot address in RSI, align RSP and supply shadow space.
+    when op == 114 { do word32(0xf6b9006a); do word16(0xffff); do byte8(0xff); }
+    when op == 119 { do word32(0xfffff5b9); do byte8(0xff); }
+    do word32(0x48e68948); do word32(0x48f0e483); do word32(0x4830ec83);
+    do word32(0x202444c7); do word32(0x00000000);
+    do xImport(96);
+    do word32(0x48c18948); do word32(0xb841f289); do word32(0x00000001);
+    do word32(0x244c8d4c); do byte8(0x28);
+    when op == 114 {
+        do xImport(104);
+        do word32(0x1b75c085);
+        do xImport(128);
+        do word32(0x746df883); do word32(0x26f8830c); do word32(0xffb80774);
+        do word32(0xebffffff); do word32(0xebc03108); do word32(0x24448b04); do byte8(0x28);
+    }
+    when op == 119 {
+        do xImport(112);
+        do word32(0x0674c085); do word32(0x2824448b); do word32(0xc03102eb);
+    }
+    do word16(0x8948); byte8(0xf4);
+}
+xDarwinIO(op) = {
+    when op == 114 { do word32(0xff31006a); do word32(0x000003b8); do byte8(0x02); }
+    when op == 119 { do word32(0x000001bf); do word32(0x0004b800); do word16(0x0200); }
+    do word32(0xbae68948); do word32(0x00000001); do word32(0x0573050f);
+    do word32(0xffffffb8); byte8(0xff);
+}
+xLinuxIO(op) = {
+    when op == 114 { do word32(0xff31006a); do word16(0xc031); }
+    when op == 119 { do word32(0x000001bf); do word32(0x0001b800); do word16(0x0000); }
+    do word32(0xbae68948); do word32(0x00000001); word16(0x050f);
+}
+xIO(op) = {
+    when isWindows() { do xWindowsIO(op); }
+    when isLinux() { do xLinuxIO(op); }
+    when isDarwin() { do xDarwinIO(op); }
+    op == 114 => {
+        do word32(0x01f88348); do byte8(0x76);
+        do byte8(xExitSize());
+        do xIOError();
+        // POP preserves the flags from CMP RAX,1. Only EOF replaces the
+        // zero-filled byte slot with the out-of-band value 256.
+        do word32(0xb8057458); word32(256);
+    }
+    do word32(0x7401f883);
+    do byte8(xExitSize());
+    do xIOError();
+    byte8(0x58);
+}
+
+
+// The top scalar lives in EAX. Spill it once at a control-flow join,
+// an instruction requiring the physical stack, or a second live operand.
+// Packed update sequences have their own EAX lifetime (71..80..83).
+xLive() = mem[296] != 0;
+xSpill() = {
+    !xLive() => 0;
+    mem[296] -> 0;
+    byte8(0x50);
+}
+// RBX survives scalar calls, including recursive leaves. When no
+// stack locals remain the entry also owns RBP. Exit never returns.
+// A receiver passed in place keeps the entire tail on the stack.
+xEntryLocals(shape) = {
+    !entryBody() or shape >= 256 or mem[8700:le32] != 4 or tcpUsed() != 0 => 0;
+    n = { shape <= 2 => shape; 1; };
+    mem[8707] -> n;
+    n;
+}
+xLocal(op, field, index) = {
+    pinned = index -% 1 < mem[8707];
+    inRegisterFrame() or pinned => {
+        mem[8484:le32] == 10 and op == 0x8b and field == 0 => 0;
+        phys = { pinned => index * 2 + 1; xParam(registerSlot(index)); };
+        when phys >= 8 { do byte8(0x41); }
+        low = phys & 7;
+        op == 0xff and field == 6 => byte8(0x50 + low);
+        op == 0x8f => byte8(0x58 + low);
+        op == 0xc7 => byte8(0xb8 + low);
+        when op == 0xaf { do byte8(15); }
+        do byte8(op);
+        byte8(0xc0 + field * 8 + low);
+    }
+    when op == 0xaf { do byte8(15); }
+    disp = { index > 128 => (index - 127) * 8; 0 -% (index -% mem[8707]) * 8; };
+    do byte8(op);
+    disp +% 128 < 256 => word16(0x45 + field * 8 + (disp & 255) * 256);
+    do byte8(0x85 + field * 8);
+    word32(disp);
+}
+xOverflowReturn(shape) = {
+    count = shape >> 8;
+    count == 0 => { do byte8(0xb8); do word32(75); xReturn(shape); }
+    count <= 5 => {
+        each i < count {
+            reg = xResultReg(i + 1);
+            do xRegPair(0x33, reg, reg);
+        }
+        do byte8(0xba); do word32(75);
+        xReturn(shape & 255);
+    }
+    each i < count { do word16(0x006a); }
+    do word16(0x4b6a);
+    xReturnWords(shape);
+}
+xTrap(status, condition) = {
+    field = { status == 71 => 304; status == 75 => 8696; 308; };
+    site = mem[field:le32];
+    site != 0 => {
+        trapGap = position() + 2 - site;
+        trapGap <= 128 => word16(0x70 + condition + (256 - trapGap) * 256);
+        do word16(0x800f + condition * 256);
+        word32(site -% position() -% 4);
+    }
+    status == 75 => {
+        shape = operand(mem[8472:le32]) >> 8;
+        short = (shape >> 8) <= 32;
+        when short { do word16(0x73); }
+        when !short { do word16(0x830f); do word32(0); }
+        start = position();
+        mem[field:le32] -> start;
+        do xOverflowReturn(shape);
+        when short { mem[Layout.image + start - 1] -> position() - start; }
+        when !short { do image32(start - 4, position() - start); }
+        0;
+    }
+    do byte8(0x70 + (condition ^ 1));
+    do byte8(xExitSize());
+    mem[field:le32] -> position();
+    do byte8(0xb8); do word32(status);
+    xExit();
+}
+xSmallImm(code, n) = {
+    n +% 128 < 256 => {
+        do word16(0x0083 + (0xc0 + code - 5) * 256);
+        byte8(n);
+    }
+    do byte8(code);
+    word32(n);
+}
+xTimes(n) = {
+    n +% 128 < 256 => { do word16(0xc06b); byte8(n); }
+    do word16(0xc069); word32(n);
+}
+xPinAddress(index, step, amount, limit, base) = {
+    do xLocal(0x8b, 0, index);
+    when step == 43 or step == 141 or step == 144 {
+        do xSmallImm(5, amount);
+        when step == 141 { do xTrap(71, 2); }
+        when step == 144 { do xTrap(75, 2); }
+    }
+    when step == 5 { do word16(0xe0c1); do byte8(amount & 31); }
+    do xSmallImm(0x3d, limit);
+    do xBoundsTrap();
+    when step == 143 { do xTimes(amount); }
+    when base != 0 { do xSmallImm(5, base); }
+    0;
+}
+// The byte/word memory forms use [R15 + RAX]. A checked add or
+// subtract must test the carry before committing the new value.
+xPinModify(wide:bool, op, local:bool, rhs) = {
+    op >= 141 => {
+        when wide { do word16(0x8b41); }
+        when !wide { do word16(0x0f41); do byte8(0xb6); }
+        do word16(0x0714);
+        mode = { op == 141 or op == 144 => 0; 40; };
+        when local { do xLocal(mode + 3, 2, rhs); }
+        when !local {
+            short = rhs +% 128 < 256;
+            alu = { short => 0x83; 0x81; };
+            do byte8(alu);
+            do byte8(0xc2 + mode);
+            when short { do byte8(rhs & 255); }
+            when !short { do word32(rhs); }
+        }
+        status = { op >= 144 => 75; 71; };
+        do xTrap(status, 2);
+        storeOp = { wide => 0x8941; 0x8841; };
+        do word16(storeOp);
+        do word16(0x0714);
+        true;
+    }
+    when local { do xLocal(0x8b, 1, rhs); }
+    op == 5 or op == 6 => {
+        shiftOp = { local => 0xd341; 0xc141; };
+        do word16(shiftOp);
+        shiftAt = { op == 5 => 0x0724; 0x072c; };
+        do word16(shiftAt);
+        when !local { do byte8(rhs & 31); }
+        true;
+    }
+    field = { op == 43 => 0; op == 45 => 40; op == 38 => 32; op == 94 => 48; 8; };
+    local => {
+        mode = { wide => field + 1; field; };
+        do word16(0x41 + mode * 256);
+        do word16(0x070c);
+        true;
+    }
+    short = rhs +% 128 < 256;
+    imm = { !wide => 0x8041; short => 0x8341; 0x8141; };
+    do word16(imm);
+    do word16(0x0704 + field);
+    when !wide or short { do byte8(rhs & 255); }
+    when wide and !short { do word32(rhs); }
+    true;
+}
+// CMP can read a frame slot, a known buffer address, or an indexed
+// element directly. Keep all address and bounds checks at the original
+// read. JIR 121 after a successful guard still needs the value in EAX.
+xPinCompare(at, access, address, base) = {
+    following(at) != 105 => false;
+    op = following(at + 5);
+    !comparison(op) or following(at + 10) != 90 => false;
+    at + 20 < here() and opcode(at + 20) == 121 => false;
+    value = operand(at + 5);
+    narrow = access == 108;
+    narrow and value > 255 => false;
+    short = narrow or value +% 128 < 256;
+    mode = { narrow => 0x80; short => 0x83; 0x81; };
+    when access == 103 { do xLocal(mode, 7, address); }
+    when access != 103 {
+        do word16(0x41 + mode * 256);
+        when base == 0 { do xFixedField(address, 56); }
+        when base != 0 {
+            mod = { address == 0 => 0; address < 128 => 64; 128; };
+            do word16(base + 60 + mod);
+            when mod == 64 { do byte8(address); }
+            when mod == 128 { do word32(address); }
+        }
+    }
+    when short { do byte8(value); }
+    when !short { do word32(value); }
+    do xJump(xFalse(op), operand(at + 15));
+    true;
+}
+xAccess(at, op, key) = {
+    region = key & 32767;
+    store = op == 118 or op == 112;
+    when store and xLive() { do word16(0xc189); }
+    when store and !xLive() { do byte8(0x59); }
+    when store or !xLive() {
+        // A stack slot can have unused high bits. A 32-bit move clears them.
+        do byte8(0x58); do word16(0xc089);
+    }
+    when key < 32768 and opcode(at - 5) != 121 and opcode(at) != 123 {
+        do xSmallImm(0x3d, accessLimit(region, op));
+        do xTrap(71, 3);
+    }
+    when stride(region) > 1 { do xTimes(stride(region)); }
+    offset = bufferBase(region);
+    base = { !store and tableLoad(key) => 0x0600; 0x0700; };
+    !store and xPinCompare(at, op, offset, base) => {
+        mem[296] -> 0;
+        combine(3);
+    }
+    mod = { offset == 0 => 0; offset < 128 => 64; 128; };
+    when op == 108 { do word16(0x0f41); do byte8(0xb6); }
+    when op == 111 { do word16(0x8b41); }
+    when op == 118 { do word16(0x8841); }
+    when op == 112 { do word16(0x8941); }
+    field = { store => 12; 4; };
+    do word16(base + field + mod);
+    when mod == 64 { do byte8(offset); }
+    when mod == 128 { do word32(offset); }
+    mem[296] -> 1;
+    when store { mem[296] -> 0; }
+    0;
+}
+xFixedField(offset, field) = {
+    offset == 0 => byte8(7 + field);
+    offset < 128 => word16(0x47 + field + offset * 256);
+    do byte8(0x87 + field);
+    word32(offset);
+}
+xFixedStore(op, offset, use, value) = {
+    use == 103 => {
+        do xLocal(0x8b, 1, value);
+        when op == 118 { do word16(0x8841); }
+        when op == 112 { do word16(0x8941); }
+        xFixedField(offset, 8);
+    }
+    when op == 118 { do word16(0xc641); }
+    when op == 112 { do word16(0xc741); }
+    do xFixedField(offset, 0);
+    op == 118 => byte8(value);
+    word32(value);
+}
+xDirect(at, op, index, region) = {
+    offset = knownAddress(region, op, index);
+    offset == 0xffff_ffff => false;
+    do xSpill();
+    xPinCompare(at + 5, op, offset, 0) => { do combine(4); true; }
+    do combine(1);
+    mem[296] -> 1;
+    when op == 108 { do word16(0x0f41); do byte8(0xb6); }
+    when op == 111 { do word16(0x8b41); }
+    do xFixedField(offset, 0);
+    true;
+}
+xOperation(op) = {
+    op == 43 => 5;
+    op == 45 => 45;
+    op == 38 => 37;
+    op == 124 => 13;
+    op == 94 => 53;
+    61;
+}
+xFalse(op) = {
+    op == 1 => 5;
+    op == 2 => 4;
+    op == 3 => 7;
+    op == 4 => 2;
+    op == 60 => 3;
+    6;
+}
+xAlu(op) = op >= 141 and op <= 146 or op >= 1 and op <= 6 or op == 37 or op == 38 or op == 42 or op == 43
+    or op == 45 or op == 47 or op == 60 or op == 62 or op == 94 or op == 124;
+// After the first layout, mark forward branches whose *entire* span
+// already fits a signed byte. Further relaxation can only shorten a span.
+// A backwards J may spill one pending value before its two-byte jump.
+xRelax() = {
+    changed := false;
+    presentFrame := true;
+    each i in codeOrigin() / 5 + 2..here() / 5 {
+        at = i * 5;
+        op = opcode(at);
+        // An omitted frame has neither code nor branch labels.
+        when op == 70 { address = label(at); presentFrame -> address != 0; }
+        when presentFrame and (op == 74 or op == 90) {
+            dest = operand(at);
+            fits = {
+                op == 74 and dest == at + 5 => false;
+                dest > at => label(dest) - label(at + 5) <= 127;
+                op == 74 and label(at) + 3 - label(dest) <= 128;
+            };
+            when fits {
+                do fix(at, dest | 0x8000_0000);
+                changed -> true;
+            }
+        }
+    }
+    changed;
+}
+xJump(condition, targetIR) = {
+    targetIR >= 0x8000_0000 => {
+        when condition == 16 { do byte8(0xeb); }
+        when condition != 16 { do byte8(0x70 + condition); }
+        delta = destination(targetIR & 0x7fff_ffff) -% position() -% 1;
+        delta +% 128 >= 256 => stop 70;
+        byte8(delta);
+    }
+    when condition == 16 { do byte8(0xe9); }
+    when condition != 16 { do word16(0x800f + condition * 256); }
+    word32(destination(targetIR) -% position() -% 4);
+}
+xPredicate(at, op, merged) = {
+    cc = xFalse(op);
+    following(at) == 90 => {
+        do combine(merged + 1);
+        mem[296] -> 0;
+        xJump(cc, operand(at + 5));
+    }
+    do word16(0x900f + (cc ^ 1) * 256);
+    word32(0xc0b60fc0);
+}
+xDivide(op, check:bool) = {
+    when check { do word16(0xc985); do xTrap(70, 4); }
+    do word32(0xf1f7d231);
+    when op == 37 { do word16(0xd089); }
+    0;
+}
+xOperand(at, op, arg, local:bool) = {
+    // EAX is live. Use CF directly from ADD, SUB or unsigned MUL.
+    // A multiply by two is a checked add with the same carry.
+    op >= 141 and op <= 146 => {
+        alu = { op >= 144 => op - 3; op; };
+        !local and (alu != 143 and arg == 0 or alu == 143 and arg == 1) => 0;
+        !local and alu == 143 and arg == 0 => word16(0xc031);
+        when alu == 143 {
+            when local { do xLocal(0xf7, 4, arg); }
+            when !local and arg == 2 { do word16(0xc001); }
+            when !local and arg != 2 { do byte8(0xb9); do word32(arg); do word16(0xe1f7); }
+        }
+        when alu != 143 {
+            code = { alu == 141 => 5; 45; };
+            when local { do xLocal(code - 2, 0, arg); }
+            // Keep a development patch the same size across 127/128.
+            when !local and isRelease() { do xSmallImm(code, arg); }
+            when !local and !isRelease() { do byte8(code); do word32(arg); }
+        }
+        status = { op >= 144 => 75; 71; };
+        xTrap(status, 2);
+    }
+    op == 42 => {
+        !local => xTimes(arg);
+        xLocal(0xaf, 0, arg);
+    }
+    op == 5 or op == 6 => {
+        when local { do xLocal(0x8b, 1, arg); do byte8(0xd3); }
+        when !local { do byte8(0xc1); }
+        when op == 5 { do byte8(0xe0); }
+        when op == 6 { do byte8(0xe8); }
+        when !local { do byte8(arg & 31); }
+        0;
+    }
+    op == 47 or op == 37 => {
+        when local { do xLocal(0x8b, 1, arg); }
+        when !local { do byte8(0xb9); do word32(arg); }
+        xDivide(op, local or arg == 0);
+    }
+    code = xOperation(op);
+    when local { do xLocal(code - 2, 0, arg); }
+    when !local {
+        when code == 61 and arg == 0 { do word16(0xc085); }
+        when code != 61 or arg != 0 { do xSmallImm(code, arg); }
+    }
+    code == 61 => xPredicate(at + 5, op, 1);
+    0;
+}
+xRight(at, op, arg, local:bool) = {
+    do combine(1);
+    xOperand(at, op, arg, local);
+}
+xSlotStep(code) = xOperand(0, (code >> 8) & 127, code & 255, true);
+xBinary(at, op) = {
+    // With a commutative operation, use the stacked value as the RHS.
+    commutes = op == 43 or op == 42 or op == 38 or op == 124 or op == 94 or op == 141 or op == 143 or op == 144 or op == 146;
+    when xLive() and commutes { do byte8(0x59); }
+    when xLive() and !commutes { do word16(0xc189); do byte8(0x58); }
+    when !xLive() { do word16(0x5859); }
+    mem[296] -> 1;
+    op >= 141 and op <= 146 => {
+        when op == 141 or op == 144 { do word16(0xc801); }
+        when op == 142 or op == 145 { do word16(0xc829); }
+        when op == 143 or op == 146 { do word16(0xe1f7); }
+        status = { op >= 144 => 75; 71; };
+        xTrap(status, 2);
+    }
+    op == 5 => word16(0xe0d3);
+    op == 6 => word16(0xe8d3);
+    op == 42 => { do word16(0xaf0f); byte8(0xc1); }
+    op == 47 or op == 37 => xDivide(op, true);
+    code = xOperation(op);
+    do word16(0xc800 + code - 4);
+    code == 61 => xPredicate(at, op, 0);
+    0;
+}
+xPushImmediate(value) = {
+    value +% 128 < 256 => word16(0x6a + (value & 255) * 256);
+    do byte8(0x68); word32(value);
+}
+xExitRegister() = { isWindows() => 1; 7; }
+xExitLocal(index) = {
+    dest = xExitRegister();
+    when !inRegisterFrame() or xParam(registerSlot(index)) != dest {
+        do xLocal(0x8b, dest, index);
+    }
+    xSharedExit();
+}
+// A wrapping edit reads only the accumulator and possibly other
+// slots. A preceding write to that same local may therefore wait
+// until the edit is committed. Exclude labels and aliases explicitly.
+xPinForward(at, index, literals:bool) = {
+    at + 15 >= here() or operand(at + 5) != index or operand(at + 15) != index => false;
+    literals => following(at + 5) == 80 and following(at + 10) == 83;
+    following(at + 5) != 130 or following(at + 10) != 115 => false;
+    code = operand(at + 10);
+    (code & 255) != index and ((code & 32768) == 0 or ((code >> 16) & 255) != index);
+}
+// One wrapping edit can update its destination directly. Leave
+// longer chains in EAX and preserve its forwarding into a later read.
+xPinUpdate(at, index, literals:bool) = {
+    step = { literals => 80; 130; };
+    following(at) != step => false;
+    save = { literals => 83; 115; };
+    following(at + 5) != save or operand(at + 10) != index => false;
+    !literals and following(at + 10) == 103 and operand(at + 15) == index => false;
+    code = operand(at + 5);
+    code >= 65536 => false;
+    literals => {
+        selector = code >> 13;
+        selector == 2 or code == 0 => false;
+        field = { selector == 1 => 5; selector == 3 => 4; selector == 4 => 1;
+            selector == 5 => 6; selector >= 6 => selector - 2; 0; };
+        amount = code & 8191;
+        selector >= 6 => {
+            do xLocal(0xc1, field, index);
+            do byte8(amount & 31);
+            true;
+        }
+        amount < 128 => { do xLocal(0x83, field, index); do byte8(amount); true; }
+        do xLocal(0x81, field, index); do word32(amount); true;
+    }
+    op = code >> 8;
+    other = code & 255;
+    op == 5 or op == 6 => {
+        do xLocal(0x8b, 1, other);
+        do xLocal(0xd3, op - 1, index);
+        true;
+    }
+    opcodeX = { op == 43 => 1; op == 45 => 0x29; op == 38 => 0x21;
+        op == 124 => 9; op == 94 => 0x31; 0; };
+    opcodeX == 0 => false;
+    do xLocal(0x8b, 0, other);
+    do xLocal(opcodeX, 0, index);
+    true;
+}
+// Preserve a pending EAX accumulator while ECX evaluates a
+// wrapping product of two locals. Ordinary frames and entry
+// registers do not use ECX for a local. Never cross a label.
+xPinProduct(at, index, liveAcc:bool) = {
+    // When the accumulator is another local, load one multiplicand
+    // first and add the untouched accumulator after IMUL. A difference
+    // needs ECX for the product and the original accumulator in EAX.
+    !liveAcc => {
+        following(at + 5) != 103 or following(at + 10) != 42 => false;
+        last = following(at + 15);
+        last != 43 and last != 45 => false;
+        dst = { last == 43 => 0; 1; };
+        do xLocal(0x8b, dst, operand(at + 5));
+        do xLocal(0xaf, dst, operand(at + 10));
+        when last == 43 { do xLocal(0x03, 0, index); }
+        when last == 45 { do xLocal(0x8b, 0, index); do word16(0xc829); }
+        do combine(4);
+        true;
+    }
+    following(at + 5) != 42 => false;
+    op = following(at + 10);
+    op != 43 and op != 45 => false;
+    do xLocal(0x8b, 1, index);
+    do xLocal(0xaf, 1, operand(at + 5));
+    when op == 43 { do word16(0xc801); }
+    when op == 45 { do word16(0xc829); }
+    do combine(3);
+    true;
+}
+xValue(at, op, arg) = {
+    use = following(at);
+    local = op == 103;
+    use == 100 => combine(1);
+    entryBody() and local and use == 82 and operand(at + 5) < 256 and !xLive() => {
+        do combine(1);
+        xExitLocal(arg);
+    }
+    local and use == 115 and operand(at + 5) == arg => combine(1);
+    isRelease() and !local and (use == 120 or use == 82 and entryBody()) => {
+        mem[296] -> 0;
+        do combine(1);
+        do constantValueCode(arg);
+        xSharedExit();
+    }
+    xLive() and xAlu(use) => xRight(at, use, arg, local);
+    local and use == 103 and isRelease() and !inRegisterFrame()
+        and xPinProduct(at, arg, xLive()) => { mem[296] -> 1; 0; }
+    local and use == 130 and isRelease() and !xLive() and !inRegisterFrame()
+        and xPinUpdate(at, arg, false) => combine(2);
+    local and use == 105 and !xLive() and !inRegisterFrame() and xPinCompare(at, 103, arg, 0) => combine(3);
+    when !local and (use == 108 or use == 111) {
+        xDirect(at, use, arg, operand(at + 5)) => 0;
+    }
+    !local and use == 115 and following(at + 5) != 103 => {
+        do combine(1);
+        do xLocal(0xc7, 0, operand(at + 5));
+        word32(arg);
+    }
+    do xSpill();
+    // A pair of frame locals already supplies both endpoints. Keep the
+    // REX prefix separate from xLocal, which would also emit it for
+    // a register frame. No jump may land within the pair.
+    when local and use == 103 and !inRegisterFrame() {
+        transfer = following(at + 5);
+        transfer == 73 or transfer == 79 => {
+            do combine(2);
+            do byte8(0x44); do xLocal(0x8b, 0, arg);
+            do byte8(0x44); do xLocal(0x8b, 1, operand(at + 5));
+            xInterval(transfer, operand(at + 10));
+        }
+    }
+    // A call, byte write or multi-argument operation already expects
+    // physical stack operands. Push them directly from their source.
+    use == 99 or use == 119 and !sharedIO(119) or use == 110 or use == 67 or use == 68
+        or use == 73 or use == 79
+        or (use == 103 or use == 105 or use == 86) and !xAlu(following(at + 5)) => {
+        local => xLocal(0xff, 6, arg);
+        xPushImmediate(arg);
+    }
+    mem[296] -> 1;
+    local => xLocal(0x8b, 0, arg);
+    // Keep a literal return editable from 0 to 1 without moving labels.
+    arg == 0 and (use != 82 or isRelease()) => word16(0xc031);
+    do byte8(0xb8);
+    word32(arg);
+}
+// The top word (status for fallible results) uses EDX. A scalar
+// payload stays in EAX on both sides of a checked call. Longer results
+// continue in ECX, ESI, EDI, R8D. Selectors count from the top.
+xResultReg(i) = { i == 0 => 2; i < 3 => i - 1; i + 3; }
+xResultStack(op, index) = {
+    reg = xResultReg(index);
+    when reg >= 8 { do byte8(0x41); }
+    byte8(op + (reg & 7));
+}
+xReturnSmall(shape) = {
+    when xLive() { do word16(0xc289); }
+    when !xLive() { do byte8(0x5a); }
+    mem[296] -> 0;
+    each i < (shape >> 8) { do xResultStack(0x58, i + 1); }
+    xReturn(shape & 255);
+}
+// A return can permute inputs, duplicate one, or replace it with a
+// literal. Delay literals until every old register has been consumed.
+// Only ESI, EDI and R8D can occur on both sides of these assignments.
+xResultPending(dst) = {
+    each i < 9 { mem[8512 + i] == dst => true; }
+    false;
+}
+xResultMoves() [step = 0] = {
+    blockedReg := 0;
+    each dst < 9 {
+        src = mem[8512 + dst];
+        when src != 0 {
+            dst < 6 or !xResultPending(dst) => {
+                do xRegPair(0x8b, dst, src);
+                mem[8512 + dst] -> 0;
+                next step + 1;
+            }
+            blockedReg -> dst;
+        }
+    }
+    blockedReg == 0 => 0;
+    // Each remaining destination is still a source. Only cycles are
+    // left, so R9D (never a destination) is now free as a temporary.
+    do xRegPair(0x8b, 9, mem[8512 + blockedReg]);
+    mem[8512 + blockedReg] -> 9;
+    next step + 1;
+}
+xDirectResult(at) = {
+    extra = operand(mem[8472:le32]) >> 16;
+    extra == 0 or extra > 5 => false;
+    last = at + 5 * extra;
+    following(last) != 82 => false;
+    shape = operand(last + 5);
+    (shape >> 8) != extra => false;
+    each i < extra {
+        op = following(at + 5 * i);
+        op != 103 and op != 105 => false;
+    }
+    when inRegisterFrame() {
+        each i < 9 { mem[8512 + i] -> 0; }
+        each i < extra + 1 {
+            pos = last - i * 5;
+            when opcode(pos) == 103 {
+                src = xParam(registerSlot(operand(pos)));
+                dst = xResultReg(i);
+                when dst != src { mem[8512 + dst] -> src; }
+            }
+        }
+        do xResultMoves();
+    }
+    each i < extra + 1 {
+        pos = last - i * 5;
+        dst = xResultReg(i);
+        when opcode(pos) == 105 { do xLiteralArg(pos, 1, dst, operand(pos)); }
+        when opcode(pos) == 103 and !inRegisterFrame() {
+            when dst >= 8 { do byte8(0x44); }
+            do xLocal(0x8b, dst & 7, operand(pos));
+        }
+    }
+    do combine(extra + 1);
+    do xReturn(shape & 255);
+    true;
+}
+// Place a constant top word in EDX without first pushing the scalar
+// payload. A failure reserves precisely the required zero words.
+xResultLiteral(at, value) = {
+    following(at) != 82 => false;
+    shape = operand(at + 5);
+    shape < 256 or shape >= 1536 => false;
+    when !xLive() { do byte8(0x58); }
+    mem[296] -> 0;
+    each i in 1..shape >> 8 { do xResultStack(0x58, i + 1); }
+    do xLiteralArg(at, 1, 2, value);
+    do combine(1);
+    do xReturn(shape & 255);
+    true;
+}
+xZeroResult(at, count) = {
+    count == 0 or count > 5 or following(at) != 105 or following(at + 5) != 82 => false;
+    shape = operand(at + 10);
+    (shape >> 8) != count => false;
+    mem[296] -> 0;
+    each i < count {
+        reg = xResultReg(i + 1);
+        do xRegPair(0x33, reg, reg);
+    }
+    do xLiteralArg(at, 1, 2, operand(at + 5));
+    do combine(2);
+    do xReturn(shape & 255);
+    true;
+}
+xConsumeResults(cur, extra, used, op) = {
+    count = extra + 1 - used;
+    op == 129 => {
+        range = operand(cur + 5);
+        ((range >> 8) & 255) != count => false;
+        last = (range & 255) + count - 1;
+        alias = range >= 65536 and last == (operand(mem[8472:le32]) & 255);
+        each i < count {
+            when alias { do xResultStack(0x50, extra - i); }
+            when !alias { do xResultStore(last - i, used + i); }
+        }
+        mem[296] -> 0;
+        more = { used != 0 => freshFields(cur + 5, range & 255, count); 0; };
+        do combine(used + 1 + more);
+        true;
+    }
+    each i in 1..count { following(cur + i * 5) != op => false; }
+    when op == 115 {
+        each i < count { do xResultStore(operand(cur + 5 + i * 5), used + i); }
+    }
+    mem[296] -> 0;
+    do combine(used + count);
+    true;
+}
+xResultStore(index, source) = {
+    reg = xResultReg(source);
+    when reg >= 8 { do byte8(0x44); }
+    xLocal(0x89, reg & 7, index);
+}
+xStatus(inDX:bool) = {
+    when !inDX {
+        when xLive() { do word16(0xc289); }
+        when !xLive() { do byte8(0x5a); }
+    }
+    mem[296] -> 0;
+    do word16(0xd285);
+    handler = mem[8480:le32];
+    handler != 0 => {
+        position() + 2 - handler <= 128 => { do byte8(0x75); byte8(handler -% position() -% 1); }
+        do word16(0x850f);
+        word32(handler -% position() -% 4);
+    }
+    shape = operand(mem[8472:le32]) >> 8;
+    short = (shape >> 8) <= 32;
+    when short { do word16(0x74); }
+    when !short { do word16(0x840f); do word32(0); }
+    start = position();
+    mem[8480:le32] -> start;
+    when shape < 256 { do word16(0xd089); do xReturn(shape); }
+    when shape >= 256 and shape < 1536 {
+        each i < (shape >> 8) {
+            reg = xResultReg(i + 1);
+            do xRegPair(0x33, reg, reg);
+        }
+        do xReturn(shape & 255);
+    }
+    when shape >= 1536 {
+        each i < (shape >> 8) { do word16(0x006a); }
+        do byte8(0x52);
+        do xReturnWords(shape);
+    }
+    when short { mem[Layout.image + start - 1] -> position() - start; }
+    when !short { do image32(start - 4, position() - start); }
+    0;
+}
+xReceive(at, extra) = {
+    prop = following(at) == 126;
+    when prop { do xStatus(true); }
+    used = { prop => 1; 0; };
+    cur = at + used * 5;
+    op = following(cur);
+    count = extra + 1 - used;
+    when op == 122 {
+        arg = operand(cur + 5);
+        (arg >> 8) == count => {
+            src = xResultReg(extra - (arg & 255));
+            when src != 0 { do xRegPair(0x8b, 0, src); }
+            mem[296] -> 1;
+            combine(used + 1);
+        }
+    }
+    when !prop and op == 82 {
+        shape = operand(cur + 5);
+        (shape >> 8) == extra => {
+            mem[296] -> 0;
+            do combine(1);
+            xReturn(shape & 255);
+        }
+    }
+    when op == 129 or op == 115 or op == 100 {
+        xConsumeResults(cur, extra, used, op) => 0;
+    }
+    each i < count - 1 { do xResultStack(0x50, extra - i); }
+    when !prop { do xRegPair(0x8b, 0, 2); }
+    mem[296] -> 1;
+    combine(used);
+}
+// Unsigned MUL, ADD and SUB all expose failure through CF. MOV to
+// the temporary preserves it. Keep the success bit in EAX.
+xEquation(arg) = {
+    do xSpill();
+    do xLocal(0x8b, 0, (arg >> 16) & 255);
+    op = arg >> 24;
+    right = (arg >> 8) & 255;
+    op == 47 => {
+        // Do not issue DIV for a zero divisor. DL is then already false.
+        do xLocal(0x8b, 1, right);
+        do word32(0xc985d231); do word16(0x0774);
+        do word32(0xd285f1f7); do word16(0x940f); do byte8(0xc2);
+        do xLocal(0x89, 0, arg & 255);
+        do word16(0xb60f); mem[296] -> 1; byte8(0xc2);
+    }
+    when op == 42 { do xLocal(0xf7, 4, right); }
+    when op == 43 { do xLocal(0x03, 0, right); }
+    when op == 45 { do xLocal(0x2b, 0, right); }
+    do xLocal(0x89, 0, arg & 255);
+    do word32(0x0fc0930f);
+    mem[296] -> 1;
+    word16(0xc0b6);
+}
+// EAX, ECX, EDX, ESI hold x, n, a, b. LEA prepares a+1 for b.
+// SHR puts the next bit in CF. CMOVB selects the current result and
+// leaves ZF intact for JNZ. The same sign applies on every iteration.
+affineX(op) = {
+    do word32(0x1974c985); do word32(0xaf0fc789);
+    when op == 43 { do word32(0x44f701fa); }
+    when op == 45 { do word32(0x44f729fa); }
+    do word32(0x4101428d); do word32(0x0ff0af0f);
+    do word32(0xe9d1d2af); do word32(0x75c7420f); byte8(0xe7);
+}
+// EAX = limit, ECX = optional start, ESI = modulus, EDI = residue.
+// DIV already produces both outputs. CMP sets carry when r < n%m,
+// so ADC folds the last incomplete period into the quotient.
+xResidueZero() = xTrap(70,4);
+xPinResidue(mode) = {
+    zero = (mode & 1) != 0;
+    invert = (mode & 2) != 0;
+    do byte8(0x5e);
+    do byte8(0x58);
+    when !zero { do byte8(0x59); do word16(0xc839); do word16(0x0477); do word16(0xc031); }
+    skip = position();
+    when !zero { do word16(0xeb); }
+    when zero and (mode & 4) != 0 { do word16(0xc085); do word16(0x74); }
+    when (mode & 4) != 0 { do word16(0xf685); do xResidueZero(); }
+    when invert {
+        when !zero { do word16(0xc829); }
+        do byte8(0x50);
+        when !zero { do word16(0xc801); }
+    }
+    times = { zero => 1; 2; };
+    each i < times {
+        when i != 0 { do byte8(0x91); }
+        do word32(0xf6f7_d231);
+        do word32(0xd083_d739); do byte8(0);
+    }
+    when !zero { do word16(0xc129); do byte8(0x91); }
+    when (mode & 8) != 0 {
+        do word32(0xfe39_d231);
+        do word16(0x460f); do byte8(0xc2);
+    }
+    when invert {
+        do byte8(0x59); do word16(0xc129); do byte8(0x91);
+    }
+    when !zero { do xPinJump(skip+1); }
+    when zero and (mode & 4) != 0 { do xPinJump(skip+3); }
+    0;
+}
+xLower(at, op, arg) = {
+    op == 150 => {
+        when xLive() { do word16(0xc789); }
+        when !xLive() { do byte8(0x5f); }
+        mem[296] -> 1;
+        xPinResidue(arg);
+    }
+    op == 149 => {
+        do xSpill();
+        mem[296] -> 1;
+        fpX(arg);
+    }
+    op == 148 => {
+        when xLive() { do word16(0xc689); }
+        when !xLive() { do byte8(0x5e); }
+        do word16(0x595a); do byte8(0x58);
+        mem[296] -> 1;
+        affineX(arg);
+    }
+    op == 71 and isRelease() and !xLive() and !inRegisterFrame()
+        and xPinUpdate(at, arg, true) => combine(2);
+    op == 139 => xEquation(arg);
+    op == 147 => {
+        when !xLive() { do byte8(0x58); mem[296] -> 1; }
+        do word16(0xc8c1); byte8(arg);
+    }
+    (op == 103 or op == 105) and !xLive() and xDirectResult(at) => 0;
+    op == 105 and xResultLiteral(at, arg) => 0;
+    op == 89 and xZeroResult(at, arg) => 0;
+    op == 82 and arg >= 256 and arg < 1536 => xReturnSmall(arg);
+    op == 123 => {
+        when opcode(at - 5) != 121 {
+            do xSpill();
+            do xLocal(0x8b, 0, arg >> 16);
+            mem[296] -> 1;
+        }
+        xAccess(at, 111, arg & 65535);
+    }
+    op == 130 => {
+        when !xLive() { do byte8(0x58); mem[296] -> 1; }
+        xInstruction(130, arg);
+    }
+    op == 97 => {
+        when !xLive() { do byte8(0x58); mem[296] -> 1; }
+        xInstruction(80, arg);
+    }
+    op == 80 => xInstruction(op, arg);
+    op == 113 => {
+        when !xLive() { do byte8(0x58); }
+        mem[296] -> 0;
+        xTransfer(113);
+    }
+    op == 119 and xLive() and sharedIO(119) => {
+        mem[296] -> 0;
+        xTransfer(119);
+    }
+    op == 105 or op == 103 => xValue(at, op, arg);
+    op == 86 => xValue(at, 105, bufferBase(arg));
+    op == 108 or op == 111 or op == 118 or op == 112 => xAccess(at, op, arg);
+    xAlu(op) => xBinary(at, op);
+    when xLive() {
+        mem[296] -> 0;
+        op == 100 => 0;
+        op == 115 => {
+            use = following(at);
+            use == 71 and xPinForward(at, arg, true) => combine(1);
+            use == 103 and operand(at + 5) == arg => {
+                mem[296] -> 1;
+                do combine(1);
+                xPinForward(at, arg, false) => 0;
+                xLocal(0x89, 0, arg);
+            }
+            xLocal(0x89, 0, arg);
+        }
+        op == 120 => xHalt();
+        op == 82 and arg < 256 => xReturn(arg);
+        op == 90 => { do word16(0xc085); xJump(4, arg); }
+        op == 72 => { do word16(0xc085); xTrap(71, 5); }
+        do byte8(0x50);
+    }
+    op == 99 => {
+        arg == mem[8640:le32] => combine(1);
+        do byte8(0xe8);
+        do word32(destination(arg) -% position() -% 4);
+        extra = operand(arg) >> 16;
+        extra == 0 => { mem[296] -> 1; 0; }
+        extra == 1 and isRelease() and selectStatus(at, 0) != 0 => 0;
+        extra <= 5 => xReceive(at, extra);
+        0;
+    }
+    xInstruction(op, arg);
+}
+xSharedExit() = {
+    site = label(5);
+    site == 0 => { do setLabel(5, position()); xExitTail(); }
+    back = position() + 2 - site;
+    back <= 128 => word16(0xeb + (256 - back) * 256);
+    do byte8(0xe9);
+    word32(site -% position() -% 4);
+}
+xHalt() = {
+    !isRelease() => xExit();
+    when isWindows() { do word16(0xc189); }
+    when !isWindows() { do word16(0xc789); }
+    xSharedExit();
+}
+xReturn(arg) = {
+    entryBody() => xHalt();
+    when mem[8484:le32] == 9 { do byte8(0x5b); }
+    inRegisterFrame() => byte8(0xc3);
+    do byte8(0xc9);
+    arg == 0 => byte8(0xc3);
+    do byte8(0xc2); word16(arg * 8);
+}
+
+// A packed update keeps EAX live from the load to the final store.
+xStep(packed) = {
+    packed == 0 => 0;
+    selector = packed >> 13;
+    amount = packed & 8191;
+    // Keep editable steps fixed-width. The release stream can use the
+    // sign-extended byte form for constants that fit in seven bits.
+    when isRelease() and amount < 128 {
+        selector == 0 => xSmallImm(5, amount);
+        selector == 1 => xSmallImm(45, amount);
+        selector == 2 => xTimes(amount);
+        selector == 3 => xSmallImm(37, amount);
+        selector == 4 => xSmallImm(13, amount);
+        selector == 5 => xSmallImm(53, amount);
+    }
+    selector == 0 => { do byte8(0x05); word32(amount); }
+    selector == 1 => { do byte8(0x2d); word32(amount); }
+    selector == 2 => { do word16(0xc069); word32(amount); }
+    selector == 3 => { do byte8(0x25); word32(amount); }
+    selector == 4 => { do byte8(0x0d); word32(amount); }
+    selector == 5 => { do byte8(0x35); word32(amount); }
+    selector == 6 => { do word16(0xe0c1); byte8(amount & 31); }
+    selector == 7 => { do word16(0xe8c1); byte8(amount & 31); }
+    stop 70;
+}
+xRowAddress(region, proven:bool) = {
+    when !proven {
+        do xSmallImm(0x3d, bufferSize(region));
+        do xTrap(71, 3);
+    }
+    // Byte offsets from views need zero extension, but no multiply by one.
+    width = stride(region);
+    when width == 1 { do word16(0xc089); }
+    when width > 1 { do xTimes(width); }
+    do word16(0x014c); byte8(0xf8);
+}
+xRowField(code, offset) = {
+    do byte8(code);
+    offset == 0 => byte8(8);
+    offset < 128 => word16(0x48 + offset * 256);
+    do byte8(0x88); word32(offset);
+}
+xUnpack(at, region) = {
+    when !xLive() { do byte8(0x58); }
+    mem[296] -> 0;
+    do xRowAddress(region, opcode(at - 5) == 121);
+    words = recordWidth(region);
+    base = bufferBase(region & 255);
+    each i < words {
+        do xRowField(0x8b, base + (words - 1 - i) * 4);
+        do xLocal(0x89, 1, operand(at + 5 + i * 5));
+    }
+    0;
+}
+xRecord(op, region) = {
+    words = recordWidth(region);
+    when op == 75 { do byte8(0x58); }
+    when op == 68 { do word16(0x848b); do byte8(0x24); do word32(words * 8); }
+    do xRowAddress(region, false);
+    base = bufferBase(region & 255);
+    when op == 75 {
+        each i < words {
+            do xRowField(0x8b, base + i * 4); do byte8(0x51);
+        }
+    }
+    when op == 68 {
+        each i < words {
+            do byte8(0x59); do xRowField(0x89, base + (words - 1 - i) * 4);
+        }
+        do byte8(0x59);
+    }
+    0;
+}
+
+// RSI and RDI carry checked addresses. Restore DF after backward REP MOVSB.
+xCopy(pair) = {
+    (pair & 64) != 0 => {
+        (pair >> 8) == (pair & 31) => 0;
+        do byte8(0xbe); do word32(bufferBase(pair >> 8));
+        do byte8(0xbf); do word32(bufferBase(pair & 31));
+        do byte8(0xb9); do word32(fixedCopyBytes(pair));
+        do word32(0x4cfe014c); do word16(0xff01);
+        word16(0xa4f3);
+    }
+    src = pair >> 8;
+    dst = pair & 255;
+    do word32(0x815e595a); do byte8(0xf9); do word32(bufferSize(src));
+    do word16(0x1177); do word16(0xf129); do word16(0x0d72);
+    do byte8(0xb8); do word32(bufferSize(dst));
+    do word32(0x0472d029); do word16(0xc139);
+    do byte8(0x76); do byte8(xExitSize());
+    do word32(0x000047b8); do byte8(0); do xExit();
+    do word32(0xd789f689);
+    width = stride(src);
+    when width > 1 {
+        do word16(0xf669); do word32(width);
+        do word16(0xff69); do word32(width);
+        do word16(0xc969); do word32(width);
+    }
+    when bufferBase(src) != 0 { do word16(0xc681); do word32(bufferBase(src)); }
+    when bufferBase(dst) != 0 { do word16(0xc781); do word32(bufferBase(dst)); }
+    do word32(0x4cfe014c); do word16(0xff01);
+    do word16(0x3948); do byte8(0xf7); do word16(0x0b76);
+    do word32(0x0e748d48); do byte8(0xff);
+    do word32(0x0f7c8d48); do byte8(0xff);
+    do word32(0xfca4f3fd);
+    0;
+}
+
+// Save the return address and old base before a wide result can overwrite
+// them. REP MOVSQ walks toward the low end. Restore the direction flag.
+xReturnWords(arg) = {
+    do word16(0x8d48); do byte8(0xbd); do word32(((arg & 255) + 1) * 8);
+    do word32(0x24b48d48); do word32((arg >> 8) * 8);
+    do byte8(0xb9); do word32((arg >> 8) + 1);
+    do word32(0x08558b4c); do word32(0x006d8b48);
+    do word32(0xa548f3fd); do byte8(0xfc);
+    do word32(0x08678d48);
+    do word16(0x5241); byte8(0xc3);
+}
+
+xInstruction(op, arg) = {
+    op == 110 => xTcpCall(arg);
+    op == 89 => { each i < arg { do word16(0x006a); } 0; }
+    op == 130 => {
+        do xSlotStep(arg);
+        (arg & 32768) != 0 => xSlotStep(arg >> 16);
+        xStep(arg >> 16);
+    }
+    op == 80 => { do xStep(arg & 65535); xStep(arg >> 16); }
+    op == 71 => xLocal(0x8b, 0, arg);
+    op == 83 => xLocal(0x89, 0, arg);
+    op == 75 or op == 68 => xRecord(op, arg);
+    op == 72 => { do byte8(0x58); do word16(0xc085); xTrap(71, 5); }
+    op == 67 => xCopy(arg);
+    op == 73 or op == 79 => xRange(op, arg);
+    op == 65 => {
+        slotNo = arg & 255;
+        amount = (arg >> 8) & 4095;
+        dec = arg >> 20;
+        amount == 1 => xLocal(0xff, dec, slotNo);
+        amount < 128 => { do xLocal(0x83, dec * 5, slotNo); byte8(amount); }
+        do xLocal(0x81, dec * 5, slotNo); word32(amount);
+    }
+    op == 70 => {
+        frame = ((arg & 255) - xEntryLocals(arg)) * 8;
+        when !entryBody() { do word32(0xe5894855); }
+        when entryBody() and frame != 0 { do word16(0x8948); do byte8(0xe5); }
+        frame == 0 => 0;
+        frame < 128 => word32(0x00ec8348 + frame * 0x0100_0000);
+        do word16(0x8148); do byte8(0xec); word32(frame);
+    }
+    op == 82 and arg >= 256 => xReturnWords(arg);
+    // Loading just the low word also zero-extends a call result used as an index.
+    op == 82 and inRegisterFrame() => { do byte8(0x59); do word16(0xc889); xReturn(arg); }
+    op == 82 => { do word16(0x048b); do byte8(0x24); xReturn(arg); }
+    op == 120 => { do byte8(0x58); xHalt(); }
+    op == 100 => byte8(0x58);
+    op == 115 => xLocal(0x8f, 0, arg);
+    op == 74 => xJump(16, arg);
+    op == 90 => { do byte8(0x58); do word16(0xc085); xJump(4, arg); }
+    op == 114 or op == 119 => {
+        when op == 119 and sharedIO(op) { do byte8(0x58); }
+        xTransfer(op);
+    }
+    stop 70;
+}
+
+xValidRange(condition) = {
+    do byte8(condition); do byte8(xExitSize());
+    do byte8(0xb8); do word32(71); xExit();
+}
+// Check both endpoints, then pass a count in R9D. The absolute
+// offset in R8D is formed only after the subtraction.
+xRange(op, region) = {
+    do word32(0x58415941);
+    xInterval(op, region);
+}
+xInterval(op, region) = {
+    do word16(0x8141); do byte8(0xf9); do word32(bufferSize(region));
+    do word16(0x0577); do word16(0x2945); do byte8(0xc1);
+    do xValidRange(0x73);
+    offset = bufferBase(region);
+    when offset != 0 { do word16(0x8141); do byte8(0xc0); do word32(offset); }
+    xTransfer(op);
+}
+xTransfer(op) = {
+    when op == 114 or op == 73 { mem[296] -> 1; }
+    !sharedIO(op) => xTransferBody(op);
+    do byte8(0xe8);
+    cell = ioSlot(op);
+    site = { mem[283] == 1 => pendingSite(cell + 220); mem[cell:le32]; };
+    do word32(site -% position() -% 4);
+    0;
+}
+// The count is a literal or an entry register (EBX or EBP). R10D
+// tracks progress across short transfers. Recreate the address and
+// remaining size on retry, keeping the original bound intact.
+xPinOffset(base) = {
+    mod = { base == 0 => 0; base < 128 => 64; 128; };
+    do word16(0x8d4b); do word16(0x1734 + mod);
+    when mod == 64 { do byte8(base); }
+    when mod == 128 { do word32(base); }
+    0;
+}
+xPinBack(cond, goal) = { do byte8(cond); byte8(goal -% position() -% 1); }
+xPinJump(site) = {
+    offset = position() - site - 1;
+    offset > 127 => stop 70;
+    mem[Layout.image + site] -> offset;
+    0;
+}
+xPinSpan(at, op, base, index, limit, variable:bool, darwin:bool) = {
+    !variable and index == 0 => { op == 73 => { do word16(0xc031); 1; } 0; };
+    reg = { variable => index * 2 + 1; 0; };
+    when variable and limit != 0xffff_ffff { do xRegImm(reg, 7, limit); do xValidRange(0x76); }
+    do word16(0x3145); do byte8(0xd2);
+    empty = {
+        !variable => 0;
+        do byte8(0x85); do byte8(0xc0 + reg * 9);
+        do word16(0x74);
+        position() - 1;
+    };
+    start = position();
+    do xPinOffset(base);
+    when variable { do byte8(0x8b); do byte8(0xd0 + reg); }
+    when !variable { do byte8(0xba); do word32(index); }
+    do word16(0x2944); do byte8(0xd2);
+    when op == 73 { do word16(0xff31); }
+    when op == 79 { do byte8(0xbf); do word32(1); }
+    when darwin {
+        do byte8(0xb8);
+        when op == 73 { do word32(0x02000003); }
+        when op == 79 { do word32(0x02000004); }
+        do word16(0x050f); do word16(0x1273);
+        do word32(0x04f88348);
+    }
+    when !darwin {
+        when op == 73 { do word16(0xc031); }
+        when op == 79 { do byte8(0xb8); do word32(1); }
+        do word16(0x050f);
+        do word16(0x8548); do byte8(0xc0); do word16(0x1279);
+        do word32(0xfcf88348);
+    }
+    do xPinBack(0x74, start);
+    errorSite = position();
+    do byte8(0xbf); do word32(73);
+    do xExitTail();
+    do word16(0xc085);
+    when op == 73 { do word16(0x74); }
+    when op == 79 { do xPinBack(0x74, errorSite); }
+    stopAt = position() - 1;
+    do word16(0x0141); do byte8(0xc2);
+    when variable { do word16(0x3b44); do byte8(0xd0 + reg); }
+    when !variable { do xRegImm(10, 7, index); }
+    do xPinBack(0x72, start);
+    when variable { do xPinJump(empty); }
+    op != 73 => 0;
+    do xPinJump(stopAt);
+    do word16(0x8944);
+    when following(at + 10) == 115 {
+        slotNo = operand(at + 15);
+        slotNo -% 1 < mem[8707] => {
+            do combine(3); do byte8(0xd1 + 2 * slotNo);
+            0;
+        }
+    }
+    do byte8(0xd0);
+    1;
+}
+xPinCursor(base) = {
+    when base == 0 { do word16(0x894c); do byte8(0xfe); }
+    when base != 0 {
+        do word16(0x8d49);
+        when base < 128 { do byte8(0x77); do byte8(base); }
+        when base >= 128 { do byte8(0xb7); do word32(base); }
+    }
+    0;
+}
+// With a pinned bound, Win32 only needs a mutable copy in R12D.
+// An adjacent, unlabelled store can receive the difference directly.
+// The return flag tells the expression stack whether EAX is live.
+xPinWin(at, op, base, index, limit) = {
+    count = index * 2 + 1;
+    when limit != 0xffff_ffff { do xRegImm(count, 7, limit); do xValidRange(0x76); }
+    do word16(0x8b44); do byte8(0xe0 + count);
+    do xPinCursor(base);
+    do xTransferLoop(op);
+    op != 73 => false;
+    dest = {
+        when following(at + 10) == 115 {
+            slotNo = operand(at + 15);
+            slotNo -% 1 < mem[8707] => { do combine(3); slotNo * 2 + 1; }
+        }
+        0;
+    };
+    when count != dest { do byte8(0x8b); do byte8(0xc0 + dest * 8 + count); }
+    do word16(0x2944); do byte8(0xe0 + dest);
+    dest == 0;
+}
+// For a single, known-start transfer form RSI from R15 and the static
+// displacement. Shared helpers continue to receive an offset in R8D.
+xInlineSpan(op, base) = {
+    when op == 73 { mem[296] -> 1; }
+    when isWindows() {
+        do word16(0x8945); do byte8(0xcc);
+        when op == 73 { do word16(0x8945); do byte8(0xcd); }
+    }
+    when !isWindows() and op == 73 { do word16(0x8945); do byte8(0xca); }
+    do xPinCursor(base);
+    xReady(op);
+}
+xTransferBody(op) = {
+    op == 114 or op == 119 => xIO(op);
+    // RSI cursor, R12D remaining, R13D original read length.
+    when isWindows() {
+        do word16(0x8945); do byte8(0xcc);
+        when op == 73 { do word16(0x8945); do byte8(0xcd); }
+        do word16(0x8944); do word32(0xfe014cc6);
+    }
+    when !isWindows() {
+        when op == 73 { do word16(0x8945); do byte8(0xca); }
+        do byte8(0x44); do word32(0x014cc689); do byte8(0xfe);
+    }
+    when op == 79 and sharedIO(79) { mem[8468:le32] -> position(); }
+    xReady(op);
+}
+// EAX is the number. Put the newline at RSP+15 and prepend a digit
+// per DIV. RSI then points into this frame, with the byte count in R9D.
+xFormat() = {
+    do word32(0x10ec8348); do word32(0x24748d48); do word32(0x0a06c60f);
+    do word32(0x00000ab9); do word32(0x01b94100); do word16(0x0000);
+    do byte8(0x00);
+    do word32(0xf1f7d231); do word32(0x4830c283); do word32(0x1688ceff);
+    do word32(0x85c1ff41); do word16(0x75c0); do byte8(0xed);
+    when isWindows() { do word16(0x8945); do byte8(0xcc); }
+    when sharedIO(79) {
+        do byte8(0xe8); do word32(mem[8468:le32] -% position() -% 4);
+    }
+    when !sharedIO(79) { do xReady(79); }
+    do word32(0x10c48348); byte8(0xc3);
+}
+xReady(op) = {
+    do xTransferLoop(op);
+    when isWindows() and op == 73 { do word32(0x44e88944); do word16(0xe029); }
+    0;
+}
+xTransferLoop(op) = {
+    when isWindows() {
+        // R14 holds the Windows handle throughout short reads and writes.
+        // Restore the immutable table base on both normal exits.
+        when nativeTables() { do word16(0x5641); }
+        do word16(0x8545); do byte8(0xe4);
+        when op == 73 { do word16(0x7774); }
+        when op == 79 { do word16(0x6774); }
+        do word32(0x48e78948); do word32(0x48f0e483); do word16(0xec83);
+        do byte8(0x40);
+        when op == 73 { do word32(0xfffff6b9); }
+        when op == 79 { do word32(0xfffff5b9); }
+        do byte8(0xff); do xImport(96); do word16(0x8949);
+        do byte8(0xc6); do word32(0x48f1894c); do word32(0x8945f289);
+        do word32(0x4c8d4ce0); do word32(0xc7483024); do word32(0x00202444);
+        do word16(0x0000); do byte8(0x00);
+        when op == 73 { do xImport(104); }
+        when op == 79 { do xImport(112); }
+        do word16(0xc085);
+        when op == 73 {
+            do word16(0x2575); do xImport(128); do word16(0xf883);
+            do byte8(0x6d); do word16(0x2f74); do word16(0xf883);
+            do byte8(0x26); do word16(0x2a74);
+        }
+        when op == 79 { do word16(0x1575); }
+        do word32(0x000049b8); do byte8(0x00); do xExit();
+        do word32(0x3024448b); do word16(0x3944); do byte8(0xe0);
+        do word16(0xe277); do word16(0xc085);
+        when op == 73 { do word16(0x0874); }
+        when op == 79 { do word16(0xde74); }
+        do word32(0x41c60148); do word16(0xc429);
+        when op == 73 { do word16(0xa575); }
+        when op == 79 { do word16(0xb575); }
+        do word16(0x8948); do byte8(0xfc);
+        when nativeTables() { do word16(0x5e41); }
+    }
+    // Darwin checks carry and retries EINTR.
+    when isDarwin() {
+        do word16(0x8545); do byte8(0xc9);
+        do word16(0x3274);
+        when op == 73 { do word32(0x000000bf); }
+        when op == 79 { do word32(0x000001bf); }
+        do byte8(0x00); do word32(0xb8ca8944);
+        when op == 73 { do word32(0x02000003); }
+        when op == 79 { do word32(0x02000004); }
+        do word16(0x050f); do word16(0x1473); do word32(0x04f88348);
+        do word16(0xe974); do word32(0x000049b8); do byte8(0x00);
+        do xExit(); do word16(0x8548); do byte8(0xc0);
+        when op == 73 { do word16(0x0874); }
+        when op == 79 { do word16(0xed74); }
+        do word32(0x41c60148); do word16(0xc129); do word16(0xce75);
+        when op == 73 {
+            do word32(0x44d08944); do word16(0xc829);
+        }
+    }
+    // Linux checks negative errno and retries EINTR.
+    when isLinux() {
+        do word16(0x8545); do byte8(0xc9);
+        do word16(0x3574);
+        when op == 73 { do word32(0x000000bf); }
+        when op == 79 { do word32(0x000001bf); }
+        do byte8(0x00); do word32(0xb8ca8944);
+        when op == 73 { do word32(0x00000000); }
+        when op == 79 { do word32(0x00000001); }
+        do word16(0x050f); do word16(0x8548); do byte8(0xc0);
+        do word16(0x1479); do word32(0xfcf88348); do word16(0xe674);
+        do word32(0x000049b8); do byte8(0x00); do xExit();
+        do word16(0x8548); do byte8(0xc0);
+        when op == 73 { do word16(0x0874); }
+        when op == 79 { do word16(0xed74); }
+        do word32(0x41c60148); do word16(0xc129); do word16(0xcb75);
+        when op == 73 {
+            do word32(0x44d08944); do word16(0xc829);
+        }
+    }
+    0;
+}
+
+xRegPair(op, dst, src) = {
+    prefix = 64 + (dst >> 3) * 4 + (src >> 3);
+    when prefix != 64 { do byte8(prefix); }
+    when op == 0xaf { do byte8(15); }
+    do byte8(op);
+    byte8(192 + (dst & 7) * 8 + (src & 7));
+}
+// Keep arithmetic immediates patchable across the imm8 boundary in
+// development, including fused field updates outside EAX.
+xRegImm(reg, field, n) = {
+    when reg >= 8 { do byte8(0x41); }
+    (isRelease() or field == 7) and n +% 128 < 256 => {
+        do word16(0xc083 + field * 2048 + (reg & 7) * 256);
+        byte8(n);
+    }
+    do word16(0xc081 + field * 2048 + (reg & 7) * 256);
+    word32(n);
+}
+xRegBranch(cmp, index, right, local:bool, goal) = {
+    reg = { mem[8484:le32] == 10 => 0; xParam(registerSlot(index)); };
+    when local { do xRegPair(0x3b, reg, xParam(registerSlot(right))); }
+    when !local and right == 0 { do xRegPair(0x85, reg, reg); }
+    when !local and right != 0 { do xRegImm(reg, 7, right); }
+    xJump(xFalse(cmp), goal);
+}
+xRegStep(reg, code) = {
+    code == 0 => 0;
+    code >= 65536 => {
+        op = (code >> 8) & 127;
+        other = xParam(registerSlot(code & 255));
+        op == 42 => xRegPair(0xaf, reg, other);
+        op == 5 or op == 6 => {
+            do xRegPair(0x8b, 1, other);
+            when reg >= 8 { do byte8(0x41); }
+            do byte8(0xd3);
+            byte8(224 + (op - 5) * 8 + (reg & 7));
+        }
+        xRegPair(xOperation(op) - 2, reg, other);
+    }
+    reg == 0 => xStep(code);
+    kindOp = code >> 13;
+    amount = code & 8191;
+    kindOp >= 6 => {
+        when reg >= 8 { do byte8(0x41); }
+        do byte8(0xc1);
+        do byte8(224 + (kindOp - 6) * 8 + (reg & 7));
+        byte8(amount & 31);
+    }
+    kindOp == 2 => {
+        when reg >= 8 { do byte8(0x45); }
+        modrm = 192 + (reg & 7) * 9;
+        isRelease() and amount < 128 => { do byte8(0x6b); do byte8(modrm); byte8(amount); }
+        do byte8(0x69); do byte8(modrm); word32(amount);
+    }
+    field = { kindOp == 0 => 0; kindOp == 1 => 5; kindOp == 3 => 4; kindOp == 4 => 1; 6; };
+    xRegImm(reg, field, amount);
+}
+// No memory access. The low 32 bits of base + index * scale + disp
+// implement wrapping arithmetic. Index zero means no SIB byte. Parameter
+// registers never have the special RSP or RBP low bits.
+xLea(dst, base, scaled, disp) = {
+    prefix = 64 + (dst >> 3) * 4 + ((scaled >> 3) & 1) * 2 + (base >> 3);
+    when prefix != 64 { do byte8(prefix); }
+    do byte8(0x8d);
+    mode = { disp == 0 => 0; isRelease() and disp +% 128 < 256 => 64; 128; };
+    rm = { scaled == 0 => base & 7; 4; };
+    do byte8(mode + (dst & 7) * 8 + rm);
+    when scaled != 0 { do byte8((scaled >> 4) * 64 + (scaled & 7) * 8 + (base & 7)); }
+    mode == 0 => 0;
+    mode == 64 => byte8(disp);
+    word32(disp);
+}
+xSignedStep(code) = { code < 8192 => code; 8192 -% code; }
+// Write the first result directly into its destination. An adjacent constant offset
+// can share one LEA with a register sum or a small scaled product.
+xRegHead(src, end, dest) = {
+    code = mem[8512:le32];
+    code < 16384 => {
+        do xLea(dest, src, 0, xSignedStep(code));
+        1;
+    }
+    scaled = {
+        (code >> 8) == 299 => xParam(registerSlot(code & 255));
+        code == 16386 or code == 49153 => src;
+        code == 16387 => 16 + src;
+        code == 16389 => 32 + src;
+        code == 16393 => 48 + src;
+        0;
+    };
+    scaled != 0 => {
+        extra = end > 8516 and mem[8516:le32] < 16384;
+        offset = { extra => xSignedStep(mem[8516:le32]); 0; };
+        do xLea(dest, src, scaled, offset);
+        extra => 2;
+        1;
+    }
+    code < 24576 => {
+        amount = code & 8191;
+        prefix = 64 + (dest >> 3) * 4 + (src >> 3);
+        when prefix != 64 { do byte8(prefix); }
+        form = { isRelease() and amount < 128 => 0x6b; 0x69; };
+        do word16(form + (192 + (dest & 7) * 8 + (src & 7)) * 256);
+        when form == 0x6b { do byte8(amount); }
+        when form == 0x69 { do word32(amount); }
+        1;
+    }
+    do xRegPair(0x8b, dest, src);
+    0;
+}
+xLiteralArg(at, n, reg, value) = {
+    value == 0 => xRegPair(0x33, reg, reg);
+    when isRelease() and n > 1 {
+        each i < n {
+            base = xParam(i);
+            base == reg => xLoadLiteral(reg, value);
+            pos = at + (n - i - 1) * 5;
+            when opcode(pos) == 105 {
+                delta = value -% operand(pos);
+                delta +% 128 < 256 => xLea(reg, base, 0, delta);
+            }
+        }
+    }
+    xLoadLiteral(reg, value);
+}
+xLoadLiteral(reg, value) = {
+    when reg >= 8 { do byte8(0x41); }
+    do byte8(0xb8 + (reg & 7));
+    word32(value);
+}
+// Returning directly into the exit argument avoids the final MOV.
+// Keep EAX if the plan still reads that argument or needs CL for a shift.
+xPlanExit(end) = {
+    !entryBody() => 0;
+    dest = xExitRegister();
+    each i < (end - 8512) / 4 {
+        code = mem[8512 + 4 * i:le32];
+        when code >= 65536 {
+            xParam(registerSlot(code & 255)) == dest => 0;
+            op = (code >> 8) & 127;
+            dest == 1 and (op == 5 or op == 6) => 0;
+        }
+    }
+    dest;
+}
+xRegSteps(index, end, to) = {
+    orig = xParam(registerSlot(index));
+    dest = { to == 0 => xPlanExit(end); xParam(registerSlot(to)); };
+    fromIndex = { dest != orig => xRegHead(orig, end, dest); 0; };
+    each i in fromIndex..(end - 8512) / 4 { do xRegStep(dest, mem[8512 + 4 * i:le32]); }
+    to == 0 and dest != 0 => xSharedExit();
+    to == 0 => xReturn(0);
+    0;
+}
+// Each of the sixteen plan steps and the counter step emits at most
+// seven bytes, so both short branches fit even before relaxation.
+xCounted(index, state, end, step, answer) = {
+    counter = xParam(registerSlot(index));
+    do xRegPair(0x85, counter, counter);
+    do word16(0x74);
+    start = position();
+    do xRegSteps(state, end, state);
+    do xInstruction(65, step);
+    do byte8(0x75);
+    do byte8(start -% position() -% 1);
+    position() - start > 127 => stop 70;
+    mem[Layout.image + start - 1] -> position() - start;
+    entryBody() => xExitLocal(answer);
+    do xLocal(0x8b, 0, answer);
+    xReturn(0);
+}
+
+// Keep the left value in EAX for the entire recurrence, including the
+// zero-iteration case. DIV produces its remainder in EDX.
+xRotate(op, index, other, guarded:bool) = {
+    x = xParam(registerSlot(index));
+    y = xParam(registerSlot(other));
+    division = op == 37 or op == 47;
+    do xRegPair(0x8b, 0, y);
+    when guarded or division {
+        do xRegPair(0x85, x, x);
+        when guarded { do word16(0x74); }
+        when !guarded { do xTrap(70, 4); }
+    }
+    start = position();
+    when division {
+        do word16(0xd231);
+        do xLocal(0xf7, 6, index);
+    }
+    when !division { do xRegStep(0, 65536 + op * 256 + index); }
+    !guarded => {
+        do xRegPair(0x8b, y, x);
+        op == 37 => xRegPair(0x8b, x, 2);
+        xRegPair(0x8b, x, 0);
+    }
+    when op == 37 {
+        do xRegPair(0x8b, 0, x);
+        do xRegPair(0x8b, x, 2);
+    }
+    when op != 37 {
+        when x >= 8 { do byte8(0x41); }
+        do byte8(0x90 + (x & 7));
+    }
+    // XCHG preserves the preceding flags. IMUL and shifts cannot
+    // guarantee ZF, and DIV leaves flags undefined.
+    when division or op == 42 or op == 5 or op == 6 { do xRegPair(0x85, x, x); }
+    do byte8(0x75);
+    do byte8(start -% position() -% 1);
+    mem[Layout.image + start - 1] -> position() - start;
+    xReturn(0);
+}
+
+xBoundsTrap() = xTrap(71, 3);
+// SSE2 PSADBW against zero sums two independent groups of eight bytes.
+// Keep the unaligned loads and every tail access inside the checked span.
+// RAX holds the incoming accumulator. Keep both lane sums and the
+// merged scalar result exact, including input lengths above 16 MiB.
+xByteSum(index, bound, state, item, base, size, tag) = {
+    do xLocal(0x8b, 1, index);
+    when bound != 0 { do xLocal(0x8b, 2, bound); }
+    when bound == 0 { do byte8(0xba); do word32(size); }
+    do word16(0xd139);
+    do word16(0x830f);
+    empty = position();
+    do word32(0);
+    ordered = tag == 144 and bound != 0;
+    when ordered {
+        do word16(0xf981); do word32(size);
+        do xTrap(71, 3);
+        do word16(0xfa81); do word32(size);
+        do word16(0x0576); do byte8(0xba); do word32(size);
+    }
+    when !ordered and bound != 0 {
+        do word16(0xfa81); do word32(size + 1);
+        do xTrap(71, 3);
+    }
+    do xLocal(0x8b, 0, state);
+    // EDI, R8D and R9D may hold live register locals. Save them
+    // only while computing the sum. The loop makes no calls.
+    when inRegisterFrame() { do word32(0x41504157); do byte8(0x51); }
+    do word16(0x8d4d); do byte8(0x8f); do word32(base);
+    when size >= 64 {
+        do word16(0x8941); do byte8(0xd0);
+        do word16(0x2941); do byte8(0xc8);
+        do word32(0xc0e08341);
+        do word16(0x74);
+        small = position();
+        do word16(0x0141); do byte8(0xc8);
+        do word32(0xc0ef0f66); do word32(0xedef0f66);
+        batch = position();
+        each j < 4 {
+            do word32(0x6f0f41f3);
+            do byte8(0x4c + 8 * j); do byte8(9); do byte8(16 * j);
+        }
+        each j < 4 { do word32(0xcdf60f66 + (j << 27)); }
+        each j < 4 { do word32(0xc1d40f66 + (j << 24)); }
+        do word16(0xc183); do byte8(64);
+        do word16(0x3944); do byte8(0xc1);
+        do byte8(0x72); do byte8(batch -% position() -% 1);
+        do word32(0xc8700f66); do byte8(0x4e);
+        do word32(0xc1d40f66); do word32(0x7e0f4866); do byte8(0xc7);
+        do byte8(0x48); do word16(0xf801);
+        do word16(0xd139);
+        do word16(0x0e74);
+        position() - small > 127 => stop 70;
+        mem[Layout.image + small - 1] -> position() - small;
+    }
+    do word32(0x3cb60f41); do byte8(9); do byte8(0x48); do word16(0xf801);
+    do word16(0xc1ff); do word16(0xd139); do word16(0xf272);
+    // A narrowed copy is below the full value exactly on overflow.
+    // MOVZX and POP leave CF intact, even if the failure is propagated.
+    when tag != 43 { do word32(0x3948c789); do byte8(0xc7); }
+    when item != 0 { do word32(0x54b60f41); do word16(0xff09); }
+    when inRegisterFrame() { do word32(0x58415941); do byte8(0x5f); }
+    when tag != 43 {
+        status = { tag == 144 => 75; 71; };
+        do xTrap(status, 2);
+    }
+    when item != 0 { do xLocal(0x89, 2, item); }
+    when ordered {
+        do xLocal(0x8b, 2, bound);
+        do word16(0xfa81); do word32(size + 1);
+        do xTrap(71, 3);
+    }
+    do xLocal(0x89, 1, index);
+    do xLocal(0x89, 0, state);
+    image32(empty, position() - empty - 4);
+}
+
+// EAX accumulator, ECX counter, EDX limit, ESI optional invariant.
+// Variable shifts already consume CL. Ten steps fit short branches.
+xScalarEach(index, limit, state, other, end) = {
+    do xLocal(0x8b, 1, index);
+    do xLocal(0x8b, 2, limit);
+    do word16(0xd139);
+    do word16(0x73);
+    gate = position();
+    do xLocal(0x8b, 0, state);
+    when other != 0 { do xLocal(0x8b, 6, other); }
+    start = position();
+    each i < (end - 8512) / 4 {
+        code = mem[8512 + i * 4:le32];
+        when code <= 65535 { do xStep(code); }
+        when code > 65535 {
+            otherReg = { (code & 255) == index => 1; 6; };
+            op = (code >> 8) & 127;
+            when op == 5 or op == 6 { do byte8(0xd3); do byte8(224 + (op - 5) * 8); }
+            when op != 5 and op != 6 {
+                kindOp = { op == 42 => 0xaf; xOperation(op) - 2; };
+                do xRegPair(kindOp, 0, otherReg);
+            }
+        }
+    }
+    do word16(0xc1ff);
+    do word16(0xd139);
+    do byte8(0x72); do byte8(start -% position() -% 1);
+    do xLocal(0x89, 1, index);
+    do xLocal(0x89, 0, state);
+    position() - gate > 127 => stop 70;
+    mem[Layout.image + gate - 1] -> position() - gate;
+    0;
+}
+
+
+// ECX is the index, EDX the limit, ESI the running value and EAX the
+// next low byte. Reuse the first 256 deltas only if the phase repeats.
+xLookupBlock(table, scratch) = {
+    shift = { nativeTables() => 1; 0; };
+    do word16(0xc985);
+    do word16(0x75);
+    skip = position();
+    do word16(0xfa81); do word32(512);
+    do word16(0x72);
+    do word16(0x8941); do byte8(0xc0);
+    prepare = position();
+    do word16(0xc789); do word16(0xcf31);
+    do word32(0xbf8c8b45 - shift * 0x01000000); do word32(table);
+    do word16(0x2941); do byte8(0xc1);
+    do word32(0x84b60f41); do byte8(0x3f - shift); do word32(table + 1024);
+    do word32(0x8f8c8945); do word32(scratch);
+    do word16(0x0144); do byte8(0xce);
+    do word16(0xc1ff);
+    do word16(0xf981); do word32(256);
+    do byte8(0x72); do byte8(prepare -% position() -% 1);
+    do word16(0x3944); do byte8(0xc0);
+    do word16(0x75);
+    replay = position();
+    do word16(0xcf89);
+    do word16(0xe781); do word32(0xffff_ff00);
+    do word16(0xb60f); do byte8(0xc1);
+    do word16(0xfe31);
+    do word32(0x87b40341); do word32(scratch);
+    do word16(0xc1ff);
+    do word16(0xd139);
+    do byte8(0x72); do byte8(replay -% position() -% 1);
+    do word16(0xeb);
+    position() - skip > 127 => stop 70;
+    mem[Layout.image + skip - 1] -> position() - skip;
+    mem[Layout.image + skip + 7] -> position() - skip - 8;
+    mem[Layout.image + replay - 1] -> position() - replay;
+    position();
+}
+
+// EAX carries the low byte from the last load. ESI holds the full word.
+// Neither the counter nor the accumulated value spills inside the loop.
+xLookupLoop(index, limit, state, temp, table, mix:bool) = {
+    do xLocal(0x8b, 1, index);
+    do xLocal(0x8b, 2, limit);
+    do word16(0xd139);
+    scratch = { mix => lookupScratch(); 0; };
+    when scratch == 0 { do word16(0x73); }
+    when scratch != 0 { do word16(0x830f); do word32(0); }
+    gate = position();
+    do xLocal(0x8b, 0, state);
+    do word16(0xc689);
+    do word16(0xb60f); do byte8(0xc0);
+    done = { scratch == 0 => 0; xLookupBlock(table, scratch); };
+    start = position();
+    when mix {
+        do word16(0xb60f); do byte8(0xf9);
+        do word16(0xf831); do word16(0xce31);
+    }
+    shift = { nativeTables() => 1; 0; };
+    when table <= 127 { do word32(0x877c8b41 - shift * 0x01000000); do byte8(table); }
+    when table > 127 { do word32(0x87bc8b41 - shift * 0x01000000); do word32(table); }
+    do word32(0x84b60f41); do byte8(0x07 - shift); do word32(table + 1024);
+    do word16(0xe681); do word32(0xffff_ff00);
+    do word16(0xc183); do byte8(1);
+    do word16(0xfe01);
+    do word16(0xd139);
+    do byte8(0x72); do byte8(start -% position() -% 1);
+    when done != 0 { mem[Layout.image + done - 1] -> position() - done; }
+    do xLocal(0x89, 1, index);
+    do xLocal(0x89, 6, state);
+    when temp != state { do xLocal(0x89, 6, temp); }
+    done != 0 => image32(gate - 4, position() - gate);
+    position() - gate > 127 => stop 70;
+    mem[Layout.image + gate - 1] -> position() - gate;
+    0;
+}

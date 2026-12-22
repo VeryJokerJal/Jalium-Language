@@ -1,0 +1,19 @@
+use Std.Net.Dns;
+use Std.Net.Tcp;
+use Std.Net.Http;
+use Std.Tasks;
+use Std.Binary;
+buffer config[4];
+buffer data[4096];
+buffer request[256];
+main noalloc = {
+    read into config[0..4]!=4 => 65;
+    limit=Tasks.timeout(5000)?;
+    address=Dns.resolve("jalium.test",Tcp.loopback,Binary.read16BE(config,0)?,123,edit data,limit)?;
+    address!=Tcp.loopback => 1;
+    n=Http.requestInto(edit request,"GET","jalium.test","/data","")?;
+    size=Http.get(address,Binary.read16BE(config,2)?,request[0..n],edit data,limit,1)?;
+    msg=Http.parse(data[0..size])?;
+    msg.status!=200 or data[msg.body..size]!="你好" => 2;
+    0;
+}

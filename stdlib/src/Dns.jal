@@ -1,0 +1,155 @@
+module Net.Dns {
+    use System;
+    use Binary;
+    use Convert;
+    use Net.Tcp;
+    use Tasks;
+
+    parseIPv4(text:[u8])? noalloc = {
+        address:=0;
+        begin:=0;
+        each i < 4 {
+            stopAt [at=begin] = {
+                at==text.size or text[at]=='.' => at;
+                next at+1;
+            };
+            stopAt==begin or stopAt-begin>3 or stopAt>begin+1 and text[begin]=='0' => fail System.invalid;
+            (i==3)!=(stopAt==text.size) => fail System.invalid;
+            part=Convert.parseU32(text[begin..stopAt])?;
+            part>255 => fail System.invalid;
+            address -> address<<8|part;
+            begin -> stopAt+1;
+        }
+        address;
+    }
+    _letter(c) noalloc = (c|32)>=97 and (c|32)<=122;
+    _lower(c) noalloc = { _letter(c) => c|32; c; }
+    _valid(name:[u8])? noalloc = {
+        name.size==0 or name.size>253 => fail System.invalid;
+        n:=0;
+        each i,c in name {
+            when c=='.' {
+                n==0 or name[i-1]=='-' => fail System.invalid;
+                n -> 0;
+            }
+            when c!='.' {
+                !_letter(c) and (c<48 or c>57) and (c!='-' or n==0) => fail System.invalid;
+                n -> n+1;
+                n>63 => fail System.invalid;
+            }
+        }
+        n==0 or name[name.size-1]=='-' => fail System.invalid;
+        name.size;
+    }
+    // Two-byte TCP length followed by a recursive IN A question.
+    queryInto(edit dst:[u8],name:[u8],id)? noalloc = {
+        n=_valid(name)?;
+        id>65535 or dst.size<n+20 => fail System.invalid;
+        do Binary.write16BE(edit dst,0,n+18)?;
+        do Binary.write16BE(edit dst,2,id)?;
+        do Binary.write32BE(edit dst,4,0x01000001)?;
+        each i in 8..14 { dst[i] -> 0; }
+        label:=14;
+        each i,c in name {
+            when c=='.' {
+                dst[label] -> i+14-label;
+                label -> i+15;
+            }
+            when c!='.' { dst[15+i] -> c; }
+        }
+        dst[label] -> n+14-label;
+        dst[n+15] -> 0;
+        Binary.write32BE(edit dst,n+16,0x00010001)?;
+    }
+    // Decode only backward pointers. Bound both pointer chains and expanded names.
+    _label(src:[u8],start)? noalloc [at=start,hops=0] = {
+        at>=src.size or hops>=32 => fail 65;
+        src[at]<64 => at;
+        src[at]<192 => fail 65;
+        target=Binary.read16BE(src,at)?&16383;
+        target<12 or target>=at => fail 65;
+        next target,hops+1;
+    }
+    _end(src:[u8],start)? noalloc [at=start] = {
+        at>=src.size or at-start>=255 => fail 65;
+        n=src[at];
+        n==0 => at+1;
+        n>=192 => { do _label(src,at)?; at+2; }
+        n>=64 => fail 65;
+        next at+1+n;
+    }
+    _equal(src:[u8],first,second)? noalloc [a=first,b=second,total=0] = {
+        x=_label(src,a)?;
+        y=_label(src,b)?;
+        n=src[x];
+        total+n>254 or x+n>=src.size or y+src[y]>=src.size => fail 65;
+        src[y]!=n => false;
+        n==0 => true;
+        each i < n { _lower(src[x+1+i])!=_lower(src[y+1+i]) => false; }
+        next x+n+1,y+n+1,total+n+1;
+    }
+    _question(src:[u8],name:[u8])? noalloc = {
+        n=_valid(name)?;
+        src.size<n+18 => fail System.truncated;
+        label:=12;
+        each i,c in name {
+            when c=='.' {
+                src[label]!=i+12-label => fail 65;
+                label -> i+13;
+            }
+            c!='.' and _lower(src[i+13])!=_lower(c) => fail 65;
+        }
+        src[label]!=n+12-label or src[n+13]!=0 or Binary.read32BE(src,n+14)?!=65537 => fail 65;
+        n+18;
+    }
+    // Input excludes the TCP length. Only addresses owned by the requested
+    // name or a matching CNAME in the answer section are eligible.
+    answer(src:[u8],name:[u8],id)? noalloc = {
+        src.size<12 or src.size>65535 => fail System.truncated;
+        Binary.read16BE(src,0)?!=id or (src[2]&0xf8)!=128 or Binary.read16BE(src,4)?!=1 => fail 65;
+        (src[2]&2)!=0 => fail System.truncated;
+        first=_question(src,name)?;
+        (src[3]&15)==3 => fail System.missing;
+        (src[3]&15)!=0 => fail System.ioError;
+        n=Binary.read16BE(src,6)?;
+        scan [at=first,index=0,owner=12,hops=0] = {
+            index==n => fail System.missing;
+            hops>16 => fail 65;
+            field=_end(src,at)?;
+            field+10>src.size => fail System.truncated;
+            kind=Binary.read32BE(src,field)?;
+            size=Binary.read16BE(src,field+8)?;
+            data=field+10;
+            data+size>src.size => fail System.truncated;
+            when _equal(src,at,owner)? {
+                kind==65537 and size==4 => Binary.read32BE(src,data)?;
+                when kind==327681 {
+                    _end(src,data)?!=data+size => fail 65;
+                    true => next first,0,data,hops+1;
+                }
+            }
+            next data+size,index+1,owner,hops;
+        };
+        scan;
+    }
+    _read(s:Tcp.Socket,edit dst:[u8],limit:Tasks.Deadline)? noalloc = {
+        r=Tcp.readFully(s,edit dst,limit);
+        r.error!=0 => fail r.error;
+        r.count;
+    }
+    resolve(name:[u8],server,port,id,edit scratch:[u8],limit:Tasks.Deadline)? noalloc = {
+        name=="localhost" => Tcp.loopback;
+        numeric:=true;
+        each c in name { when (c<48 or c>57) and c!='.' { numeric -> false; } }
+        numeric => parseIPv4(name)?;
+        n=queryInto(edit scratch,name,id)?;
+        s=Tcp.connect(server,port,limit)?;
+        defer Tcp.dispose(s);
+        do Tcp.writeAll(s,scratch[0..n],limit)?;
+        do _read(s,edit scratch[0..2],limit)?;
+        length=Binary.read16BE(scratch,0)?;
+        length>scratch.size => fail System.exhausted;
+        do _read(s,edit scratch[0..length],limit)?;
+        answer(scratch[0..length],name,id)?;
+    }
+}

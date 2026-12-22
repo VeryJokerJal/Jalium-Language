@@ -1,0 +1,929 @@
+
+// WebAssembly. The parser supplies structured branch depths. Indices follow
+// declaration order. Only programs that use I/O import byte operations.
+uleb(n) = {
+    n <= 127 => byte8(n);
+    do byte8((n & 127) | 128);
+    next n >> 7;
+}
+sleb(n) = {
+    n <= 63 or n >= 4294967232 => byte8(n & 127);
+    do byte8((n & 127) | 128);
+    n >> 31 == 1 => next (n >> 7) | 4261412864;
+    next n >> 7;
+}
+
+// Start with a single length byte. Most bodies need no relocation.
+// Larger payloads move once, backwards in the existing output buffer.
+// Positions point at the first length byte, even during session edits.
+reserveLength() = {
+    start = position();
+    do seek(start + 1);
+    start;
+}
+finishLength(start) = {
+    n = position() - start - 1;
+    at = Layout.image + start;
+    n < 128 => { mem[at] -> n; 0; }
+    extra = { n < 16384 => 1; n < 2097152 => 2; 3; };
+    do seek(position() + extra);
+    copy mem[at + 1..at + 1 + n] into mem[at + 1 + extra];
+    mem[at] -> (n & 127) | 128;
+    extra == 1 => { mem[at + 1] -> n >> 7; 0; }
+    mem[at + 1] -> ((n >> 7) & 127) | 128;
+    extra == 2 => { mem[at + 2] -> n >> 14; 0; }
+    mem[at + 2] -> ((n >> 14) & 127) | 128;
+    mem[at + 3] -> n >> 21;
+    0;
+}
+section(id) = { do byte8(id); reserveLength(); }
+
+inputImport() = mem[260];
+outputImport() = mem[261];
+hasStop() = mem[262] != 0;
+wasmArity() = mem[264:le32];
+wasmImportCount() = inputImport() + outputImport() + tcpUsed();
+functionIndex(at) = uleb(label(at) + wasmImportCount() + poolExtra());
+
+// With two or more growing sequences, keep stable logical addresses in
+// views and pack physical storage from low addresses. Each active owner
+// gets a mutable global for its physical base. One more holds the end.
+// These compiler slots are used after parsing, including session patches.
+poolExtra() = mem[8248:le32];
+poolEnd() = mem[8252:le32];
+poolSlot(index) = mem[8260 + index * 4:le32];
+poolStart() = { hasStop() => 2; 0; }
+preparePool() = {
+    mem[8248:le32] -> 0;
+    mask = mem[1144:le32];
+    (mask & (mask -% 1)) == 0 => 0;
+    mem[8248:le32] -> 2;
+    nextSlot := poolStart();
+    each i < bufferCount() {
+        when automatic(i) {
+            mem[8260 + i * 4:le32] -> nextSlot;
+            nextSlot -> nextSlot + 1;
+        }
+    }
+    mem[8252:le32] -> nextSlot;
+    0;
+}
+
+poolTypes() = {
+    poolExtra() == 0 => 0;
+    // (virtual address) -> physical address
+    do byte8(96); do byte8(1); do byte8(127); do byte8(1); do byte8(127);
+    // (requested bytes, byte limit, current base, following base, slot) -> ok
+    do byte8(96); do byte8(5);
+    each i < 5 { do byte8(127); }
+    do byte8(1); byte8(127);
+}
+
+wasmGlobals() = {
+    count = { poolExtra() != 0 => poolEnd() + 1; poolStart(); };
+    count == 0 => 0;
+    globals = section(6);
+    do byte8(count);
+    each i < count {
+        do byte8(127); do byte8(1); do byte8(65);
+        when i < poolStart() { do byte8(0); }
+        when i >= poolStart() { do sleb(mem[1148:le32]); }
+        do byte8(11);
+    }
+    finishLength(globals);
+}
+
+// The first owner's base is always the end of fixed storage. For other
+// owners translate the start of a checked, nonempty interval exactly once.
+poolBodies() = {
+    poolExtra() == 0 => 0;
+    lookup = reserveLength();
+    do byte8(0);
+    each j < bufferCount() {
+        i = bufferCount() - j - 1;
+        when automatic(i) and poolSlot(i) != poolStart() {
+            do byte8(32); do byte8(0); do byte8(65); do sleb(bufferBase(i));
+            do byte8(79); do byte8(4); do byte8(64);
+            do byte8(32); do byte8(0); do byte8(65); do sleb(bufferBase(i));
+            do byte8(107); do byte8(35); do byte8(poolSlot(i));
+            do byte8(106); do byte8(15); do byte8(11);
+        }
+    }
+    do byte8(32); do byte8(0); do byte8(11);
+    do finishLength(lookup);
+
+    resize = reserveLength();
+    // Three i32 locals hold the current capacity, growth delta and free bytes.
+    do word16(0x0301); do byte8(0x7f);
+    // If capacity covers the requested size, return true immediately.
+    do word32(0x03200020); do word32(0x226b0220); do word32(0x40044d05);
+    do word32(0x0b0f0141);
+    // Round up to a power of two, clamped to this owner's byte budget.
+    do word32(0x20410141); do word32(0x01410020); do word32(0x746b676b);
+    do word32(0x01200622); do word32(0x01200620); do word32(0x05201b49);
+    do word16(0x216b); do byte8(0x06);
+    // Check the unoccupied bytes at the end of linear memory.
+    do word32(0x1041003f); do word16(0x2374); do byte8(poolEnd());
+    do word32(0x2007226b); do word32(0x40044906);
+    // Try to acquire all extra pages in a single memory.grow.
+    do word32(0x07200620); do word32(0xffff416b); do word32(0x10416a03);
+    do word32(0x41004076); do word32(0x4004467f);
+    // If geometric growth was refused, use remaining bytes when sufficient.
+    do word32(0x05200020); do word32(0x2006226b); do word32(0x40044d07);
+    do word32(0x06210720); do byte8(0x05);
+    // Otherwise retry only the minimum. On failure nothing has moved.
+    do word32(0x07200620); do word32(0xffff416b); do word32(0x10416a03);
+    do word32(0x41004076); do word32(0x4004467f); do word32(0x0b0f0041);
+    do word16(0x0b0b); do byte8(0x0b);
+    // Shift the suffix in one overlapping memory.copy before publishing bases.
+    do word32(0x06200320); do word32(0x2303206a); do byte8(poolEnd());
+    do word32(0xfc6b0320); do word16(0x000a); do byte8(0x00);
+    // Only boundaries above the growing owner move. All slot numbers
+    // fit in a single signed LEB byte, even with the two stop globals.
+    each i in poolStart() + 1..poolEnd() + 1 {
+        when i != poolEnd() {
+            do byte8(32); do byte8(4); do byte8(65); do byte8(i);
+            do byte8(73); do byte8(4); do byte8(64);
+        }
+        do byte8(35); do byte8(i); do byte8(32); do byte8(6);
+        do byte8(106); do byte8(36); do byte8(i);
+        when i != poolEnd() { do byte8(11); }
+    }
+    do byte8(65); do byte8(1); do byte8(11);
+    finishLength(resize);
+}
+
+wasmDynamic(key) = poolExtra() != 0 and automatic(key & 127);
+wasmOffset(key) = {
+    wasmDynamic(key) => (key >> 8) * 4;
+    bufferBase(key);
+}
+wasmAddress(key) = {
+    poolExtra() == 0 => 0;
+    (key & 255) == 32 => { do byte8(16); uleb(wasmImportCount()); }
+    automatic(key & 127) => {
+        do byte8(35); do byte8(poolSlot(key & 31)); byte8(106);
+    }
+    0;
+}
+wasmOrigin(key) = {
+    wasmDynamic(key) => { do byte8(35); byte8(poolSlot(key & 31)); }
+    do byte8(65); sleb(bufferBase(key));
+}
+wasmCopyAddress(key) = {
+    do wasmAddress(key);
+    when wasmOffset(key) != 0 { do byte8(65); do sleb(wasmOffset(key)); do byte8(106); }
+    0;
+}
+poolRequest(owner) = {
+    do byte8(65); do sleb(bufferSize(owner) * stride(owner));
+    do byte8(35); do byte8(poolSlot(owner));
+    do byte8(35); do byte8(poolSlot(owner) + 1);
+    do byte8(65); do byte8(poolSlot(owner));
+    do byte8(16); uleb(wasmImportCount() + 1);
+}
+
+
+
+wasmScan(root) = {
+    count := 0;
+    prior := codeOrigin();
+    first = { root != 0 => entry(); codeOrigin() + 10; };
+    when root != 0 { do setTypeIndex(operand(root),0xffff_ffff); }
+    each i in first / 5..here() / 5 {
+        at = 5 * i;
+        op = opcode(at);
+        when capacity() == 0 and (op == 108 or op == 111 or op == 79) { mem[192:le32] -> 1; }
+        when op == 70 {
+            // Chain frames through their first instruction labels until
+            // the code section replaces those links with body positions.
+            do setLabel(prior + 5, at);
+            prior -> at;
+            mem[labelBase() + 4 + at] -> 0;
+            mem[labelBase() + 9 + at] -> 0;
+            do setTypeIndex(operand(at), 0xffff_ffff);
+            do setLabel(at, count);
+            count -> count + 1;
+        }
+        when op == 149 and operand(at) >= 256 {
+            mark = labelBase() + 9 + prior;
+            mem[mark] -> mem[mark] | 16;
+        }
+        when op == 126 or op >= 144 and op <= 146 {
+            mark = labelBase() + 9 + prior;
+            step = { op == 126 => 4; 1; };
+            when (mem[mark] & (step * 2)) == 0 {
+                mem[mark] -> mem[mark] + step;
+            }
+        }
+        when op == 131 {
+            frame = bodyStart(bodyEntry(operand(at) & 65535));
+            mem[labelBase() + 9 + prior] -> mem[labelBase() + 9 + frame];
+        }
+        // Only declare scratch locals in frames that can use them.
+        // Use the spare byte beside each index so a session may replay
+        // this frame without scanning unrelated functions again.
+        needed = {
+            op == 73 or op == 67 and (operand(at) & 64) == 0 => 4;
+            op == 149 => { operand(at) >= 256 => 3; 1; }
+            op == 68 => recordWidth(operand(at)) + 1;
+            op == 79 or op == 118 or op == 112 or op >= 141 and op <= 146 => 2;
+            op == 108 or op == 111 or op == 75 or op == 88 => 1;
+            op == 126 and (mem[labelBase() + 9 + prior] & 8) != 0 => 1;
+            // A delta has the same operations and scratch locals as its
+            // earlier template. Only operands can vary in a shared body.
+            op == 131 => mem[labelBase() + 4 + bodyStart(bodyEntry(operand(at) & 65535))];
+            0;
+        };
+        when needed != 0 {
+            scratchAt = labelBase() + 4 + prior;
+            when needed > mem[scratchAt] { mem[scratchAt] -> needed; }
+        }
+        when op == 114 or op == 73 { mem[260] -> 1; }
+        when op == 119 or op == 79 { mem[261] -> 1; }
+        when op == 120 { mem[262] -> 1; }
+    }
+    do setLabel(prior + 5, 0);
+    count;
+}
+// All parameters and results are i32 slots. A pair of counts therefore
+// identifies the entire signature. The rule replay area is free here.
+// Each touched entry stores its type index plus one in two bytes.
+typeSlot(shape) = 16384 + ((shape >> 8) & 127) * 2 + (shape >> 16) * 256;
+setTypeIndex(shape, index) = {
+    address = typeSlot(shape);
+    mem[address] -> index +% 1;
+    mem[address + 1] -> (index +% 1) >> 8;
+    0;
+}
+typeIndex(shape) = (mem[typeSlot(shape):le32] & 65535) -% 1;
+firstUserType() = 1 + outputImport() + tcpUsed() + poolExtra();
+indexTypes(head) = {
+    // The main export and env.read always share signature zero.
+    do setTypeIndex(0, 0);
+    when tcpUsed() != 0 { do setTypeIndex(4 * 256, 1 + outputImport()); }
+    when poolExtra() != 0 {
+        do setTypeIndex(256, 1 + outputImport() + tcpUsed());
+        do setTypeIndex(5 * 256, 2 + outputImport() + tcpUsed());
+    }
+    count [at = head, n = firstUserType()] = {
+        at == 0 => n;
+        shape = operand(at);
+        tail = label(at + 5);
+        typeIndex(shape) != 0xffff_ffff => next tail, n;
+        do setTypeIndex(shape, n);
+        next tail, n + 1;
+    };
+    count;
+}
+wasmTypes(head) = {
+    start = section(1);
+    do uleb(indexTypes(head));
+    do byte8(96); do byte8(0); do byte8(1); do byte8(127);
+    when outputImport() != 0 {
+        do byte8(96); do byte8(1); do byte8(127); do byte8(0);
+    }
+    when tcpUsed() != 0 {
+        do byte8(96); do byte8(4); do word32(0x7f7f7f7f); do byte8(1); do byte8(127);
+    }
+    do poolTypes();
+    done [at = head, index = firstUserType()] = {
+        at == 0 => 0;
+        shape = operand(at);
+        tail = label(at + 5);
+        typeIndex(shape) != index => next tail, index;
+        params = (shape >> 8) & 255;
+        do byte8(96);
+        do uleb(params);
+        each j < params { do byte8(127); }
+        results = (shape >> 16) + 1;
+        do uleb(results);
+        each j < results { do byte8(127); }
+        next tail, index + 1;
+    };
+    finishLength(start);
+}
+wasmImports() = {
+    imports = wasmImportCount();
+    imports == 0 => 0;
+    start = section(2);
+    do uleb(imports);
+    when inputImport() != 0 {
+        do byte8(3); do byte8(101); do byte8(110); do byte8(118);
+        do byte8(4); do byte8(114); do byte8(101); do byte8(97); do byte8(100);
+        do byte8(0); do byte8(0);
+    }
+    when outputImport() != 0 {
+        do byte8(3); do byte8(101); do byte8(110); do byte8(118);
+        do byte8(5); do byte8(119); do byte8(114); do byte8(105); do byte8(116); do byte8(101);
+        do byte8(0); do byte8(1);
+    }
+    when tcpUsed() != 0 {
+        do word32(0x766e6503);
+        name = { systemUsed() == 0 => 0x70637403; socketUsed() == 0 => 0x73797303; 0x78696d03; };
+        do word32(name);
+        do byte8(0); do byte8(1 + outputImport());
+    }
+    finishLength(start);
+}
+wasmDeclarations(count,head) = {
+    functions = section(3);
+    do uleb(count + poolExtra());
+    each i < poolExtra() { do uleb(i + 1 + outputImport() + tcpUsed()); }
+    done [at = head] = {
+        at == 0 => 0;
+        do uleb(typeIndex(operand(at)));
+        next label(at + 5);
+    };
+    do finishLength(functions);
+    when capacity() != 0 {
+        memory = section(5);
+        do byte8(1);
+        do byte8(0);
+        initial = { mem[1144:le32] != 0 => mem[1148:le32]; capacity(); };
+        do uleb((initial + 65535) / 65536);
+        do finishLength(memory);
+    }
+    do wasmGlobals();
+    exports = section(7);
+    expose = tcpUsed() != 0 and capacity() != 0;
+    when !expose { do byte8(1); }
+    when expose { do byte8(2); }
+    do byte8(4);
+    do byte8(109); do byte8(97); do byte8(105); do byte8(110);
+    do byte8(0);
+    do functionIndex(entry());
+    when expose {
+        do byte8(6); do word32(le"memo"); do word32(0x00027972);
+    }
+    finishLength(exports);
+}
+
+// The spare byte beside the first instruction counts checked exits.
+// Two saturating counters let tiny functions keep their inline exits.
+// A br_if discards any live intermediate values on the failing path.
+// The outer block handles a propagated status, the inner one a carry.
+wasmEndFrame() = {
+    exitBits = mem[8696:le32];
+    when exitBits != 0 {
+        do byte8(15); do byte8(11);
+        when exitBits == 10 {
+            do byte8(65); do sleb(75);
+            do byte8(33); do uleb(mem[272:le32]);
+            do byte8(11);
+        }
+        each i < mem[276:le32] { do byte8(65); do byte8(0); }
+        when exitBits == 2 { do byte8(65); do sleb(75); }
+        when exitBits != 2 { do byte8(32); do uleb(mem[272:le32]); }
+    }
+    do byte8(11);
+    finishLength(mem[268:le32]);
+}
+wasmEnter(levels) = { mem[8700:le32] -> mem[8700:le32] + levels; 0; }
+wasmLeave(levels) = { mem[8700:le32] -> mem[8700:le32] - levels; 0; }
+wasmFrame(at, shape) = {
+    when mem[268:le32] != 0 {
+        do wasmEndFrame();
+    }
+    // Function indices use only F labels. The next label holds the body
+    // offset before the enclosing code section length is finalized.
+    when mem[204] != 0 { do setLabel(at + 5, position()); }
+    mem[268:le32] -> reserveLength();
+    mem[264:le32] -> (shape >> 8) & 255;
+    mem[276:le32] -> shape >> 16;
+    count = {
+        mem[272:le32] -> (shape & 255) + wasmArity();
+        (shape & 255) + mem[labelBase() + 4 + at];
+    };
+    when count == 0 { do byte8(0); }
+    when count != 0 {
+        pair = (mem[labelBase() + 9 + at] >> 4) & 1;
+        do byte8(1 + pair); do uleb(count); do byte8(127);
+        when pair != 0 {
+            mem[8692:le32] -> count + wasmArity();
+            do byte8(1); do byte8(126);
+        }
+    }
+    exitBits = mem[labelBase() + 9 + at] & 10;
+    mem[8696:le32] -> exitBits;
+    mem[8700:le32] -> 0;
+    when (exitBits & 8) != 0 { do byte8(2); do byte8(64); }
+    when (exitBits & 2) != 0 { do byte8(2); do byte8(64); }
+    // Clear the previous call's exit flag on every invocation of main.
+    when hasStop() and at == entry() {
+        do byte8(65); do byte8(0); do byte8(36); do byte8(0);
+    }
+    0;
+}
+wasmAccess(at, op, key) = {
+    region = key & 32767;
+    temp = mem[272:le32];
+    store = op == 118 or op == 112;
+    limit = accessLimit(region, op);
+    when store { do byte8(33); do uleb(temp + 1); }
+    when key < 32768 and opcode(at - 5) != 121 {
+        do byte8(34); do uleb(temp);
+        do byte8(65); do sleb(limit); do byte8(79);
+        do byte8(4); do byte8(64); do byte8(0); do byte8(11);
+        do byte8(32); do uleb(temp);
+    }
+    when stride(region) > 1 { do byte8(65); do sleb(stride(region)); do byte8(108); }
+    do wasmAddress(region);
+    when store { do byte8(32); do uleb(temp + 1); }
+    access = { op == 118 => 58; op == 112 => 54; op == 108 => 45; 40; };
+    do byte8(access); do byte8(0); uleb(wasmOffset(region));
+}
+// Byte ranges share the scalar I/O imports. The four temporary slots
+// are cursor, exclusive end, original position and current byte.
+wasmRange(op, region) = {
+    temp = mem[272:le32];
+    do byte8(33); do uleb(temp + 1);
+    when op == 73 { do byte8(34); do uleb(temp + 2); }
+    do byte8(33); do uleb(temp);
+    do byte8(32); do uleb(temp + 1); do byte8(65); do sleb(bufferSize(region));
+    do byte8(75); do byte8(32); do uleb(temp); do byte8(32);
+    do uleb(temp + 1); do byte8(75); do byte8(114); do byte8(4);
+    do byte8(64); do byte8(0); do byte8(11);
+    wasmRangeLoop(op, region, temp);
+}
+wasmRangeLoop(op, region, temp) = {
+    do byte8(2); do byte8(64); do byte8(3); do byte8(64);
+    do byte8(32); do uleb(temp); do byte8(32); do uleb(temp + 1);
+    do byte8(70); do byte8(13); do byte8(1);
+    when op == 73 {
+        do byte8(16); do byte8(0); do byte8(34); do uleb(temp + 3);
+        do byte8(65); do byte8(128); do byte8(2); do byte8(70);
+        do byte8(13); do byte8(1); do byte8(32); do uleb(temp);
+        do wasmAddress(region);
+        do byte8(32); do uleb(temp + 3); do byte8(58); do byte8(0);
+        do uleb(wasmOffset(region));
+    }
+    when op == 79 {
+        do byte8(32); do uleb(temp); do wasmAddress(region); do byte8(45); do byte8(0);
+        do uleb(wasmOffset(region)); do byte8(16); do byte8(inputImport());
+    }
+    do byte8(32); do uleb(temp); do byte8(65); do byte8(1);
+    do byte8(106); do byte8(33); do uleb(temp); do byte8(12);
+    do byte8(0); do byte8(11); do byte8(11);
+    when op == 73 {
+        do byte8(32); do uleb(temp); do byte8(32); do uleb(temp + 2);
+        do byte8(107);
+    }
+    0;
+}
+wasmStep(packed) = {
+    packed == 0 => 0;
+    selector = packed >> 13;
+    do byte8(65);
+    do sleb(packed & 8191);
+    selector < 3 => byte8(106 + selector);
+    selector == 7 => byte8(118);
+    byte8(110 + selector);
+}
+// The Wasm linear memory may be much larger than a single buffer. Check
+// both owners and both endpoints before issuing memory.copy.
+wasmRecord(at, op, region) = {
+    temp = mem[272:le32];
+    words = recordWidth(region);
+    when op == 68 {
+        each i < words {
+            do byte8(33); do uleb(temp + words - i);
+        }
+    }
+    when opcode(at - 5) != 121 {
+        do byte8(34); do uleb(temp);
+        do byte8(65); do sleb(bufferSize(region)); do byte8(79);
+        do byte8(4); do byte8(64); do byte8(0); do byte8(11);
+        do byte8(32); do uleb(temp);
+    }
+    do byte8(65); do sleb(stride(region)); do byte8(108);
+    do wasmAddress(region & 255);
+    do byte8(33); do uleb(temp);
+    each i < words {
+        do byte8(32); do uleb(temp);
+        when op == 75 { do byte8(40); }
+        when op == 68 { do byte8(32); do uleb(temp + 1 + i); do byte8(54); }
+        do byte8(0);
+        do uleb(wasmOffset(region & 255) + i * 4);
+    }
+    0;
+}
+
+wasmCopy(pair) = {
+    (pair & 64) != 0 => {
+        (pair >> 8) == (pair & 31) => 0;
+        do wasmOrigin(pair & 31);
+        do wasmOrigin(pair >> 8);
+        do byte8(65); do sleb(fixedCopyBytes(pair));
+        do byte8(252); do byte8(10); do byte8(0); byte8(0);
+    }
+    src = pair >> 8;
+    dst = pair & 255;
+    temp = mem[272:le32];
+    do byte8(33); do uleb(temp + 2);
+    do byte8(33); do uleb(temp + 1);
+    do byte8(33); do uleb(temp);
+    do byte8(32); do uleb(temp + 1); do byte8(65); do sleb(bufferSize(src)); do byte8(75);
+    do byte8(32); do uleb(temp); do byte8(32); do uleb(temp + 1); do byte8(75); do byte8(114);
+    do byte8(32); do uleb(temp + 2); do byte8(65); do sleb(bufferSize(dst)); do byte8(75); do byte8(114);
+    do byte8(32); do uleb(temp + 1); do byte8(32); do uleb(temp); do byte8(107);
+    do byte8(34); do uleb(temp + 3);
+    do byte8(65); do sleb(bufferSize(dst)); do byte8(32); do uleb(temp + 2); do byte8(107);
+    do byte8(75); do byte8(114); do byte8(4); do byte8(64); do byte8(0); do byte8(11);
+    // An untouched list can start beyond the current memory, even when
+    // the logical range is valid. Wasm checks the base of a zero-byte copy.
+    when mem[1144:le32] != 0 { do byte8(32); do uleb(temp + 3); do byte8(4); do byte8(64); }
+    do byte8(32); do uleb(temp + 2);
+    width = stride(src);
+    when width > 1 { do byte8(65); do sleb(width); do byte8(108); }
+    do wasmCopyAddress(dst);
+    do byte8(32); do uleb(temp);
+    when width > 1 { do byte8(65); do sleb(width); do byte8(108); }
+    do wasmCopyAddress(src);
+    do byte8(32); do uleb(temp + 3);
+    when width > 1 { do byte8(65); do sleb(width); do byte8(108); }
+    do byte8(252); do byte8(10); do byte8(0); do byte8(0);
+    when mem[1144:le32] != 0 { do byte8(11); }
+    0;
+}
+
+// A stop propagates through typed calls, so its unreachable payload
+// still has to match the result shape of every intervening function.
+wasmStopValue() = {
+    each i < mem[276:le32] { do byte8(65); do byte8(0); }
+    do byte8(35); do byte8(1); byte8(15);
+}
+
+// Input is the exclusive byte end of a new element. Only WebAssembly
+// needs explicit page growth. Return false without touching the list
+// header when the host cannot supply enough linear memory.
+wasmGrow(owner) = {
+    poolExtra() != 0 => poolRequest(owner);
+    do byte8(65); do sleb(bufferBase(owner)); do byte8(106);
+    temp = mem[272:le32];
+    do byte8(65); do sleb(65535); do byte8(106);
+    do byte8(65); do byte8(16); do byte8(118);
+    do byte8(34); do uleb(temp); do byte8(63); do byte8(0);
+    do byte8(75); do byte8(4); do byte8(127);
+    do byte8(32); do uleb(temp); do byte8(63); do byte8(0); do byte8(107);
+    do byte8(64); do byte8(0);
+    do byte8(65); do byte8(127); do byte8(71);
+    do byte8(5); do byte8(65); do byte8(1); byte8(11);
+}
+// An unsigned addition carries iff its result is less than the left
+// operand. A subtraction borrows iff its result is greater. Keep the
+// computed word across the guard. Only multiplication needs i64.
+wasmGuard(tag) = {
+    tag >= 144 and (mem[8696:le32] & 2) != 0 => {
+        do byte8(13); uleb(mem[8700:le32]);
+    }
+    do byte8(4); do byte8(64);
+    when tag < 144 { do byte8(0); }
+    when tag >= 144 {
+        each i < mem[276:le32] { do byte8(65); do byte8(0); }
+        do byte8(65); do sleb(75); do byte8(15);
+    }
+    byte8(11);
+}
+wasmChecked(tag) = {
+    op = { tag >= 144 => tag - 3; tag; };
+    temp = mem[272:le32];
+    do byte8(33); do uleb(temp);
+    do byte8(34); do uleb(temp + 1);
+    op == 143 => {
+        do byte8(173);
+        do byte8(32); do uleb(temp);
+        do byte8(173); do byte8(126);
+        do byte8(66); do byte8(32); do byte8(136); do byte8(167);
+        do wasmGuard(tag);
+        do byte8(32); do uleb(temp + 1);
+        do byte8(32); do uleb(temp);
+        byte8(108);
+    }
+    do byte8(32); do uleb(temp);
+    do byte8(op - 35);
+    do byte8(34); do uleb(temp);
+    do byte8(32); do uleb(temp + 1);
+    when op == 141 { do byte8(73); }
+    when op == 142 { do byte8(75); }
+    do wasmGuard(tag);
+    do byte8(32); uleb(temp);
+}
+// For a literal k, x+k wraps into [0,k). On borrow, x-k lies
+// strictly above UINT_MAX-k. Both bounds have the same SLEB width.
+wasmCheckedLiteral(tag, value) = {
+    value == 0 => 10;
+    temp = mem[272:le32];
+    subtract = tag == 142 or tag == 145;
+    do byte8(65); do sleb(value);
+    when subtract { do byte8(107); }
+    when !subtract { do byte8(106); }
+    do byte8(34); do uleb(temp);
+    do byte8(65);
+    when subtract { do sleb(0xffff_ffff - value); do byte8(75); }
+    when !subtract { do sleb(value); do byte8(73); }
+    do wasmGuard(tag);
+    do byte8(32); do uleb(temp);
+    10;
+}
+wasmEquation(arg) = {
+    op = arg >> 24;
+    x = (arg >> 16) & 255;
+    y = (arg >> 8) & 255;
+    do wasmLocal(32, x); do wasmLocal(32, y);
+    op == 47 => {
+        do wasmLocal(32, y); do byte8(69); do byte8(114);
+        do byte8(110); do wasmLocal(34, arg & 255);
+        do wasmLocal(32, y); do byte8(108); do wasmLocal(32, x); do byte8(70);
+        do wasmLocal(32, y); do byte8(69); do byte8(69);
+        byte8(113);
+    }
+    op == 42 => {
+        do byte8(108); do wasmLocal(33, arg & 255);
+        do wasmLocal(32, x); do byte8(173);
+        do wasmLocal(32, y); do byte8(173);
+        do byte8(126);
+        do byte8(66); do byte8(32); do byte8(136);
+        byte8(80);
+    }
+    when op == 43 { do byte8(106); }
+    when op == 45 { do byte8(107); }
+    do wasmLocal(34, arg & 255);
+    do wasmLocal(32, x);
+    op == 43 => byte8(79);
+    byte8(77);
+}
+wasmInstruction(at, op, arg) = {
+    op == 149 => fpWasm(arg,mem[272:le32],mem[8692:le32]);
+    op == 139 => wasmEquation(arg);
+    op == 147 => { do byte8(65); do byte8(arg); byte8(120); }
+    op >= 141 and op <= 146 => wasmChecked(op);
+    op == 126 => {
+        (mem[8696:le32] & 8) != 0 => {
+            do byte8(34); do uleb(mem[272:le32]);
+            do byte8(13);
+            uleb(mem[8700:le32] + ((mem[8696:le32] & 2) >> 1));
+        }
+        do wasmLocal(34, arg);
+        do byte8(4); do byte8(64);
+        each i < mem[276:le32] { do byte8(65); do byte8(0); }
+        do wasmLocal(32, arg);
+        do byte8(15); byte8(11);
+    }
+    op == 128 or op == 129 => {
+        width = arg >> 8;
+        first = arg & 255;
+        each i < width {
+            when op == 128 { do wasmLocal(32, first + i); }
+            when op == 129 { do wasmLocal(33, first + width - i - 1); }
+        }
+        0;
+    }
+    op == 89 => { each i < arg { do byte8(65); do byte8(0); } 0; }
+    op == 88 => wasmGrow(arg);
+    op == 80 or op == 97 => { do wasmStep(arg & 65535); wasmStep(arg >> 16); }
+    op == 130 => {
+        do wasmSlotStep(arg);
+        (arg & 32768) != 0 => wasmSlotStep(arg >> 16);
+        wasmStep(arg >> 16);
+    }
+    op == 71 => wasmLocal(32, arg);
+    op == 83 => wasmLocal(33, arg);
+    op == 75 or op == 68 => wasmRecord(at, op, arg);
+    op == 72 => { do byte8(4); do byte8(64); do byte8(0); byte8(11); }
+    op == 67 => wasmCopy(arg);
+    op == 73 or op == 79 => wasmRange(op, arg);
+    op == 70 => wasmFrame(at, arg);
+    op == 65 => {
+        do wasmLocal(32, arg & 255);
+        do byte8(65); do sleb((arg >> 8) & 4095);
+        do byte8(106 + (arg >> 20)); wasmLocal(33, arg & 255);
+    }
+    op == 108 or op == 118 or op == 111 or op == 112 => wasmAccess(at, op, arg);
+    op == 86 => { do byte8(65); sleb(bufferBase(arg)); }
+    op == 105 => { do byte8(65); sleb(arg); }
+    op == 121 => wasmLocal(32, arg);
+    op == 103 or op == 115 => {
+        code = { op == 103 => 32; 33; };
+        wasmLocal(code, arg);
+    }
+    op == 99 => {
+        do byte8(16); do functionIndex(arg);
+        when hasStop() {
+            do byte8(35); do byte8(0); do byte8(4); do byte8(64);
+            do wasmStopValue(); do byte8(11);
+        }
+        0;
+    }
+    op == 120 => {
+        do byte8(36); do byte8(1); do byte8(65); do byte8(1);
+        do byte8(36); do byte8(0); wasmStopValue();
+    }
+    op == 82 => byte8(15);
+    op == 100 => byte8(26);
+    op == 110 => {
+        do byte8(65); do byte8(arg);
+        do byte8(16); byte8(inputImport() + outputImport());
+    }
+    op == 114 => { do byte8(16); byte8(0); }
+    op == 119 => { do byte8(16); byte8(inputImport()); }
+    op == 66 => { do byte8(12); uleb(arg); }
+    op == 78 => { do wasmEnter(1); do byte8(3); byte8(64); }
+    op == 85 => byte8(0);
+    op == 81 => { do wasmEnter(1); do byte8(4); byte8(127); }
+    op == 90 => { do wasmEnter(1); do byte8(4); byte8(64); }
+    op == 69 => { do wasmLeave(1); byte8(11); }
+    op == 76 => { do wasmEnter(2); do byte8(2); do byte8(64); do byte8(3); byte8(64); }
+    op == 87 => { do byte8(69); do byte8(13); byte8(1); }
+    op == 74 and arg > at => byte8(5);
+    op == 74 => { do wasmLeave(2); do byte8(12); do byte8(0); do byte8(11); byte8(11); }
+    wasmOperation(op);
+}
+wasmSlotStep(code) = {
+    do wasmLocal(32, code & 255);
+    wasmOperation((code >> 8) & 127);
+}
+wasmOperation(op) = {
+    op == 1 => byte8(70);
+    op == 2 => byte8(71);
+    op == 3 => byte8(77);
+    op == 4 => byte8(79);
+    op == 5 => byte8(116);
+    op == 6 => byte8(118);
+    op == 37 => byte8(112);
+    op == 38 => byte8(113);
+    op == 42 => byte8(108);
+    op == 43 => byte8(106);
+    op == 45 => byte8(107);
+    op == 47 => byte8(110);
+    op == 60 => byte8(73);
+    op == 62 => byte8(75);
+    op == 94 => byte8(115);
+    op == 124 => byte8(114);
+    stop 70;
+}
+// Structured control flow puts an explicit block marker at a join.
+// Adjacent values in these patterns have no independent incoming edges.
+wasmLocal(code, slotNo) = {
+    do byte8(code);
+    slotNo > 128 => uleb(wasmArity() + 128 - slotNo);
+    uleb(wasmArity() + slotNo - 1);
+}
+// Uniform bytes can use memory.fill. Longer runs of other words use a
+// private scratch counter, with the validated base as a static offset.
+wasmWriteRun(address, value, count) = {
+    (value & 255) * 0x01010101 == value => {
+        do byte8(65); do sleb(address);
+        do byte8(65); do sleb(value);
+        do byte8(65); do sleb(count * 4);
+        do byte8(252); do byte8(11); do byte8(0);
+        count * 15;
+    }
+    temp = mem[272:le32];
+    do byte8(65); do sleb(count * 4); do byte8(33); do uleb(temp);
+    do byte8(3); do byte8(64);
+    do byte8(32); do uleb(temp); do byte8(65); do byte8(4); do byte8(107);
+    do byte8(34); do uleb(temp); do byte8(65); do sleb(value);
+    do byte8(54); do byte8(0); do uleb(address);
+    do byte8(32); do uleb(temp); do byte8(13); do byte8(0); do byte8(11);
+    count * 15;
+}
+wasmLiteral(at, value, use, after) = {
+    use == 141 or use == 142 or use == 144 or use == 145 => wasmCheckedLiteral(use, value);
+    when value == 0 {
+        use == 1 and after == 87 => { do byte8(13); do byte8(1); 15; }
+        use == 1 => { do byte8(69); 10; }
+        use == 2 and (after == 81 or after == 90 or after == 87) => 10;
+        // Parameters may be nonzero. New locals start at zero only on
+        // function entry, before any loop header or other operation.
+        use == 115 and opcode(at - 5) == 70 and operand(at + 5) < 128 => 10;
+    }
+    when use == 108 or use == 111 {
+        address = knownAddress(operand(at + 5), use, value);
+        address != 0xffff_ffff => {
+            do byte8(65); do byte8(0);
+            when use == 108 { do byte8(45); }
+            when use == 111 { do byte8(40); }
+            do byte8(0); do uleb(address);
+            10;
+        }
+    }
+    when (use == 105 or use == 103) and (after == 118 or after == 112) {
+        address = knownAddress(operand(at + 10), after, value);
+        address != 0xffff_ffff => {
+            when isRelease() and use == 105 and after == 112 {
+                word = operand(at + 5);
+                count = repeatedWords(at, address, word);
+                count >= 6 => wasmWriteRun(address, word, count);
+            }
+            do byte8(65); do byte8(0);
+            do wasmInstruction(at + 5, use, operand(at + 5));
+            when after == 118 { do byte8(58); }
+            when after == 112 { do byte8(54); }
+            do byte8(0); do uleb(address);
+            15;
+        }
+    }
+    when use == 105 and (after == 79 or after == 73) {
+        last = operand(at + 5);
+        region = operand(at + 10);
+        region <= 32 and value <= last and last <= bufferSize(region) => {
+            temp = mem[272:le32];
+            do byte8(65); do sleb(value);
+            when after == 73 { do byte8(34); do uleb(temp + 2); }
+            do byte8(33); do uleb(temp);
+            do byte8(65); do sleb(last); do byte8(33); do uleb(temp + 1);
+            do wasmRangeLoop(after, region, temp);
+            15;
+        }
+    }
+    do byte8(65); do sleb(value);
+    5;
+}
+wasmInverse(op) = {
+    op == 1 => 71;
+    op == 2 => 70;
+    op == 3 => 75;
+    op == 4 => 73;
+    op == 60 => 79;
+    op == 62 => 77;
+    0;
+}
+wasmLower(at, end) = {
+    op = opcode(at);
+    arg = operand(at);
+    use = { at + 5 < end => opcode(at + 5); 0; };
+    op == 0 => 5;
+    op == 131 => wasmBodyDelta(at, arg);
+    op == 82 and (use == 0 or use == 70) => 5;
+    use == 100 and (op == 103 or op == 105 or op == 86) => 10;
+    op == 103 and use == 115 and arg == operand(at + 5) => 10;
+    op == 115 and use == 103 and arg == operand(at + 5) => {
+        when at + 10 >= end or opcode(at + 10) != 82 { do wasmLocal(34, arg); }
+        10;
+    }
+    op == 105 => {
+        after = { at + 10 < end => opcode(at + 10); 0; };
+        wasmLiteral(at, arg, use, after);
+    }
+    when use == 87 {
+        inverse = wasmInverse(op);
+        inverse != 0 => {
+            do byte8(inverse);
+            do byte8(13); do byte8(1);
+            10;
+        }
+    }
+    do wasmInstruction(at, op, arg);
+    5;
+}
+wasmBody(start, end) [at = start] = {
+    at >= end => 0;
+    next at + wasmLower(at, end);
+}
+wasmImage() = {
+    do word32(1836278016);
+    do word32(1);
+    root = wasmBytePlan();
+    frames = wasmScan(root);
+    // The first surviving package function can follow a gap.
+    head = { root != 0 => root; label(codeOrigin() + 5); };
+    count [at = entry(),index = 1] = {
+        root == 0 => frames;
+        at == 0 => index;
+        do setLabel(at,index);
+        next label(at + 5),index + 1;
+    };
+    when root != 0 {
+        do setLabel(root,0); do setLabel(root + 5,entry());
+    }
+    do preparePool();
+    do wasmTypes(head);
+    do wasmImports();
+    do wasmDeclarations(count,head);
+    code = section(10);
+    do uleb(count + poolExtra());
+    do poolBodies();
+    when root == 0 { do wasmBody(head, here()); }
+    when root != 0 {
+        do wasmByteBody();
+        do wasmBody(entry(),here());
+    }
+    do wasmEndFrame();
+    // Body prefixes have already been accounted for in subsequent labels.
+    // Only growth of the enclosing section moves all functions together.
+    prior = position();
+    do finishLength(code);
+    mem[360] -> position() - prior;
+    when root != 0 { do wasmByteData(); }
+    when textBytes() != 0 {
+        when mem[204] != 0 { mem[textState() + 8:le32] -> position(); }
+        literals = section(11);
+        do byte8(1); do byte8(0); do byte8(65); do sleb(textBase()); do byte8(11);
+        do uleb(textBytes());
+        do putTexts();
+        do finishLength(literals);
+        when mem[204] != 0 { mem[textState() + 4:le32] -> position() - textBytes(); }
+    }
+    0;
+}

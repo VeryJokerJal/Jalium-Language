@@ -1,0 +1,3281 @@
+
+// AArch64. 16-byte evaluation slots maintain stack alignment. X19 holds
+// the base address of the optional buffer. Integer results travel in W0.
+armPush() = word32(0xf81f0fe0);
+armPop() = word32(0xf84107e0);
+
+armImport(offset) = {
+    mem[283] == 1 => pendingImport(offset, true);
+    // Keep the two instruction call site. A distant IAT uses BL to a
+    // nearby import thunk, whose BR preserves the caller's return address.
+    when secondPass() {
+        importOffset() + offset -% position() > 0xfffff => {
+            do word32(0xd503201f);
+            entryPoint = mem[292:le32] + offset - 96;
+            word32(0x94000000 + ((entryPoint -% position()) >> 2));
+        }
+    }
+    displacement = {
+        !secondPass() => 0;
+        ((importOffset() + offset -% position()) >> 2) << 5;
+    };
+    do word32(0x58000010 + displacement);
+    word32(0xd63f0200);
+}
+armThunks() = {
+    mem[292:le32] -> position();
+    !secondPass() => seek(position() + 40);
+    each i < 5 {
+        delta = importOffset() + 96 + i * 8 -% position();
+        do word32(0x58000010 + ((delta >> 2) << 5));
+        do word32(0xd61f0200);
+    }
+    0;
+}
+armExit() = {
+    isWindows() => armImport(120);
+    isDarwin() => { do word32(0xd2800030); word32(0xd4001001); }
+    do word32(0xd2800ba8); word32(0xd4000001);
+}
+armIOError() = { do word32(0x52800920); armExit(); }
+armDivide() = {
+    // Skip exit(70) when the divisor in W1 is nonzero.
+    do word32(0x35000081);
+    do word32(0x528008c0);
+    do armExit();
+    word32(0x1ac10802);
+}
+
+armWindowsIO(op) = {
+    // X0..X4 contain the Windows arguments, with the count at SP+8.
+    when op == 114 { do word32(0xd10043ff); do word32(0x12800120); }
+    when op == 119 { do word32(0x12800140); }
+    do armImport(96);
+    do word32(0x910003e1); do word32(0x52800022);
+    do word32(0x910023e3); do word32(0xd2800004);
+    op == 119 => {
+        do armImport(112);
+        do word32(0x340000c0); do word32(0xb9400be0); do word32(0x7100041f);
+        do word32(0x54000061); do word32(0x910043ff); do word32(0x14000004);
+        armIOError();
+    }
+    do armImport(104);
+    do word32(0x35000180); do armImport(128);
+    do word32(0x7101b41f); do word32(0x540000c0); do word32(0x7100981f);
+    do word32(0x54000080); do armIOError();
+    do word32(0x52800000); do word32(0x14000002);
+    do word32(0xb9400be0); do word32(0x7100041f); do word32(0x384107e0);
+    do word32(0x52802001); word32(0x1a810003);
+}
+
+armRead() = {
+    isWindows() => armWindowsIO(114);
+    do word32(0xd10043ff); do word32(0xd2800000);
+    do word32(0x910003e1); do word32(0xd2800022);
+    when isDarwin() {
+        do word32(0xd2800070); do word32(0xd4001001);
+        do word32(0x54000083); do armIOError();
+    }
+    when isLinux() {
+        do word32(0xd28007e8); do word32(0xd4000001);
+        do word32(0xf100001f); do word32(0x5400008a); do armIOError();
+    }
+    do word32(0xf100041f); do word32(0x384107e0);
+    do word32(0x52802001); word32(0x1a810003);
+}
+armWrite() = {
+    isWindows() => armWindowsIO(119);
+    do word32(0xd2800020); do word32(0x910003e1); do word32(0xd2800022);
+    when isDarwin() {
+        do word32(0xd2800090); do word32(0xd4001001);
+        do word32(0x54000083); do armIOError();
+    }
+    when isLinux() { do word32(0xd2800808); do word32(0xd4000001); }
+    do word32(0xf100041f); do word32(0x54000080); do armIOError();
+    word32(0x910043ff);
+}
+
+// A 12-bit immediate can also name a whole number of 4 KiB pages.
+armOffset(value) = {
+    value < 4096 => value * 1024;
+    value < 0x100_0000 and (value & 4095) == 0 => 0x0040_0000 + (value >> 12) * 1024;
+    0xffff_ffff;
+}
+armAddress(reg, offset) = {
+    immediate = armOffset(offset);
+    immediate != 0xffff_ffff => word32(0x91000260 + immediate + reg);
+    do armLiteral(reg, offset);
+    word32(0x8b000260 + reg * 65537);
+}
+armScale(reg, width) = {
+    width <= 1 => 0;
+    width == 4 => armShift(reg, 5, 2);
+    width == 8 => armShift(reg, 5, 3);
+    width == 16 => armShift(reg, 5, 4);
+    width == 32 => armShift(reg, 5, 5);
+    do armLiteral(2, width);
+    word32(0x1b027c00 + reg * 33);
+}
+armBase(region, reg) = {
+    do armScale(reg, stride(region));
+    armBias(reg,bufferBase(region));
+}
+armBias(reg,offset) = {
+    offset == 0 => 0;
+    immediate = armOffset(offset);
+    immediate != 0xffff_ffff => word32(0x11000000 + immediate + reg * 33);
+    do armLiteral(2, offset);
+    word32(0x0b020000 + reg * 33);
+}
+// Disjoint owners and literal data have a known extent. Load both
+// pairs against the same base. Advance once per block, then handle
+// the exact residual without reloading either address.
+// D0/Q0 are used for arbitrary 64/128 bit data, including unaligned tails.
+armKnownCopy(count) = {
+    blocks = count >> 6;
+    when blocks > 1 { do armLiteral(10,blocks); }
+    when blocks != 0 {
+        do word32(0xad410560); do word32(0xacc20d62);
+        do word32(0xad010520); do word32(0xac820d22);
+    }
+    when blocks > 1 { do word32(0x7100054a); do word32(0x54ffff61); }
+    when (count & 32) != 0 { do word32(0xacc10560); do word32(0xac810520); }
+    when (count & 16) != 0 { do word32(0x3cc10560); do word32(0x3c810520); }
+    when (count & 8) != 0 { do word32(0xfc408560); do word32(0xfc008520); }
+    when (count & 4) != 0 { do word32(0xb840456c); do word32(0xb800452c); }
+    when (count & 2) != 0 { do word32(0x7840256c); do word32(0x7800252c); }
+    when (count & 1) != 0 { do word32(0x3840156c); do word32(0x3800152c); }
+    0;
+}
+armAccess(op, key) = {
+    region = key & 32767;
+    when op == 118 or op == 112 { do word32(0xf84107e1); }
+    do armPop();
+    when key < 32768 { do armBounds(0, accessLimit(region, op)); }
+    do armBase(region, 0);
+    (op == 108 or op == 111) and tableLoad(key) => {
+        access = { op == 108 => 0x38606b80; 0xb8606b80; };
+        do word32(access);
+        armPush();
+    }
+    op == 108 => { do word32(0x38606a60); armPush(); }
+    op == 111 => { do word32(0xb8606a60); armPush(); }
+    op == 112 => word32(0xb8206a61);
+    word32(0x38206a61);
+}
+
+armBinary(op) = {
+    do word32(0xf84107e1);
+    do armPop();
+    inst = {
+        op == 1 => { do word32(0x6b01001f); 0x1a9f17e0; }
+        op == 2 => { do word32(0x6b01001f); 0x1a9f07e0; }
+        op == 3 => { do word32(0x6b01001f); 0x1a9f87e0; }
+        op == 4 => { do word32(0x6b01001f); 0x1a9f37e0; }
+        op == 5 => 0x1ac12000;
+        op == 6 => 0x1ac12400;
+        op == 43 => 0x0b010000;
+        op == 45 => 0x4b010000;
+        op == 42 => 0x1b017c00;
+        op == 47 => { do armDivide(); 0x2a0203e0; }
+        op == 37 => { do armDivide(); 0x1b018040; }
+        op == 38 => 0x0a010000;
+        op == 124 => 0x2a010000;
+        op == 94 => 0x4a010000;
+        op == 60 => { do word32(0x6b01001f); 0x1a9f27e0; }
+        op == 62 => { do word32(0x6b01001f); 0x1a9f97e0; }
+        stop 70;
+    };
+    do word32(inst);
+    armPush();
+}
+
+// G loads one mutable local into W0. P uses W1 for a literal when needed.
+// Nothing in a G..S sequence changes the address in X10.
+// A logical immediate repeats a rotated run of ones. Find the smallest
+// repeating element and count its rising and falling edges. Only a
+// single edge in each direction can be represented by immr and imms.
+armBitIndex(bit) = {
+    a = { (bit & 0xaaaa_aaaa) != 0 => 1; 0; };
+    b = { (bit & 0xcccc_cccc) != 0 => 2; 0; };
+    c = { (bit & 0xf0f0_f0f0) != 0 => 4; 0; };
+    d = { (bit & 0xff00_ff00) != 0 => 8; 0; };
+    e = { (bit & 0xffff_0000) != 0 => 16; 0; };
+    a + b + c + d + e;
+}
+armMask(value) = {
+    value == 0 or value == 0xffff_ffff => 0xffff_ffff;
+    width = {
+        (value >> 16) != (value & 65535) => 32;
+        ((value >> 8) & 255) != (value & 255) => 16;
+        ((value >> 4) & 15) != (value & 15) => 8;
+        ((value >> 2) & 3) != (value & 3) => 4;
+        2;
+    };
+    edges = (value ^ ((value << 1) | (value >> 31))) & (0xffff_ffff >> (32 - width));
+    rise = edges & value;
+    fall = edges ^ rise;
+    (rise & (rise - 1)) != 0 or (fall & (fall - 1)) != 0 => 0xffff_ffff;
+    low = armBitIndex(rise);
+    count = (armBitIndex(fall) -% low) & (width - 1);
+    rotate = (width - low) & (width - 1);
+    rotate * 65536 + (64 - width * 2 + count - 1) * 1024;
+}
+armLogic(pair, kindCode, value) = {
+    bits = armMask(value);
+    bits == 0xffff_ffff => false;
+    do word32(0x12000000 + kindCode * 0x20000000 + bits + pair);
+    true;
+}
+// Each pair contains the Rn and Rd fields. A return can write W0
+// directly without copying a source register before an immediate op.
+armKeep(bits) = {
+    src = bits >> 5;
+    dst = bits & 31;
+    src == dst => 0;
+    word32(0x2a0003e0 + src * 65536 + dst);
+}
+armShiftBits(bits, op, n) = {
+    amount = n & 31;
+    amount == 0 => armKeep(bits);
+    op == 6 => word32(0x53007c00 + amount * 65536 + bits);
+    word32(0x53000000 + (32 - amount) * 65536 + (31 - amount) * 1024 + bits);
+}
+armStepBits(packed, bits) = {
+    packed == 0 => armKeep(bits);
+    selector = packed >> 13;
+    amount = packed & 8191;
+    selector == 0 and amount < 4096 => word32(0x11000000 + amount * 1024 + bits);
+    selector == 1 and amount < 4096 => word32(0x51000000 + amount * 1024 + bits);
+    selector >= 6 => armShiftBits(bits, selector - 1, amount);
+    selector < 2 and amount == 4096 => word32(0x11400400 + selector * 0x40000000 + bits);
+    when selector == 2 {
+        amount == 0 => word32(0x52800000 + (bits & 31));
+        (amount & (amount - 1)) == 0 => armShiftBits(bits, 5, armBitIndex(amount));
+        ((amount - 1) & (amount - 2)) == 0 =>
+            word32(0x0b000000 + (bits >> 5) * 65536 + armBitIndex(amount - 1) * 1024 + bits);
+    }
+    selector >= 3 and armLogic(bits, selector - 3, amount) => 0;
+    do word32(0x52800001 + amount * 32);
+    selector == 0 => word32(0x0b010000 + bits);
+    selector == 1 => word32(0x4b010000 + bits);
+    selector == 2 => word32(0x1b017c00 + bits);
+    selector == 3 => word32(0x0a010000 + bits);
+    selector == 4 => word32(0x2a010000 + bits);
+    selector == 5 => word32(0x4a010000 + bits);
+    stop 70;
+}
+// Only the validated branch-free argument window can have a forwarded
+// scalar. Read W17 directly in place of an adjacent MOV and in-place ALU.
+armInputBits(reg) = {
+    when mem[8705] != 0 and reg != 17 {
+        prev = position() - 4;
+        read32(prev) == 0x2a1103e0 + reg => {
+            do seek(prev);
+            544 + reg;
+        }
+    }
+    reg * 33;
+}
+armStep(packed, reg) = armStepBits(packed, armInputBits(reg));
+// memmove with checked offsets. W9 is destination, W10 end/count, W11 start.
+// SUBS catches underflow before address formation. Both directions keep the
+// byte load ahead of the store when the two intervals overlap.
+// K loads a record, D stores one. The address is below the fields on
+// the operand stack. Check it once before touching the first field.
+armRowAddress(region, reg, proven:bool) = {
+    when !proven { do armBounds(reg, bufferSize(region)); }
+    when region < 32 { do armBase(region, reg); }
+    word32(0x8b000269 + reg * 65536);
+}
+// An unpack followed by a reload of the same consecutive fields can
+// leave them in W3..W8. The original stores still happen, since another
+// path through the function may read those locals. Reject interior joins.
+armPinFields(at,words) = {
+    words < 2 or words > 6 => false;
+    last = at + words * 5;
+    first = operand(last);
+    first == 0 or first + words > 129 => false;
+    each i < words {
+        operand(last - i * 5) != first + i or following(last + i * 5) != 103
+            or operand(last + 5 + i * 5) != first + i => false;
+    }
+    each i < words / 2 {
+        do word32(0x2940_1123 + i * 67586);
+    }
+    when (words & 1) != 0 {
+        do word32(0xb940_0123 + (words - 1) * 1025);
+    }
+    each i < words { do armLocal(115,first + i,3 + i); }
+    do combine(words * 2);
+    true;
+}
+// A returned scalar in W0 can feed both an immutable binding and
+// its immediate copy. Never infer that either slot is dead.
+armPinResult(at) = {
+    slotNo = operand(at + 5);
+    following(at + 5) != 103 or operand(at + 10) != slotNo or following(at + 10) != 115 => false;
+    do armLocal(115,slotNo,0);
+    do armLocal(115,operand(at + 15),0);
+    true;
+}
+armPinned(i) = i -% 1 < mem[8707] and mem[8705] != i;
+// A whole-record binding can target its final registers directly.
+// Loads and stores share the scratch registers, never the persistent
+// W11..W16 locals. Entry registers can skip one physical register.
+armPinFieldTarget(slotNo) = {
+    mem[8484:le32] != 0 => 11 + registerSlot(slotNo);
+    armEntryReg(slotNo);
+}
+armPinLoadFields(at,words) = {
+    words < 2 or words > 8 or mem[8484:le32] >= 9 => false;
+    last = at + words * 5;
+    first = operand(last);
+    first == 0 or first + words > 129 => false;
+    each i < words {
+        slotNo = first + i;
+        operand(last - i * 5) != slotNo => false;
+        mem[8484:le32] == 0 and !armPinned(slotNo) => false;
+    }
+    each i < words / 2 {
+        slotNo = first + i * 2;
+        low = armPinFieldTarget(slotNo);
+        high = armPinFieldTarget(slotNo + 1);
+        do word32(0x2940_0120 + i * 65536 + high * 1024 + low);
+    }
+    when (words & 1) != 0 {
+        do word32(0xb940_0120 + (words - 1) * 1024 + armPinFieldTarget(first + words - 1));
+    }
+    true;
+}
+armUnpack(at, region) = {
+    depth = armDepth();
+    reg = { depth == 0 => 0; depth + 2; };
+    when depth == 0 { do word32(0xb84107e0); }
+    when depth != 0 { mem[296:le32] -> depth - 1; }
+    do armRowAddress(region, reg, opcode(at - 5) == 121);
+    words = recordWidth(region);
+    depth <= 1 and armPinFields(at,words) => { mem[296:le32] -> words; 0; }
+    armPinLoadFields(at,words) => 0;
+    each i < words {
+        field = words - 1 - i;
+        targetSlot = operand(at + 5 + i * 5);
+        // A pair covers the next two stores. FP-relative stores touch
+        // neither the lower word in W0 nor the record pointer in X9.
+        when field < 64 and (field & 1) != 0 {
+            do word32(0x29400520 + (field - 1) * 32768);
+            do armLocal(115, targetSlot, 1);
+        }
+        when field >= 64 or (field & 1) == 0 {
+            when field >= 64 or i == 0 { do word32(0xb9400120 + field * 1024); }
+            do armLocal(115, targetSlot, 0);
+        }
+    }
+    0;
+}
+// The index sits immediately below the payload of a store. A load
+// replaces only that index. Keep any live prefix in W3..W8 and fall
+// back to the stack if either side of the transfer would not fit.
+// Return the new cached depth plus one, or zero for the fallback.
+armPinRow(at,op,region,depth) = {
+    width = recordWidth(region);
+    load = op == 75;
+    width == 0 or depth == 0 => 0;
+    load and depth + width > 7 or !load and width >= depth => 0;
+    index = { load => depth + 2; depth + 2 - width; };
+    first = { load => index; index + 1; };
+    do armRowAddress(region,index,opcode(at - 5) == 121);
+    pair = { load => 0x2940_0120; 0x2900_0120; };
+    each i < width / 2 {
+        r = first + i * 2;
+        do word32(pair + i * 65536 + (r + 1) * 1024 + r);
+    }
+    when (width & 1) != 0 {
+        single = { load => 0xb940_0120; 0xb900_0120; };
+        do word32(single + (width - 1) * 1025 + first);
+    }
+    load => depth + width;
+    depth - width;
+}
+// Transfer two consecutive fields per iteration. The expression stack
+// grows down by 16 bytes per word, while records grow up by four.
+// The index was checked before entry and sits below the last field.
+armPinRecord(words,load:bool) = {
+    when !load { do word32(0x9100_0129 + words*4096); }
+    when (words & 1) != 0 {
+        when load { do word32(0xb840_4520); do word32(0xf81f_0fe0); }
+        when !load { do word32(0xf841_07e0); do word32(0xb81f_cd20); }
+    }
+    do armLiteral(2,words/2);
+    when load {
+        do word32(0x28c1_0520);
+        do word32(0xf81f_0fe0);
+        do word32(0xf81f_0fe1);
+    }
+    when !load {
+        do word32(0xb940_13e1);
+        do word32(0xf842_07e0);
+        do word32(0x29bf_0121);
+    }
+    do word32(0x7100_0442);
+    do word32(0x54ff_ff81);
+    when !load { do word32(0x9100_43ff); }
+    0;
+}
+armRecord(op, region) = {
+    words = recordWidth(region);
+    when op == 75 { do armPop(); }
+    when op == 68 { do word32(0xb94003e0 + words * 4096); }
+    do armRowAddress(region, 0, false);
+    words >= 12 and isRelease() => armPinRecord(words,op == 75);
+    when op == 75 {
+        each i < words {
+            do word32(0xb9400120 + i * 1024);
+            do armPush();
+        }
+    }
+    when op == 68 {
+        each i < words {
+            do armPop();
+            do word32(0xb9000120 + (words - 1 - i) * 1024);
+        }
+        do word32(0x910043ff);
+    }
+    0;
+}
+
+// Both bounds are checked and both indices scaled before entering here.
+// W10 is the exact byte count. Load both pairs before either store, then
+// test the low six bits for a final 32, 16, 8, 4, 2 and 1 bytes. No
+// speculative reads beyond either interval, even for a zero-length move.
+// Use X2 as a local continuation, leaving the caller's LR untouched.
+// A release image shares this body. A patchable frame owns its own copy.
+armMoveBytes() = {
+    body = mem[8688:le32];
+    body != 0 => {
+        do word32(0x10000042);
+        word32(0x14000000 + (((body -% position()) >> 2) & 0x03ff_ffff));
+    }
+    mem[8688:le32] -> position() + 4;
+    do word32(0x10000782); do word32(0x53067d4c);
+    // Only 0 < dst - src < length needs the backward loop. A lower
+    // destination wraps to a large unsigned distance. Equal pointers
+    // return immediately, even when the length is zero.
+    do word32(0xeb0b012d); do word32(0x540003c0);
+    do word32(0xeb0a01bf); do word32(0x540003a2);
+    // Load the higher pair first, then update each pointer only once.
+    do word32(0x8b0a016b); do word32(0x8b0a0129);
+    do word32(0x340000ec); do word32(0xad7f0560); do word32(0xadfe0d62);
+    do word32(0xad3f0520); do word32(0xadbe0d22);
+    do word32(0x7100058c); do word32(0x54ffff61);
+    do word32(0x3628006a); do word32(0xadff0560); do word32(0xadbf0520);
+    do word32(0x3620006a); do word32(0x3cdf0d60); do word32(0x3c9f0d20);
+    do word32(0x3618006a); do word32(0xfc5f8d60); do word32(0xfc1f8d20);
+    do word32(0x3610006a); do word32(0xb85fcd6c); do word32(0xb81fcd2c);
+    do word32(0x3608006a); do word32(0x785fed6c); do word32(0x781fed2c);
+    do word32(0x3600006a); do word32(0x385ffd6c); do word32(0x381ffd2c);
+    do word32(0xd61f0040);
+    // Disjoint or lower destination. Both loads precede either store.
+    do word32(0x340000ec); do word32(0xad410560); do word32(0xacc20d62);
+    do word32(0xad010520); do word32(0xac820d22);
+    do word32(0x7100058c); do word32(0x54ffff61);
+    do word32(0x3628006a); do word32(0xacc10560); do word32(0xac810520);
+    do word32(0x3620006a); do word32(0x3cc10560); do word32(0x3c810520);
+    do word32(0x3618006a); do word32(0xfc408560); do word32(0xfc008520);
+    do word32(0x3610006a); do word32(0xb840456c); do word32(0xb800452c);
+    do word32(0x3608006a); do word32(0x7840256c); do word32(0x7800252c);
+    do word32(0x3600006a); do word32(0x3840156c); do word32(0x3800152c);
+    word32(0xd61f0040);
+}
+armCopy(pair) = {
+    (pair & 64) != 0 => {
+        (pair >> 8) == (pair & 31) => 0;
+        do armAddress(11, bufferBase(pair >> 8));
+        do armAddress(9, bufferBase(pair & 31));
+        armKnownCopy(fixedCopyBytes(pair));
+    }
+    src = pair >> 8;
+    dst = pair & 255;
+    do word32(0xb84107e9); do word32(0xb84107ea); do word32(0xb84107eb);
+    do armLiteral(12, bufferSize(src));
+    do armLiteral(13, bufferSize(dst));
+    do word32(0x6b0c015f); do word32(0x540000e8);
+    do word32(0x6b0b014a); do word32(0x540000a3);
+    do word32(0x6b0901ad); do word32(0x54000063);
+    do word32(0x6b0d015f); do word32(0x54000089);
+    do word32(0x528008e0); do armExit();
+    do armBase(src, 11); do armBase(dst, 9);
+    do armScale(10, stride(src));
+    do word32(0x8b0b026b); do word32(0x8b090269);
+    armMoveBytes();
+}
+
+// ADDS and SUBS set C with opposite meanings. UMULL retains the
+// high half until the product is known to fit into the result word.
+// Checked ALU operations read the same live operands as wrapping ones.
+// On a spill boundary only reload the missing words. Keep the result
+// live in the left slot. W1 is scratch, never a parameter register.
+armChecked(tag, depth) = {
+    op = { tag >= 144 => tag - 3; tag; };
+    status = { tag >= 144 => 75; 71; };
+    when depth == 0 { do word32(0xf84107e3); }
+    when depth < 2 { do word32(0xf84107e1); }
+    dst = { depth < 2 => 3; depth + 1; };
+    left = { depth < 2 => 1; dst; };
+    right = { depth < 2 => 3; dst + 1; };
+    mem[296:le32] -> dst - 2;
+    bits = right * 65536 + left * 32 + dst;
+    op == 141 => {
+        do word32(0x2b000000 + bits);
+        armTrap(status, 0x54000002, 0x54000003);
+    }
+    op == 142 => {
+        do word32(0x6b000000 + bits);
+        armTrap(status, 0x54000003, 0x54000002);
+    }
+    armPinProduct(bits,status);
+}
+armInstruction(op, arg) = {
+    op == 110 => armTcpCall(arg);
+    op == 89 => { each i < arg { do word32(0xb81f0fff); } 0; }
+    op == 80 => { do armStep(arg & 65535, 0); armStep(arg >> 16, 0); }
+    op == 71 => armLocal(103, arg, 0);
+    op == 83 => armLocal(115, arg, 0);
+    op == 75 or op == 68 => armRecord(op, arg);
+    op == 72 => { do armPop(); armTrap(71, 0x35000000, 0x34000000); }
+    op == 67 => armCopy(arg);
+    op == 73 or op == 79 => armRange(op, arg);
+    op == 113 => { do armPop(); armIO(113); }
+    op == 65 => {
+        inRegisterFrame() => {
+            reg = 11 + registerSlot(arg & 255);
+            word32(0x11000000 + ((arg >> 8) & 4095) * 1024 + (arg >> 20) * 0x40000000 + reg * 33);
+        }
+        (arg & 255) -% 1 < mem[8707] and mem[8705] != (arg & 255) => {
+            reg = armEntryReg(arg & 255);
+            word32(0x11000000 + ((arg >> 8) & 4095) * 1024 + (arg >> 20) * 0x40000000 + reg * 33);
+        }
+        do armLocal(103, arg & 255, 0);
+        do word32(0x11000000 + ((arg >> 8) & 4095) * 1024 + (arg >> 20) * 0x40000000);
+        armLocal(115, arg & 255, 0);
+    }
+    op == 108 or op == 118 or op == 111 or op == 112 => armAccess(op, arg);
+    op == 86 => armInstruction(105, bufferBase(arg));
+    op == 105 => { do armLiteral(0, arg); armPush(); }
+    op == 103 => { do armLocal(103, arg, 0); armPush(); }
+    op == 115 => { do armPop(); armLocal(115, arg, 0); }
+    op == 70 => {
+        packed = armFrameWords(arg);
+        mem[8704] -> packed;
+        when !entryBody() and packed == 0 { do word32(0xa9bf7bfd); }
+        when packed != 0 { do armPackFrame(packed); }
+        slots = (arg & 255) - armEntryLocals(arg);
+        entryBody() and slots == 0 => 0;
+        do word32(0x910003fd);
+        slots == 0 => 0;
+        do word32(0xd10003ff + armLocalArea(slots));
+        // Up to six returned words use armEndSmall, which restores
+        // these same saved registers through armReturn. Larger values
+        // move the frame on the stack and cannot promote these slots.
+        entryBody() or arg >= 393216 or slots < 4 or mem[8700:le32] != 4 or tcpUsed() != 0 => 0;
+        n = { isWindows() => 2; slots < 7 => slots; 7; };
+        mem[8707] -> n;
+        armSavedLocals(0);
+    }
+    op == 82 and arg >= 256 => armReturnWords(arg);
+    op == 82 => { do armPop(); armReturn(arg); }
+    op == 120 => { do armPop(); armHalt(); }
+    op == 100 => armPop();
+    op == 74 or op == 90 or op == 99 => {
+        when op == 90 { do armPop(); do word32(0x35000040); }
+        delta = ((destination(arg) -% position()) >> 2) & 0x03ffffff;
+        op == 99 => {
+            do word32(0x94000000 + delta);
+            operand(arg) >= 65536 => 0;
+            armPush();
+        }
+        word32(0x14000000 + delta);
+    }
+    op == 114 or op == 119 => armIO(op);
+    armBinary(op);
+}
+
+// Compare the exclusive end to the buffer size. SUBS simultaneously
+// checks the endpoint order and computes the byte count. The helper
+// accepts a byte offset in W9 and a count in W10, even for empty reads.
+armRange(op, region) = {
+    do word32(0xb84107e4); do word32(0xb84107e3);
+    armInterval(op, region);
+}
+armInterval(op, region) = {
+    do armUpper(4, bufferSize(region));
+    do word32(0x6b03008a);
+    do armTrap(71, 0x54000003, 0x54000002);
+    address = bufferBase(region);
+    immediate = armOffset(address);
+    when immediate == 0 { do word32(0x2a0303e9); }
+    when immediate != 0 and immediate != 0xffff_ffff { do word32(0x11000069 + immediate); }
+    when immediate == 0xffff_ffff {
+        do armLiteral(9, address);
+        do word32(0x0b090069);
+    }
+    armIO(op);
+}
+armIO(op) = {
+    // Both inline reads and shared readers return one u32 in W3.
+    when op == 73 or op == 114 { mem[296:le32] -> 1; }
+    !sharedIO(op) => armIOBody(op);
+    cell = ioSlot(op);
+    site = { mem[283] == 1 => pendingSite(cell + 220); mem[cell:le32]; };
+    word32(0x94000000 + (((site -% position()) >> 2) & 0x03ff_ffff));
+}
+armIOBody(op) = {
+    op == 114 => armRead();
+    op == 119 => armWrite();
+    // X22 cursor, W20 remaining. Reads also retain the original length.
+    when isWindows() {
+        do word32(0x2a0a03f4);
+        when op == 73 { do word32(0x2a1403f5); }
+        do word32(0x8b090276);
+    }
+    when !isWindows() { do word32(0x8b090269); }
+    when op == 79 and sharedIO(79) {
+        mem[8468:le32] -> position();
+        when isWindows() { do word32(0xaa1e03f8); }
+    }
+    armReady(op);
+}
+// Format one u32 backwards into a 16-byte stack slot. X9 walks
+// from the newline to the first digit. W10 counts the resulting bytes.
+armFormat() = {
+    when isWindows() or sharedIO(79) { do word32(0xaa1e03f9); }
+    do word32(0xd10043ff); do word32(0x91003fe9); do word32(0x5280002a);
+    do word32(0x5280014b); do word32(0x3900012b);
+    // Quotient in W12, remainder in W13. Zero still writes one digit.
+    do word32(0x1acb080c); do word32(0x1b0b818d); do word32(0x1100c1ad);
+    do word32(0x381ffd2d); do word32(0x1100054a); do word32(0x2a0c03e0);
+    do word32(0x35ffff40);
+    when isWindows() { do word32(0xaa0903f6); do word32(0x2a0a03f4); }
+    when sharedIO(79) {
+        delta = ((mem[8468:le32] -% position()) >> 2) & 0x03ff_ffff;
+        do word32(0x94000000 + delta);
+    }
+    when !sharedIO(79) { do armReady(79); }
+    do word32(0x910043ff);
+    isWindows() or sharedIO(79) => word32(0xd65f0320);
+    word32(0xd65f03c0);
+}
+// Preserve the source bound through short transfers and EINTR. The
+// cursor is the result for reads and a scratch register for writes.
+// A nonempty literal range needs no zero-size branch.
+armPinLoop(op, base, total, progress, variable:bool, darwin:bool) = {
+    do word32(0x52800000 + progress);
+    when variable {
+        when darwin { do word32(0x34000200 + total); }
+        when !darwin { do word32(0x34000220 + total); }
+    }
+    when op == 73 { do word32(0xd2800000); }
+    when op == 79 { do word32(0xd2800020); }
+    do word32(0x8b000001 + progress * 65536 + base * 32);
+    do word32(0x4b000002 + progress * 65536 + total * 32);
+    when darwin {
+        when op == 73 { do word32(0xd2800070); }
+        when op == 79 { do word32(0xd2800090); }
+        do word32(0xd4001001); do word32(0x540000c3);
+        do word32(0xf100101f); do word32(0x54ffff20);
+    }
+    when !darwin {
+        when op == 73 { do word32(0xd28007e8); }
+        when op == 79 { do word32(0xd2800808); }
+        do word32(0xd4000001); do word32(0xf100001f); do word32(0x540000ca);
+        do word32(0xb100101f); do word32(0x54ffff00);
+    }
+    do word32(0x52800920); do armExit();
+    when op == 73 { do word32(0xb4000080); }
+    when op == 79 { do word32(0xb4ffffa0); }
+    do word32(0x0b000000 + progress * 33);
+    do word32(0x6b00001f + progress * 32 + total * 65536);
+    when darwin { do word32(0x54fffe43); }
+    when !darwin { do word32(0x54fffe23); }
+    0;
+}
+// For a direct read-then-store, count into the destination from the
+// start. Do not overwrite the bound, or consume a labelled assignment.
+// Return the number of unconsumed values left in the result registers.
+armPinRange(at, op, start, n, limit, variable:bool, darwin:bool) = {
+    !variable and n == 0 => { op == 73 => { do armLiteral(3, 0); 1; } 0; }
+    count = {
+        variable and armPinned(n) => armEntryReg(n);
+        when variable { do armLocal(103, n, 10); }
+        when !variable { do armLiteral(10, n); }
+        10;
+    };
+    when variable { do armUpper(count, limit); }
+    base = { start == 0 => 19; do armAddress(9, start); 9; };
+    progress = {
+        op != 73 => 11;
+        when following(at + 10) == 115 {
+            dst = operand(at + 15);
+            armPinned(dst) and armEntryReg(dst) != count => { do combine(3); armEntryReg(dst); }
+        }
+        3;
+    };
+    do armPinLoop(op, base, count, progress, variable, darwin);
+    progress == 3 => 1;
+    0;
+}
+// W26/W27 survive Win32 calls. Keep the original count in its home
+// through every short transfer and form the cursor with the fixed offset.
+armPinWin(op, base, index, limit) = {
+    count = armEntryReg(index);
+    do armUpper(count, limit);
+    do word32(0x2a0003f4 + count * 65536);
+    do armAddress(22, base);
+    do armTransferLoop(op);
+    when op == 73 { do word32(0x4b140003 + count * 32); }
+    0;
+}
+armReady(op) = {
+    do armTransferLoop(op);
+    when isWindows() and op == 73 { do word32(0x4b1402a3); }
+    0;
+}
+armTransferLoop(op) = {
+    when isWindows() {
+        when op == 73 { do word32(0x340003f4); }
+        when op == 79 { do word32(0x34000334); }
+        do word32(0xd10043ff);
+        when op == 73 { do word32(0x12800120); }
+        when op == 79 { do word32(0x12800140); }
+        do armImport(96); do word32(0xaa0003f7); do word32(0xaa1703e0);
+        do word32(0xaa1603e1); do word32(0x2a1403e2); do word32(0x910023e3);
+        do word32(0xd2800004);
+        when op == 73 {
+            do armImport(104); do word32(0x35000140); do armImport(128);
+            do word32(0x7101b41f); do word32(0x540001a0); do word32(0x7100981f);
+            do word32(0x54000160);
+        }
+        when op == 79 {
+            do armImport(112); do word32(0x35000080);
+        }
+        do word32(0x52800920); do armExit(); do word32(0xb9400be0);
+        when op == 73 { do word32(0x340000c0); }
+        when op == 79 { do word32(0x34ffff80); }
+        do word32(0x6b14001f); do word32(0x54ffff48); do word32(0x8b0002d6);
+        do word32(0x4b000294);
+        when op == 73 { do word32(0x35fffd34); }
+        when op == 79 { do word32(0x35fffdf4); }
+        do word32(0x910043ff);
+    }
+    !isWindows() => {
+        progress = { op == 73 => 3; 11; };
+        armPinLoop(op, 9, 10, progress, true, isDarwin());
+    }
+    0;
+}
+
+// Up to six pending values stay in W3..W8 within a straight-line block.
+// A branch target sees the same memory stack regardless of the predecessor.
+// Values below this register window already reside on the machine stack.
+armDepth() = mem[296:le32];
+
+// All six unsigned comparisons have corresponding condition codes.
+// Keep the predicate in NZCV until a branch consumes it.
+armFalse(op) = {
+    op == 1 => 1;
+    op == 2 => 0;
+    op == 3 => 8;
+    op == 4 => 3;
+    op == 60 => 2;
+    9;
+}
+armBranch(at, targetIR, code) = {
+    // JIR expands variably, including copies of up to 127-word records.
+    // Short spans are safely within 19 signed bits even at maximum expansion.
+    at + 3000 >= targetIR and targetIR + 3000 >= at => {
+        goal = destination(targetIR);
+        // Only a short conditional link can run out of bits for the
+        // previous site. A B or BL spans the complete output arena.
+        when mem[283] == 1 and position() -% goal >= 0x20_0000 { mem[283] -> 2; }
+        offset = ((goal -% position()) >> 2) & 0x7ffff;
+        word32(code + offset * 32);
+    }
+    invert = { code >= 0x54000000 => 1; 0x01000000; };
+    do word32((code ^ invert) + 64);
+    armInstruction(74, targetIR);
+}
+// Reuse cold exits up to the conditional branch limit. Long spans start
+// a new island so a far bounds check never truncates its displacement.
+// A fallible operation can share one failure return per frame, even
+// when different expressions have different numbers of live operands.
+armOverflowReturn() = {
+    shape = operand(mem[8472:le32]) >> 8;
+    count = shape >> 8;
+    count == 0 => { do armLiteral(0, 75); armReturn(shape); }
+    count <= 5 => {
+        each i < count { do armLiteral(3 + i, 0); }
+        do armLiteral(3 + count, 75);
+        armEndSmall(shape);
+    }
+    each i < count { do word32(0xb81f0fff); }
+    do armLiteral(0, 75);
+    do armPush();
+    armReturnWords(shape);
+}
+armTrap(status, bad, good) = {
+    slotNo = { status == 71 => 304; status == 75 => 8696; 308; };
+    prior = mem[slotNo:le32];
+    at = position();
+    prior != 0 and at - prior <= 0x100000 => {
+        word32(bad + (((prior -% at) >> 2) & 0x7ffff) * 32);
+    }
+    status == 75 => {
+        do word32(0);
+        mem[slotNo:le32] -> position();
+        do armOverflowReturn();
+        image32(at, good + (position() - at) * 8);
+    }
+    do word32(good + 128);
+    mem[slotNo:le32] -> position();
+    do word32(0x52800000 + status * 32);
+    armExit();
+}
+// A large program with one byte arena normally uses both byte and
+// unaligned word indices. Hoist the exclusive word limit into W28,
+// preserved across language calls. The constant depends only on the
+// layout, never the contents of a session body. Tables own X28.
+armWordLimit() = {
+    bufferCount() != 1 or stride(0) != 1 or bufferSize(0) < 65536 => 0;
+    here() - codeOrigin() < 4096 or tcpUsed() != 0 or nativeTables() => 0;
+    bufferSize(0) - 3;
+}
+armCompareLimit(reg, limit) = {
+    limit > 4095 and limit == armWordLimit() => word32(0x6b1c001f + reg * 32);
+    immediate = armOffset(limit);
+    when immediate != 0xffff_ffff { do word32(0x7100001f + immediate + reg * 32); }
+    when immediate == 0xffff_ffff {
+        do armLiteral(2, limit);
+        do word32(0x6b02001f + reg * 32);
+    }
+    0;
+}
+armUpper(reg, limit) = {
+    limit == 0xffff_ffff => 0;
+    do armCompareLimit(reg, limit);
+    armTrap(71, 0x54000008, 0x54000009);
+}
+armBounds(reg, limit) = {
+    // CMP has no immediate encoding for powers of two from 16 MiB.
+    // Reject any high bit instead. This also covers unsigned indices
+    // near 2^32 without first adding the width of a memory access.
+    limit >= 0x100_0000 and (limit & (limit -% 1)) == 0 => {
+        do word32(0x7200001f + armMask(0 -% limit) + reg * 32);
+        armTrap(71, 0x54000001, 0x54000000);
+    }
+    do armCompareLimit(reg, limit);
+    armTrap(71, 0x54000002, 0x54000003);
+}
+// Keep unsigned division in the register that already owns the
+// dividend. A known nonzero constant needs no zero check. Remainders
+// use one independent quotient register and a single MSUB.
+armDivWords(op,left,right,dst) = {
+    inst = 0x1ac0_0800 + left * 32 + right * 65536;
+    op == 47 => word32(inst + dst);
+    do word32(inst);
+    word32(0x1b00_8000 + right * 65536 + left * 1024 + dst);
+}
+armDivConst(op,value,reg) = {
+    do armLiteral(2,value);
+    do armDivWords(op,reg,2,reg);
+    do combine(1);
+    true;
+}
+armDivZero(reg) = armTrap(70,0x3400_0000 + reg,0x3500_0000 + reg);
+// Branch on a residue or a quotient without copying live values out
+// of their registers. A successful checked addition of a positive
+// offset has a positive result. A wrapping addition can produce zero.
+armDivTest(at,index) = {
+    source = following(at);
+    source != 103 and source != 105 => false;
+    rhs = operand(at + 5);
+    adjusted = source == 103 and following(at + 5) == 105;
+    site = { adjusted => at + 20; at + 10; };
+    op = following(site - 5);
+    op != 37 and op != 47 => false;
+    source == 105 and rhs == 0 => false;
+    following(site) != 105 or operand(site + 5) != 0 => false;
+    cmp = following(site + 5);
+    cmp != 1 and cmp != 2 or following(site + 10) != 90 => false;
+    left = 11 + registerSlot(index);
+    right = {
+        source == 105 => { do armLiteral(2,rhs); 2; }
+        reg = 11 + registerSlot(rhs);
+        facts = armPinFacts(at,rhs);
+        !adjusted => { when (facts & 1) == 0 { do armDivZero(reg); } reg; }
+        offset = operand(at + 10);
+        code = following(at + 10);
+        offset > 4095 or code != 43 and code != 141 => 0;
+        (facts & 2) != 0 and offset > 0 => {
+            do word32(0x1100_0002 + reg*32 + offset*1024);
+            2;
+        }
+        when code == 141 {
+            do word32(0x3100_0002 + reg * 32 + offset * 1024);
+            do armTrap(71,0x5400_0002,0x5400_0003);
+        }
+        when code == 43 { do word32(0x1100_0002 + reg * 32 + offset * 1024); }
+        when code == 43 or offset == 0 { do armDivZero(2); }
+        2;
+    };
+    right == 0 => false;
+    do armDivWords(op,left,right,3);
+    branch = { cmp == 1 => 0x3500_0003; 0x3400_0003; };
+    do armBranch(at,operand(site + 15),branch);
+    do combine((site - at) / 5 + 3);
+    true;
+}
+armQuotient(op, reg) = {
+    rhs = reg + 1;
+    do armDivZero(rhs);
+    mem[296:le32] -> armDepth() - 1;
+    armDivWords(op,reg,rhs,reg);
+}
+armShift(reg, op, n) = armShiftBits(reg * 33, op, n);
+armCheckedImmediate(tag, value, reg) = {
+    op = { tag >= 144 => tag - 3; tag; };
+    status = { tag >= 144 => 75; 71; };
+    op == 141 or op == 142 => {
+        encoded = armOffset(value);
+        encoded == 0xffff_ffff => false;
+        do combine(1);
+        value == 0 => true;
+        when op == 141 {
+            do word32(0x31000000 + encoded + armInputBits(reg));
+            do armTrap(status, 0x54000002, 0x54000003);
+        }
+        when op == 142 {
+            do word32(0x71000000 + encoded + armInputBits(reg));
+            do armTrap(status, 0x54000003, 0x54000002);
+        }
+        true;
+    }
+    op == 143 and value <= 2 => {
+        do combine(1);
+        when value == 0 { do armLiteral(reg, 0); }
+        when value == 2 {
+            do word32(0x2b000000 + reg * 65569);
+            do armTrap(status, 0x54000002, 0x54000003);
+        }
+        true;
+    }
+    false;
+}
+// Upper bound of a single input on the fall-through edge. A join
+// before either constant could deliver a larger value. Packed steps
+// carry their own literal, except a second local in a slot pair.
+armPinBound(at) = {
+    at < mem[8472:le32]+10 or following(at-5) == 0 => 0xffff_ffff;
+    prior = opcode(at-5);
+    prior == 108 => 255;
+    comparison(prior) => 1;
+    value = operand(at-5);
+    prior == 105 => value;
+    prior == 97 or prior == 130 and (value & 32768) == 0 => {
+        step = { value >= 65536 => value >> 16; prior == 97 => value; 0; };
+        (step >> 13) == 3 => step & 8191;
+        (step >> 13) == 7 => 0xffff_ffff >> (step & 31);
+        0xffff_ffff;
+    }
+    at < mem[8472:le32]+15 or opcode(at-10) != 105 or following(at-10) == 0 => 0xffff_ffff;
+    n = operand(at-10);
+    prior == 38 => n;
+    prior == 6 => 0xffff_ffff >> (n & 31);
+    prior == 37 and n != 0 => n-1;
+    prior == 47 and n != 0 => 0xffff_ffff / n;
+    0xffff_ffff;
+}
+armPinScale(at,op,value,reg) = {
+    value < 2 or value >= 8192 => false;
+    op == 143 or op == 146 => {
+        armPinBound(at) > 0xffff_ffff / value => false;
+        do armStepBits(16384+value,reg*33);
+        do combine(1);
+        true;
+    }
+    (op == 141 or op == 144) and value < 4096 and armPinBound(at) <= 0xffff_ffff-value => {
+        do word32(0x1100_0000+value*1024+reg*33);
+        do combine(1);
+        true;
+    }
+    false;
+}
+armImmediate(at, op, value, reg) = {
+    isRelease() and op >= 141 and op <= 146 and armPinScale(at,op,value,reg) => true;
+    (op == 37 or op == 47) and value != 0 => armDivConst(op,value,reg);
+    op >= 141 and op <= 146 => armCheckedImmediate(op, value, reg);
+    op == 42 and value < 8192 => {
+        do combine(1);
+        do armStep(16384 + value, reg);
+        true;
+    }
+    op == 43 or op == 45 => {
+        part = armOffset(value);
+        reverse = part == 0xffff_ffff;
+        encoding = { reverse => armOffset(0 -% value); part; };
+        encoding == 0xffff_ffff => false;
+        do combine(1);
+        inst = { (op == 43) != reverse => 0x11000000; 0x51000000; };
+        do word32(inst + encoding + armInputBits(reg));
+        true;
+    }
+    op == 5 or op == 6 => {
+        do combine(1);
+        do armShift(reg, op, value);
+        true;
+    }
+    op == 38 or op == 124 or op == 94 => {
+        selector = { op == 38 => 0; op == 124 => 1; 2; };
+        !armLogic(reg * 33, selector, value) => false;
+        do combine(1);
+        true;
+    }
+    !comparison(op) => false;
+    immediate = armOffset(value);
+    immediate == 0xffff_ffff => false;
+    branch = reg == 3 and following(at + 5) == 90;
+    branch => {
+        do combine(2);
+        mem[296:le32] -> 0;
+        dest = operand(at + 10);
+        value == 0 and (op == 1 or op == 2) => {
+            code = { op == 1 => 0x35000003; 0x34000003; };
+            do armBranch(at, dest, code);
+            true;
+        }
+        do word32(0x7100001f + reg * 32 + immediate);
+        do armBranch(at, dest, 0x54000000 + armFalse(op));
+        true;
+    }
+    do combine(1);
+    do word32(0x7100001f + reg * 32 + immediate);
+    do word32(0x1a9f07e0 + armFalse(op) * 4096 + reg);
+    true;
+}
+armFixed(op, address, reg) = {
+    load = { op == 108 or op == 111 => 0x00400000; 0; };
+    op == 108 or op == 118 => {
+        address < 4096 => word32(0x39000260 + load + address * 1024 + reg);
+        do armLiteral(1, address);
+        word32(0x38216a60 + load + reg);
+    }
+    address < 16384 and (address & 3) == 0 => word32(0xb9000260 + load + address * 256 + reg);
+    address < 256 => word32(0xb8000260 + load + address * 4096 + reg);
+    do armLiteral(1, address);
+    word32(0xb8216a60 + load + reg);
+}
+armDirectLoad(op, index, region, reg) = {
+    address = knownAddress(region, op, index);
+    address == 0xffff_ffff => false;
+    do armFixed(op, address, reg);
+    true;
+}
+// A call or a stack reduction leaves its scalar in W0. Walk the
+// consumers inside this basic block, loading only the operands still
+// on the stack. The left input of a noncommutative op belongs in Rn.
+armForward(at) = {
+    pos [cur = at] = {
+        use = following(cur);
+        regOperation(use) => {
+            do word32(0xf84107e1);
+            do word32(armOpBits(use) + 32);
+            next cur + 5;
+        }
+        use == 97 or use == 130 => {
+            packed = operand(cur + 5);
+            when use == 97 { do armStep(packed & 65535, 0); }
+            when use == 130 { do armSlotStep(packed, 0); }
+            slotArg = use == 130 and (packed & 32768) != 0;
+            when slotArg { do armSlotStep(packed >> 16, 0); }
+            when !slotArg { do armStep(packed >> 16, 0); }
+            next cur + 5;
+        }
+        when use == 103 or use == 105 {
+            op = following(cur + 5);
+            use == 103 and regOperation(op) => {
+                do armLocal(103, operand(cur + 5), 1);
+                do word32(armOpBits(op) + 65536);
+                next cur + 10;
+            }
+            use == 105 and regOperation(op) and operand(cur + 5) <= 8191 => {
+                do armStep(stepWord(cur + 5), 0);
+                next cur + 10;
+            }
+        }
+        cur;
+    };
+    do combine((pos - at) / 5);
+    use = following(pos);
+    when use == 100 or use == 120 or use == 90 or use == 113 or use == 115 or use == 82 and operand(pos + 5) < 256 {
+        do combine((pos - at) / 5 + 1);
+        use == 100 => 0;
+        use == 120 => armHalt();
+        use == 113 => armIO(113);
+        use == 90 => armBranch(pos, operand(pos + 5), 0x34000000);
+        use == 115 and armPinResult(pos) => combine((pos - at) / 5 + 3);
+        use == 115 => armLocal(115, operand(pos + 5), 0);
+        use == 82 => armReturn(operand(pos + 5));
+    }
+    (use == 105 or use == 103) and (pos != at or simpleOperator(following(pos + 5))
+        or following(pos + 5) == 82 and (operand(pos + 10) >> 8) == 1) => {
+        mem[296:le32] -> 1;
+        word32(0x2a0003e3);
+    }
+    armPush();
+}
+// Keep the receiver and one argument in W3..W8 for methods returning
+// the same number of fields plus status. Identify the convention from
+// the signature alone, so separately emitted and cached callers agree.
+// A small leaf already has its own register convention.
+armPacked(shape) = {
+    shape < 65536 or shape >= 393216 => 0;
+    n = (shape >> 16) + 1;
+    ((shape >> 8) & 255) != n or (shape & 255) + n <= 6 => 0;
+    n;
+}
+// A terminal inverse consisting solely of checked equations is a leaf.
+// W3..W(2+n) retain the arguments. Successive fresh words live above
+// them up to W16. There are no calls, addressable slots or join edges.
+// Reject any other form, including a return shuffle with a read after
+// overwrite. Each error constant uses a single MOV followed by B.
+armLawReg(index, n, used) = {
+    index > 128 and index <= 128 + n => 131 + n - index;
+    index == 0 or index > used => 0;
+    2 + n + index;
+}
+armLawPlan(frame, n, slots) = {
+    slots + n > 14 => 0;
+    shape = (n - 1) * 256 + n;
+    result [p = frame + 5, used = 0, begin = 0, cost = 0, groups = 0] = {
+        p >= here() => 0;
+        op = opcode(p);
+        arg = operand(p);
+        op == 139 => {
+            used == slots or (arg & 255) != used + 1 => 0;
+            armLawReg((arg >> 16) & 255, n, used) == 0 or armLawReg((arg >> 8) & 255, n, used) == 0 => 0;
+            code = arg >> 24;
+            words = { code == 47 => 4; code == 42 => 3; 2; };
+            join = used > begin;
+            join and (p + 5 >= here() or opcode(p + 5) != 38) => 0;
+            step = { join => 10; 5; };
+            next p + step, used + 1, begin, cost + words, groups;
+        }
+        used > begin => {
+            op != 105 or arg != 0 or p + 30 >= here() => 0;
+            opcode(p + 5) != 1 or opcode(p + 10) != 90 or (operand(p + 10) & 0x7fff_ffff) != p + 30 => 0;
+            opcode(p + 15) != 89 or operand(p + 15) != n - 1 or opcode(p + 20) != 105 => 0;
+            reason = operand(p + 20);
+            reason == 0 or reason > 65535 or opcode(p + 25) != 82 or operand(p + 25) != shape => 0;
+            mem[8512 + groups * 4:le32] -> reason;
+            // The WebAssembly symbolic evaluator sees the matching
+            // structured END as well as the explicit JIR branch.
+            isWasm() => {
+                opcode(p + 30) != 69 => 0;
+                next p + 35, used, used, cost, groups + 1;
+            }
+            next p + 30, used, used, cost, groups + 1;
+        }
+        used != slots or groups == 0 or p + n * 5 >= here() => 0;
+        count := cost + 2;
+        each i < n - 1 {
+            at = p + i * 5;
+            opcode(at) != 103 => 0;
+            from = armLawReg(operand(at), n, used);
+            from < 3 + i => 0;
+            when from > 3 + i { count -> count + 1; }
+        }
+        end = p + n * 5;
+        opcode(end - 5) != 105 or operand(end - 5) != 0 or opcode(end) != 82 or operand(end) != shape => 0;
+        mem[8504:le32] -> count;
+        mem[8508:le32] -> groups;
+        p;
+    };
+    result;
+}
+armLawStep(arg, n, failure) = {
+    x = armLawReg((arg >> 16) & 255, n, 14);
+    y = armLawReg((arg >> 8) & 255, n, 14);
+    out = 2 + n + (arg & 255);
+    bits = y * 65536 + x * 32 + out;
+    code = arg >> 24;
+    code == 47 => {
+        do word32(0x1ac00800 + bits);
+        do word32(0x34000000 + (failure - position()) * 8 + y);
+        do word32(0x1b008000 + y * 65536 + x * 1024 + out * 32);
+        word32(0x35000000 + (failure - position()) * 8);
+    }
+    when code == 42 {
+        do word32(0x9ba07c00 + bits);
+        do word32(0xeb20401f + out * 65568);
+    }
+    when code == 43 { do word32(0x2b000000 + bits); }
+    when code == 45 { do word32(0x6b000000 + bits); }
+    condition = { code == 42 => 1; code == 43 => 2; 3; };
+    word32(0x54000000 + (failure - position()) * 8 + condition);
+}
+armLawBody(frame, n, slots) = {
+    values = armLawPlan(frame, n, slots);
+    values == 0 => false;
+    base = position() + mem[8504:le32] * 4;
+    groups = mem[8508:le32];
+    steps [at = frame + 5, handler = base] = {
+        at == values => 0;
+        opcode(at) == 105 => next at + 30, handler + 8;
+        opcode(at) == 139 => {
+            do armLawStep(operand(at), n, handler);
+            next at + 5, handler;
+        }
+        next at + 5, handler;
+    };
+    each i < n - 1 {
+        from = armLawReg(operand(values + i * 5), n, slots);
+        when from != i + 3 { do word32(0x2a0003e3 + i + from * 65536); }
+    }
+    do armLiteral(n + 2, 0);
+    do word32(0xd65f03c0);
+    position() != base => stop 70;
+    each i < groups {
+        do armLiteral(n + 2, mem[8512 + i * 4:le32]);
+        when i + 1 < groups { do word32(0x14000000 + (groups - i - 1) * 2); }
+    }
+    each i < n - 1 { do armLiteral(3 + i, 0); }
+    do word32(0xd65f03c0);
+    mem[labelBase() + 9 + frame] -> 2;
+    do combine((values - frame) / 5 + n);
+    true;
+}
+armPackArgs(n) = {
+    depth = armDepth();
+    mem[296:le32] -> 0;
+    depth == n => 0;
+    depth > n => {
+        saved = depth - n;
+        each i < saved { do word32(0xf81f0fe3 + i); }
+        each i < n { do word32(0x2a0003e3 + (3 + saved + i) * 65536 + i); }
+        0;
+    }
+    each i < depth { do word32(0x2a0003e0 + (2 + n - i) + (2 + depth - i) * 65536); }
+    each i < n - depth { do word32(0xf84107e3 + n - depth - 1 - i); }
+    0;
+}
+// The receiver fields are also mutable parameters. Reserve a compact
+// home for them next to FP and LR, with slot 129 nearest to the frame.
+// W3..W8 can carry up to six inputs independently of how many
+// result words are returned there. Save them in reverse stack order.
+// Wider results replace stack arguments. Register leaves keep their
+// own convention and armPacked still identifies matching receivers.
+armFrameWords(shape) = {
+    shape >= 393216 => 0;
+    count = (shape >> 8) & 255;
+    count > 6 => 0;
+    count;
+}
+armPackFrame(n) = {
+    pairs = n >> 1;
+    reserve = { n <= 4 => 0xa9be7bfd; 0xa9bd7bfd; };
+    do word32(reserve);
+    each i < pairs {
+        r = 2 + n - i * 2;
+        do word32(0x290203e0 + i * 65536 + (r - 1) * 1024 + r);
+    }
+    when (n & 1) != 0 { do word32(0xb90013e3 + pairs * 2048); }
+    0;
+}
+armCall(at, frame) = {
+    n = { registerCallee(frame) => 0; armFrameWords(operand(frame)); };
+    when n == 0 { do armSpill(); }
+    when n != 0 { do armPackArgs(n); }
+    frame == mem[8640:le32] => combine(1);
+    delta = ((destination(frame) -% position()) >> 2) & 0x03ff_ffff;
+    do word32(0x94000000 + delta);
+    extra = operand(frame) >> 16;
+    extra > 5 => 0;
+    extra == 1 and isRelease() and selectStatus(at, 1) != 0 => 0;
+    extra != 0 => { mem[296:le32] -> extra + 1; 0; }
+    armForward(at);
+}
+
+armSpill() = {
+    each i < armDepth() { do word32(0xf81f0fe3 + i); }
+    mem[296:le32] -> 0;
+    0;
+}
+nativeTargets() = {
+    mem[Layout.forwardCall] -> 0;
+    mem[296:le32] -> 0;
+    owner := 0;
+    root = previewByteRoot();
+    first = { root == 0 => codeOrigin(); entry(); };
+    when root != 0 {
+        // The trampoline calls main. The only retained earlier frame
+        // takes one scalar argument and uses the normal stack ABI.
+        mem[labelBase() + 4 + codeOrigin()] -> 0;
+        mem[labelBase() + 9 + codeOrigin()] -> 0;
+        do setLabel(root,0);
+        mem[labelBase() + 4 + root] -> 0;
+    }
+    each i in first / 5..here() / 5 {
+        at = i * 5;
+        mark = labelBase() + 4 + at;
+        mem[mark] -> 0;
+        op = opcode(at);
+        when op == 70 {
+            mem[mark - 4:le32] -> 0;
+            owner -> mark;
+            mem[mark] -> registerKind(at);
+        }
+        // In-place arguments alias the tail of the local area. The
+        // template of an incremental body was measured earlier.
+        when op == 128 and operand(at) >= 65536 { mem[owner] -> 1; }
+        when op == 131 {
+            base = bodyStart(bodyEntry(operand(at) & 65535));
+            mem[owner] -> mem[labelBase() + 4 + base];
+        }
+    }
+    each i in first / 5..here() / 5 {
+        at = i * 5;
+        op = opcode(at);
+        when op == 74 or op == 90 {
+            targetCell = labelBase() + operand(at);
+            mem[targetCell:le32] -> 0;
+            mem[targetCell + 4] -> 1;
+        }
+        // A caller may now precede its callee. Establish the W17
+        // preservation proof before either layout pass emits a call.
+        when op == 70 and isRelease() and isArm() and at+5 < here() and opcode(at+5) == 139 {
+            header = operand(at);
+            n = armPacked(header);
+            when n != 0 and armLawPlan(at,n,header & 255) != 0 { mem[labelBase()+at+9] -> 2; }
+        }
+        when op == 99 and at != 0 and operand(at) > at { mem[Layout.forwardCall] -> 1; }
+        when op == 99 and registerCallee(operand(at)) {
+            n = (operand(operand(at)) >> 8) & 255;
+            when n != 0 and at >= n * 5 {
+                pos = at - n * 5;
+                when mem[labelBase() + 4 + pos] == 0 and (opcode(pos) == 103 or opcode(pos) == 105) {
+                    mem[labelBase() + 4 + pos] -> n + 2;
+                }
+            }
+        }
+    }
+    0;
+}
+armLiteral(reg, value) = {
+    value > 0xfffe_ffff => word32(0x12800000 + reg + (65535 - (value & 65535)) * 32);
+    (value & 65535) == 0 and value != 0 => word32(0x52a00000 + reg + (value >> 16) * 32);
+    (value & 65535) == 65535 => word32(0x12a00000 + reg + (65535 - (value >> 16)) * 32);
+    when value > 65535 {
+        bits = armMask(value);
+        bits != 0xffff_ffff => word32(0x320003e0 + bits + reg);
+    }
+    do word32(0x52800000 + reg + (value & 65535) * 32);
+    value < 65536 => 0;
+    word32(0x72a00000 + reg + (value >> 16) * 32);
+}
+// Locals hold u32 words, four to an aligned stack slot. A trailing
+// receiver committed in place still has to match the argument layout.
+// Mark those frames as stack-only before measuring either native pass.
+// The release entry exits the process without returning to a caller.
+// Use W20-W24 and W26-W27 across regular calls. W20 is saved by
+// recursive leaves, W25 belongs to the decimal writer. Windows also
+// uses W20-W24 during I/O. Receiver tails must retain their stack ABI.
+// Saved u32 pairs occupy exactly the promoted locals' stack slots.
+armSavedLocals(direction) = {
+    isWindows() => word32(0x293f6fba + direction);
+    do word32(0x293f57b4 + direction);
+    do word32(0x293e5fb6 + direction);
+    // X29 still points at the caller frame. Never overwrite an
+    // unpromoted slot or W25, which may hold the decimal writer.
+    n = mem[8707];
+    n < 5 => 0;
+    n == 5 => word32(0xb81e_c3b8 + direction);
+    do word32(0x293d_6bb8 + direction);
+    n == 6 => 0;
+    word32(0xb81e_43bb + direction);
+}
+armEntryLocals(shape) = {
+    !entryBody() or shape >= 256 or mem[8700:le32] != 4 or tcpUsed() != 0 => 0;
+    limit = { isWindows() => 2; 7; };
+    n = { shape < limit => shape; limit; };
+    mem[8707] -> n;
+    n;
+}
+armEntryReg(i) = { isWindows() => 25 + i; i >= 6 => 20 + i; 19 + i; }
+// Keep simple uses of a promoted entry slot in its physical register.
+// The match must consume a full operation without crossing a label.
+// A loop guard may pass its index to JIR 121 in W3. Leave it intact.
+armPinTest(at, op, left, right, local:bool, goal) = {
+    at + 20 < here() and opcode(at + 20) == 121 => false;
+    !local and right == 0 and (op == 1 or op == 2) => {
+        code = { op == 1 => 0x35000000; 0x34000000; };
+        do armBranch(at, goal, code + left);
+        true;
+    }
+    when !local {
+        part = armOffset(right);
+        part == 0xffff_ffff => false;
+        do word32(0x7100001f + left * 32 + part);
+    }
+    when local { do word32(0x6b00001f + left * 32 + right * 65536); }
+    do armBranch(at, goal, 0x54000000 + armFalse(op));
+    true;
+}
+armPinCompute(op, bits, right, local:bool) = {
+    op == 43 or op == 45 or op == 141 or op == 142 or op == 144 or op == 145 => {
+        needsCheck = op >= 141;
+        subtract = op == 45 or op == 142 or op == 145;
+        base = { subtract => 0x40000000; 0; };
+        add = { needsCheck => base + 0x20000000; base; };
+        when local { do word32(0x0b000000 + add + right * 65536 + bits); }
+        when !local {
+            part = armOffset(right);
+            part == 0xffff_ffff => false;
+            do word32(0x11000000 + add + part + bits);
+        }
+        when needsCheck {
+            status = { op >= 144 => 75; 71; };
+            when !subtract { do armTrap(status, 0x54000002, 0x54000003); }
+            when subtract { do armTrap(status, 0x54000003, 0x54000002); }
+        }
+        true;
+    }
+    !regOperation(op) => false;
+    local => { do word32(armOpBits(op) + bits + right * 65536); true; }
+    op == 42 and right < 8192 => { do armStepBits(16384 + right, bits); true; }
+    op == 5 or op == 6 => { do armShiftBits(bits, op, right); true; }
+    kindCode = { op == 38 => 0; op == 124 => 1; 2; };
+    op != 42 and armLogic(bits, kindCode, right);
+}
+armPinSource(slotNo, scratch) = {
+    mem[8705] != 0 and mem[8705] == slotNo => 17;
+    mem[8484:le32] != 0 => 11 + registerSlot(slotNo);
+    armPinned(slotNo) => armEntryReg(slotNo);
+    do armLocal(103, slotNo, scratch);
+    scratch;
+}
+armPinAddress(index, step, amount, limit, base) = {
+    src = armPinSource(index, 3);
+    addr = {
+        step == 0 => { do armBounds(src, limit); src; }
+        step == 143 => {
+            do armBounds(src, limit);
+            do armStepBits(16384 + amount, src * 32 + 3);
+            3;
+        }
+        do armPinCompute(step, src * 32 + 3, amount, false);
+        do armBounds(3, limit);
+        3;
+    };
+    base == 0 => addr;
+    when !armPinCompute(43, addr * 32 + 3, base, false) {
+        do armLiteral(2, base);
+        do word32(0x0b020003 + addr * 32);
+    }
+    3;
+}
+armPinModify(addr, wide:bool, op, local:bool, rhs) = {
+    readOp = { wide => 0xb8606a64; 0x38606a64; };
+    do word32(readOp + addr * 65536);
+    when local {
+        reg = armPinSource(rhs, 5);
+        do armPinCompute(op, 132, reg, true);
+    }
+    when !local and !armPinCompute(op, 132, rhs, false) {
+        do armLiteral(5, rhs);
+        do armPinCompute(op, 132, 5, true);
+    }
+    writeOp = { wide => 0xb8206a64; 0x38206a64; };
+    do word32(writeOp + addr * 65536);
+    true;
+}
+// 1 consumes a complete assignment or branch. 2 consumes the right
+// operand of a pending comparison and the one left-hand register.
+// 3 produces a new expression register, including a guarded load.
+// The byte and word loads read their index without changing its home.
+// Conditional one-byte append under a bit test, optionally followed
+// by a short-circuit comparison. The untaken store uses private
+// padding below the last stack slot and tests a safe zero index. A
+// real store must pass its original bound, which also proves that
+// adding one is safe even when the source has a checked increment.
+armPinMaybeByte(at,src) = {
+    at+50 >= here() or opcode(at+10) != 38 or opcode(at+25) != 90
+        or mem[8700:le32] != 4 or mem[8705] != 0 or mem[8484:le32] != 0 => false;
+    first = opcode(at+20);
+    !scanOp(at,3,105,0) or first -% 1 >= 2 => false;
+    more = opcode(at+40) == 2 or opcode(at+40) == 1;
+    body = { more => at+50; at+30; };
+    body+20 > here() or opcode(body) != 103 or opcode(body+5) != 105 or opcode(body+10) != 118 => false;
+    pos = operand(body);
+    owner = operand(body+10);
+    !armPinned(pos) or owner >= 32 or isList(owner) or stride(owner) != 1 or bufferSize(owner) == 0 => false;
+    direct = scanOp(body,3,65,256+pos);
+    end = { direct => body+20; body+35; };
+    end >= here() or (operand(at+25) & 0x7fff_ffff) != end => false;
+    !direct and (!scanOp(body,3,103,pos) or !scanOp(body,4,105,1)
+        or opcode(body+25) != 141 and opcode(body+25) != 144 or !scanOp(body,6,115,pos)) => false;
+    more and (opcode(at+30) != 103 or !scanOp(at,7,105,0) or opcode(at+45) != 90
+        or (operand(at+45) & 0x7fff_ffff) != end) => false;
+    mask = armMask(operand(at+5));
+    mask == 0xffff_ffff => false;
+    locals = operand(mem[8472:le32]) & 255;
+    slots = { entryBody() => locals-mem[8707]; locals; };
+    (slots & 3) == 0 => false;
+    count = (end-at)/5-1;
+    each i < count { following(at+5*i) == 0 => false; }
+    cursorReg = armEntryReg(pos);
+    cond = { more => opcode(at+40)-1; first-1; };
+    other = { more => armPinSource(operand(at+30),4); 0; };
+    do word32(0x7200_001f + src*32 + mask);
+    // CCMP skips the second condition by setting its opposite flags.
+    when more { do word32(0x7a40_0800 + (first-1)*4096 + other*32 + cond*4); }
+    do word32(0x1a9f_0004 + cond*4096 + cursorReg*32);
+    do word32(0xd100_03a6 + (slots+1)*4096);
+    base = bufferBase(owner);
+    when base == 0 { do word32(0x8b04_0265); }
+    when base != 0 { do armAddress(5,base); do word32(0x8b04_00a5); }
+    do word32(0x9a86_00a5 + cond*4096);
+    do word32(0x1a80_0400 + (cond^1)*4096 + cursorReg*65569);
+    do armBounds(4,bufferSize(owner));
+    do armLiteral(3,operand(body+5) & 255);
+    do word32(0x3900_00a3);
+    do combine(count);
+    true;
+}
+armPinLoad(at, slotNo, depth) = {
+    !armPinned(slotNo) => 0;
+    src = armEntryReg(slotNo);
+    use = following(at);
+    depth == 0 and use == 105 and armPinMaybeByte(at,src) => 1;
+    // A complete three-local expression can use all its original
+    // registers, even if the assignment aliases one of its inputs.
+    when depth == 0 and use == 103 {
+        mid = following(at + 5);
+        last = following(at + 10);
+        opCode = following(at + 15);
+        plain = mid == 103 and last == 42 and (opCode == 43 or opCode == 45);
+        flipped = mid == 42 and last == 103 and opCode == 43;
+        when plain or flipped {
+            other = operand(at + 5);
+            third = { plain => operand(at + 10); operand(at + 15); };
+            armPinned(other) and armPinned(third) => {
+                acc = { plain => src; armEntryReg(third); };
+                left = { plain => armEntryReg(third); src; };
+                store = following(at + 20) == 115 and armPinned(operand(at + 25));
+                dst = { store => armEntryReg(operand(at + 25)); 3; };
+                code = { opCode == 45 => 0x1b008000; 0x1b000000; };
+                do word32(code + armEntryReg(other) * 65536 + acc * 1024 + left * 32 + dst);
+                store => { do combine(5); 1; }
+                do combine(4);
+                3;
+            }
+        }
+    }
+    // The live accumulator and two register operands feed a
+    // wrapping product directly. Consume a following store only if
+    // the accumulator is the sole pending operand and the destination
+    // has a physical register. Following rejects every interior label.
+    when depth != 0 and use == 103 and following(at + 5) == 42 {
+        nextOp = following(at + 10);
+        other = operand(at + 5);
+        (nextOp == 43 or nextOp == 45) and armPinned(other) => {
+            acc = depth + 2;
+            store = depth == 1 and following(at + 15) == 115 and armPinned(operand(at + 20));
+            dst = { store => armEntryReg(operand(at + 20)); acc; };
+            code = { nextOp == 45 => 0x1b008000; 0x1b000000; };
+            do word32(code + armEntryReg(other) * 65536 + acc * 1024 + src * 32 + dst);
+            store => { do combine(4); 2; }
+            do combine(3);
+            1;
+        }
+    }
+    (use == 108 or use == 111) and depth < 6 and operand(at + 5) == 0
+        and stride(0) == 1 and bufferBase(0) == 0 => {
+        size = bufferSize(0);
+        limit = { use == 111 => size - 3; size; };
+        do armBounds(src, limit);
+        code = { use == 111 => 0xb8606a60; 0x38606a60; };
+        do word32(code + src * 65536 + 3 + depth);
+        do combine(1);
+        3;
+    }
+    when depth < 6 {
+        use == 97 => {
+            steps = operand(at + 5);
+            dst = 3 + depth;
+            do armStepBits(steps & 65535, src * 32 + dst);
+            do armStepBits(steps >> 16, dst * 33);
+            do combine(1);
+            3;
+        }
+        when depth != 0 {
+            use == 141 or use == 142 => {
+                do armPinCompute(use, (depth + 2) * 33, src, true);
+                do combine(1);
+                1;
+            }
+            when use == 105 {
+                op = following(at + 5);
+                armPinCompute(op, src * 32 + 3 + depth, operand(at + 5), false) => {
+                    do combine(2);
+                    3;
+                }
+            }
+        }
+    }
+    depth != 0 => {
+        depth == 1 and comparison(use) and following(at + 5) == 90 => {
+            do word32(0x6b00007f + src * 65536);
+            do armBranch(at, operand(at + 10), 0x54000000 + armFalse(use));
+            do combine(2);
+            2;
+        }
+        depth > 5 or !regOperation(use) => 0;
+        use == 42 and depth >= 2 and (following(at + 5) == 43 or following(at + 5) == 45) => 0;
+        do word32(armOpBits(use) + (depth + 2) * 33 + src * 65536);
+        do combine(1);
+        1;
+    }
+    use == 90 => {
+        do armBranch(at, operand(at + 5), 0x34000000 + src);
+        do combine(1);
+        1;
+    }
+    use != 103 and use != 105 => 0;
+    value = operand(at + 5);
+    local = use == 103;
+    local and !armPinned(value) => 0;
+    right = { local => armEntryReg(value); value; };
+    op = following(at + 5);
+    op == 0 => 0;
+    end = following(at + 10);
+    end == 90 and comparison(op) and armPinTest(at, op, src, right, local, operand(at + 15)) => {
+        do combine(3);
+        1;
+    }
+    end == 115 and armPinned(operand(at + 15)) => {
+        !armPinCompute(op, src * 32 + armEntryReg(operand(at + 15)), right, local) => 0;
+        do combine(3);
+        1;
+    }
+    !armPinCompute(op, src * 32 + 3, right, local) => 0;
+    do combine(2);
+    3;
+}
+// Two adjacent word transfers in the same straight-line block. Prove
+// each address separately before using a signed, scaled LDP/STP offset.
+// Loads need two distinct destinations. Stores may reuse the same word.
+armPinPair(at, index) = {
+    mem[8707] == 0 or at + 25 >= here() => false;
+    kindOp = following(at);
+    load = kindOp == 111;
+    !load and kindOp != 103 => false;
+    lastOp = { load => 115; 112; };
+    following(at + 5) != lastOp or following(at + 10) != 105
+        or following(at + 15) != kindOp or following(at + 20) != lastOp => false;
+    slotAt = { load => at + 10; at + 5; };
+    a = operand(slotAt);
+    b = operand(slotAt + 15);
+    !armPinned(a) or !armPinned(b) or load and a == b => false;
+    use = { load => at + 5; at + 10; };
+    op = opcode(use);
+    addr = knownAddress(operand(use), op, index);
+    addr > 252 or (addr & 3) != 0 => false;
+    knownAddress(operand(use + 15), op, operand(at + 15)) != addr + 4 => false;
+    code = { load => 0x29400260; 0x29000260; };
+    do word32(code + (addr << 13) + armEntryReg(b) * 1024 + armEntryReg(a));
+    do combine(5);
+    true;
+}
+
+// An inline reader's final CSEL or SUB is the common exit of every
+// success and EOF path. A call or a join has no such producer.
+armPinRead(at, index) = {
+    !armPinned(index) => false;
+    prior = opcode(at - 5);
+    prior != 73 and prior != 114 and prior != 108 and prior != 111 => false;
+    last = position() - 4;
+    bits = read32(last);
+    prior == 108 or prior == 111 => {
+        // Only rewrite a load falling straight into this assignment.
+        // Rt is independent of both index and base, including Rt == Rm.
+        following(at - 5) != 115 or (bits & 31) != 3 => false;
+        form = bits & 0x7fc0_03e0;
+        form != 0x3940_0260 and form != 0x3840_0260 and form != 0x3840_0380 => false;
+        do image32(last, bits - 3 + armEntryReg(index));
+        true;
+    }
+    bits != 0x1a810003 and bits != 0x4b1402a3
+        and bits != 0x4b140343 and bits != 0x4b140363 => false;
+    do image32(last, bits - 3 + armEntryReg(index));
+    true;
+}
+armLocalArea(slots) = {
+    mem[8700:le32] == 16 => slots * 16384;
+    ((slots + 3) >> 2) * 16384;
+}
+armLocal(op, slotNo, reg) = {
+    mem[8705] != 0 and slotNo == mem[8705] and op == 103 => armKeep(544 + reg);
+    inRegisterFrame() => {
+        mem[8484:le32] == 10 and op == 103 and reg == 0 => 0;
+        phys = 11 + registerSlot(slotNo);
+        op == 103 => word32(0x2a0003e0 + phys * 65536 + reg);
+        word32(0x2a0003e0 + reg * 65536 + phys);
+    }
+    slotNo != 0 and slotNo <= mem[8707] => {
+        r = armEntryReg(slotNo);
+        op == 103 => armKeep(r * 32 + reg);
+        armKeep(reg * 32 + r);
+    }
+    direction = { op == 103 => 0x0040_0000; 0; };
+    offset = {
+        slotNo <= 128 and entryBody() => 0 -% (slotNo -% mem[8707]) * mem[8700:le32];
+        slotNo <= 128 => 0 -% slotNo * mem[8700:le32];
+        mem[8704] != 0 => 16 + (slotNo - 129) * 4;
+        (slotNo - 128) * 16;
+    };
+    offset +% 256 < 512 => word32(0xb80003a0 + direction + ((offset & 511) << 12) + reg);
+    slotNo > 128 => word32(0xb90003a0 + direction + offset * 256 + reg);
+    do word32(0xd10003aa + (0 -% offset) * 1024);
+    word32(0xb9000140 + direction + reg);
+}
+// Inline a zero-argument read only if the entire access is proven in bounds.
+// A changed address invalidates native callers in the session backend.
+armGetter(frame) = {
+    operand(frame) != 0 or opcode(frame + 5) != 105 or opcode(frame + 15) != 82 => 0;
+    op = opcode(frame + 10);
+    op != 108 and op != 111 => 0;
+    // capacity() also covers text and private runtime pages. Only inline
+    // direct reads of a single flat, fixed-size byte buffer at offset zero.
+    bufferCount() != 1 or operand(frame + 10) != 0 or isList(0) or stride(0) != 1 => 0;
+    limit = bufferSize(0);
+    address = operand(frame + 5);
+    op == 108 and address < limit and address < 4096 => 0x39400260 + address * 1024;
+    op == 111 and address < 16384 and address + 4 <= limit and (address & 3) == 0
+        => 0xb9400260 + address * 256;
+    0;
+}
+armCalc(op, reg) = {
+    do armOperation(op, reg);
+    mem[296:le32] -> armDepth() - 1;
+    0;
+}
+armSlotStep(code, reg) = {
+    do armLocal(103, code & 255, reg + 1);
+    armOperation((code >> 8) & 127, reg);
+}
+armOpBits(op) = {
+    op == 43 => 0x0b000000;
+    op == 45 => 0x4b000000;
+    op == 42 => 0x1b007c00;
+    op == 38 => 0x0a000000;
+    op == 124 => 0x2a000000;
+    op == 94 => 0x4a000000;
+    op == 5 => 0x1ac02000;
+    op == 6 => 0x1ac02400;
+    stop 70;
+}
+armOperation(op, reg) = {
+    when op <= 4 or op == 60 or op == 62 {
+        do word32(0x6b00001f + reg * 32 + (reg + 1) * 65536);
+        inst = {
+            op == 1 => 0x1a9f17e0;
+            op == 2 => 0x1a9f07e0;
+            op == 3 => 0x1a9f87e0;
+            op == 4 => 0x1a9f37e0;
+            op == 60 => 0x1a9f27e0;
+            0x1a9f97e0;
+        };
+        do word32(inst + reg);
+    }
+    when op > 4 and op != 60 and op != 62 {
+        do word32(armOpBits(op) + reg * 33 + (reg + 1) * 65536);
+    }
+    0;
+}
+armMemory(op, reg, key, proven:bool) = {
+    region = key & 32767;
+    wide = op == 111 or op == 112;
+    when !proven and key < 32768 { do armBounds(reg, accessLimit(region, op)); }
+    // UXTW #2 folds the scale into LDR/STR. Test the logical index
+    // before adding the buffer's word offset. Unaligned owners and
+    // record fields with a different stride keep byte addressing.
+    wide and stride(region) == 4 and (bufferBase(region) & 3) == 0 => {
+        do armBias(reg,bufferBase(region) >> 2);
+        op == 111 => word32(0xb860_5a60 + reg * 65537);
+        mem[296:le32] -> armDepth() - 2;
+        word32(0xb820_5a61 + reg * 65537);
+    }
+    do armBase(region, reg);
+    when op == 118 or op == 112 {
+        mem[296:le32] -> armDepth() - 2;
+        code = { wide => 0xb8206a61; 0x38206a61; };
+        do word32(code + reg * 65537);
+    }
+    when op == 108 or op == 111 {
+        code = { wide => 0xb8606a60; 0x38606a60; };
+        base = { tableLoad(key) => 9 * 32; 0; };
+        do word32(code + base + reg * 65537);
+    }
+    0;
+}
+armProjection(at, arg) = {
+    when opcode(at - 5) != 121 {
+        when armDepth() == 6 { do armSpill(); }
+        do armLocal(103, arg >> 16, 3 + armDepth());
+        mem[296:le32] -> armDepth() + 1;
+    }
+    armMemory(111, armDepth() + 2, arg & 65535, true);
+}
+// ROR is the 32-bit EXTR alias. When the next instruction combines the
+// rotation with the preceding value, encode the rotate in that operand.
+armRotateLoad(at, slotNo, depth) = {
+    reg = depth + 3;
+    src = {
+        inRegisterFrame() => 11 + registerSlot(slotNo);
+        do armLocal(103, slotNo, reg);
+        reg;
+    };
+    amount = operand(at + 5);
+    op = following(at + 5);
+    depth > 0 and (op == 94 or op == 38 or op == 124) => {
+        do combine(2);
+        word32(armOpBits(op) + 0xc00000 + src * 65536 + amount * 1024 + (reg - 1) * 33);
+    }
+    do combine(1);
+    mem[296:le32] -> depth + 1;
+    word32(0x13800000 + src * 65568 + amount * 1024 + reg);
+}
+// Emit the equation's result and success predicate together. STUR and
+// STR preserve NZCV. A 64-bit product fits exactly when its zero-extended
+// low word compares equal, including a zero factor.
+armEquation(arg) = {
+    when armDepth() == 6 { do armSpill(); }
+    reg = 3 + armDepth();
+    do armLocal(103, (arg >> 16) & 255, 0);
+    do armLocal(103, (arg >> 8) & 255, 1);
+    op = arg >> 24;
+    op == 47 => {
+        // UDIV yields zero for divisor zero. The candidate is private
+        // until both the remainder and the divisor have been tested.
+        do word32(0x1ac10802);
+        do armLocal(115, arg & 255, 2);
+        do word32(0x1b018040);
+        do word32(0x7100001f); do word32(0x1a9f17e0);
+        do word32(0x7100003f);
+        mem[296:le32] -> armDepth() + 1;
+        word32(0x1a8003e0 + reg);
+    }
+    when op == 42 { do word32(0x9ba17c00); do word32(0xeb20401f); }
+    when op == 43 { do word32(0x2b010000); }
+    when op == 45 { do word32(0x6b010000); }
+    do armLocal(115, arg & 255, 0);
+    inverse = { op == 42 => 1; op == 43 => 2; 3; };
+    mem[296:le32] -> armDepth() + 1;
+    word32(0x1a9f07e0 + inverse * 4096 + reg);
+}
+// W4..W6 hold n, a, b. X is the destination register. Each step considers one bit of n and
+// squares the current transformation. CSEL preserves the unchecked x
+// when the bit is zero. The loop has a single backward branch.
+affineArm(op, x) = {
+    when op == 45 { do word32(0x4b0603e6); }
+    do word32(0x34000104); do word32(0x7200009f);
+    do word32(0x1b051809 + x * 32); do word32(0x1a801120 + x * 65537);
+    do word32(0x1b0518c6); do word32(0x1b057ca5);
+    do word32(0x53017c84); word32(0x35ffff44);
+}
+// All three values come from scalar slots. Multipliers only use W,
+// but UMADDL reads the whole X register for the addend. Volatile
+// locals are written through W. Zero-extend incoming arguments too.
+armProductArg(slotNo, reg) = {
+    frame = mem[8484:le32];
+    frame != 0 and frame < 9 and mem[8705] == 0
+        and (reg != 2 or slotNo <= 128) => 11 + registerSlot(slotNo);
+    do armLocal(103, slotNo, reg);
+    reg;
+}
+// a*b+c and c+a*b have identical checked overflow behavior. Even the
+// largest unsigned product plus a word fits into 64 bits. A failure of
+// either original operation is exactly a nonzero high half of that sum.
+// Require the same failure mode and do not cross an incoming edge.
+armProductSum(at, first, depth) = {
+    following(at) != 103 => false;
+    add = following(at + 15);
+    add != 141 and add != 144 => false;
+    middle = following(at + 5);
+    later = following(at + 10);
+    !(middle == add + 2 and later == 103 or middle == 103 and later == add + 2) => false;
+    a = { middle == 103 => operand(at + 5); first; };
+    b = { middle == 103 => operand(at + 10); operand(at + 5); };
+    c = { middle == 103 => first; operand(at + 15); };
+    left = armProductArg(a, 0);
+    right = armProductArg(b, 1);
+    acc = armProductArg(c, 2);
+    dst = depth + 3;
+    do word32(0x9ba00000 + right * 65536 + acc * 1024 + left * 32 + dst);
+    do word32(0xeb20401f + dst * 65568);
+    status = { add == 144 => 75; 71; };
+    do armTrap(status, 0x54000001, 0x54000000);
+    // No caller can observe a last store to a private scalar local.
+    tail = depth == 0 and mem[8484:le32] != 0 and mem[8484:le32] < 9
+        and following(at + 20) == 115 and following(at + 25) == 103
+        and operand(at + 25) == operand(at + 30) and following(at + 30) == 105
+        and following(at + 35) == 82 and operand(at + 40) >> 8 == 1;
+    when tail { do combine(6); }
+    when !tail { do combine(4); }
+    true;
+}
+// Fuse a complete append only for an already materialized payload.
+// W9 is the checked length. X11 is its private header, X12 the row.
+// Keep the original failure destination, including a user-supplied
+// else arm. A call, a checked expression or any interior join makes
+// us fall back, so an exhausted list never evaluates the new value.
+armPinAppendReg(pos,reg) = {
+    value = operand(pos);
+    opcode(pos) == 105 => {
+        value == 0 => 31;
+        do armLiteral(reg,value);
+        reg;
+    }
+    armPinned(value) => armEntryReg(value);
+    do armLocal(103,value,reg);
+    reg;
+}
+armPinAppend(at,header) = {
+    index = header - 65536;
+    bound = bufferSize(index);
+    step = stride(index);
+    width = { step == 1 => 1; step / 4; };
+    width == 0 or width > 6 => false;
+    last = at + 35 + width * 5;
+    last + 35 >= here() or !scanOp(at,1,111,32) or !scanOp(at,2,105,bound)
+        or !scanOp(at,3,60,0) or opcode(at + 20) != 90
+        or !scanOp(at,5,86,header) or !scanOp(at,6,111,32) => false;
+    payloadOp = opcode(last);
+    payloadOp != 68 and (payloadOp != 118 or step != 1) and (payloadOp != 112 or step != 4) => false;
+    payloadOp == 68 and step < 4 or operand(last) != index => false;
+    tag = operand(last + 5);
+    opcode(last + 5) != 86 or tag != header and tag != header + 65536
+        or !scanOp(last,2,86,header) or !scanOp(last,3,111,32)
+        or !scanOp(last,4,105,1) or !scanOp(last,5,43,0) or !scanOp(last,6,112,32)
+        or opcode(last + 35) != 74 or operand(at + 20) != last + 40 => false;
+    each i < width {
+        op = opcode(at + 35 + i * 5);
+        op != 103 and op != 105 => false;
+    }
+    each i < width + 13 { following(at + i * 5) == 0 => false; }
+    base = bufferBase(index);
+    head = bufferBase(header);
+    do armAddress(11,head);
+    do word32(0xb940_0169);
+    do armCompareLimit(9,bound);
+    do armBranch(at,operand(at + 20),0x5400_0002);
+    // A fixed list puts the first element four bytes after its header.
+    // Growable lists may instead have disjoint, independently placed data.
+    adjacent = base == head + 4;
+    when !adjacent { do armAddress(12,base); }
+    data = { adjacent => 11; 12; };
+    offset = { adjacent => 1; 0; };
+    when (step & (step - 1)) == 0 {
+        do word32(0x8b09_000c + data * 32 + armBitIndex(step) * 1024);
+    }
+    when (step & (step - 1)) != 0 {
+        do armLiteral(2,step);
+        do word32(0x1b02_7d22);
+        do word32(0x8b02_000c + data * 32);
+    }
+    each i < width / 2 {
+        pos = at + 35 + i * 10;
+        a = armPinAppendReg(pos,3);
+        b = armPinAppendReg(pos + 5,4);
+        do word32(0x2900_0180 + (offset + i * 2) * 32768 + b * 1024 + a);
+    }
+    when (width & 1) != 0 {
+        value = armPinAppendReg(last - 5,3);
+        store = { step == 1 => 0x3900_0180 + offset * 4096; 0xb900_0180 + (offset + width - 1) * 1024; };
+        do word32(store + value);
+    }
+    do word32(0x1100_0529);
+    do word32(0xb900_0169);
+    do combine(13 + width);
+    true;
+}
+// Complex payloads still benefit from a single header address. The
+// increment remains after the store and any fallible computations.
+armPinGrowth(at,tag) = {
+    index = tag & 31;
+    at + 25 >= here() or !isList(index) or !scanOp(at,1,86,65536 + index)
+        or !scanOp(at,2,111,32) or !scanOp(at,3,105,1)
+        or !scanOp(at,4,43,0) or !scanOp(at,5,112,32) => false;
+    each i < 5 { following(at + i * 5) == 0 => false; }
+    do armAddress(11,bufferBase(tag));
+    do word32(0xb940_0169);
+    do word32(0x1100_0529);
+    do word32(0xb900_0169);
+    do combine(5);
+    true;
+}
+// A list read tests a private length, then reloads the identical
+// index immediately before the access. No other edge can enter the
+// group. Only successful appends or shrinking writes change that
+// length, so the same comparison also proves the physical bound.
+// Return the number of cached words. Zero leaves ordinary lowering.
+armPinListRead(at,header) = {
+    owner = header - 65536;
+    !isList(owner) or at + 25 >= here() or opcode(at - 5) != 103 or following(at - 5) != 86 => 0;
+    !scanOp(at,1,111,32) or !scanOp(at,2,4,0) or !scanOp(at,3,72,0)
+        or !scanOp(at,4,103,operand(at - 5)) => 0;
+    op = opcode(at + 25);
+    key = operand(at + 25);
+    (key & 255) != owner or key >= 32768 or op != 108 and op != 111 and op != 75 => 0;
+    step = stride(owner);
+    field = (key >> 8) * 4;
+    when op == 108 { step != 1 or field != 0 => 0; }
+    when op == 111 { field + 4 > step => 0; }
+    when op == 75 { field != 0 or step < 4 or step > 24 => 0; }
+    each i < 5 { following(at + i * 5) == 0 => 0; }
+    do armFixed(111,bufferBase(header),4);
+    do word32(0x6b04_007f);
+    do armTrap(71,0x5400_0002,0x5400_0003);
+    do combine(5);
+    do armAddress(9,bufferBase(key));
+    op == 108 => { do word32(0x3863_6923); 1; }
+    op == 111 and step == 4 => { do word32(0xb863_7923); 1; }
+    when (step & (step - 1)) == 0 {
+        do word32(0x8b03_0129 + armBitIndex(step) * 1024);
+    }
+    when (step & (step - 1)) != 0 {
+        do armLiteral(2,step);
+        do word32(0x1b02_7c62);
+        do word32(0x8b02_0129);
+    }
+    op == 111 => { do word32(0xb940_0123); 1; }
+    width = step / 4;
+    each i < width / 2 { do word32(0x2940_1123 + i * 67586); }
+    when (width & 1) != 0 { do word32(0xb940_0123 + (width - 1) * 1025); }
+    width;
+}
+// W3 = start (or limit for a zero-based range), W4 = optional
+// limit. The next two registers supply modulus and residue. One
+// UDIV / MSUB pair gives each quotient and remainder. CINC adds
+// the partial period without another division.
+armPinResidue(mode) = {
+    zero = (mode & 1) != 0;
+    invert = (mode & 2) != 0;
+    dynamic = (mode & 4) != 0;
+    times = { zero => 1; 2; };
+    do armPackArgs(times+2);
+    m = times+3;
+    r = m+1;
+    // Nonempty ranges with m == 0 must still trap before any update.
+    when !zero { do word32(0x6b03_009f); do word32(0x1a9f_8063); }
+    skip = position();
+    when !zero or dynamic { do word32(0); }
+    when dynamic { do armDivZero(m); }
+    each i < times {
+        reg = { !zero and i == 0 => 4; 3; };
+        do word32(0x1ac0_0807 + m*65536 + reg*32 + i);
+    }
+    each i < times {
+        reg = { !zero and i == 0 => 4; 3; };
+        do word32(0x1b00_80e0 + m*65536 + reg*1024 + i*33);
+    }
+    when invert and !zero { do word32(0x4b03_0083); }
+    dest = { invert or (mode & 8) != 0 => 7; 3; };
+    each i < times {
+        out = { zero => dest; 7+i; };
+        do word32(0x6b00_001f + r*65536 + i*32);
+        do word32(0x1a87_94e0 + i*65568 + out);
+    }
+    when !zero { do word32(0x4b08_00e0 + dest); }
+    when (mode & 8) != 0 {
+        do word32(0x6b00_001f + m*32 + r*65536);
+        dst = { invert => 7; 3; };
+        do word32(0x1a9f_80e0 + dst);
+    }
+    when invert { do word32(0x4b07_0063); }
+    when !zero { do image32(skip,0x5400_0009 + (position()-skip)*8); }
+    when zero and dynamic { do image32(skip,0x3400_0003 + (position()-skip)*8); }
+    0;
+}
+
+// A static region base is an ordinary u32 expression operand. Keep the
+// value in the current register window and fold a following wrapping
+// addition, including the common case of an arena starting at zero.
+armPinOffset(reg,base) = {
+    base == 0 => 0;
+    imm = armOffset(base);
+    imm != 0xffff_ffff => word32(0x1100_0000 + reg*33 + imm);
+    do armLiteral(2,base);
+    word32(0x0b02_0000 + reg*33);
+}
+armPinBase(at,key,depth) = {
+    base = bufferBase(key);
+    depth > 0 and following(at) == 43 => {
+        do armPinOffset(depth+2,base);
+        do combine(1);
+        0;
+    }
+    do armLiteral(depth+3,base);
+    1;
+}
+// A local is dead only if every path overwrites it or exits before
+// its first read. Spend one bounded budget across both arms, including
+// backedges. Unknown instructions and larger graphs keep the store.
+// 8720..8783 follows the saved epilogue and holds pending JIR offsets.
+// The next 128 bytes remember branch sites already explored for this
+// value. A hash collision can only cause another visit, never a match.
+armPinDead(head,slotNo) [p=head,left=256,top=0,seen=0] = {
+    left == 0 or p <= mem[8472:le32] or p >= here() or slotNo == 0 or slotNo > 128
+        or mem[8700:le32] != 4 or mem[8705] != 0 or mem[8484:le32] != 0 => false;
+    op = opcode(p);
+    arg = operand(p);
+    branch = op == 74 or op == 90;
+    bit = 1 << (p & 31);
+    site = 8784 + 4*(p & 31);
+    (op == 115 or op == 83) and arg == slotNo or op == 82 or op == 120
+        or branch and (seen & bit) != 0 and mem[site:le32] == p => {
+        top == 0 => true;
+        next mem[8716+4*top:le32],left-1,top-1,seen;
+    }
+    when branch { mem[site:le32] -> p; }
+    op == 74 => next arg & 0x7fff_ffff,left-1,top,seen|bit;
+    op == 90 => {
+        top == 16 => false;
+        mem[8720+4*top:le32] -> arg & 0x7fff_ffff;
+        next p+5,left-1,top+1,seen|bit;
+    }
+    op == 103 or op == 71 or op == 121 => {
+        arg == slotNo => false;
+        next p+5,left-1,top,seen;
+    }
+    op == 123 => {
+        (arg >> 16) == slotNo => false;
+        next p+5,left-1,top,seen;
+    }
+    op == 65 or op == 130 => {
+        (arg & 255) == slotNo or op == 130 and (arg & 32768) != 0 and ((arg >> 16) & 255) == slotNo => false;
+        next p+5,left-1,top,seen;
+    }
+    op == 128 => {
+        slotNo -% (arg & 255) < ((arg >> 8) & 255) => false;
+        next p+5,left-1,top,seen;
+    }
+    op == 139 => {
+        ((arg >> 8) & 255) == slotNo or ((arg >> 16) & 255) == slotNo => false;
+        next p+5,left-1,top,seen;
+    }
+    op == 0 or simpleOperator(op) or op >= 141 and op <= 147 or op == 105 or op == 97 or op == 72
+        or op == 99 or op == 108 or op == 111 or op == 118 or op == 112 or op == 73 or op == 79
+        or op == 113 or op == 114 or op == 119 or op == 100 or op == 126 or op == 129
+        or op == 115 or op == 83 or op == 86 or op == 68 or op == 75 or op == 89 or op == 80 =>
+            next p+5,left-1,top,seen;
+    false;
+}
+// When a temporary is copied and then dies, write the original
+// expression directly into the final home. Keep the first destination
+// at a join or when the next iteration can still observe it.
+armPinFinal(at) = {
+    slotNo = operand(at);
+    following(at) != 103 or operand(at+5) != slotNo or following(at+5) != 115
+        or !armPinDead(at+10,slotNo) => at;
+    at+10;
+}
+// W3 is still the right operand of a local update. Forward it only
+// across an uninterrupted read/read/operation/store sequence. A named
+// binding may outlive the update on either arm of a later branch.
+armPinFeed(at,index) = {
+    armPinFinal(at) != at => {
+        do armLocal(115,operand(at+10),3);
+        do combine(2);
+        true;
+    }
+    following(at) != 103 or following(at+5) != 103 or operand(at+10) != index
+        or following(at+15) != 115 => false;
+    op = following(at+10);
+    !regOperation(op) and (op < 141 or op > 146) => false;
+    left = operand(at+5);
+    to = operand(at+20);
+    left == index or to == 0 or to > 128 or !armPinDead(at+20,index) => false;
+    dst = armPinSink(to);
+    bits = armPinSource(left,4)*32 + dst;
+    when op == 143 or op == 146 {
+        status = { op == 143 => 71; 75; };
+        do armPinProduct(bits + 3*65536,status);
+    }
+    when op != 143 and op != 146 { do armPinCompute(op,bits,3,true); }
+    when dst == 3 { do armLocal(115,to,3); }
+    do combine(4);
+    true;
+}
+// A checked subview saves both indices, tests start <= end <= limit
+// and converts both to byte addresses. Only remove a saved index if
+// it cannot subsequently be observed. Do not infer a bound at a join.
+armPinSlice(at,hi,depth) = {
+    at+95 >= here() or following(at) != 115 or hi == 0 or hi > 128 => false;
+    lo = operand(at+5);
+    lo == hi or lo == 0 or lo > 128 or mem[8705] != 0 => false;
+    !scanOp(at,2,103,lo) or !scanOp(at,3,103,hi) or !scanOp(at,4,62,0)
+        or !scanOp(at,5,103,hi) or opcode(at+30) != 105 or !scanOp(at,7,62,0)
+        or !scanOp(at,8,124,0) or !scanOp(at,9,72,0) or !scanOp(at,10,103,lo)
+        or !scanOp(at,11,103,hi) or !scanOp(at,12,115,hi) or !scanOp(at,13,115,lo)
+        or !scanOp(at,14,103,lo) or opcode(at+75) != 86 or !scanOp(at,16,43,0)
+        or !scanOp(at,17,103,hi) or !scanOp(at,18,86,operand(at+75))
+        or !scanOp(at,19,43,0) => false;
+    each i < 19 { following(at+5*i) == 0 => false; }
+    a = depth+1;
+    b = depth+2;
+    when !armPinDead(at+100,hi) { do armLocal(115,hi,b); }
+    when !armPinDead(at+100,lo) { do armLocal(115,lo,a); }
+    direct = at >= mem[8472:le32]+10 and following(at-5) == 115;
+    upper = direct and opcode(at-5) == 105 and operand(at-5) <= operand(at+30);
+    zero = direct and at >= mem[8472:le32]+15 and opcode(at-10) == 105 and operand(at-10) == 0
+        and (following(at-10) == 103 or following(at-10) == 105);
+    when !zero {
+        do word32(0x6b00_001f + a*32 + b*65536);
+        do armTrap(71,0x5400_0008,0x5400_0009);
+    }
+    when !upper { do armUpper(b,operand(at+30)); }
+    base = bufferBase(operand(at+75));
+    do armPinOffset(a,base);
+    do armPinOffset(b,base);
+    do combine(19);
+    true;
+}
+
+
+// Turn two short arms assigning the same slot into a single selection.
+// A short-circuit prefix can also jump to the false arm. In that case
+// the branch must stay, even if the rest of the diamond looks identical.
+armPinClosed(first,branch,other,end) [p=mem[8472:le32]+5] = {
+    p >= here() or opcode(p) == 70 => p >= end;
+    p > mem[8472:le32]+2560 => false;
+    when opcode(p) == 74 or opcode(p) == 90 {
+        dest = operand(p) & 0x7fff_ffff;
+        dest > first and dest < end and (p != branch or dest != other) => false;
+    }
+    next p+5;
+}
+armPinChoiceReg(at,scratch) = {
+    value = operand(at);
+    opcode(at) == 103 => armPinSource(value,scratch);
+    value == 0 => 31;
+    do armLiteral(scratch,value);
+    scratch;
+}
+armPinChoice(at,depth) = {
+    depth > 1 or mem[8484:le32] >= 9 or at+40 >= here() => false;
+    rhs = at+(1-depth)*5;
+    cmp = opcode(rhs+5);
+    !comparison(cmp) or opcode(rhs+10) != 90 or opcode(rhs) != 103 and opcode(rhs) != 105 => false;
+    yes = rhs+15;
+    no = operand(rhs+10);
+    neg = no == yes+25;
+    end = no+15;
+    !neg and no != yes+15 or end >= here() => false;
+    dest = operand(no+5);
+    dest == 0 or !scanOp(no,1,115,dest) or !scanOp(no,2,74,end)
+        or !scanOp(no-10,0,115,dest) or !scanOp(no-5,0,74,end) => false;
+    when neg {
+        !scanOp(yes,0,105,0) or opcode(no) != 103 or !scanOp(yes,1,103,operand(no))
+            or !scanOp(yes,2,45,0) => false;
+    }
+    !neg and (opcode(yes) != 103 and opcode(yes) != 105 or opcode(no) != 103 and opcode(no) != 105) => false;
+    !armPinClosed(at,rhs+10,no,end) => false;
+    lhs = {
+        depth == 1 => 3;
+        opcode(at) == 103 => armPinSource(operand(at),3);
+        do armLiteral(3,operand(at));
+        3;
+    };
+    when opcode(rhs) == 105 { do armCompareLimit(lhs,operand(rhs)); }
+    when opcode(rhs) == 103 {
+        right = armPinSource(operand(rhs),4);
+        do word32(0x6b00_001f + lhs*32 + right*65536);
+    }
+    out = armPinSink(dest);
+    inv = armFalse(cmp);
+    flag = !neg and opcode(yes) == 105 and opcode(no) == 105
+        and (operand(yes) | operand(no)) == 1 and operand(yes) != operand(no);
+    when flag { do word32(0x1a9f_07e0 + (inv ^ operand(no))*4096 + out); }
+    when neg {
+        reg = armPinSource(operand(no),4);
+        do word32(0x5a80_0400 + reg*65568 + inv*4096 + out);
+    }
+    when !neg and !flag {
+        a = armPinChoiceReg(yes,4);
+        b = armPinChoiceReg(no,5);
+        do word32(0x1a80_0000 + a*32 + (inv ^ 1)*4096 + b*65536 + out);
+    }
+    when out == 3 { do armLocal(115,dest,out); }
+    do combine((end-at)/5-1);
+    true;
+}
+
+
+// Leaf parameters and locals occupy W11..W17. Feed them directly to
+// nested expressions, even when a previous result waits in W3..W8.
+// Return the new depth plus one. A zero result leaves the IR alone.
+armPinLeafExpr(at,index,depth) = {
+    frame = mem[8484:le32];
+    frame == 0 or frame >= 9 or mem[8705] != 0 => 0;
+    src = 11 + registerSlot(index);
+    use = following(at);
+    top = depth+2;
+    depth == 0 and use == 90 and (at+10 >= here() or opcode(at+10) != 121) => {
+        do armBranch(at,operand(at+5),0x3400_0000+src);
+        do combine(1);
+        1;
+    }
+    when use == 103 {
+        op = following(at+5);
+        regOperation(op) => {
+            other = 11 + registerSlot(operand(at+5));
+            nextOp = following(at+10);
+            depth > 0 and op == 42 and (nextOp == 43 or nextOp == 45) => {
+                base = { nextOp == 43 => 0x1b00_0000; 0x1b00_8000; };
+                do word32(base + top*1025 + src*32 + other*65536);
+                do combine(3);
+                depth+1;
+            }
+            do word32(armOpBits(op) + src*32 + other*65536 + top+1);
+            do combine(2);
+            depth+2;
+        }
+    }
+    when use == 105 {
+        op = following(at+5);
+        regOperation(op) and op != 42 and armPinCompute(op,src*32+top+1,operand(at+5),false) => {
+            do combine(2);
+            depth+2;
+        }
+    }
+    depth == 0 or !regOperation(use) => 0;
+    nextOp = following(at+5);
+    depth >= 2 and use == 42 and (nextOp == 43 or nextOp == 45) => {
+        base = { nextOp == 43 => 0x1b00_0000; 0x1b00_8000; };
+        do word32(base + (top-1)*1025 + top*32 + src*65536);
+        do combine(2);
+        depth;
+    }
+    do word32(armOpBits(use) + top*33 + src*65536);
+    do combine(1);
+    depth+1;
+}
+
+armLower(at, op, arg) = {
+    op == 150 => { do armPinResidue(arg); mem[296:le32] -> 1; 0; }
+    op == 149 => {
+        depthOut = fpArm(arg);
+        mem[296:le32] -> depthOut;
+        0;
+    }
+    op == 148 => { do armPackArgs(4); mem[296:le32] -> 1; affineArm(arg, 3); }
+    op == 139 => armEquation(arg);
+    when op == 42 and armDepth() >= 3 {
+        use = following(at);
+        use == 43 or use == 45 => {
+            // c, a, b, *, +/-  ->  MADD/MSUB. Both ALU operations
+            // must wrap, or have already been proved in range.
+            dst = armDepth();
+            sub = { use == 45 => 0x8000; 0; };
+            mem[296:le32] -> dst - 2;
+            do word32(0x1b020020 + dst * 66593 + sub);
+            combine(1);
+        }
+    }
+    op == 147 => {
+        when armDepth() == 0 { do word32(0xf84107e3); mem[296:le32] -> 1; }
+        word32(0x13800000 + (armDepth() + 2) * 65569 + arg * 1024);
+    }
+    op >= 141 and op <= 146 => armChecked(op, armDepth());
+    op == 82 and arg >= 256 and arg < 1536 => armReturnSmall(arg);
+    op == 89 and armDepth() + arg <= 6 => {
+        each i < arg { do armLiteral(3 + armDepth() + i, 0); }
+        mem[296:le32] -> armDepth() + arg;
+        0;
+    }
+    op == 123 => armProjection(at, arg);
+    op == 97 or op == 130 => {
+        when armDepth() == 0 {
+            do word32(0xf84107e3);
+            mem[296:le32] -> 1;
+        }
+        reg = 2 + armDepth();
+        op == 130 => {
+            do armSlotStep(arg, reg);
+            (arg & 32768) != 0 => armSlotStep(arg >> 16, reg);
+            armStep(arg >> 16, reg);
+        }
+        do armStep(arg & 65535, reg);
+        armStep(arg >> 16, reg);
+    }
+    depth = armDepth();
+    when op == 75 or op == 68 {
+        end = armPinRow(at,op,arg,depth);
+        end != 0 => { mem[296:le32] -> end - 1; 0; }
+    }
+    depth < 2 and regOperation(op) => {
+        mem[296:le32] -> 0;
+        when depth == 0 { do word32(0xf84107e3); }
+        do word32(0xf84107e1);
+        do word32(armOpBits(op) + 3 * 65536 + 32);
+        armForward(at);
+    }
+    newReg = 3 + depth;
+    when op == 86 and depth == 0 and isRelease() and !inRegisterFrame() {
+        arg >= 65536 and arg < 65568 and isList(arg - 65536) and armPinAppend(at,arg) => 0;
+        (arg -% 65536 < 32 or arg -% 131072 < 32) and armPinGrowth(at,arg) => 0;
+    }
+    when op == 86 and depth == 1 and isRelease() and !inRegisterFrame() and arg -% 65536 < 32 {
+        width = armPinListRead(at,arg);
+        width != 0 => { mem[296:le32] -> width; 0; }
+    }
+    // The header address of every list is a fixed, allocated word.
+    // Load the current length directly, including for growable lists.
+    // Retain the subsequent check against that live length.
+    op == 86 and depth < 6 and arg >= 65536 and arg < 65568 and isList(arg - 65536)
+        and following(at) == 111 and operand(at + 5) == 32 => {
+        do armFixed(111,bufferBase(arg),newReg);
+        mem[296:le32] -> depth + 1;
+        combine(1);
+    }
+    op == 86 and isRelease() and depth < 6 => {
+        extra = armPinBase(at,arg,depth);
+        mem[296:le32] -> depth+extra;
+        0;
+    }
+    op == 115 and depth >= 2 and isRelease() and armPinSlice(at,arg,depth) => 0;
+    when op == 105 or op == 103 {
+        (depth != 0 or op == 105) and isRelease() and armPinChoice(at,depth) => { mem[296:le32] -> 0; 0; }
+        op == 103 and isRelease() and depth < 6 and armProductSum(at, arg, depth) => {
+            mem[296:le32] -> depth + 1;
+            0;
+        }
+        when op == 103 and isRelease() and depth < 6 {
+            result = armPinLeafExpr(at,arg,depth);
+            result != 0 => { mem[296:le32] -> result-1; 0; }
+        }
+        when op == 103 and mem[8707] != 0 {
+            hit = armPinLoad(at, arg, depth);
+            hit != 0 => {
+                when hit == 2 { mem[296:le32] -> 0; }
+                when hit == 3 { mem[296:le32] -> depth + 1; }
+                0;
+            }
+        }
+        use = following(at);
+        op == 103 and use == 147 and depth < 6 => armRotateLoad(at, arg, depth);
+        use == 100 => combine(1);
+        op == 103 and use == 115 and operand(at + 5) == arg => combine(1);
+        when use == 115 and mem[8707] != 0 {
+            dest = operand(at + 5);
+            dest != 0 and dest <= mem[8707] => {
+                do combine(1);
+                phys = armEntryReg(dest);
+                op == 105 => armLiteral(phys, arg);
+                armLocal(103, arg, phys);
+            }
+            op == 103 and arg != 0 and arg <= mem[8707] => {
+                do combine(1);
+                armLocal(115, dest, armEntryReg(arg));
+            }
+        }
+        op == 105 and use == 115 and arg == 0 => {
+            do combine(1);
+            armLocal(115, operand(at + 5), 31);
+        }
+        depth == 0 and (use == 120 or use == 82 and operand(at + 5) < 256) => {
+            do combine(1);
+            when op == 105 { do armLiteral(0, arg); }
+            when op == 103 { do armLocal(103, arg, 0); }
+            use == 120 => armHalt();
+            armReturn(operand(at + 5));
+        }
+        when op == 105 and depth < 6 and (use == 108 or use == 111) {
+            armDirectLoad(use, arg, operand(at + 5), newReg) => {
+                mem[296:le32] -> depth + 1;
+                combine(1);
+            }
+        }
+        op == 105 and depth > 0 and armImmediate(at, use, arg, newReg - 1) => 0;
+    }
+    when depth < 6 {
+        op == 105 => {
+            mem[296:le32] -> depth + 1;
+            armLiteral(newReg, arg);
+        }
+        op == 103 => {
+            mem[296:le32] -> depth + 1;
+            armLocal(op, arg, newReg);
+        }
+        when op == 99 and arg != entry() {
+            get = armGetter(arg);
+            get != 0 => {
+                mem[296:le32] -> depth + 1;
+                word32(get + newReg);
+            }
+        }
+    }
+    op == 99 => armCall(at, arg);
+    depth == 2 and (op == 73 or op == 79) => {
+        mem[296:le32] -> 0;
+        armInterval(op, arg);
+    }
+    op == 113 and depth == 1 => {
+        mem[296:le32] -> 0;
+        do word32(0x2a0303e0);
+        armIO(113);
+    }
+    when depth != 0 {
+        op == 115 => {
+            depth == 1 and isRelease() and armPinFeed(at,arg) => {
+                mem[296:le32] -> 0;
+                0;
+            }
+            depth == 1 and mem[8707] != 0 and armPinRead(at, arg) => {
+                mem[296:le32] -> 0;
+                0;
+            }
+            when following(at) == 103 and operand(at + 5) == arg { do combine(1); }
+            when mem[300:le32] == 0 { mem[296:le32] -> depth - 1; }
+            armLocal(op, arg, newReg - 1);
+        }
+        op == 100 => { mem[296:le32] -> depth - 1; 0; }
+        op == 72 => {
+            mem[296:le32] -> depth - 1;
+            armTrap(71, 0x35000000 + newReg - 1, 0x34000000 + newReg - 1);
+        }
+        op == 108 or op == 111 => armMemory(op, newReg - 1, arg, opcode(at - 5) == 121);
+        when depth > 1 {
+            op == 118 or op == 112 => armMemory(op, newReg - 2, arg, false);
+            op == 47 or op == 37 => armQuotient(op, newReg - 2);
+            depth == 2 and comparison(op) and following(at) == 72 => {
+                do combine(1);
+                mem[296:le32] -> 0;
+                do word32(0x6b04007f);
+                good = 0x54000000 + armFalse(op);
+                armTrap(71,good ^ 1,good);
+            }
+            depth == 2 and comparison(op) and following(at) == 90 => {
+                do combine(1);
+                mem[296:le32] -> 0;
+                do word32(0x6b04007f);
+                armBranch(at, operand(at + 5), 0x54000000 + armFalse(op));
+            }
+            op <= 6 or op == 38 or op == 42 or op == 43 or op == 45 or op == 60
+                or op == 62 or op == 94 or op == 124 => armCalc(op, newReg - 2);
+        }
+        when depth == 1 {
+            op == 90 => {
+                mem[296:le32] -> 0;
+                armBranch(at, arg, 0x34000003);
+            }
+            op == 82 and arg < 256 or op == 120 => {
+                mem[296:le32] -> 0;
+                do word32(0x2a0303e0);
+                op == 120 => armHalt();
+                armReturn(arg);
+            }
+        }
+        do armSpill();
+    }
+    armInstruction(op, arg);
+}
+// Up to six result words use the same W3..W8 window as the expression
+// stack. Slide only the live suffix, then pop the missing low words.
+armEndSmall(shape) = {
+    // Earlier operands may remain below a failure in a nested expression.
+    when !inRegisterFrame() and (operand(mem[8472:le32]) & 255) == 0 { do word32(0x910003bf); }
+    armReturn(shape & 255);
+}
+armReturnSmall(shape) = {
+    n = (shape >> 8) + 1;
+    held = armDepth();
+    mem[296:le32] -> 0;
+    when held > n {
+        each i < n { do word32(0x2a0003e3 + i + (3 + held - n + i) * 65536); }
+    }
+    when held < n {
+        each i < held { do word32(0x2a0003e0 + (2 + n - i) + (2 + held - i) * 65536); }
+        each i < n - held { do word32(0xf84107e3 + n - held - 1 - i); }
+    }
+    armEndSmall(shape);
+}
+// Wider results replace the incoming arguments on the caller's stack.
+// Restore the frame before copying from high to low, since large results
+// may overlap both the saved frame and the source words.
+armReturnWords(arg) = {
+    do word32(0x910003a9 + ((arg & 255) + 1) * 16384);
+    do word32(0x910003ea + ((arg >> 8) + 1) * 16384);
+    do word32(0xa9407bbd);
+    do word32(0x5280000c + ((arg >> 8) + 1) * 32);
+    do word32(0xf85f0d40); do word32(0xf81f0d20);
+    do word32(0x7100058c); do word32(0x54ffffa1);
+    do word32(0x9100013f);
+    word32(0xd65f03c0);
+}
+
+armHalt() = {
+    !isRelease() => armExit();
+    site = label(5);
+    site == 0 => { do setLabel(5, position()); armExit(); }
+    word32(0x14000000 + (((site -% position()) >> 2) & 0x03ff_ffff));
+}
+armReturn(arg) = {
+    entryBody() => armHalt();
+    when mem[8484:le32] == 9 { do word32(0xa8c17bf4); }
+    inRegisterFrame() => word32(0xd65f03c0);
+    // Repeated early returns share the saved-register restore and
+    // teardown of this frame. Do not share an entry or register leaf.
+    when isRelease() and mem[8707] != 0 {
+        site = mem[8708:le32];
+        site != 0 and mem[8712:le32] == arg =>
+            word32(0x1400_0000 + (((site -% position()) >> 2) & 0x03ff_ffff));
+        mem[8708:le32] -> position();
+        mem[8712:le32] -> arg;
+    }
+    // A scalar return has already consumed its last operand. Main can
+    // exit through ? with a pending payload, so keep its explicit unwind.
+    when mem[8707] != 0 { do armSavedLocals(0x400000); }
+    frame = mem[8472:le32];
+    when frame == entry() or (operand(frame) & 255) != 0 { do word32(0x910003bf); }
+    // LDP post-index already restores SP. Include the arguments whenever
+    // the signed, scaled displacement fits in seven bits.
+    mem[8704] != 0 => {
+        post = { mem[8704] <= 4 => 0xa8c27bfd; 0xa8c37bfd; };
+        do word32(post);
+        word32(0xd65f03c0);
+    }
+    when arg < 31 { do word32(0xa8c17bfd + arg * 0x10000); }
+    when arg >= 31 { do word32(0xa8c17bfd); do word32(0x910003ff + arg * 16384); }
+    word32(0xd65f03c0);
+}
+armRegBranch(at, cmp, index, right, local:bool, goal) = {
+    left = { mem[8484:le32] == 10 => 0; 11 + registerSlot(index); };
+    !local and right == 0 and (cmp == 1 or cmp == 2) => {
+        base = { cmp == 1 => 0x35000000; 0x34000000; };
+        armBranch(at, goal, base + left);
+    }
+    when local { do word32(0x6b00001f + left * 32 + (11 + registerSlot(right)) * 65536); }
+    when !local { do word32(0x7100001f + left * 32 + right * 1024); }
+    armBranch(at, goal, 0x54000000 + armFalse(cmp));
+}
+// Cache a multiplier only when W17 is free. W10 may supply the
+// following addend to a fused multiply-add.
+armStepOperand(slotNo) = {
+    inRegisterFrame() => 11 + registerSlot(slotNo);
+    slotNo == mem[8488:le32] => 4;
+    6;
+}
+armFactor(end) = {
+    when inRegisterFrame() {
+        shape = operand(mem[8472:le32]);
+        ((shape >> 8) & 255) + (shape & 255) > 6 => 0;
+    }
+    each i < (end - 8512) / 4 {
+        ptr = 8512 + 4 * i;
+        value = mem[ptr:le32];
+        value >= 16384 and value < 24576 => {
+            do armLiteral(17, value & 8191);
+            addend = {
+                ptr + 4 >= end => 31;
+                code = mem[ptr + 4:le32];
+                code > 0 and code < 16384 => {
+                    add = { code < 8192 => code; 0 -% (code & 8191); };
+                    do armLiteral(10, add);
+                    10;
+                }
+                (code >> 8) == 299 => armStepOperand(code & 255);
+                31;
+            };
+            mem[8596:le32] -> ptr;
+            mem[8600:le32] -> addend;
+            0;
+        }
+    }
+    0;
+}
+armRegStep(ptr, src, dest) = {
+    ptr == mem[8596:le32] => word32(0x1b110000 + mem[8600:le32] * 1024 + src * 32 + dest);
+    ptr == mem[8596:le32] + 4 and mem[8600:le32] != 31 => 0;
+    code = mem[ptr:le32];
+    code < 65536 => armStepBits(code, src * 32 + dest);
+    right = armStepOperand(code & 255);
+    word32(armOpBits((code >> 8) & 127) + right * 65536 + src * 32 + dest);
+}
+armRegSteps(index, end, to) = {
+    orig = 11 + registerSlot(index);
+    dest = { to == 0 => 0; 11 + registerSlot(to); };
+    each i < (end - 8512) / 4 {
+        src = { i == 0 => orig; dest; };
+        do armRegStep(8512 + i * 4, src, dest);
+    }
+    to == 0 => armReturn(0);
+    0;
+}
+armCounted(index, state, end, step, answer) = {
+    counter = 11 + registerSlot(index);
+    gate = position();
+    do word32(0);
+    do armFactor(end);
+    start = position();
+    do armRegSteps(state, end, state);
+    do word32(0x31000000 + ((step >> 8) & 4095) * 1024 + (step >> 20) * 0x40000000 + counter * 33);
+    do word32(0x54000001 + (((start -% position()) >> 2) & 0x7ffff) * 32);
+    do image32(gate, 0x34000000 + (position() - gate) * 8 + counter);
+    do armLocal(103, answer, 0);
+    armReturn(0);
+}
+
+// MSUB computes the remainder into the old dividend register. W1 is
+// scratch, never one of the six source registers.
+armPairOp(op, left, right, dest) = {
+    bits = left * 32 + right * 65536;
+    op == 47 => word32(0x1ac00800 + bits + dest);
+    op == 37 => {
+        do word32(0x1ac00801 + bits);
+        word32(0x1b008020 + left * 1024 + right * 65536 + dest);
+    }
+    word32(armOpBits(op) + bits + dest);
+}
+armRotate(op, index, other, guarded:bool) = {
+    x = 11 + registerSlot(index);
+    y = 11 + registerSlot(other);
+    !guarded => {
+        when op == 37 or op == 47 { do armTrap(70, 0x34000000 + x, 0x35000000 + x); }
+        do armPairOp(op, y, x, 0);
+        do word32(0x2a0003e0 + x * 65536 + y);
+        word32(0x2a0003e0 + x);
+    }
+    // Alternate the two physical registers. Each zero test selects the
+    // correct answer and proves the next divisor nonzero on fallthrough.
+    gate = position();
+    do word32(0);
+    start = position();
+    do armPairOp(op, y, x, y);
+    odd = position();
+    do word32(0);
+    do armPairOp(op, x, y, x);
+    do word32(0x35000000 + (((start -% position()) >> 2) & 0x7ffff) * 32 + x);
+    do image32(gate, 0x34000000 + (position() - gate) * 8 + x);
+    do armLocal(103, other, 0);
+    do armReturn(0);
+    do image32(odd, 0x34000000 + (position() - odd) * 8 + y);
+    do armLocal(103, index, 0);
+    armReturn(0);
+}
+
+armAffine(scale, bias, reg) = {
+    scale == 0 => armLiteral(reg, bias);
+    scale == 1 => {
+        bias < 8192 => armStep(bias, reg);
+        0 -% bias < 8192 => armStep(8192 -% bias, reg);
+        do armLiteral(1, bias);
+        word32(0x0b010000 + reg * 33);
+    }
+    scale == 0xffff_ffff => {
+        do armLiteral(1, bias);
+        word32(0x4b000020 + reg * 65537);
+    }
+    bias == 0 and scale < 8192 => armStep(16384 + scale, reg);
+    do armLiteral(1, scale);
+    bias == 0 => word32(0x1b017c00 + reg * 33);
+    do armLiteral(2, bias);
+    word32(0x1b010800 + reg * 33);
+}
+
+armDeadReceiver(at, first, width) [p = at] = {
+    p - at > 120 => false;
+    op = following(p);
+    op == 82 or op == 120 => true;
+    (op == 103 or op == 115 or op == 71 or op == 83) and operand(p + 5) -% first >= width => next p + 5;
+    op == 105 or op == 97 or op == 80 or regOperation(op) or op >= 141 and op <= 147 => next p + 5;
+    false;
+}
+// Darwin arm64 uses UDOT with a ones vector. Two post-index LD1s
+// read exactly 128 bytes per group. Eight independent u32 vectors
+// accumulate without a halfword counter or an inner widening pass.
+armSumDot() = {
+    do word32(0x53077cc7); do word32(0x120018c6);
+    // Divide the complete 128-byte groups into two adjacent halves.
+    // The two cursors each consume exactly 64 bytes per iteration.
+    // No speculative load or extra alignment requirement on the tail.
+    do word32(0x8b07190a);
+    each j < 8 { do word32(0x4f000410 + j); }
+    batch = position();
+    each j < 2 {
+        do word32(0x4cdf2100 + j * 68);
+        each k < 4 { do word32(0x6e999410 + (j * 4 + k) * 33); }
+    }
+    do word32(0x710004e7);
+    do word32(0x54000001 + (((batch -% position()) >> 2) & 0x7ffff) * 32);
+    do word32(0xaa0a03e8);
+    each j < 4 { do word32(0x4eb48610 + j * 65569); }
+    do word32(0x4eb28610); do word32(0x4eb38631);
+    word32(0x4eb18618);
+}
+
+// V16..V23 each receive at most 128 pairs of bytes before widening.
+// A halfword is at most 65280. Across the entire 64 MiB address space
+// a lane of V24 covers at most 2^24 bytes. Reduce to 64 bits before
+// adding the initial u32, so a carry is never lost on a checked path.
+// V0..V7 and V16..V25 are volatile. Leave W11..W16 for arguments.
+armSumPairs() = {
+    do word32(0x52801001);
+    block = position();
+    do word32(0x53077cc7); do word32(0x6b0100ff);
+    do word32(0x1a8130e7); do word32(0x4b071cc6);
+    each j < 8 { do word32(0x4f000410 + j); }
+    batch = position();
+    each j < 4 {
+        do word32(0xad400500 + j * 0x10802);
+        do word32(0x6e206810 + j * 66);
+        do word32(0x6e206831 + j * 66);
+    }
+    do word32(0x91020108); do word32(0x710004e7);
+    do word32(0x54000001 + (((batch -% position()) >> 2) & 0x7ffff) * 32);
+    each j < 8 { do word32(0x6e606a18 + j * 32); }
+    do word32(0x710200df);
+    do word32(0x54000002 + (((block -% position()) >> 2) & 0x7ffff) * 32);
+    0;
+}
+armSumVectors(size, dot:bool) = {
+    do word32(0x710040df);
+    small = position();
+    do word32(0);
+    do word32(0x4f000418);
+    when dot { do word32(0x4f00e439); }
+    when size >= 144 {
+        // Peel up to 15 bytes. There is always a full 128-byte
+        // group left, even when the slice starts at an odd address.
+        do word32(0x710240df);
+        tailOnly = position();
+        do word32(0);
+        do word32(0x4b0803e7); do word32(0x12000ce7);
+        do word32(0x340000c7); do word32(0x4b0700c6);
+        do word32(0x38401509); do word32(0x8b090063);
+        do word32(0x710004e7); do word32(0x54ffffa1);
+        when dot { do armSumDot(); }
+        when !dot { do armSumPairs(); }
+        do word32(0x710040df);
+        when dot { do word32(0x540000c3); }
+        when !dot { do word32(0x540000e3); }
+        do image32(tailOnly, 0x54000003 + (position() - tailOnly) * 8);
+    }
+    // Sum any remaining complete 16-byte vectors, then narrow the
+    // iteration count to the final partial vector.
+    rest = position();
+    do word32(0x3cc10500);
+    when dot { do word32(0x6e999418); }
+    when !dot { do word32(0x6e202800); do word32(0x6e606818); }
+    do word32(0x510040c6); do word32(0x710040df);
+    do word32(0x54000002 + (((rest -% position()) >> 2) & 0x7ffff) * 32);
+    do word32(0x6eb03b10);
+    do word32(0x9e660209); do word32(0x8b090063);
+    do word32(0x340000a6);
+    image32(small, 0x54000003 + (position() - small) * 8);
+}
+armByteSum(index, bound, state, item, base, size, tag) = {
+    do armLocal(103, index, 4);
+    when bound != 0 { do armLocal(103, bound, 5); }
+    when bound == 0 { do armLiteral(5, size); }
+    do word32(0x6b05009f);
+    empty = position();
+    do word32(0);
+    ordered = tag == 144 and bound != 0;
+    when ordered {
+        do armBounds(4, size);
+        do armLiteral(2, size);
+        do word32(0x6b0200bf);
+        do word32(0x1a8230a5);
+    }
+    when !ordered and bound != 0 { do armBounds(5, size + 1); }
+    do armLocal(103, state, 3);
+    do armAddress(0, base);
+    do word32(0x8b040008);
+    do word32(0x4b0400a6);
+    when size >= 16 { do armSumVectors(size, isDarwin()); }
+    // At most fifteen bytes remain. No vector load can cross the end.
+    do word32(0x38401509); do word32(0x8b090063);
+    do word32(0x710004c6); do word32(0x54ffffa1);
+    when tag != 43 {
+        // CMP X3, W3, UXTW tests whether narrowing loses any high bit.
+        do word32(0xeb23407f);
+        status = { tag == 144 => 75; 71; };
+        do armTrap(status, 0x54000001, 0x54000000);
+    }
+    when ordered {
+        do armLocal(103, bound, 5);
+        do armBounds(5, size + 1);
+    }
+    when item != 0 {
+        do word32(0x385ff109);
+        do armLocal(115, item, 9);
+    }
+    do armLocal(115, index, 5);
+    do armLocal(115, state, 3);
+    image32(empty, 0x54000002 + (position() - empty) * 8);
+}
+
+// W3 accumulator, W4 counter, W5 limit, W6 optional invariant.
+armScalarEach(index, limit, state, other, end) = {
+    do armLocal(103, index, 4);
+    do armLocal(103, limit, 5);
+    do word32(0x6b05009f);
+    gate = position();
+    do word32(0);
+    do armLocal(103, state, 3);
+    when other != 0 { do armLocal(103, other, 6); }
+    mem[8488:le32] -> index;
+    mem[8596:le32] -> 0;
+    do armFactor(end);
+    start = position();
+    each i < (end - 8512) / 4 { do armRegStep(8512 + i * 4, 3, 3); }
+    do word32(0x11000484);
+    do word32(0x6b05009f);
+    do word32(0x54000003 + (((start -% position()) >> 2) & 0x7ffff) * 32);
+    do armLocal(115, index, 4);
+    do armLocal(115, state, 3);
+    image32(gate, 0x54000002 + (position() - gate) * 8);
+}
+
+
+armTableAddress(reg, offset) = {
+    !nativeTables() => armAddress(reg, offset);
+    immediate = armOffset(offset);
+    immediate != 0xffff_ffff => word32(0x91000380 + immediate + reg);
+    do armLiteral(reg, offset);
+    word32(0x8b000380 + reg * 65537);
+}
+
+// W3 value, W4 index, W5 limit, W6 low byte, X7 word table,
+// X8 next-byte table, X11 deltas. The first block is real work.
+// For y = image[(v ^ i) & 255], the update equals
+//   (v ^ (i & ~255)) + (y - (v & 255)).
+// If the low byte repeats after 256 steps, so does the delta sequence.
+// Otherwise resume the ordinary loop at 256, with the advanced state.
+armLookupBlock(scratch) = {
+    skip = position();
+    do word32(0);
+    do word32(0x710800bf);
+    do word32(0);
+    do armAddress(11, scratch);
+    do word32(0x12001c6e);
+    prepare = position();
+    do word32(0x4a0400c9);
+    do word32(0xb86978ea);
+    do word32(0x4b06014d);
+    do word32(0x38696906);
+    do word32(0x0b0d0063);
+    do word32(0xb824796d);
+    do word32(0x11000484);
+    do word32(0x7104009f);
+    do word32(0x54000003 + (((prepare -% position()) >> 2) & 0x7ffff) * 32);
+    do word32(0x6b0e00df);
+    fallback = position();
+    do word32(0);
+    // In a group of four the XOR operand is invariant. Pair the loads
+    // and avoid rechecking the limit until all four words are consumed.
+    do word32(0x121e74ac);
+    groups = position();
+    do word32(0x12001c89);
+    do word32(0x12185c8a);
+    do word32(0x8b090969);
+    do word32(0x29403526);
+    do word32(0x29413d2e);
+    do word32(0x4a0a0063); do word32(0x0b060063);
+    do word32(0x4a0a0063); do word32(0x0b0d0063);
+    do word32(0x4a0a0063); do word32(0x0b0e0063);
+    do word32(0x4a0a0063); do word32(0x0b0f0063);
+    do word32(0x11001084);
+    do word32(0x6b0c009f);
+    do word32(0x54000003 + (((groups -% position()) >> 2) & 0x7ffff) * 32);
+    do word32(0x6b05009f);
+    skipTail = position();
+    do word32(0);
+    replay = position();
+    do word32(0x12001c89);
+    do word32(0x12185c8a);
+    do word32(0xb8697966);
+    do word32(0x4a0a0063);
+    do word32(0x0b060063);
+    do word32(0x11000484);
+    do word32(0x6b05009f);
+    do word32(0x54000003 + (((replay -% position()) >> 2) & 0x7ffff) * 32);
+    done = position();
+    do image32(skipTail, 0x54000002 + (done - skipTail) * 8);
+    do word32(0);
+    do image32(skip, 0x35000004 + (position() - skip) * 8);
+    do image32(skip + 8, 0x54000003 + (position() - skip - 8) * 8);
+    do image32(fallback, 0x54000001 + (position() - fallback) * 8);
+    done;
+}
+
+// Carry the low byte on a separate dependency chain. Only the low byte
+// of the preceding load is needed for the next index, so the restoration
+// of the upper bits runs independently of the next lookup.
+armLookupLoop(index, limit, state, temp, table, mix:bool) = {
+    do armLocal(103, index, 4);
+    do armLocal(103, limit, 5);
+    do word32(0x6b05009f);
+    gate = position();
+    do word32(0);
+    do armLocal(103, state, 3);
+    do word32(0x12001c66);
+    do armTableAddress(7, table);
+    do word32(0x911000e8);
+    scratch = { mix => lookupScratch(); 0; };
+    done = { scratch != 0 => armLookupBlock(scratch); 0; };
+    start = position();
+    when mix {
+        do word32(0x12001c89);
+        do word32(0x4a060129);
+        do word32(0x38696906);
+        do word32(0x4a040063);
+        do word32(0xb86978ea);
+    }
+    when !mix { do word32(0xb86678ea); do word32(0x38666906); }
+    do word32(0x12185c63);
+    do word32(0x0b0a0063);
+    do word32(0x11000484);
+    do word32(0x6b05009f);
+    do word32(0x54000003 + (((start -% position()) >> 2) & 0x7ffff) * 32);
+    when done != 0 { do image32(done, 0x14000000 + (position() - done) / 4); }
+    do armLocal(115, index, 4);
+    do armLocal(115, state, 3);
+    when temp != state { do armLocal(115, temp, 3); }
+    image32(gate, 0x54000002 + (position() - gate) * 8);
+}
+
+// Shift a register inside a wrapping add, subtract or logical operation.
+// Checked arithmetic and variable shifts keep their usual lowering.
+armPinShiftBits(at) = {
+    following(at) != 103 or following(at + 5) != 105 => 0;
+    dir = following(at + 10);
+    dir != 5 and dir != 6 => 0;
+    op = following(at + 15);
+    op != 43 and op != 45 and op != 94 and op != 38 and op != 124 => 0;
+    mode = { dir == 6 => 0x0040_0000; 0; };
+    armOpBits(op) + mode + (operand(at + 10) & 31) * 1024;
+}
+armPinSink(slotNo) = {
+    slotNo == 0 => 0;
+    mem[8484:le32] != 0 => 11 + registerSlot(slotNo);
+    armPinned(slotNo) => armEntryReg(slotNo);
+    3;
+}
+armPinShift(at,index) = {
+    mem[8484:le32] >= 9 => false;
+    code = armPinShiftBits(at);
+    code == 0 => false;
+    sink = following(at + 20);
+    sink != 115 and sink != 82 or sink == 82 and operand(at + 25) >= 256 => false;
+    last = { sink == 82 => at+25; armPinFinal(at+25); };
+    to = { sink == 82 => 0; operand(last); };
+    left = armPinSource(index,3);
+    other = operand(at + 5);
+    right = { other == index => left; armPinSource(other,4); };
+    dest = armPinSink(to);
+    do word32(code + left * 32 + right * 65536 + dest);
+    when dest == 3 { do armLocal(115,to,dest); }
+    when sink == 82 { do armReturn(operand(at + 25)); }
+    do combine((last-at)/5);
+    true;
+}
+// A unary, straight-line value transform can run in its caller's
+// destination. Prove every input is the previous result, up to four
+// instructions. Do not inline through a branch, a trap or a second use.
+armPinShiftCount(frame) [i=0,slotNo=129] = {
+    operand(frame) >> 8 != 1 => 0;
+    pos = frame + 5 + 30*i;
+    i == 4 or pos + 25 >= here() or !scanOp(pos,0,103,slotNo)
+        or operand(pos + 5) != slotNo or armPinShiftBits(pos) == 0 => 0;
+    nextOp = following(pos + 20);
+    nextOp == 82 and operand(pos + 25) == 1 => i+1;
+    nextOp != 115 => 0;
+    next i+1,operand(pos + 25);
+}
+armPinShiftCall(at,index) = {
+    following(at) != 99 or following(at + 5) != 115 => false;
+    frame = operand(at + 5);
+    count = armPinShiftCount(frame);
+    count == 0 => false;
+    source = armPinSource(index,3);
+    sink = armPinFinal(at+10);
+    to = operand(sink);
+    dest = armPinSink(to);
+    each i < count {
+        reg = { i == 0 => source; dest; };
+        code = armPinShiftBits(frame + 5 + i*30);
+        do word32(code + reg * 65568 + dest);
+    }
+    when dest == 3 { do armLocal(115,to,dest); }
+    do combine((sink-at)/5);
+    true;
+}
+
+// A binary result immediately tested against a third local has no
+// stack lifetime. Keep the inputs in their homes, including aliases.
+armPinGuard(at,index) = {
+    armPinChoice(at,0) => true;
+    following(at) != 103 => false;
+    op = following(at + 5);
+    !regOperation(op) and op != 141 and op != 142 and op != 143 => false;
+    following(at + 10) != 103 or !comparison(following(at + 15))
+        or following(at + 20) != 90 or at + 30 < here() and opcode(at + 30) == 121 => false;
+    lhs = armPinSource(index,3);
+    second = operand(at + 5);
+    rhs = { index == second => lhs; armPinSource(second,4); };
+    test = operand(at + 15);
+    limit = {
+        test == index => lhs;
+        test == second => rhs;
+        armPinSource(test,5);
+    };
+    // If the product fits below a word-sized limit, it also fits a
+    // word. Only test the upper half on the other arm of the guard.
+    cmp = opcode(at+20);
+    op == 143 and (cmp == 62 or cmp == 4) => {
+        do word32(0x9ba0_7c06 + lhs*32 + rhs*65536);
+        do word32(0xeb20_00df + limit*65536 + 0x4000);
+        do armBranch(at,operand(at+25),0x5400_0000 + armFalse(cmp));
+        do word32(0xeb26_40df);
+        do armTrap(71,0x5400_0001,0x5400_0000);
+        do combine(5);
+        true;
+    }
+    when op == 143 { do armPinProduct(lhs * 32 + 6 + rhs * 65536,71); }
+    when op != 143 { do armPinCompute(op,lhs * 32 + 6,rhs,true); }
+    do word32(0x6b00_00df + limit * 65536);
+    do armBranch(at,operand(at + 25),0x5400_0000 + armFalse(opcode(at + 20)));
+    do combine(5);
+    true;
+}
+
+// A full product is in range iff it equals its own zero-extended
+// low half. No temporary register is needed to test the upper bits.
+armPinProduct(bits,status) = {
+    do word32(0x9ba0_7c00 + bits);
+    do word32(0xeb20_401f + (bits & 31) * 65568);
+    armTrap(status,0x5400_0001,0x5400_0000);
+}
+// Write a checked expression to the final register. A failing operation
+// exits before the store is observable. Recoverable errors and larger
+// expressions continue through the regular value stack.
+armPinChecked(at,index) = {
+    tag = following(at);
+    tag != 103 and tag != 105 => false;
+    op = following(at+5);
+    op < 141 or op > 143 => false;
+    end = following(at+10);
+    end != 115 and end != 82 or end == 82 and operand(at+15) >= 256 => false;
+    value = operand(at+5);
+    tag == 105 and (op == 143 or armOffset(value) == 0xffff_ffff) => false;
+    last = { end == 82 => at+15; armPinFinal(at+15); };
+    to = { end == 82 => 0; operand(last); };
+    dest = armPinSink(to);
+    left = armPinSource(index,3);
+    right = { tag == 105 => value; index == value => left; armPinSource(value,4); };
+    bits = left*32 + dest;
+    when op == 143 { do armPinProduct(bits + right*65536,71); }
+    when op != 143 {
+        step = { op == 141 and tag == 105 and (armPinFacts(at,index) & 2) != 0 => 43; op; };
+        do armPinCompute(step,bits,right,tag == 103);
+    }
+    when dest == 3 { do armLocal(115,to,dest); }
+    when end == 82 { do armReturn(operand(at+15)); }
+    do combine((last-at)/5);
+    true;
+}
+
+// A successful checked square bounds its operand to 16 bits. A local
+// always assigned a positive literal or the result of a successful
+// positive checked increment cannot be zero. Prove the two properties
+// separately, within a small single-frame scan. The square must dominate
+// the use and no write or backwards edge may invalidate its bound.
+armPinFacts(at,index) = {
+    index == 0 or index > 128 or mem[8484:le32] == 0 or mem[8484:le32] >= 9 => 0;
+    frame = mem[8472:le32];
+    at > frame+640 => 0;
+    square := 0;
+    edge := 0;
+    positive := 1;
+    seen := 0;
+    facts [p=frame+5] = {
+        p >= here() or opcode(p) == 70 => {
+            small = { square != 0 => 2; 0; };
+            small + (positive & seen);
+        }
+        p > frame+640 => 0;
+        op = opcode(p);
+        arg = operand(p);
+        op == 99 or op == 65 and (arg & 255) == index or op == 83 and arg == index => 0;
+        when op == 115 and arg == index {
+            seen -> 1;
+            // The value is a positive constant, or its final step
+            // adds a positive constant and must have succeeded.
+            literal = p >= frame+10 and opcode(p-5) == 105 and operand(p-5) != 0;
+            increment = p >= frame+15 and opcode(p-10) == 105 and operand(p-10) != 0 and following(p-10) == 141;
+            when !literal and !increment or following(p-5) != 115 { positive -> 0; }
+            when p < at { square -> 0; }
+        }
+        when op == 74 or op == 90 {
+            when p < at and arg > edge { edge -> arg; }
+            when p >= at and arg <= at and arg > square { square -> 0; }
+        }
+        when op == 143 and p < at and p >= frame+15 and edge <= p-10
+            and scanOp(p-10,0,103,index) and scanOp(p-5,0,103,index) {
+            square -> p-10;
+        }
+        next p+5;
+    };
+    facts;
+}
+// Consecutive scalar arguments f(i), f(i+1), ... must still execute
+// in order. Keep the cursor and remaining count in the next result's
+// own stack slot across BL. Do not evaluate an overflowing argument
+// before all preceding calls, or increment past the last one.
+armPinCallRun(at,index) = {
+    mem[8484:le32] != 0 or mem[8705] != 0 or at+90 > here() or following(at) != 99 => false;
+    frame = operand(at+5);
+    frame == mem[8640:le32] or operand(frame) >> 8 != 1 => false;
+    op = opcode(at+20);
+    op != 43 and op != 141 => false;
+    count [n = 1] = {
+        p = at+n*20-10;
+        n == 64 or following(p-5) != 103 or operand(p) != index
+            or following(p) != 105 or operand(p+5) != n
+            or following(p+5) != op or following(p+10) != 99 or operand(p+15) != frame => n;
+        next n+1;
+    };
+    count < 5 => false;
+    abi = mem[labelBase()+4+frame];
+    input = { abi >= 9 => 0; abi >= 2 => 11; 3; };
+    do armSpill();
+    do armLocal(103,index,input);
+    do armLiteral(1,count);
+    begin = position();
+    do word32(0x29be_07e0 + input);
+    delta = ((destination(frame) -% position()) >> 2) & 0x03ff_ffff;
+    do word32(0x9400_0000 + delta);
+    argReg = { input == 0 => 2; input; };
+    do word32(0x2940_07e0 + argReg);
+    do word32(0xf900_03e0);
+    do word32(0x7100_0421);
+    done = position(); do word32(0);
+    do word32(0x3100_0400 + argReg*32 + input);
+    when op == 141 { do armTrap(71,0x5400_0002,0x5400_0003); }
+    do word32(0x1800_0000 - (position()-begin)/4);
+    do image32(done,0x5400_0000 + (position()-done)*8);
+    do combine(count*4-3);
+    true;
+}

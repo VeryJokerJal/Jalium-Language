@@ -1,0 +1,459 @@
+
+// Recognize a complete, immutable displacement table. A byte table has
+// 256 entries. A halfword table includes four trailing bytes because its
+// portable expression reads a full word and masks the high half.
+wordMapShape(frame) = {
+    frame + 55 > here() or opcode(frame) != 70 => 0;
+    shape = operand(frame);
+    shape != 256 and shape != 65792 => 0;
+    opcode(frame + 5) != 103 or operand(frame + 5) != 129 => 0;
+    opcode(frame + 10) != 105 or operand(frame + 10) != 255 or opcode(frame + 15) != 38 => 0;
+    scaled = opcode(frame + 25) == 5;
+    shift = { scaled => operand(frame + 20); 0; };
+    scaled and (opcode(frame + 20) != 105 or shift == 0 or shift > 2) => 0;
+    half = shift == 1;
+    data = { scaled => frame + 30; frame + 20; };
+    opcode(data) != 105 or opcode(data + 5) != 43 or operand(data + 10) != 0x8020 => 0;
+    base = operand(data);
+    size = { half => 516; 256 << shift; };
+    textBytes() < size or base -% tableBase() > textBytes() - size => 0;
+    scaled and opcode(data + 10) != 111 => 0;
+    when half {
+        opcode(data + 15) != 105 or operand(data + 15) != 65535
+            or opcode(data + 20) != 38 => 0;
+    }
+    !scaled and opcode(data + 10) != 108 => 0;
+    bias = { half => data + 25; data + 15; };
+    add = opcode(bias) == 105;
+    add and opcode(bias + 5) != 43 => 0;
+    p = { add => bias + 10; bias; };
+    p + 10 >= here() or opcode(p) != 103 or operand(p) != 129 or opcode(p + 5) != 43 => 0;
+    returnsStatus = shape >= 65536;
+    returnsStatus and (opcode(p + 10) != 105 or operand(p + 10) != 0) => 0;
+    last = { returnsStatus => p + 15; p + 10; };
+    last >= here() or opcode(last) != 82 or operand(last) != shape >> 8 => 0;
+    mem[Flow.work + 64:le32] -> base;
+    extra = { add => operand(bias); 0; };
+    mem[Flow.work + 68:le32] -> extra;
+    1 << shift;
+}
+// In the common case the result addition itself tests for overflow.
+// Otherwise each row contains the result delta and the displacement
+// for the highest checked prefix. Its carry chooses between result and
+// status 75. This covers a failed probe even if the stored value fits.
+// For a checked feedback loop, X12 addresses the low result bytes.
+// W15 can begin the next lookup as soon as the current carry is known.
+// X16 addresses the prefix guards when success needs a second sum.
+// Unlike the plain map, the low path must also select 75 on failure.
+armGuardedWords(n, width, prior, baseBits) = {
+    // Up to three scalar leftovers follow the full result directly.
+    // They have no next group to prefetch a projected low byte for.
+    feedback = n > 1 and width > 32 and prior != 0;
+    // Preload the independent input bytes. In a feedback loop, issue
+    // both full-word loads before the low-byte projection. The carry
+    // then selects the result and the next key without an extra mask.
+    when feedback {
+        each i < n { do word32(0x39400104 + i * 4097); }
+    }
+    each i < n {
+        delta = { !feedback => 4 + i; width == 64 => 17; 14; };
+        when feedback {
+            do word32(0x4a0f0084 + i * 33);
+            when width == 64 { do word32(0xb8645a0e + i * 65536); }
+            do word32(0xb8645960 + baseBits + i * 65536 + delta);
+            do word32(0x3864498f + i * 65536);
+        }
+        when prior != 0 {
+            prev = { i == 0 => 3; i - 1; };
+            src = { i == 3 => 10; i; };
+            do word32(0x4a000000 + i + src * 32 + prev * 65536);
+        }
+        when width == 32 {
+            // ADD Xd, X11, Wi, UXTB #3 and one pair load per row.
+            do word32(0x8b200d64 + baseBits + i * 65537);
+            do word32(0x29403884 + i * 33);
+        }
+        when width != 32 and !feedback {
+            // A second caller may use the same table without feedback.
+            do word32(0x12001c04 + i * 33);
+            when width == 64 { do word32(0xb8645a0e + i * 65536); }
+            do word32(0xb8645964 + baseBits + i * 65537);
+        }
+        // A shared guard uses ADDS on the result. Otherwise CMN on
+        // the prefix must feed the selects across a flag-preserving ADD.
+        when width == 16 or width == 48 { do word32(0x2b000000 + i * 33 + delta * 65536); }
+        when width == 32 or width == 64 {
+            do word32(0x2b0e001f + i * 32);
+            do word32(0x0b000000 + i * 33 + delta * 65536);
+        }
+        dst = { n == 1 and prior != 0 => 3; i; };
+        do word32(0x1a8021a0 + i * 65536 + dst);
+        when feedback { do word32(0x1a8f21af); }
+    }
+    0;
+}
+// Use separate address and result registers for four independent
+// words. The scalar tail has the same operation and no speculative load.
+armMapGroup(n, width, bias, mask, prior, baseBits) = {
+    when n == 1 { do word32(0xb9400100); }
+    when n == 4 {
+        do word32(0x29400500);
+        high = { prior != 0 => 0x29412902; 0x29410d02; };
+        do word32(high);
+    }
+    load = { width == 4 => 0xb8605964; width == 2 => 0x78605964; 0x38604964; };
+    when width > 8 { do armGuardedWords(n, width, prior, baseBits); }
+    when width <= 8 { each i < n {
+        // With feedback the byte load can start in parallel with the
+        // full word. Independent items instead keep the low byte in a
+        // register to leave the load ports free for their table reads.
+        when width == 8 { do word32(0x39400104 + i * 4097); }
+        when width != 8 { do word32(0x12001c04 + i * 33); }
+    } }
+    when width < 8 {
+        each i < n { do word32(load + baseBits + 4 * 65536 + i * 65537); }
+        when mask != 0xffff_ffff {
+            each i < n { do word32(0x12000000 + mask + i * 33); }
+        }
+        when bias != 0 { each i < n { do word32(0x0b0c0000 + i * 33); } }
+        each i < n { do word32(0x0b040000 + i * 65569); }
+    }
+    when width == 8 {
+        // W15 carries the low byte ahead of W3. The next lookup can
+        // issue while the full result of the preceding word is pending.
+        each i < n {
+            do word32(0x4a0f0084 + i * 33);
+            do word32(0x3864498f + i * 65536);
+            do word32(0xb8645964 + baseBits + i * 65537);
+        }
+        each i < n {
+            // W3 holds the previous group until the final word, whose
+            // input is in W10. The result is already in the loop register.
+            prev = { i == 0 => 3; i - 1; };
+            src = { i == 3 => 10; i; };
+            do word32(0x4a000000 + i + src * 32 + prev * 65536);
+            do word32(0x12000000 + mask + i * 33);
+            dst = { n == 1 => 3; i; };
+            do word32(0x0b040000 + i * 65568 + dst);
+        }
+    }
+    n == 1 and prior != 0 => word32(0xb8004503);
+    n == 1 => word32(0xb8004500);
+    do word32(0x29010d02);
+    word32(0x28820500);
+}
+armMapEmit(limit, region, width, prior, mask, test:bool, cleared:bool) = {
+    count = { armPinned(limit) => armEntryReg(limit); do armLocal(103, limit, 9); 9; };
+    when test { do armBounds(count, bufferSize(region) / 4 + 1); }
+    do armAddress(8, bufferBase(region));
+    // X28 already points at the first private table. All table
+    // addresses below are encoded relative to X11 by default.
+    offset = mem[Flow.work + 64:le32];
+    baseBits = {
+        offset == 0 and nativeTables() => (28 - 11) * 32;
+        do armTableAddress(11, offset);
+        0;
+    };
+    bias = mem[Flow.work + 68:le32];
+    when bias != 0 { do armLiteral(12, bias); }
+    when prior != 0 and !cleared { do armLocal(103, prior, 3); }
+    when cleared { do armLiteral(3, 0); }
+    when width == 8 { do word32(0x9110016c + baseBits); do word32(0x12001c6f); }
+    when width > 8 { do armLiteral(13, 75); }
+    when width == 64 { do word32(0x91100170 + baseBits); }
+    // Bias the counter once. The subtract at the back edge supplies
+    // the condition, and adding four restores exactly the 0..3 tail.
+    do word32(0x71001009 + count * 32);
+    skip = position();
+    do word32(0);
+    when width > 32 and prior != 0 {
+        do word32(0x9100016c + baseBits + (width - 32) * 65536);
+        do word32(0x12001c6f);
+    }
+    start = position();
+    do armMapGroup(4, width, bias, mask, prior, baseBits);
+    do word32(0x71001129);
+    do word32(0x54000002 + (((start -% position()) >> 2) & 0x7ffff) * 32);
+    do image32(skip, 0x54000003 + (position() - skip) * 8);
+    do word32(0x11001129);
+    tail = position();
+    do word32(0);
+    do armMapGroup(1, width, bias, mask, prior, baseBits);
+    do word32(0x71000529);
+    do word32(0x54000001 + (((tail + 4 -% position()) >> 2) & 0x7ffff) * 32);
+    do image32(tail, 0x34000009 + (position() - tail) * 8);
+    prior != 0 and !cleared => armLocal(115, prior, 3);
+    0;
+}
+// RDI walks complete little-endian words, RSI addresses the immutable
+// table and ECX counts remaining words. A single range check covers the
+// whole loop. With feedback, EAX and EDX carry the full and low results
+// independently, so the next index does not wait for the full-word add.
+xMapEmit(limit, region, width, prior, mask, test:bool, cleared:bool) = {
+    do xLocal(0x8b, 1, limit);
+    when test {
+        do word16(0xf981); do word32(bufferSize(region) / 4 + 1);
+        do xTrap(71, 3);
+    }
+    do word16(0xc985); do word16(0x74);
+    empty = position();
+    do word16(0x8d49); do byte8(0xbf); do word32(bufferBase(region));
+    base = { nativeTables() => 0xb6; 0xb7; };
+    do word16(0x8d49); do byte8(base); do word32(mem[Flow.work + 64:le32]);
+    bias = mem[Flow.work + 68:le32];
+    when prior != 0 and !cleared { do xLocal(0x8b, 0, prior); }
+    when cleared { do word16(0xc031); }
+    when width == 8 { do word16(0xb60f); do byte8(0xd0); }
+    when width > 8 { do word16(0xb841); do word32(75); }
+    start = position();
+    when width > 8 {
+        when prior == 0 { do word16(0x078b); }
+        when prior != 0 { do word16(0x0733); }
+        do word16(0xb60f); do byte8(0xd0);
+        when width == 16 {
+            do word16(0x0403); do byte8(0x96);
+        }
+        when width == 32 {
+            do word16(0x8941); do byte8(0xc1);
+            do word16(0x0403); do byte8(0xd6);
+            do word32(0xd64c0344); do byte8(4);
+        }
+        do word32(0xc0420f41);
+    }
+    when width < 8 {
+        do word16(0x078b);
+        do word16(0xb60f); do byte8(0xd0);
+        when mask != 0xffff_ffff { do byte8(0x25); do word32(mask); }
+        when width == 4 { do word16(0x0403); do byte8(0x96); }
+        when width == 2 { do word32(0x5614b70f); do word16(0xd001); }
+        when width == 1 { do word32(0x1614b60f); do word16(0xd001); }
+        when bias != 0 { do xSmallImm(5, bias); }
+    }
+    when width == 8 {
+        do word32(0x07b60f44);
+        do word16(0x3344); do byte8(0xc2);
+        do word32(0x94b60f42); do byte8(6); do word32(1024);
+        do word16(0x0733);
+        do byte8(0x25); do word32(mask);
+        do word32(0x86040342);
+    }
+    do word16(0x0789); do word32(0x04c78348);
+    do word16(0xc9ff); do byte8(0x75);
+    do byte8(start -% position() -% 1);
+    when prior != 0 and !cleared { do xLocal(0x89, 0, prior); }
+    position() - empty > 127 => stop 70;
+    mem[Layout.image + empty - 1] -> position() - empty;
+    0;
+}
+
+// Only private checked translations carry this region tag. A status
+// recovery is eligible when the result on failure is the status itself.
+// Other handlers can have arbitrary effects and must run as written.
+wordGuardKey(p, shift) = opcode(p) == 103 and operand(p) == 129
+    and opcode(p + 5) == 105 and operand(p + 5) == 255 and opcode(p + 10) == 38
+    and opcode(p + 15) == 105 and operand(p + 15) == shift and opcode(p + 20) == 5
+    and opcode(p + 25) == 105 and opcode(p + 30) == 43;
+wordGuardShape(frame, call) = {
+    frame + 60 >= here() or operand(frame) != 65792 => 0;
+    base = operand(frame + 30);
+    split = opcode(frame + 40) == 105;
+    keyAt = { split => frame + 50; frame + 40; };
+    key = operand(keyAt);
+    low = key == 0x38020 and isArm();
+    !low and key != 0x28020 => 0;
+    shift = { split and !low => 3; 2; };
+    !wordGuardKey(frame + 5, shift) => 0;
+    when split {
+        gapBytes = { low => 1024; 4; };
+        frame + 125 >= here() or operand(frame + 40) != gapBytes or opcode(frame + 45) != 43 => 0;
+        opcode(frame + 50) != 111 => 0;
+        opcode(frame + 55) != 103 or operand(frame + 55) != 129 => 0;
+        opcode(frame + 60) != 144 or opcode(frame + 65) != 100 => 0;
+        !wordGuardKey(frame + 70, shift) or operand(frame + 95) != base => 0;
+    }
+    start = { split => frame + 105; frame + 40; };
+    plus = { split => 43; 144; };
+    opcode(start) != 111 or operand(start) != key or opcode(start + 5) != 103 or operand(start + 5) != 129 => 0;
+    sum = start + 10;
+    opcode(sum) != plus or opcode(sum + 5) != 105 or operand(sum + 5) != 0 or opcode(sum + 10) != 82 or operand(sum + 10) != 257 => 0;
+    bytes = { split => 2048; 1024; };
+    size = { low => bytes + 256; bytes; };
+    textBytes() < size or base -% tableBase() > textBytes() - size or call + 70 >= here() => 0;
+    status = operand(call + 5);
+    value = operand(call + 10);
+    status == value or opcode(call + 10) != 115 or opcode(call + 15) != 103 or operand(call + 15) != status => 0;
+    opcode(call + 20) != 90 or (operand(call + 20) & 0x7fff_ffff) != call + 35 => 0;
+    opcode(call + 25) != 103 or operand(call + 25) != status => 0;
+    opcode(call + 30) != 115 or operand(call + 30) != value or opcode(call + 35) != 103 or operand(call + 35) != value => 0;
+    opcode(call + 40) != 115 or operand(call + 40) != status => 0;
+    mem[Flow.work + 64:le32] -> base;
+    mem[Flow.work + 68:le32] -> 0;
+    // 16 and 32 are ordinary delta and interleaved delta/guard.
+    // The other two formats also carry an explicit low byte projection.
+    low and split => 64;
+    low => 48;
+    split => 32;
+    16;
+}
+
+wordMapLoop(at, index, arm:bool, source) = {
+    at < 10 or at + 100 >= here() or mem[8705] != 0 => false;
+    opcode(at - 10) != 105 or operand(at - 10) != 0 or opcode(at - 5) != 115 => false;
+    operand(at - 5) != index or mem[labelBase() + at - 1] == 1 => false;
+    opcode(at + 5) != 103 or opcode(at + 10) != 60 or opcode(at + 15) != 90 => false;
+    limit = operand(at + 5);
+    limit == index or opcode(at + 20) != 103 or operand(at + 20) != index => false;
+    opcode(at + 25) != 105 or operand(at + 25) != 2 or opcode(at + 30) != 5 => false;
+    opcode(at + 35) != 115 or opcode(at + 40) != 103 or operand(at + 40) != operand(at + 35) => false;
+    region = operand(at + 45);
+    opcode(at + 45) != 111 or region >= 32 or stride(region) != 1 or isList(region) => false;
+    opcode(at + 50) != 115 or opcode(at + 55) != 103 or operand(at + 55) != operand(at + 50) => false;
+    feedback = opcode(at + 60) == 103;
+    when feedback {
+        at + 120 >= here() or opcode(at + 65) != 94 or operand(at + 60) == 0 => false;
+    }
+    prior = { feedback => operand(at + 60); 0; };
+    input = { feedback => at + 70; at + 60; };
+    bounded = opcode(input) == 105;
+    bounded and opcode(input + 5) != 38 => false;
+    bits = { bounded => operand(input); 0xffff_ffff; };
+    (bits & 255) != 255 => false;
+    keep = { feedback => bits & 0xffff_ff00; bits; };
+    mask = { arm => armMask(keep); keep; };
+    mask == 0xffff_ffff and keep != 0xffff_ffff => false;
+    callAt = { bounded => input + 10; input; };
+    callAt + 35 >= here() or opcode(callAt) != 99 => false;
+    frame = operand(callAt);
+    caught = opcode(callAt + 5) == 115 and operand(frame) == 65792;
+    caught and bounded => false;
+    width = {
+        caught => wordGuardShape(frame, callAt);
+        feedback => {
+            address = lookupBody(frame);
+            address == 0 => 0;
+            mem[Flow.work + 64:le32] -> address - 1;
+            mem[Flow.work + 68:le32] -> 0;
+            8;
+        }
+        wordMapShape(frame);
+    };
+    width == 0 => false;
+    checked = operand(frame) > 65535;
+    checked and !caught and opcode(callAt + 5) != 126 => false;
+    pos = { caught => callAt + 40; checked => callAt + 10; callAt + 5; };
+    opcode(pos) != 115 => false;
+    when feedback {
+        opcode(pos + 5) != 103 or operand(pos + 5) != operand(pos) => false;
+        opcode(pos + 10) != 115 or operand(pos + 10) != prior => false;
+    }
+    save = { feedback => pos + 15; pos + 5; };
+    opcode(save) != 103 or operand(save) != operand(at + 35) => false;
+    opcode(save + 5) != 103 or operand(save + 5) != operand(pos) => false;
+    opcode(save + 10) != 112 or operand(save + 10) != region => false;
+    opcode(save + 15) != 65 or operand(save + 15) != 256 + index => false;
+    back = save + 20;
+    back >= here() or opcode(back) != 74 or (operand(back) & 0x7fff_ffff) != at
+        or (operand(at + 15) & 0x7fff_ffff) != back + 5 => false;
+    address = operand(at + 35);
+    value = operand(at + 50);
+    result = operand(pos);
+    address == index or value == index or result == index or address == limit or value == limit or result == limit => false;
+    address == value or address == result => false;
+    when feedback {
+        prior == index or prior == limit or prior == value or prior == result or prior == address => false;
+    }
+    mem[Flow.opaque] -> 0;
+    each i < 64 { mem[Flow.outside + 4 * i:le32] -> 0; }
+    !flowClosed(at, back) or flowExternal(index) or flowExternal(address) or flowExternal(value) or flowExternal(result) => false;
+    when caught {
+        tempSlot = operand(callAt + 10);
+        tempSlot == index or tempSlot == limit or tempSlot == address or tempSlot == prior or flowExternal(tempSlot) => false;
+    }
+    test = extentLimit(at - 10, limit, bufferSize(region) / 4) != 0xffff_ffff;
+    // A private bound copied from a live local and the zero index
+    // need no physical stores when the entire loop is emitted here.
+    source != 0 and flowExternal(limit) => false;
+    count = { source != 0 => source; limit; };
+    // A later invocation might rely on the preceding answer. Omit
+    // the final store only with a dominating reset on every path.
+    cleared = prior != 0 and !flowExternal(prior) and extentLimit(at - 10, prior, 0) == 0xffff_ffff;
+    when arm { do armMapEmit(count, region, width, prior, mask, test, cleared); }
+    when !arm { do xMapEmit(count, region, width, prior, mask, test, cleared); }
+    do foldedCall(frame);
+    span = { source == 0 => back - at; back - at + 20; };
+    do combine(span / 5);
+    true;
+}
+
+wordMapStart(at, source, arm:bool) = {
+    source == 0 or at + 120 >= here() or following(at) != 115 or following(at + 5) != 105
+        or following(at + 10) != 115 or opcode(at + 20) != 103
+        or mem[labelBase() + 24 + at] != 1 or operand(at + 5) != operand(at + 25) => false;
+    wordMapLoop(at + 20, operand(at + 20), arm, source);
+}
+
+// A checked private map whose result and peak are packed together.
+// Both the partial carry check and the success value are observable.
+// Prove the entire straight-line frame before replacing its stack
+// operations. This shape is emitted only after whole-program analysis.
+armPackedMap(frame,shape) = {
+    !nativeTables() or frame == entry() or shape != 65794 and shape != 65792 or frame+85 > here() => false;
+    split = shape == 65794;
+    !scanOp(frame,1,103,129) or !scanOp(frame,2,105,255) or !scanOp(frame,3,38,0)
+        or opcode(frame+20) != 105 or !scanOp(frame,5,5,0) or opcode(frame+30) != 105
+        or !scanOp(frame,7,43,0) or !scanOp(frame,8,111,0x8020) => false;
+    scale = operand(frame+20);
+    scale != 1 and scale != 2 => false;
+    half = scale == 1;
+    shift = { half => 15; 24; };
+    bytes = { half => 516; 1024; };
+    offset = operand(frame+30);
+    textBytes() < bytes or offset > textBytes()-bytes => false;
+    p = frame+45;
+    temp = { half and split => p+10; p; };
+    maskAt = { split => temp+40; p; };
+    maskAt+40 > here() => false;
+    when split {
+        half and (!scanOp(p,0,105,65535) or !scanOp(p,1,38,0)) => false;
+        !scanOp(temp,0,115,1) or !scanOp(temp,1,103,1) or !scanOp(temp,2,105,shift)
+            or !scanOp(temp,3,6,0) or !scanOp(temp,4,105,8) or !scanOp(temp,5,5,0)
+            or !scanOp(temp,6,115,2) or !scanOp(temp,7,103,1) => false;
+    }
+    !scanOp(maskAt,0,105,(1<<shift)-1) or !scanOp(maskAt,1,38,0) => false;
+    biased = opcode(maskAt+10) == 105;
+    bias = { biased => operand(maskAt+10); 0; };
+    biased and !scanOp(maskAt,3,43,0) => false;
+    q = { biased => maskAt+20; maskAt+10; };
+    addAt = { split => q+10; q; };
+    finish = { split => addAt+30; addAt+20; };
+    finish+10 > here() or finish+10 < here() and opcode(finish+10) != 70 => false;
+    split and (!scanOp(q,0,103,2) or !scanOp(q,1,43,0)
+        or !scanOp(addAt,4,103,2) or !scanOp(addAt,5,45,0)) => false;
+    !scanOp(addAt,0,103,129) or !scanOp(addAt,1,105,0xffff_ff00) or !scanOp(addAt,2,38,0)
+        or !scanOp(addAt,3,144,0) or !scanOp(finish,0,105,0) or !scanOp(finish,1,82,257) => false;
+
+    // The small-frame ABI already passes this single word in W3.
+    // X28 addresses only the compiler's immutable table bytes.
+    src = { offset == 0 => 28; do armTableAddress(1,offset); 1; };
+    do word32(0x1200_1c60);
+    load = { half => 0x7860_5800; 0xb860_5800; };
+    do word32(load + src*32);
+    do word32(0x1200_0063 + armMask(0xffff_ff00));
+    when split { do word32(0x5300_7c02 + shift*65536); }
+    do word32(0x1200_0000 + (shift-1)*1024);
+    when bias != 0 {
+        bits = armOffset(bias);
+        when bits != 0xffff_ffff { do word32(0x1100_0000 + bits); }
+        when bits == 0xffff_ffff { do armLiteral(1,bias); do word32(0x0b01_0000); }
+    }
+    when split { do word32(0x0b02_2000); }
+    do word32(0x2b00_0063);
+    // SUB leaves NZCV intact. Only ADDS on the peak decides failure.
+    when split { do word32(0x4b02_2063); }
+    do word32(0x5280_0964);
+    do word32(0x1a9f_3063);
+    do word32(0x1a9f_2084);
+    do word32(0xd65f_03c0);
+    do combine((finish+5-frame)/5);
+    true;
+}

@@ -1,0 +1,93 @@
+module Net.Tcp {
+    use System;
+    use Tasks;
+    use IO.Stream;
+
+    record Socket(key);
+    loopback = 0x7f000001;
+    readable = 1;
+    writable = 2;
+    _check(n)? noalloc = {
+        n==tcp.again => fail System.retry;
+        n==tcp.error => fail System.ioError;
+        n==0xfffffffd => fail System.unsupported;
+        n;
+    }
+    listen(address,port)? noalloc = {
+        port>65535 => fail System.invalid;
+        Socket(_check(tcp.listen(address,port))?);
+    }
+    port(server:Socket)? noalloc = _check(tcp.port(server.key))?;
+    close(s:Socket)? noalloc = _check(tcp.close(s.key))?;
+    dispose(s:Socket) noalloc = close(s) catch e=>e;
+    accept(server:Socket)? noalloc = Socket(_check(tcp.accept(server.key))?);
+    poll(s:Socket,event,ms)? noalloc = {
+        event!=readable and event!=writable or ms>0x7fffffff => fail System.invalid;
+        _check(tcp.poll(s.key,event,ms))?;
+    }
+    wait(s:Socket,event,limit:Tasks.Deadline)? noalloc = {
+        ms=Tasks.left(limit)?;
+        ms==0 => fail Tasks.timedOut;
+        ready=poll(s,event,ms) catch e=>e;
+        ready==System.retry => next s,event,limit;
+        ready==0 => fail Tasks.timedOut;
+        ready!=1 => fail ready;
+        1;
+    }
+    beginConnect(address,port)? noalloc = {
+        port==0 or port>65535 => fail System.invalid;
+        Socket(_check(host(8,address,port))?);
+    }
+    finishConnect(s:Socket)? noalloc = {
+        poll(s,writable,0)?==0 => fail System.retry;
+        _check(host(9,s.key))?;
+    }
+    _finish(s:Socket,limit:Tasks.Deadline)? noalloc = {
+        do wait(s,writable,limit)?;
+        _check(host(9,s.key))?;
+    }
+    connect(address,port,limit:Tasks.Deadline)? noalloc = {
+        Tasks.left(limit)?==0 => fail Tasks.timedOut;
+        s=beginConnect(address,port)?;
+        status=_finish(s,limit) catch e=>e;
+        when status!=0 { do dispose(s); }
+        status!=0 => fail status;
+        s;
+    }
+    shutdownWrite(s:Socket)? noalloc = _check(host(10,s.key))?;
+    readInto(s:Socket,edit dst:[u8])? noalloc = {
+        n=_check(tcp.recv(s.key,edit dst))?;
+        n==0 and dst.size!=0 => fail System.ended;
+        n>dst.size => fail System.ioError;
+        n;
+    }
+    writeSome(s:Socket,src:[u8])? noalloc = {
+        n=_check(tcp.send(s.key,src))?;
+        n>src.size or n==0 and src.size!=0 => fail System.ioError;
+        n;
+    }
+    readFully(s:Socket,edit dst:[u8],limit:Tasks.Deadline) noalloc [at=0] = {
+        at==dst.size => Stream.Progress(at,0);
+        ready=wait(s,readable,limit) catch e=>e;
+        ready!=1 => Stream.Progress(at,ready);
+        n=readInto(s,edit dst[at..dst.size]) catch e=>e;
+        n==System.retry => next at;
+        n==System.ended and at>0 => Stream.Progress(at,System.truncated);
+        n>=0x80000000 => Stream.Progress(at,n);
+        next at+n;
+    }
+    writeFully(s:Socket,src:[u8],limit:Tasks.Deadline) noalloc [at=0] = {
+        at==src.size => Stream.Progress(at,0);
+        ready=wait(s,writable,limit) catch e=>e;
+        ready!=1 => Stream.Progress(at,ready);
+        n=writeSome(s,src[at..src.size]) catch e=>e;
+        n==System.retry => next at;
+        n>=0x80000000 => Stream.Progress(at,n);
+        next at+n;
+    }
+    writeAll(s:Socket,src:[u8],limit:Tasks.Deadline)? noalloc = {
+        r=writeFully(s,src,limit);
+        r.error!=0 => fail r.error;
+        r.count;
+    }
+}

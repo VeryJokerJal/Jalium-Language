@@ -1,0 +1,59 @@
+// Unaligned owners bracket an array of five 32-bit fields. Traps must
+// leave adjacent owners intact. Mode 9 inspects state after a trapped call.
+record Row(a, b, c, d, e);
+buffer unused[137]:Row;
+buffer guard[1];
+buffer rows[8]:Row;
+buffer tail[2]:u32;
+buffer mirror[8]:Row;
+buffer count[1]:u32;
+
+tick() = {
+    n = count[0];
+    count[0] -> n + 1;
+    n;
+}
+
+dump() = {
+    write guard[0];
+    each i < rows.size {
+        r = rows[i];
+        write r.a;
+        write r.b;
+        write r.c;
+        write r.d;
+        write r.e;
+    }
+    write tail[0];
+    write tail[1];
+    write count[0];
+    0;
+}
+
+main = {
+    mode = read;
+    mode == 9 => dump();
+    count[0] -> 0;
+    guard[0] -> 201;
+    tail[0] -> 202;
+    tail[1] -> 203;
+    each i < rows.size {
+        n = i * 5;
+        rows[i] -> Row(n, n + 1, n + 2, n + 3, n + 4);
+    }
+    mode == 0 => { copy rows[read..read] into rows[read]; dump(); }
+    mode == 1 => {
+        rows[tick()] -> Row(tick(), tick(), tick(), tick(), tick());
+        v = rows[tick()];
+        rows[tick()].e -> v.c;
+        dump();
+    }
+    mode == 2 => { rows[rows.size] -> Row(1, 2, 3, 4, 5); dump(); }
+    mode == 3 => { rows[0x80000000].a -> 10; dump(); }
+    mode == 4 => { r = rows[0xffff_ffff]; r.e; }
+    mode == 5 => { rows[rows.size].e; }
+    mode == 6 => { copy rows into mirror; rows[0] -> mirror[7]; dump(); }
+    mode == 7 => { tail[2] -> 0; dump(); }
+    mode == 8 => { copy rows[0..1] into rows[0x80000000]; dump(); }
+    stop 65;
+}

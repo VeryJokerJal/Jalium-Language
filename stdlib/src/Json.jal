@@ -1,0 +1,300 @@
+module Serialization.Json {
+    use Memory;
+    use Text;
+    use Encoding;
+    use Convert;
+    use System;
+
+    // Bytes 0..3: depth, grammar expectation, lexical mode, digit count.
+    // Words 4,8,12: UTF-8 decoder, hex accumulator, high surrogate.
+    // The following 64 bytes hold parent continuations. The second half
+    // snapshots the state so a rejected chunk can be retried.
+    stateSize = 160;
+    maxDepth = 64;
+    _words = "truefalsenull";
+    _hex = "0123456789abcdef";
+    _space(c) noalloc = c==32 or c==9 or c==10 or c==13;
+    _digit(c) noalloc = c>=48 and c<=57;
+    _hexDigit(c)? noalloc = {
+        _digit(c) => c-48;
+        (c|32)>=97 and (c|32)<=102 => (c|32)-87;
+        fail 65;
+    }
+    _escape(c)? noalloc = {
+        c==34 or c==92 or c==47 => c;
+        c==98 => 8;
+        c==102 => 12;
+        c==110 => 10;
+        c==114 => 13;
+        c==116 => 9;
+        fail 65;
+    }
+    // Zero denotes the delimiter following an accepting number.
+    _accept(m) noalloc = m==11 or m==12 or m==14 or m==17;
+    _number(m,c)? noalloc = {
+        m==10 or m==0 => {
+            m==0 and c==45 => 10;
+            c==48 => 11;
+            _digit(c) => 12;
+            fail 65;
+        }
+        _digit(c) => {
+            m==11 => fail 65;
+            m==12 => 12;
+            m<=14 => 14;
+            17;
+        }
+        (m==11 or m==12) and c==46 => 13;
+        (m==11 or m==12 or m==14) and (c|32)==101 => 15;
+        m==15 and (c==43 or c==45) => 16;
+        _accept(m) => 0;
+        fail 65;
+    }
+    _checkNumber(src:[u8])? noalloc = {
+        mode:=0;
+        each c in src {
+            m=_number(mode,c)?;
+            m==0 => fail 65;
+            mode -> m;
+        }
+        !_accept(mode) => fail 65;
+        0;
+    }
+    parseBigInt(src:[u8])? = {
+        do _checkNumber(src)?;
+        Convert.parseBigInt(src)?;
+    }
+    parseDecimal(src:[u8])? = {
+        do _checkNumber(src)?;
+        Convert.parseDecimal(src)?;
+    }
+    writeBigInt(edit dst:[u8],value:Memory.BigInt)? noalloc = Convert.formatBigIntInto(edit dst,value)?;
+    writeDecimal(edit dst:[u8],value:Memory.Decimal)? noalloc = Convert.formatDecimalInto(edit dst,value)?;
+
+    // Returns a Unicode scalar, 0x110000 while pending, or 0x110001 at
+    // the closing quote. No lone surrogate or raw control byte is legal.
+    _string(edit s:[u8],c)? noalloc = {
+        mode=s[2];
+        mode==1 => {
+            utf=s[4:le32];
+            utf<=0x10ffff and c==34 => 0x110001;
+            when utf<=0x10ffff and c==92 { s[2] -> 2; }
+            s[2]==2 => 0x110000;
+            c<32 => fail 65;
+            cp=Text.decode(utf,c)?;
+            s[4:le32] -> cp;
+            cp>0x10ffff => 0x110000;
+            cp;
+        }
+        mode==4 => {
+            c!=92 => fail 65;
+            s[2] -> 5;
+            0x110000;
+        }
+        mode==2 or mode==5 => {
+            c==117 => {
+                hexMode={mode==2 => 3;6;};
+                s[2] -> hexMode;
+                s[3] -> 0;
+                s[8:le32] -> 0;
+                0x110000;
+            }
+            mode==5 => fail 65;
+            s[2] -> 1;
+            _escape(c)?;
+        }
+        cp=s[8:le32]*16+_hexDigit(c)?;
+        s[8:le32] -> cp;
+        s[3] -> s[3]+1;
+        s[3]<4 => 0x110000;
+        s[2] -> 1;
+        mode==6 => {
+            cp<0xdc00 or cp>=0xe000 => fail 65;
+            0x10000+(s[12:le32]-0xd800)*1024+(cp-0xdc00);
+        }
+        cp>=0xdc00 and cp<0xe000 => fail 65;
+        cp>=0xd800 and cp<0xdc00 => {
+            s[12:le32] -> cp;
+            s[2] -> 4;
+            0x110000;
+        }
+        cp;
+    }
+    _complete(edit s:[u8]) noalloc = {
+        s[2] -> 0;
+        want={s[0]==0 => 1; s[15+s[0]];};
+        s[1] -> want;
+        0;
+    }
+    // 0 value, 1 EOF, 2 first array item, 3 array separator,
+    // 4 first object key, 5 required key, 6 colon, 7 object separator.
+    _step(edit s:[u8],c)? noalloc = {
+        m=s[2];
+        m>0 and m<7 => {
+            cp=_string(edit s,c)?;
+            cp!=0x110001 => 0;
+            s[1]==4 or s[1]==5 => {s[2] -> 0; s[1] -> 6; 0;}
+            _complete(edit s);
+        }
+        m==7 => {
+            i=s[3];
+            i>=13 or c!=_words[i] => fail 65;
+            i==3 or i==8 or i==12 => _complete(edit s);
+            s[3] -> i+1;
+            0;
+        }
+        when m>=10 {
+            nextMode=_number(m,c)?;
+            nextMode!=0 => {s[2] -> nextMode; 0;}
+            do _complete(edit s);
+        }
+        _space(c) => 0;
+        want=s[1];
+        d=s[0];
+        c==93 and (want==2 or want==3) or c==125 and (want==4 or want==7) => {
+            d==0 => fail 65;
+            s[0] -> d-1;
+            _complete(edit s);
+        }
+        want==6 and c==58 => {s[1] -> 0; 0;}
+        want==3 and c==44 => {s[1] -> 0; 0;}
+        want==7 and c==44 => {s[1] -> 5; 0;}
+        c==34 and (want==0 or want==2 or want==4 or want==5) => {
+            s[2] -> 1;
+            s[4:le32] -> 0;
+            0;
+        }
+        want!=0 and want!=2 => fail 65;
+        c==91 or c==123 => {
+            d>=maxDepth => fail 75;
+            resume={c==91 => 3;7;};
+            s[16+d] -> resume;
+            s[0] -> d+1;
+            expected={c==91 => 2;4;};
+            s[1] -> expected;
+            0;
+        }
+        c==116 or c==102 or c==110 => {
+            s[2] -> 7;
+            literalAt={c==116 => 1; c==102 => 5; 10;};
+            s[3] -> literalAt;
+            0;
+        }
+        mode=_number(0,c)?;
+        s[2] -> mode;
+        0;
+    }
+    begin(edit state:[u8])? noalloc = {
+        state.size<stateSize => fail 75;
+        do Memory.fill(edit state[0..stateSize],0)?;
+        0;
+    }
+    feed(edit state:[u8],chunk:[u8])? noalloc = {
+        state.size<stateSize => fail 75;
+        state[0]>maxDepth => fail 65;
+        do Memory.move(edit state,80,0,80)?;
+        each c in chunk {
+            result=_step(edit state,c) catch e=>e;
+            result!=0 => {
+                do Memory.move(edit state,0,80,80)?;
+                fail result;
+            }
+        }
+        chunk.size;
+    }
+    finish(state:[u8])? noalloc = {
+        state.size<stateSize => fail 75;
+        state[0]==0 and (state[2]==0 and state[1]==1 or _accept(state[2])) => 0;
+        fail System.truncated;
+    }
+    validate(edit state:[u8],src:[u8])? noalloc = {
+        do begin(edit state)?;
+        do feed(edit state,src)?;
+        finish(state)?;
+    }
+    writeChunk(edit state:[u8],edit dst:[u8],src:[u8])? noalloc = {
+        src.size>dst.size => fail 75;
+        do feed(edit state,src)?;
+        Memory.copy(edit dst,src)?;
+    }
+    quoteInto(edit dst:[u8],src:[u8])? noalloc = {
+        !Text.validateUtf8(src) => fail 65;
+        need:=2;
+        each c in src {
+            n={c<32 => 6; c==92 or c==34 => 2; 1;};
+            need -> need+n;
+        }
+        need>dst.size => fail 75;
+        dst[0] -> 34;
+        at:=1;
+        each c in src {
+            when c<32 {
+                dst[at] -> 92;
+                dst[at+1] -> 117;
+                dst[at+2] -> 48;
+                dst[at+3] -> 48;
+                dst[at+4] -> _hex[c>>4];
+                dst[at+5] -> _hex[c&15];
+                at -> at+6;
+            }
+            when c>=32 {
+                when c==34 or c==92 { dst[at] -> 92; at -> at+1; }
+                dst[at] -> c;
+                at -> at+1;
+            }
+        }
+        dst[at] -> 34;
+        need;
+    }
+    _unquote(edit s:[u8],edit dst:[u8],src:[u8],emit:bool)? noalloc = {
+        do begin(edit s)?;
+        src.size<2 or src[0]!=34 => fail 65;
+        s[2] -> 1;
+        n:=0;
+        each i in 1..src.size {
+            cp=_string(edit s,src[i])?;
+            cp==0x110001 => {
+                i!=src.size-1 => fail 65;
+                n;
+            }
+            when cp<=0x10ffff {
+                when emit { do Encoding.encode(edit dst,n,cp,Encoding.utf8)?; }
+                k=Text.width(cp);
+                n -> n+k;
+            }
+        }
+        fail 65;
+    }
+    unquoteInto(edit scratch:[u8],edit dst:[u8],src:[u8])? noalloc = {
+        n=_unquote(edit scratch,edit dst,src,false)?;
+        n>dst.size => fail 75;
+        _unquote(edit scratch,edit dst,src,true)?;
+    }
+    // Pull one validated token from a contiguous view. Punctuation and
+    // keywords use their first byte, numbers use 48. end is exclusive.
+    record Token(kind,start,end);
+    stringToken = 34;
+    numberToken = 48;
+    readToken(edit scratch:[u8],src:[u8],offset)? noalloc = {
+        offset>src.size => fail 75;
+        start [i=offset] = { i==src.size or !_space(src[i]) => i; next i+1; };
+        start==src.size => fail System.ended;
+        first=src[start];
+        first==44 or first==58 or first==91 or first==93 or first==123 or first==125 => Token(first,start,start+1);
+        do begin(edit scratch)?;
+        do _step(edit scratch,first)?;
+        kind={first==45 or _digit(first) => numberToken;first;};
+        end [at=start+1] = {
+            scratch[1]==1 => at;
+            at==src.size => { do finish(scratch)?; at; }
+            c=src[at];
+            kind==numberToken and (_space(c) or c==44 or c==93 or c==125) => {
+                do finish(scratch)?;
+                at;
+            }
+            do _step(edit scratch,c)?;
+            next at+1;
+        };
+        Token(kind,start,end);
+    }
+}

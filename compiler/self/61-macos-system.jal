@@ -1,0 +1,64 @@
+// Standalone macOS system mode. JavaScriptCore executes the same Wasm
+// bytes as the browser target. Include only the imported host services.
+// The Darwin fcntl variadic argument occupies a stack slot on ARM64
+// and the third integer argument register on Intel. Supply both, then
+// verify O_NONBLOCK with F_GETFL before exposing a handle to the guest.
+scriptHead = "#!/usr/bin/osascript -l JavaScript\nObjC.import(\"Foundation\")\nconst data=$.NSData.alloc.initWithBase64EncodedStringOptions(\"";
+scriptBase = "\",0),raw=data.bytes,code=Uint8Array.from({length:+data.length},(_,i)=>raw[i])\nconst I=\"int\",P=\"void *\",L=\"long\",link=(n,r,...a)=>ObjC.bindFunction(n,[r,a])\nlink(\"exit\",\"void\",I)\nlet env={},app,flush=()=>{}\n";
+scriptIO = "link(\"__error\",\"int *\")\nconst alloc=n=>$.NSMutableData.dataWithLength(n),errno=()=>$.__error()[0],stop=()=>$.exit(73)\n";
+scriptInput = "link(\"read\",L,I,P,L)\nconst input=alloc(8192),src=input.mutableBytes\nlet i=0,z=0\nenv.read=()=>{\n if(i===z){\n  flush()\n  do{z=+$.read(0,src,8192)}while(z<0&&errno()===4)\n  if(z<0)stop()\n  i=0\n  if(!z)return 256\n }\n return src[i++]&255\n}\n";
+scriptOutput = "link(\"write\",L,I,P,L)\nconst output=alloc(8192),dst=output.mutableBytes\nlet used=0\nflush=()=>{\n while(used){\n  let n=+$.write(1,dst,used)\n  if(n<0&&errno()===4)continue\n  if(n<=0)stop()\n  used-=n\n  for(let j=0;j<used;j++)dst[j]=dst[j+n]\n }\n}\nenv.write=x=>{dst[used++]=x&255;if(used===8192||(x&255)===10)flush()}\n";
+scriptTcp = "link(\"socket\",I,I,I,I)\nlink(\"connect\",I,I,P,I)\nlink(\"getsockopt\",I,I,I,I,P,P)\nlink(\"shutdown\",I,I,I)\nlink(\"bind\",I,I,P,I)\nlink(\"listen\",I,I,I)\nlink(\"fcntl\",I,...Array(9).fill(I))\nlink(\"accept\",I,I,P,P)\nlink(\"getsockname\",I,I,P,P)\nlink(\"close\",I,I)\nlink(\"poll\",I,P,I,I)\nfor(const op of [\"recv\",\"send\"])link(op,L,I,P,L,I)\nconst addr=alloc(16),len=alloc(4),chunk=alloc(8192),p=addr.mutableBytes,l=len.mutableBytes,q=chunk.mutableBytes\nconst fd=[],tags=new Uint32Array(129),bad=f=>{$.close(f);return -1},retry=()=>[4,35].includes(errno())?-2:-1\nfunction keep(f){\n if(f<0)return retry()\n if($.fcntl(f,4,4,0,0,0,0,0,4)<0)return bad(f)\n let flags=+$.fcntl(f,3,0,0,0,0,0,0,0)\n if(flags<0||!(flags&4))return bad(f)\n for(let i=1;i<=128;i++)if(fd[i]==null&&tags[i]<0xffffff00){\n  fd[i]=f\n  return tags[i]=(tags[i]+256)|i\n }\n return bad(f)\n}\nenv.tcp=(h,b,c,op)=>{\n flush()\n h>>>=0;b>>>=0;c>>>=0\n if(op===1||op===8){\n  if(b>65535)return -1\n  let f=+$.socket(2,1,0)\n  if(f<0)return -1\n  p[0]=16;p[1]=2;p[2]=b>>>8;p[3]=b&255\n  for(let j=0;j<4;j++)p[4+j]=h>>>(24-8*j)&255\n  if(op===8){\n   let key=keep(f)\n   if(key===-1)return -1\n   if(!$.connect(f,p,16)||errno()===36)return key\n   fd[key&255]=null\n   return bad(f)\n  }\n  if($.bind(f,p,16)||$.listen(f,128))return bad(f)\n  return keep(f)\n }\n let i=h&255,f=fd[i]\n if(f==null||(tags[i]>>>0)!==h)return -1\n if(op===10)return +$.shutdown(f,1)\n if(op===9){\n  l[0]=4\n  return $.getsockopt(f,65535,4103,p,l)||p[0]||p[1]||p[2]||p[3]?-1:0\n }\n if(op===2){\n  l[0]=16\n  return $.getsockname(f,p,l)?-1:(p[2]<<8|p[3])&65535\n }\n if(op===3)return keep(+$.accept(f,null,null))\n if(op===4){fd[i]=null;return +$.close(f)}\n if(op===5){\n  if((b!==1&&b!==2)||c>2147483647)return -1\n  for(let j=0;j<4;j++)p[j]=f>>>(8*j)&255\n  p[4]=b===1?1:4;p[5]=0;p[6]=0;p[7]=0\n  let n=+$.poll(p,1,c)\n  return n<0?retry():n\n }\n if(b>c||op<6||op>7)return -1\n if(b===c)return 0\n let m=new Uint8Array(app.exports.memory.buffer),k=Math.min(8192,c-b)\n if(c>m.length)return -1\n if(op===7)for(let j=0;j<k;j++)q[j]=m[b+j]\n let n=op===6?+$.recv(f,q,k,128):+$.send(f,q,k,524416)\n if(n<0)return retry()\n if(op===6)for(let j=0;j<n;j++)m[b+j]=q[j]&255\n return n\n}\n";
+scriptSystem = "function createSystem(memory, options = {}) {\nconst {files, args, environment, signal, wait, waitInput, platform = 4,\nnow = () => Date.now(), ticks = () => performance.now()} = options\nconst readable = files && [\"open\",\"read\",\"close\"].every(name => typeof files[name] === \"function\")\nconst writable = readable && typeof files.write === \"function\"\nconst seekable = readable && typeof files.seek === \"function\"\nconst directory = readable && typeof files.entries === \"function\"\nconst flushable = writable && typeof files.flush === \"function\"\nconst publishable = writable && typeof files.publish === \"function\"\nconst caps = (publishable ? 2048 : 0) | (writable ? 128 : 0) | (seekable ? 256 : 0) | (directory ? 512 : 0) |\n(flushable ? 1024 : 0) | (readable ? 1 : 0) | (ticks ? 2 : 0) | (now ? 4 : 0) |\n(wait ? 8 : 0) | (args ? 16 : 0) | (environment ? 32 : 0) | (waitInput ? 64 : 0)\nconst slots = Array.from({length:64}, (_, i) => ({tag:192+i, live:false}))\nlet disposed = false\nfunction close(s) {\nconst value = s.value\ns.live = false\ns.value = undefined\nfiles.close(value)\nreturn 0\n}\nfunction dispose() {\ndisposed = true\nfor (const s of slots) if (s.live) {\ntry { close(s) } catch {} // Best effort on trap, exit or cancellation.\n}\n}\nfunction call(a,b,c,op) {\na >>>= 0\nb >>>= 0\nc >>>= 0\nif (op === 19) return a === 0 ? caps : a === 1 ? platform : 3\nif (disposed || (signal && signal.aborted)) { dispose(); return -6 }\ntry {\nif (op === 20 || op === 21) {\nconst clock = op === 20 ? ticks : now\nif (!clock) return -1\nconst ms = clock()\nif (!Number.isFinite(ms) || !Number.isSafeInteger(Math.floor(ms)) || ms < 0) return -7\nif (op === 20) return ms & 0x7fffffff\nconst sec = Math.floor(ms/1000)\nreturn sec < 0xffffff00 ? sec : -7\n}\nif (op === 22 || op === 25) {\nconst poll = op === 22 ? wait : waitInput\nif (!poll) return -1\nif (a > 0x7fffffff) return -8\nconst result = poll(a)\nif (signal && signal.aborted) { dispose(); return -6 }\nif (op === 25) return result === 0 || result === 1 ? result : -7\nreturn result === undefined ? 0 : -7\n}\nif (op < 16 || op > 30) return -1\nif ((op <= 18 || op >= 26) && !readable) return -1\nif (op !== 18 && op !== 27 && op !== 28 && (b > c || c > memory().byteLength)) return -8\nif (op === 23 || op === 24) {\nconst values = op === 23 ? args : environment\nif (!values) return -1\nif (a >= values.length) return -4\nconst bytes = new TextEncoder().encode(values[a])\nif (bytes.length > c-b) return -9\nnew Uint8Array(memory(),b,c-b).set(bytes)\nreturn bytes.length\n}\nif (op === 30) {\nif (!publishable) return -1\nif (a<2 || a+2>c-b || c-b>2048) return -8\nconst paths=new Uint8Array(memory().slice(b,c))\nif (paths[a-1] || paths[paths.length-1]) return -8\nconst first=paths.subarray(0,a-1), last=paths.subarray(a,paths.length-1)\nif (first.includes(0) || last.includes(0)) return -8\nfiles.publish(first,last)\nreturn 0\n}\nif (op === 16) {\nif (a > 4) return -8\nif (a === 3 ? !directory : a !== 0 && !writable) return -1\nif (c === b || c-b > 1023) return -8\nconst path = new Uint8Array(memory().slice(b,c))\nif (path.includes(0)) return -8\nconst s = slots.find(s => !s.live && s.tag < 0x7fffff00)\nif (!s) return -9\ns.value = files.open(path,a)\ns.mode = a\ns.live = true\ns.tag += 256\nreturn s.tag\n}\nconst s = slots[(a & 255)-192]\nif (!s || !s.live || s.tag !== a) return -3\nif (op === 18) return close(s)\nif ((s.mode === 3) !== (op === 29)) return -8\nif (op === 27) {\nif (!seekable) return -1\nfiles.seek(s.value,c)\nreturn 0\n}\nif (op === 28) {\nif (!flushable) return -1\nif (!s.mode) return -2\nfiles.flush(s.value)\nreturn 0\n}\nconst count = Math.min(c-b,65536)\nif (op === 26) {\nif (!writable) return -1\nif (!s.mode) return -2\nif (!count) return 0\nconst n = files.write(s.value,new Uint8Array(memory().slice(b,b+count)))\nreturn Number.isInteger(n) && n > 0 && n <= count ? n : -7\n}\nif (!count) return 0\nconst bytes = op === 29 ? files.entries(s.value,count) : files.read(s.value,count)\nif (!(bytes instanceof Uint8Array) || bytes.length > Math.min(c-b,65536)) return -7\nnew Uint8Array(memory(),b,c-b).set(bytes)\nreturn bytes.length\n} catch (error) {\nif (error && error.name === \"AbortError\") { dispose(); return -6 }\nconst n = Math.abs(error && error.errno)\nif (Number.isInteger(n) && n > 0 && n < 0x7fffff00) return n | 0x80000000\nswitch (error && (error.code || error.name)) {\ncase \"NotAllowedError\": case \"SecurityError\": case \"EACCES\": case \"EPERM\": return -2\ncase \"NotFoundError\": case \"ENOENT\": return -10\ncase \"EEXIST\": return -11\ncase \"ENOSPC\": return -12\ncase \"EAGAIN\": case \"EINTR\": return -5\ndefault: return -7\n}\n}\n}\nreturn {call,dispose}\n}\n\nlink(\"open\",I,P,...Array(8).fill(I))\nlink(\"write\",L,I,P,L)\nlink(\"fsync\",I,I)\nlink(\"rename\",I,P,P)\nlink(\"lseek\",L,I,L,I)\nlink(\"__getdirentries64\",L,I,P,L,P)\nlink(\"close\",I,I)\nlink(\"read\",L,I,P,L)\nlink(\"poll\",I,P,I,I)\nconst area=alloc(65536), bytes=area.mutableBytes\nfunction checked(n) {\nif(n<0)throw {errno:errno()}\nreturn n\n}\nconst service=createSystem(()=>app.exports.memory.buffer,{\nplatform:1,\nticks:()=>+$.NSProcessInfo.processInfo.systemUptime*1000,\nwaitInput(ms){\nif(typeof z===\"number\" && i<z)return 1\nfor(let i=0;i<8;i++)bytes[i]=0\nbytes[4]=1\nconst n=checked(+$.poll(bytes,1,ms))\nif(bytes[6]&32)throw {errno:9}\nreturn n\n},\nwait(ms){checked(+$.poll(bytes,0,ms))},\nfiles:{\nopen(path,mode){\nfor(let i=0;i<path.length;i++)bytes[i]=path[i]\nbytes[path.length]=0\nconst flags=[0,0xa02,0x602,0x100000,2][mode]\nreturn checked(+$.open(bytes,flags,384,0,0,0,0,0,384))\n},\nread(fd,n){\nconst size=checked(+$.read(fd,bytes,n))\nreturn Uint8Array.from({length:size},(_,i)=>bytes[i]&255)\n},\nwrite(fd,data){\nfor(let i=0;i<data.length;i++)bytes[i]=data[i]\nreturn checked(+$.write(fd,bytes,data.length))\n},\npublish(from,to){\nconst path=alloc(to.length+1),dest=path.mutableBytes\nfor(let i=0;i<from.length;i++)bytes[i]=from[i]\nbytes[from.length]=0\nfor(let i=0;i<to.length;i++)dest[i]=to[i]\ndest[to.length]=0\nchecked(+$.rename(bytes,dest))\n},\nseek(fd,n){checked(+$.lseek(fd,n,0))},\nflush(fd){checked(+$.fsync(fd))},\nentries(fd,n){\nconst pos=alloc(8)\nconst size=checked(+$.__getdirentries64(fd,bytes,n,pos.mutableBytes))\nreturn Uint8Array.from({length:size},(_,i)=>bytes[i]&255)\n},\nclose(fd){checked(+$.close(fd))}\n}\n})\nenv.sys=service.call\nenv.mix=(a,b,c,op)=>op<16?env.tcp(a,b,c,op):env.sys(a,b,c,op)\n";
+scriptEnd = "try{app=new WebAssembly.Instance(new WebAssembly.Module(code),{env})\n const status=app.exports.main()\n flush()\n $.exit(status&255)\n}catch(e){flush();if(e instanceof WebAssembly.RuntimeError)$.exit(70);throw e}\n";
+
+// Four output bytes consume three input bytes. The scratch window is
+// free after Wasm signatures have been finalized. Keep the original
+// module at its original address so session patches remain byte exact.
+systemSize() = {
+    target() != 106 => position();
+    io = { wasmImportCount() != 0 => scriptIO.size; 0; };
+    scriptHead.size + scriptBase.size + scriptEnd.size + io
+        + scriptInput.size * inputImport() + scriptOutput.size * outputImport()
+        + scriptTcp.size * socketUsed() + scriptSystem.size * systemUsed() + (position() + 2) / 3 * 4;
+}
+
+base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+systemPayload() [offset = 0] = {
+    left = position() - offset;
+    left == 0 => 0;
+    n = { left < 12288 => left; 12288; };
+    src = Layout.image + offset;
+    each i < n / 3 {
+        raw = src + i * 3;
+        word = mem[raw] << 16 | mem[raw + 1] << 8 | mem[raw + 2];
+        mem[49152 + 4 * i:le32] -> base64Chars[word >> 18]
+            | (base64Chars[(word >> 12) & 63] << 8)
+            | (base64Chars[(word >> 6) & 63] << 16)
+            | (base64Chars[word & 63] << 24);
+    }
+    write from mem[49152..49152 + n / 3 * 4];
+    when n % 3 != 0 {
+        at = src + n / 3 * 3;
+        first = mem[at];
+        second = { n % 3 == 2 => mem[at + 1]; 0; };
+        write base64Chars[first >> 2];
+        write base64Chars[((first & 3) << 4) | (second >> 4)];
+        when n % 3 == 2 { write base64Chars[(second & 15) << 2]; }
+        when n % 3 == 1 { write '='; }
+        write '=';
+    }
+    next offset + n;
+}
+systemImage() = {
+    write scriptHead;
+    do systemPayload();
+    write scriptBase;
+    when wasmImportCount() != 0 { write scriptIO; }
+    when inputImport() != 0 { write scriptInput; }
+    when outputImport() != 0 { write scriptOutput; }
+    when socketUsed() != 0 { write scriptTcp; }
+    when systemUsed() != 0 { write scriptSystem; }
+    write scriptEnd;
+    0;
+}

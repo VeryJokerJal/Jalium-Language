@@ -1,0 +1,161 @@
+// Std.Memory owns a private storage region. Identify its declarations by
+// canonical symbol, so aliases work and project records keep value semantics.
+// This table lives in parser scratch between numeric literals and temporaries.
+ownershipReset() = {
+    each i < 35 { mem[23000 + i * 4:le32] -> 0; }
+    mem[23140:le32] -> 0; // JIR 110 import mask, including incremental sessions.
+    0;
+}
+ownershipError() = { do location(); print "invalid ownership or escaping borrow"; stop 65; }
+storageMember(id) = {
+    mem[23000:le32] == 0 or currentModule() != mem[23000:le32] => 0;
+    name = mem[id:le32];
+    when mem[name:le32] == le"Owne" and mem[name + 4] == 'd' and !isWord(mem[name + 5]) { mem[23004:le32] -> id; }
+    when mem[name:le32] == le"Shar" and (mem[name + 4:le32] & 65535) == le"ed" and !isWord(mem[name + 6]) { mem[23008:le32] -> id; }
+    when mem[name:le32] == le"BigI" and (mem[name + 4:le32] & 65535) == le"nt" and !isWord(mem[name + 6]) { mem[23052:le32] -> id; }
+    when mem[name:le32] == le"Deci" and (mem[name + 4:le32] & 16777215) == le"mal" and !isWord(mem[name + 7]) { mem[23056:le32] -> id; }
+    when word4(id, le"Pack") { mem[23120:le32] -> id; }
+    when word4(id, le"Lens") { mem[23124:le32] -> id; }
+    when word4(id, le"_eye") { mem[23128:le32] -> id; }
+    when word4(id, le"_cut") { mem[23132:le32] -> id; }
+    when word4(id, le"_dup") { mem[23136:le32] -> id; }
+    when word4(id, le"_uip") { mem[23096:le32] -> id; }
+    when word4(id, le"_sip") { mem[23100:le32] -> id; }
+    when word4(id, le"_ops") { mem[23084:le32] -> id; }
+    when word4(id, le"_ord") { mem[23088:le32] -> id; }
+    when word4(id, le"_big") { mem[23060:le32] -> id; }
+    when word4(id, le"_dec") { mem[23064:le32] -> id; }
+    when word4(id, le"View") { mem[23012:le32] -> id; }
+    when word4(id, le"_del") { mem[23016:le32] -> id; }
+    when word4(id, le"_inc") { mem[23020:le32] -> id; }
+    when word4(id, le"_see") { mem[23024:le32] -> id; }
+    when word4(id, le"_new") { mem[23028:le32] -> id; }
+    0;
+}
+bigName(id) = {
+    id<65536 or kind(id)!=0 => 0;
+    p = mem[id:le32];
+    mem[p:le32]==le"BigI" and (mem[p+4:le32]&65535)==le"nt" and !isWord(mem[p+6]) => 23052;
+    mem[p:le32]==le"Deci" and (mem[p+4:le32]&16777215)==le"mal" and !isWord(mem[p+7]) => 23056;
+    0;
+}
+bigType(type) = type>=65536 and (type==mem[23052:le32] or type==mem[23056:le32]);
+managedType(type) = type >= 65536 and mem[8560] == 0
+    and (type == mem[23004:le32] or type == mem[23008:le32] or type == mem[23012:le32]
+        or type == mem[23052:le32] or type == mem[23056:le32]
+        or type == mem[23120:le32] or type == mem[23124:le32]);
+owningType(type) = managedType(type) and type != mem[23012:le32] and type != mem[23124:le32];
+publicStorage(id) = {
+    mem[23000:le32] == 0 or mem[8560] != 0 or id < 65536 => id;
+    managedType(id) and (mem[23048] == 0 or id == mem[23004:le32] or id == mem[23120:le32]) => ownershipError();
+    mem[mem[id:le32]] != '_' => id;
+    scope = mem[327680 + (id - 65536) / 4:le32];
+    scope != 0 and 65536 + ((scope - 1) >> 14) * 16 == mem[23000:le32] => ownershipError();
+    id;
+}
+// Immutable numeric intermediates have full-expression lifetime. Register
+// each one immediately so a later failing operand also releases it.
+managedCall(start, type) = {
+    !owningType(type) => type;
+    start != 0 and start == mem[23032:le32] and (token() == ';' or token() == '}') => {
+        mem[23036:le32] -> type;
+        type;
+    }
+    !bigType(type) or mem[23032:le32] == 0 or mem[23092:le32] != 0 => ownershipError();
+    first = frameSlot(0);
+    do emit(115, first);
+    do emit(103, first);
+    do managedCleanup(type, first);
+    type;
+}
+rootExpression() = {
+    base = live();
+    pending = ruleEnd();
+    mem[23032:le32] -> here();
+    type = expression();
+    mem[23032:le32] -> 0;
+    when live() != base and ruleEnd() != pending {
+        when bigType(type) and mem[23036:le32] == 0 {
+            do emit(99, slot(mem[23020:le32]));
+            mem[23036:le32] -> type;
+        }
+        do emitCleanups(pending);
+        mem[8232:le32] -> pending;
+        do popScope(base);
+    }
+    type;
+}
+managedBinding(type, mode) = {
+    fresh = mem[23036:le32];
+    mem[23036:le32] -> 0;
+    fresh != 0 and fresh != type => ownershipError();
+    !managedType(type) => type;
+    mode != 0 => ownershipError();
+    fresh != 0 or type == mem[23012:le32] or type == mem[23124:le32] => type;
+    type == mem[23120:le32] => collectionBorrow();
+    type == mem[23004:le32] => {
+        do emit(99, slot(mem[23024:le32]));
+        mem[23012:le32];
+    }
+    do emit(99, slot(mem[23020:le32]));
+    type;
+}
+managedCleanup(type, first) = {
+    !owningType(type) => 0;
+    release = { type == mem[23120:le32] => mem[23132:le32]; mem[23016:le32]; };
+    do appendPair(release, first);
+    do appendPair(mem[496:le32], mem[1176:le32]);
+    appendPair(mem[1184:le32], mem[1188:le32]);
+}
+// A returned local has already been loaded. Disarm its cleanup on this
+// edge alone. Earlier guards and other exits still release the local.
+managedReturn(type, nested) = {
+    !managedType(type) => 0;
+    nested != 0 or !owningType(type) => ownershipError();
+    mem[23036:le32] == type => { mem[23036:le32] -> 0; 0; }
+    opcode(here() - 5) != 103 => ownershipError();
+    first = operand(here() - 5);
+    // A shared parameter is borrowed for this call, so returning it
+    // establishes a separate reference for the caller.
+    first > 128 and type != mem[23004:le32] and type != mem[23120:le32] => emit(99, slot(mem[23020:le32]));
+    first == 0 or first > localCount() => ownershipError();
+    do emit(105, 0);
+    emit(115, first);
+}
+
+// A collection owner is never duplicated by assignment or a read-only
+// parameter. Capture its current storage generation in the borrowed value.
+collectionBorrow() = {
+    do emit(99, slot(mem[23128:le32]));
+    mem[23124:le32];
+}
+collectionCopy(ctx, depth, id) = {
+    do emit(103, slot(id));
+    do advance();
+    do need(7);
+    !word4(token(), le"copy") => failReplace();
+    do advance();
+    source = expression();
+    when source == mem[23120:le32] { do collectionBorrow(); }
+    source != mem[23120:le32] and source != mem[23124:le32] => failType();
+    helper = mem[23136:le32];
+    do callEffects(helper);
+    do emit(99, slot(helper));
+    token() == 'E' => {
+        branch = simple(90);
+        do parseTail(ctx, depth + 1);
+        closeArm(branch);
+    }
+    temp = localCount() + 1;
+    when functionName() != 384 { do nmStatus(temp); }
+    when functionName() == 384 {
+        do remember(temp);
+        do emit(115, temp);
+        do emit(103, temp);
+        branch = simple(90);
+        do errorReturn(temp);
+        do closeArm(branch);
+    }
+    do endStatement();
+    0;
+}

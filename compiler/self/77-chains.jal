@@ -1,0 +1,805 @@
+// A run of checked edits often has a small independent argument axis.
+// Each plan is an induction proof over the initial tuple and every
+// successful result. Different inverses may share the plan only after
+// checking the entire transition matrix of each distinct method.
+module Chain {
+    work = 41600;
+    width = work;
+    offset = work + 4;
+    mask = work + 8;
+    entries = work + 12;
+    saved = work + 16;
+    functions = work + 40;
+    slopes = work + 144;
+    intercepts = work + 168;
+    used = work + 192;
+    slot = work + 196;
+    rows = work + 200;
+    registers = work + 224;
+    code = work + 256;
+    fields = work + 288;
+    fuel = work + 208;
+    caller = work + 212;
+    active = work + 216;
+    status = work + 220;
+    lanes = work + 320;
+    mixes = work + 352;
+    image = 48000;
+    start = work + 512;
+    rowSize = 48;
+    limit = start + rowSize * 112;
+}
+chainReset() = {
+    mem[Flow.fuel:le32] -> 65536;
+    mem[Flow.visits:le32] -> 262144;
+    mem[Chain.entries:le32] -> 0;
+    mem[Chain.caller:le32] -> 0;
+    0;
+}
+chainInitial(at, width) = {
+    // A patched function must make the same decisions as a fresh build,
+    // even if the preceding function used a different proof or ran out
+    // of time. Charge distinct keys once per run, including warm hits.
+    when mem[Chain.caller:le32] != mem[8472:le32] {
+        mem[Chain.caller:le32] -> mem[8472:le32];
+        mem[Chain.fuel:le32] -> 16384;
+    }
+    mem[Chain.active:le32] -> 0;
+    when mem[Chain.width:le32] != width {
+        mem[Chain.entries:le32] -> 0;
+        mem[Chain.width:le32] -> width;
+    }
+    each i < width {
+        value = operand(at + i * 5);
+        when value != mem[Chain.saved + 4 * i:le32] {
+            mem[Chain.entries:le32] -> 0;
+            mem[Chain.saved + 4 * i:le32] -> value;
+        }
+        mem[Flow.initial + 4 * i:le32] -> value;
+    }
+    0;
+}
+chainSetDomain(mask, offset, row) = {
+    mask == 0 or mask > 31 or (mask & (mask + 1)) != 0 or offset > 4095 => false;
+    mem[Chain.offset:le32] == offset and mem[Chain.mask:le32] == mask => true;
+    row != Chain.start => false;
+    mem[Chain.entries:le32] -> 0;
+    mem[Chain.offset:le32] -> offset;
+    mem[Chain.mask:le32] -> mask;
+    true;
+}
+chainProve(frame, scale, bias, width) = {
+    n = mem[Chain.active:le32];
+    hit [i = 0] = {
+        i >= mem[Chain.entries:le32] => 8;
+        key = Chain.functions + 12 * i;
+        mem[key:le32] == frame and mem[key + 4:le32] == scale and mem[key + 8:le32] == bias => i;
+        next i + 1;
+    };
+    hit < n => true;
+    n == 8 or frame >= here() or opcode(frame) != 70 => false;
+    count = mem[Chain.mask:le32] + 1;
+    cost = count * (count + 1);
+    cost > mem[Chain.fuel:le32] => false;
+    mem[Chain.fuel:le32] -> mem[Chain.fuel:le32] - cost;
+    pos = Chain.functions + 12 * n;
+    hit != 8 => {
+        // The active prefix belongs to the current run. All cached
+        // methods have proved the same affine functions for every row.
+        when hit != n {
+            stale = Chain.functions + 12 * hit;
+            each i < 3 { mem[stale + i * 4:le32] -> mem[pos + i * 4:le32]; }
+            mem[pos:le32] -> frame;
+            mem[pos + 4:le32] -> scale;
+            mem[pos + 8:le32] -> bias;
+        }
+        mem[Chain.active:le32] -> n + 1;
+        true;
+    }
+    // A cold first method establishes its own slopes. No unconfirmed
+    // key from another run may limit the new plan or change its model.
+    mem[Chain.entries:le32] -> n;
+    shape = operand(frame);
+    armPacked(shape) != width + 1 => false;
+    values = armLawPlan(frame, width + 1, shape & 255);
+    values == 0 => false;
+    mem[Flow.method:le32] -> frame;
+    mem[Flow.returns:le32] -> values;
+    lo = mem[Chain.offset:le32];
+    // First derive each field's affine function of the common axis.
+    // Check it for every input, even when the start is unsampled by
+    // the caller. All products at this boundary have wrapping semantics.
+    each i < count + 1 {
+        prev = { i == 0 => Flow.initial; Flow.row + (i - 1) * 24; };
+        each j < count {
+            x = lo + j;
+            arg = bias +% scale *% x;
+            flowTrial(prev, arg, width) != 0 => false;
+            each k < width {
+                value = mem[Flow.result + 4 * k:le32];
+                when i == 0 { mem[Flow.row + j * 24 + k * 4:le32] -> value; }
+                slopes = Chain.slopes + 4 * k;
+                bases = Chain.intercepts + 4 * k;
+                when i == 0 and n == 0 {
+                    when j == 0 {
+                        mem[slopes:le32] -> 0;
+                        mem[bases:le32] -> value;
+                    }
+                    when j == 1 {
+                        slope = value -% mem[bases:le32];
+                        mem[slopes:le32] -> slope;
+                        mem[bases:le32] -> value -% x *% slope;
+                    }
+                }
+                value != mem[bases:le32] +% x *% mem[slopes:le32] => false;
+            }
+        }
+    }
+    mem[pos:le32] -> frame;
+    mem[pos + 4:le32] -> scale;
+    mem[pos + 8:le32] -> bias;
+    mem[Chain.entries:le32] -> n + 1;
+    mem[Chain.active:le32] -> n + 1;
+    true;
+}
+// Accept a scalar, a masked range and an optional wrapping affine
+// prefix. Preserve checked increments and the original failure order.
+// Look through the following scalar use only if it reads this receiver
+// and stores the result in the same independent slot.
+chainItem(at, arg, row, first, width) = {
+    // Wasm keeps the first receiver load/store explicit to allow
+    // local.tee. The native representation packs the whole tuple.
+    web = isWasm();
+    loadAt = { web => at + 5; at; };
+    loadAt + 60 >= here() or opcode(loadAt) != 128 or operand(loadAt) != arg => 0;
+    web and (opcode(at) != 103 or operand(at) != first) => 0;
+    prefix = opcode(loadAt + 5) == 105;
+    start = { prefix => loadAt + 15; loadAt + 5; };
+    opcode(start) != 103 or opcode(start + 5) != 105 => 0;
+    slotNo = operand(start);
+    slotNo == 0 or slotNo > 128 or slotNo -% first < width => 0;
+    row != Chain.start and slotNo != mem[Chain.slot:le32] => 0;
+    op = opcode(start + 10);
+    op != 43 and op != 45 and op != 141 and op != 142 and op != 144 and op != 145 => 0;
+    amount = operand(start + 5);
+    amount > 4095 or opcode(start + 15) != 105 or opcode(start + 20) != 38 => 0;
+    mask = operand(start + 15);
+    nextOp = start + 25;
+    shifted = opcode(nextOp) == 105 and opcode(nextOp + 5) == 43;
+    offset = { shifted => operand(nextOp); 0; };
+    !chainSetDomain(mask, offset, row) => 0;
+    tail = { shifted => nextOp + 10; nextOp; };
+    call = { prefix => tail + 10; tail; };
+    call + 20 >= here() or opcode(call) != 99 or opcode(call + 5) != 126 => 0;
+    opcode(call + 10) != 129 or operand(call + 10) != arg => 0;
+    when prefix {
+        opcode(loadAt + 10) != 105 or opcode(tail) != 42 => 0;
+        opcode(tail + 5) != 43 and opcode(tail + 5) != 45 => 0;
+    }
+    base = { prefix => operand(loadAt + 5); 0; };
+    mul = { !prefix => 1; opcode(tail + 5) == 43 => operand(loadAt + 10); 0 -% operand(loadAt + 10); };
+    when web {
+        status = operand(call + 5);
+        status == 0 or status > 128 or status == slotNo or status -% first < width => 0;
+        row != Chain.start and mem[Chain.status:le32] != status => 0;
+        opcode(call + 15) != 115 or operand(call + 15) != first => 0;
+        mem[Chain.status:le32] -> status;
+    }
+    !chainProve(operand(call), mul, base, width) => 0;
+    post = { web => call + 20; call + 15; };
+    opcode(post) != 103 or operand(post) != slotNo => 0;
+    checked = freshChecked(post, first, width);
+    end = { checked != 0 => checked; regPlan(post); };
+    end <= 8512 or end > 8544 => 0;
+    last = mem[8508:le32];
+    opcode(last) != 115 or operand(last) != slotNo => 0;
+    used := mem[Chain.used:le32];
+    each i < (end - 8512) / 4 {
+        step = mem[8512 + 4 * i:le32];
+        when step < 65536 { (step & 8191) > 4095 or step >= 16384 => 0; }
+        when step >= 65536 and step < 131072 {
+            col = (step & 255) -% first;
+            col >= width or !regOperation((step >> 8) & 127) => 0;
+            used -> used | (1 << col);
+        }
+        mem[row + 12 + 4 * i:le32] -> step;
+    }
+    // Only the first literal of the entire group may have an incoming edge.
+    each i < (last - at) / 5 + 1 { mem[labelBase() + 4 + at + 5 * i] == 1 => 0; }
+    mem[Chain.used:le32] -> used;
+    mem[Chain.slot:le32] -> slotNo;
+    mem[row:le32] -> op;
+    mem[row + 4:le32] -> amount;
+    mem[row + 8:le32] -> (end - 8512) / 4;
+    last + 5;
+}
+// For a long, scalar-only suffix, use a halfword per low byte instead
+// of emitting all the edits. Accept two bytewise XOR reductions
+// around one non-negative addition. The derived fields
+// and the position of the addition have to agree across the whole run.
+chainMasks(first, n, addAt) = {
+    low = mem[Chain.offset:le32];
+    each i < mem[Chain.mask:le32] + 1 {
+        x = low + i;
+        left := 0;
+        right := 0;
+        each j < n {
+            when j != addAt {
+                step = mem[Chain.start + 12 + 4 * j:le32];
+                step >> 8 != 256 + 94 => false;
+                col = (step & 255) - first;
+                field = mem[Chain.intercepts + 4 * col:le32] +% x *% mem[Chain.slopes + 4 * col:le32];
+                field > 255 => false;
+                when j < addAt { left -> left ^ field; }
+                when j > addAt { right -> right ^ field; }
+            }
+        }
+        mem[Chain.mixes + 8 * i:le32] -> left * 65537;
+        mem[Chain.mixes + 8 * i + 4:le32] -> right * 65537;
+    }
+    true;
+}
+chainPrepareTable(rows, first) = {
+    mem[Chain.mask:le32] > 15 => false;
+    op = mem[Chain.start:le32];
+    op != 43 and op != 141 and op != 144 => false;
+    n = mem[Chain.start + 8:le32];
+    addAt [k = 0] = {
+        k == n => n;
+        step = mem[Chain.start + 12 + 4 * k:le32];
+        step < 65536 or step >= 131072 => k;
+        next k + 1;
+    };
+    addAt == n or !chainMasks(first, n, addAt) => false;
+    base = { op == 43 => 0; 131072 + 4096 * (op - 141); };
+    highBound := 0;
+    each i < rows {
+        row = Chain.start + Chain.rowSize * i;
+        mem[row:le32] != op or mem[row + 8:le32] != n => false;
+        when op != 43 { mem[row + 4:le32] > 255 => false; }
+        each j < n {
+            value = mem[row + 12 + j * 4:le32];
+            j == addAt and value -% base > 4095 => false;
+            j != addAt and value != mem[Chain.start + 12 + j * 4:le32] => false;
+        }
+        increment = mem[row + 12 + 4 * addAt:le32] - base;
+        highBound -> highBound + ((increment + 255) >> 8);
+        highBound > 127 => false;
+        mem[row + 44:le32] -> increment * 65537;
+    }
+    true;
+}
+// Pairs of 16-bit lanes share a 32-bit addition. All eight pairs
+// choose the same row since the input nibble is invariant across them.
+// The interval proof permits the carry-free path to keep them in locals.
+chainFastTable(rows) = {
+    mask = mem[Chain.mask:le32];
+    each lo < 16 {
+        seedValue = lo * 65537 + 0x100000;
+        lane0 := seedValue;
+        lane1 := seedValue + 0x200020;
+        lane2 := seedValue + 0x400040;
+        lane3 := seedValue + 0x600060;
+        lane4 := seedValue + 0x800080;
+        lane5 := seedValue + 0xa000a0;
+        lane6 := seedValue + 0xc000c0;
+        lane7 := seedValue + 0xe000e0;
+        each i < rows {
+            row = Chain.start + Chain.rowSize * i;
+            index = (lane0 +% mem[row + 4:le32]) & mask;
+            mix = Chain.mixes + index * 8;
+            left = mem[mix:le32];
+            right = mem[mix + 4:le32];
+            add = mem[row + 44:le32];
+            lane0 -> ((lane0 ^ left) +% add) ^ right;
+            lane1 -> ((lane1 ^ left) +% add) ^ right;
+            lane2 -> ((lane2 ^ left) +% add) ^ right;
+            lane3 -> ((lane3 ^ left) +% add) ^ right;
+            lane4 -> ((lane4 ^ left) +% add) ^ right;
+            lane5 -> ((lane5 ^ left) +% add) ^ right;
+            lane6 -> ((lane6 ^ left) +% add) ^ right;
+            lane7 -> ((lane7 ^ left) +% add) ^ right;
+        }
+        dest = Chain.image + lo * 4;
+        mem[dest +% 0:le32] -> lane0 & 65535;
+        mem[dest +% 64:le32] -> lane0 >> 16;
+        mem[dest +% 128:le32] -> lane1 & 65535;
+        mem[dest +% 192:le32] -> lane1 >> 16;
+        mem[dest +% 256:le32] -> lane2 & 65535;
+        mem[dest +% 320:le32] -> lane2 >> 16;
+        mem[dest +% 384:le32] -> lane3 & 65535;
+        mem[dest +% 448:le32] -> lane3 >> 16;
+        mem[dest +% 512:le32] -> lane4 & 65535;
+        mem[dest +% 576:le32] -> lane4 >> 16;
+        mem[dest +% 640:le32] -> lane5 & 65535;
+        mem[dest +% 704:le32] -> lane5 >> 16;
+        mem[dest +% 768:le32] -> lane6 & 65535;
+        mem[dest +% 832:le32] -> lane6 >> 16;
+        mem[dest +% 896:le32] -> lane7 & 65535;
+        mem[dest +% 960:le32] -> lane7 >> 16;
+    }
+    0;
+}
+// For inputs H+x (H a multiple of 256), every intermediate word is
+// H+d[x] modulo 2^32. The high byte of d never decreases. A checked
+// prefix may require one extra carry even if the stored sum did not.
+// Keep exactly that condition in bit 15. Advancing the high byte by
+// at least one clears the old carry requirement. The sum of all
+// maximum high-byte increments is bounded by 127. Both 16-bit lanes
+// stay separate, including the pending flags.
+chainBuildTable(rows, checked:bool) = {
+    !checked => chainFastTable(rows);
+    mask = mem[Chain.mask:le32];
+    each lo < 16 {
+        each i < 8 { mem[Chain.lanes + 4 * i:le32] -> (32 * i + lo) * 65537 + 0x100000; }
+        each i < rows {
+            row = Chain.start + Chain.rowSize * i;
+            advanceBy = mem[row + 4:le32];
+            index = (mem[Chain.lanes:le32] +% advanceBy) & mask;
+            left = mem[Chain.mixes + 8 * index:le32];
+            right = mem[Chain.mixes + 8 * index + 4:le32];
+            add = mem[row + 44:le32];
+            limitStep = advanceBy *% 65537;
+            // A large increment always advances the high byte. Fold
+            // that condition into a common mask before the lane map.
+            reset = { add >= 0x01000100 => 0x80008000; 0; };
+            each j < 8 {
+                p = Chain.lanes +% (j << 2);
+                old = mem[p:le32];
+                value = ((old ^ left) +% add) ^ right;
+                raised = (((old & 0x00ff00ff) +% limitStep) << 7) & 0x80008000;
+                advanced = ((old ^ value) << 7) & 0x80008000;
+                mem[p:le32] -> (value | raised) & (0xffff_ffff ^ (advanced | reset));
+            }
+        }
+        each i < 8 {
+            data = mem[Chain.lanes + 4 * i:le32];
+            address = Chain.image + (32 * i + lo) * 4;
+            mem[address:le32] -> data & 65535;
+            mem[address + 64:le32] -> data >> 16;
+        }
+    }
+    0;
+}
+armChainTable(rows, first) = {
+    rows < 18 or !chainPrepareTable(rows, first) => false;
+    op = mem[Chain.start:le32];
+    do chainBuildTable(rows, op != 43);
+    slotNo = mem[Chain.slot:le32];
+    do armLocal(103, slotNo, 3);
+    do word32(0x12001c64);
+    do word32(0x10000045);
+    do word32(0x14000081);
+    each i < 128 {
+        ptr = Chain.image + 8 * i;
+        do word32(mem[ptr:le32] | (mem[ptr + 4:le32] << 16));
+    }
+    do word32(0x786458a6);
+    do word32(0x12185c63);
+    when op != 43 {
+        do word32(0x120038c4); do word32(0x530f7cc6);
+        do word32(0x0b062085); do word32(0x2b05007f);
+        status = { op == 144 => 75; 71; };
+        do armTrap(status, 0x54000002, 0x54000003);
+        do word32(0x0b040063);
+    }
+    when op == 43 { do word32(0x0b060063); }
+    do armLocal(115, slotNo, 3);
+    true;
+}
+// W3 holds the scalar, W9 the common argument. Reserve W10 for large
+// stack offsets. Hoist constant fields and both affine coefficients.
+// All other field values require one shifted ADD/SUB or MADD per edit.
+chainCoefficient(i) = { i < 3 => i; i + 13; }
+chainPrepare(i) = {
+    slope = mem[Chain.slopes + 4 * i:le32];
+    base = mem[Chain.intercepts + 4 * i:le32];
+    slope == 1 and base == 0 => 9;
+    acc = { base != 0 => 11 + i; 31; };
+    when base != 0 { do armLiteral(acc, base); }
+    slope == 0 => acc;
+    negative = slope > 0x8000_0000;
+    scale = { negative => 0 -% slope; slope; };
+    dest = 4 + i;
+    instruction = {
+        (scale & (scale - 1)) == 0 => {
+            op = { negative => 0x4b090000; 0x0b090000; };
+            op + armBitIndex(scale) * 1024 + acc * 32 + dest;
+        }
+        factor = chainCoefficient(i);
+        do armLiteral(factor, scale);
+        op = { negative => 0x1b008120; 0x1b000120; };
+        op + factor * 65536 + acc * 1024 + dest;
+    };
+    mem[Chain.code + 4 * i:le32] -> instruction;
+    dest;
+}
+chainAdd(op, amount, dest) = {
+    sub = op == 45 or op == 142 or op == 145;
+    checked = op >= 141;
+    bits = { sub => 0x51000000; 0x11000000; };
+    setFlags = { checked => 0x20000000; 0; };
+    do word32(bits + setFlags + amount * 1024 + 96 + dest);
+    !checked => 0;
+    status = { op >= 144 => 75; 71; };
+    sub => armTrap(status, 0x54000003, 0x54000002);
+    armTrap(status, 0x54000002, 0x54000003);
+}
+chainEmit(at, end, rows, first, width) = {
+    liveOut = !armDeadReceiver(end - 5, first, width);
+    !liveOut and armChainTable(rows, first) => combine((end - at) / 5 - 1);
+    readMask = mem[Chain.used:le32];
+    used = { liveOut => (1 << width) - 1; readMask; };
+    do armLocal(103, mem[Chain.slot:le32], 3);
+    fields := 0;
+    each i < width {
+        when (used & (1 << i)) != 0 {
+            reg = chainPrepare(i);
+            mem[Chain.registers + i] -> reg;
+            when reg == 4 + i {
+                mem[Chain.fields + 4 * fields:le32] -> mem[Chain.code + 4 * i:le32];
+                fields -> fields + 1;
+            }
+        }
+    }
+    maskBits = 0x12000129 + armBitIndex(mem[Chain.mask:le32] + 1) * 1024 - 1024;
+    amount = mem[Chain.offset:le32];
+    each i < rows {
+        row = Chain.start + Chain.rowSize * i;
+        do chainAdd(mem[row:le32], mem[row + 4:le32], 9);
+        do word32(maskBits);
+        when amount != 0 { do word32(0x11000129 + amount * 1024); }
+        each j < fields { do word32(mem[Chain.fields + 4 * j:le32]); }
+        each j < mem[row + 8:le32] {
+            step = mem[row + 12 + 4 * j:le32];
+            when step < 65536 {
+                op = { step < 8192 => 43; 45; };
+                do chainAdd(op, step & 8191, 3);
+            }
+            when step >= 65536 and step < 131072 {
+                reg = mem[Chain.registers + (step & 255) - first];
+                do word32(armOpBits((step >> 8) & 127) + reg * 65536 + 99);
+            }
+            when step >= 131072 { do chainAdd(141 + ((step - 131072) >> 12), step & 4095, 3); }
+        }
+    }
+    do armLocal(115, mem[Chain.slot:le32], 3);
+    when liveOut {
+        each i < width { do armLocal(115, first + i, mem[Chain.registers + i]); }
+    }
+    combine((end - at) / 5 - 1);
+}
+// A fixed input byte can supply both the masked edit argument and
+// the subsequent scalar addition. Accept a whole run only after
+// proving every method for all possible arguments and checking each
+// address against the current buffer layout. No input byte is known
+// at compile time. The per-row literal is stored once in the image.
+chainByteItem(at,arg,row,first,width,local:bool) = {
+    at + 95 >= here() or opcode(at) != 128 or operand(at) != arg => 0;
+    prefix = opcode(at + 5) == 105;
+    start = { prefix => at + 15; at + 5; };
+    opcode(start) != 103 or opcode(start + 5) != 105 or opcode(start + 10) != 108
+        or opcode(start + 15) != 43 or opcode(start + 20) != 105 or opcode(start + 25) != 38 => 0;
+    slotNo = operand(start);
+    slotNo == 0 or slotNo > 128 or slotNo -% first < width => 0;
+    index = operand(start + 5);
+    region = operand(start + 10);
+    address = knownAddress(region,108,index);
+    address == 0xffff_ffff => 0;
+    shifted = opcode(start + 30) == 105 and opcode(start + 35) == 43;
+    offset = { shifted => operand(start + 30); 0; };
+    !chainSetDomain(operand(start + 20),offset,row) => 0;
+    tail = { shifted => start + 40; start + 30; };
+    call = { prefix => tail + 10; tail; };
+    call + 55 >= here() or opcode(call) != 99 or opcode(call + 5) != 126
+        or opcode(call + 10) != 129 or operand(call + 10) != arg => 0;
+    when prefix {
+        opcode(at + 10) != 105 or opcode(tail) != 42 => 0;
+        opcode(tail + 5) != 43 and opcode(tail + 5) != 45 => 0;
+    }
+    web = isWasm();
+    when web {
+        status = operand(call + 5);
+        status == 0 or status > 128 or status == slotNo or status -% first < width => 0;
+        row != Chain.start and mem[Chain.status:le32] != status => 0;
+        opcode(call + 15) != 115 or operand(call + 15) != first => 0;
+        mem[Chain.status:le32] -> status;
+    }
+    post = { web => call + 20; call + 15; };
+    opcode(post) != 103 or operand(post) != slotNo or opcode(post + 5) != 103
+        or opcode(post + 10) != 94 => 0;
+    left = operand(post + 5) -% first;
+    left >= width => 0;
+    extra = opcode(post + 15) == 105 and opcode(post + 20) == 43;
+    term = { extra => operand(post + 15); 0; };
+    second = { extra => post + 25; post + 15; };
+    term > 255 or second + 15 >= here() or opcode(second) != 105 or operand(second) != index
+        or opcode(second + 5) != 108 or operand(second + 5) != region
+        or opcode(second + 10) != 43 or opcode(second + 15) != 115 or operand(second + 15) != slotNo => 0;
+    nextAt = second + 20;
+    suffix = nextAt + 10 < here() and opcode(nextAt) == 103 and operand(nextAt) == slotNo
+        and opcode(nextAt + 5) == 130 and opcode(nextAt + 10) == 115 and operand(nextAt + 10) == slotNo;
+    right := 0;
+    when suffix {
+        pair = operand(nextAt + 5);
+        b = (pair & 255) -% first;
+        b >= width or ((pair >> 8) & 127) != 94 => 0;
+        right -> 1 << b;
+        when pair >= 32768 {
+            c = ((pair >> 16) & 255) -% first;
+            (pair & 32768) == 0 or c >= width or pair >> 24 != 94 => 0;
+            right -> right ^ (1 << c);
+        }
+    }
+    end = { suffix => nextAt + 15; nextAt; };
+    when row == Chain.start {
+        mem[Chain.slot:le32] -> slotNo;
+        mem[Chain.start:le32] -> address;
+        mem[Chain.start + 4:le32] -> left;
+        mem[Chain.start + 8:le32] -> right;
+    }
+    when row != Chain.start {
+        slotNo != mem[Chain.slot:le32] or left != mem[Chain.start + 4:le32]
+            or right != mem[Chain.start + 8:le32] or address != mem[Chain.start:le32] + (row - Chain.start) / Chain.rowSize => 0;
+    }
+    // A local substitution may have incoming edges. Whole-body
+    // proofs start at the frame boundary and reject every branch.
+    when local and !web {
+        each i < (end - at) / 5 { mem[labelBase() + 4 + at + 5 * i] == 1 => 0; }
+    }
+    base = { prefix => operand(at + 5); 0; };
+    mul = { !prefix => 1; opcode(tail + 5) == 43 => operand(at + 10); 0 -% operand(at + 10); };
+    !chainProve(operand(call),mul,base,width) => 0;
+    mem[row + 12:le32] -> term;
+    end;
+}
+// Use a single shifted copy of the masked input when it supplies a
+// negative scale -(2^k-1). Both the shift and the addition to the
+// intercept can issue before the final subtraction. Other fields can
+// reuse that 2^k too. W10 is free after the byte and literal are added.
+chainByteShift(scale) = {
+    scale <= 2 or scale >= 0x80000000 => false;
+    (scale & (scale + 1)) == 0;
+}
+chainByteReady(width) = {
+    left = mem[Chain.start + 4:le32];
+    right = mem[Chain.start + 8:le32];
+    used = (1 << left) | right;
+    shift := 0;
+    each i < width {
+        when (used & (1 << i)) != 0 {
+            slope = mem[Chain.slopes + 4 * i:le32];
+            scale = { slope > 0x80000000 => 0 -% slope; slope; };
+            when slope > 0x80000000 and chainByteShift(scale) {
+                shift != 0 and shift != scale + 1 => false;
+                shift -> scale + 1;
+            }
+            when i < 4 and (scale & (scale -% 1)) != 0 {
+                slope < 0x80000000 or !chainByteShift(scale) => false;
+            }
+        }
+    }
+    mem[Chain.fields:le32] -> shift;
+    true;
+}
+// Bake the masked argument bias into each affine intercept. The
+// cached proof is shared across functions, so restore the original
+// coefficient before planning another run.
+chainByteField(i) = {
+    slope = mem[Chain.slopes + 4 * i:le32];
+    pos = Chain.intercepts + 4 * i;
+    base = mem[pos:le32];
+    adjusted = base +% slope *% mem[Chain.offset:le32];
+    slope == 1 and adjusted != 0 and adjusted < 4096 => {
+        mem[Chain.code + 4 * i:le32] -> 0x11000124 + i + adjusted * 1024;
+        4 + i;
+    }
+    shift = mem[Chain.fields:le32];
+    shift != 0 and (slope == 1 -% shift or slope == 0 -% shift or slope == shift) => {
+        baseReg = { adjusted == 0 => 31; 11 + i; };
+        when adjusted != 0 { do armLiteral(baseReg,adjusted); }
+        src = { slope == 1 -% shift => 4 + i; baseReg; };
+        inst = { slope == shift => 0x0b0a0000; 0x4b0a0000; };
+        mem[Chain.code + 4 * i:le32] -> inst + src * 32 + 4 + i;
+        4 + i;
+    }
+    mem[pos:le32] -> adjusted;
+    reg = chainPrepare(i);
+    mem[pos:le32] -> base;
+    reg;
+}
+armChainByteSetup(width) = {
+    left = mem[Chain.start + 4:le32];
+    right = mem[Chain.start + 8:le32];
+    used = (1 << left) | right;
+    each i < width {
+        when (used & (1 << i)) != 0 { mem[Chain.registers + i] -> chainByteField(i); }
+    }
+    0;
+}
+armChainByteStep(width,part) = {
+    left = mem[Chain.start + 4:le32];
+    right = mem[Chain.start + 8:le32];
+    used = (1 << left) | right;
+    when part > 112 {
+        do word32(0x38401402); do word32(0x3840142a);
+    }
+    when part <= 112 {
+        do word32(0x39400002 + part * 1024); do word32(0x3940002a + part * 1024);
+    }
+    do word32(0x0b020069); do word32(0x0b0a0042);
+    do word32(0x12000129 + (armBitIndex(mem[Chain.mask:le32] + 1) - 1) * 1024);
+    shift = mem[Chain.fields:le32];
+    when shift != 0 {
+        bits = armBitIndex(shift);
+        do word32(0x5300012a + (32 - bits) * 65536 + (31 - bits) * 1024);
+    }
+    each i < width {
+        when (used & (1 << i)) != 0 and mem[Chain.registers + i] == 4 + i {
+            when shift != 0 and mem[Chain.slopes + 4 * i:le32] == 1 -% shift {
+                bias = mem[Chain.intercepts + 4 * i:le32] +% (1 -% shift) *% mem[Chain.offset:le32];
+                acc = { bias == 0 => 31; 11 + i; };
+                do word32(0x0b090004 + acc * 32 + i);
+            }
+            do word32(mem[Chain.code + 4 * i:le32]);
+        }
+    }
+    do word32(0x4a000063 + mem[Chain.registers + left] * 65536);
+    do word32(0x0b020063);
+    out := 31;
+    each i < width {
+        when (right & (1 << i)) != 0 {
+            reg = mem[Chain.registers + i];
+            when out != 31 { do word32(0x4a00000a + reg * 65536 + out * 32); }
+            tmp = { out == 31 => reg; 10; };
+            out -> tmp;
+        }
+    }
+    when out != 31 { do word32(0x4a000063 + out * 65536); }
+    0;
+}
+// W3 carries the scalar. X0 and X1 walk the input and the inline
+// literal bytes. W2 and W10 hold the loads. W16 is the trip count.
+// chainPrepare may allocate an extra multiplier. Only W17 is free.
+armChainBytes(at,head,arg,first,width) = {
+    end [p = head,row = Chain.start] = {
+        row == Chain.limit => p;
+        q = chainByteItem(p,arg,row,first,width,true);
+        q == 0 => p;
+        mem[Chain.rows:le32] -> mem[Chain.rows:le32] + 1;
+        next q,row + Chain.rowSize;
+    };
+    rows = mem[Chain.rows:le32];
+    rows < 3 or !armDeadReceiver(end - 5,first,width) => false;
+    !chainByteReady(width) => false;
+    do armLocal(103,mem[Chain.slot:le32],3);
+    do armAddress(0,mem[Chain.start:le32]);
+    do word32(0x10000041);
+    do word32(0x14000001 + (rows + 3) / 4);
+    each i < rows { do byte8(mem[Chain.start + i * Chain.rowSize + 12]); }
+    each i < ((0 -% rows) & 3) { do byte8(0); }
+    do armLiteral(16,rows);
+    do armChainByteSetup(width);
+    begin = position();
+    do armChainByteStep(width,113);
+    do word32(0x71000610);
+    do word32(0x54000001 + (((begin -% position()) >> 2) & 0x7ffff) * 32);
+    do armLocal(115,mem[Chain.slot:le32],3);
+    do combine((end - at) / 5 - 1);
+    true;
+}
+armChain(at) = {
+    at + 70 >= here() or opcode(at + 5) != 105 or mem[8705] != 0 => false;
+    width [i = 2] = {
+        i > 5 => 0;
+        opcode(at + 5 * i) != 105 => i;
+        next i + 1;
+    };
+    width == 0 => false;
+    head = at + width * 10;
+    opcode(head) != 128 => false;
+    arg = operand(head);
+    first = arg & 255;
+    first == 0 or first + width > 129 or ((arg >> 8) & 255) != width => false;
+    each i < width {
+        pos = head - 5 - 5 * i;
+        opcode(pos) != 115 or operand(pos) != first + i => false;
+        mem[labelBase() + 4 + pos] == 1 or i != 0 and mem[labelBase() + 4 + at + i * 5] == 1 => false;
+    }
+    do chainInitial(at, width);
+    mem[Chain.used:le32] -> 0;
+    mem[Chain.rows:le32] -> 0;
+    end [p = head, row = Chain.start] = {
+        row == Chain.limit => p;
+        q = chainItem(p, arg, row, first, width);
+        q == 0 => p;
+        mem[Chain.rows:le32] -> mem[Chain.rows:le32] + 1;
+        next q, row + Chain.rowSize;
+    };
+    end == head => armChainBytes(at,head,arg,first,width);
+    rows = mem[Chain.rows:le32];
+    rows < 2 => false;
+    do chainEmit(at, end, rows, first, width);
+    true;
+}
+
+// Reuse the object transition proof during whole-program evaluation.
+// A complete sequence consumes a single scalar and leaves its receiver
+// dead. Validate the actual entry cells too: a branch may have skipped
+// their apparent initializers. A failed plan cannot modify an input cell.
+resEditRun(at, frame, base, arg, fuel) = {
+    extra = { isWasm() => 1; 0; };
+    width = ((arg >> 8) & 255) + extra;
+    first = (arg & 255) -% extra;
+    width < 2 or width > 5 or first == 0 or first > 128 or first + width > 129 or at < width * 10 => 0;
+    start = at - width * 10;
+    each i < width {
+        init = start + i * 5;
+        dest = at - 5 - i * 5;
+        cell = resLocal(base, first + i);
+        opcode(init) != 105 or opcode(dest) != 115 or operand(dest) != first + i => 0;
+        mem[cell:le32] != 0 or mem[cell + 4:le32] != operand(init) => 0;
+    }
+    mem[8472:le32] -> frame;
+    do chainInitial(start, width);
+    mem[Chain.used:le32] -> 0;
+    mem[Chain.rows:le32] -> 0;
+    end [p = at, row = Chain.start] = {
+        row == Chain.limit => p;
+        q = chainItem(p, arg, row, first, width);
+        q == 0 => p;
+        mem[Chain.rows:le32] -> mem[Chain.rows:le32] + 1;
+        next q, row + Chain.rowSize;
+    };
+    rows = mem[Chain.rows:le32];
+    rows < 4 or (end - at) / 5 > fuel or !armDeadReceiver(end - 5, first, width) => 0;
+    !chainPrepareTable(rows, first) => 0;
+    isWasm() and mem[Chain.status:le32] > (operand(frame) & 255) => 0;
+    data = resLocal(base, mem[Chain.slot:le32]);
+    mem[data:le32] <= 255 => 0;
+    // Every stored high part advances by at most ceil(term/256).
+    // The largest prefix addition also fits below the extra byte band.
+    tag = mem[Chain.start:le32];
+    checked = tag != 43;
+    tracking = mem[Residue.guard] != 0;
+    tracking and !resGuardKind(tag) => 0;
+    bound := 510;
+    each i < rows {
+        term = mem[Chain.start + Chain.rowSize * i + 44:le32] & 65535;
+        bound -> bound + ((term + 255) & 0xffff_ff00);
+    }
+    !resAdvance(bound, checked) => 0;
+    // These method calls bypass the ordinary symbolic CALL operation.
+    // Their code must participate in session invalidation as well.
+    when mem[Pieces.tracking] != 0 {
+        each i < mem[Chain.active:le32] {
+            method = mem[Chain.functions + 12 * i:le32];
+            when method > mem[Pieces.through:le32] { mem[Pieces.through:le32] -> method; }
+        }
+    }
+    do chainBuildTable(rows, tracking);
+    when isWasm() { do resLiteral(resLocal(base, mem[Chain.status:le32]), 0); }
+    // The pending carry in bit 15 records a checked prefix that needs
+    // one more high byte than the result. Compose that threshold with
+    // earlier calls before replacing the old cell. resAdvance bounds
+    // the stored word and this extra byte without wrapping.
+    when tracking {
+        each i < 256 {
+            p = data + 4 + i * 4;
+            x = mem[p:le32];
+            shift = mem[Chain.image + (x & 255) * 4:le32];
+            value = (x & 0xffff_ff00) + (shift & 32767);
+            peak = value + ((shift >> 15) << 8);
+            peakAt = Residue.peaks + i * 4;
+            when peak > mem[peakAt:le32] { mem[peakAt:le32] -> peak; }
+            mem[p:le32] -> value;
+        }
+    }
+    tracking => end;
+    each i < 256 {
+        p = data + 4 + i * 4;
+        x = mem[p:le32];
+        mem[p:le32] -> (x & 0xffff_ff00) +% mem[Chain.image + (x & 255) * 4:le32];
+    }
+    end;
+}

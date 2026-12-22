@@ -1,0 +1,56 @@
+// Three owners with different growth histories. Snapshotting a suffix
+// may move its source while the callee still holds both view endpoints.
+list left;
+snapshot saved;
+list right;
+
+remember(bytes:[u8])? = {
+    saved -> copy bytes else fail 75;
+    0;
+}
+
+fill(edit bytes:[u8], count) = {
+    each i < count { left[] -> i; }
+    each i < bytes.size { bytes[i] -> bytes[i] ^ 255; }
+    0;
+}
+
+run()? [op = read] = {
+    op == 256 => 0;
+    op == 'A' => { left[] -> read; next read; }
+    op == 'B' => { right[] -> read; next read; }
+    op == 'C' => { do remember(left)?; next read; }
+    op == 'D' => {
+        from = read;
+        from > right.size => fail 65;
+        do remember(right[from..right.size])?;
+        next read;
+    }
+    op == 'F' => { do fill(edit right, read); next read; }
+    op == 'L' => { left -> copy saved; next read; }
+    op == 'R' => { right -> copy saved; next read; }
+    op == 'X' => { left.size -> 0; next read; }
+    op == 'Y' => { right.size -> 0; next read; }
+    op == 'W' => {
+        n = right.size;
+        read into right[0..n] != n => fail 65;
+        next read;
+    }
+    fail 65;
+}
+
+send(bytes:[u8]) = {
+    print bytes.size;
+    write from bytes[0..bytes.size];
+    0;
+}
+
+main = {
+    left.size -> 0;
+    right.size -> 0;
+    saved -> copy left;
+    do run()?;
+    do send(left);
+    do send(saved);
+    send(right);
+}

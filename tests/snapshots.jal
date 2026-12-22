@@ -1,0 +1,110 @@
+// A subsequent request with byte 99 reads the last snapshot and canaries.
+record Pair(id, amount);
+buffer unused[5];
+buffer guard[2];
+buffer source[6]:Pair;
+snapshot saved[4]:Pair;
+list active[6]:Pair;
+snapshot previous[6]:Pair;
+buffer target[6]:Pair;
+buffer marks[2];
+buffer raw[7];
+snapshot old[7];
+buffer result[7];
+
+show() = {
+    write guard[0];
+    write guard[1];
+    write saved.size;
+    each i < saved.size { write saved[i].id; write saved[i].amount; }
+    write active.size;
+    each i < active.size { write active[i].id; write active[i].amount; }
+    write marks[0];
+    write marks[1];
+    0;
+}
+
+preserve(rows:[Pair]) = {
+    saved -> copy rows else false;
+    true;
+}
+
+main noalloc = {
+    mode = read;
+    mode == 99 => show();
+    guard[0] -> 193;
+    guard[1] -> 194;
+    marks[0] -> 91;
+    marks[1] -> 92;
+    each i < 6 {
+        source[i] -> Pair(i + 40, 100 + i);
+        target[i] -> Pair(i, 255);
+    }
+    saved -> copy source[0..2];
+    active -> copy source;
+    mode == 0 => {
+        first = read;
+        end = read;
+        original = saved;
+        saved -> copy source[first..end] else { write original.size; show(); }
+        source[0].id -> 0;
+        show();
+    }
+    mode == 1 => {
+        saved -> copy source[read..read];
+        show();
+    }
+    mode == 2 => {
+        saved -> copy active[read..read] else show();
+        active.size -> 0;
+        active -> copy saved;
+        show();
+    }
+    mode == 3 => {
+        base = read;
+        end = read;
+        !preserve(source[base..end]) => show();
+        source[0] -> Pair(0, 0);
+        show();
+    }
+    mode == 4 => {
+        active -> copy active[read..read];
+        show();
+    }
+    mode == 5 => {
+        previous -> copy source;
+        source[2].id -> 1;
+        target -> copy previous;
+        each i < 6 { write target[i].id; write target[i].amount; }
+        0;
+    }
+    mode == 6 => {
+        target -> copy saved else {
+            each i < 6 { write target[i].id; write target[i].amount; }
+            0;
+        }
+        70;
+    }
+    mode == 7 => {
+        each i < raw.size { raw[i] -> 201 + i; }
+        old -> copy raw;
+        raw[3] -> 1;
+        result -> copy old;
+        write from result[0..result.size];
+        0;
+    }
+    mode == 8 => {
+        previous -> copy source[0..5];
+        target -> copy previous;
+        0;
+    }
+    mode == 9 => {
+        saved -> copy saved[1..2];
+        show();
+    }
+    mode == 10 => {
+        saved -> copy source[0..0];
+        show();
+    }
+    stop 65;
+}

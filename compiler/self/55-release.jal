@@ -1,0 +1,432 @@
+
+// A unique incoming branch stores its offset. For a pair, mark the
+// earlier offset with bit 31. Three or more become 1. The fall-through
+// edge is implicit. Walk backwards to pass destinations to the left.
+nativeGuard(at, bias) = {
+    edge = mem[bias +% at:le32];
+    jump = edge & 0x7fff_ffff;
+    pair = edge != jump;
+    jump == 0 and opcode(at - 5) == 105 => {
+        // No branch can enter between this literal and the test.
+        mem[Layout.instructions + at - 5] -> 0;
+        mem[Layout.instructions + at] -> 0;
+        when operand(at - 5) == 0 { mem[Layout.instructions + at] -> 74; }
+        0;
+    }
+    jump < 25 or jump >= at or opcode(jump) != 74 or operand(jump) != at => 0;
+    // A and B. Redirect the false edge of A. B can now test its
+    // result directly instead of jumping over a synthesized zero.
+    when !pair and jump == at - 10 and opcode(at - 5) == 105 and operand(at - 5) == 0 {
+        left = mem[bias +% (at - 5):le32];
+        left >= 10 and left < jump and opcode(left) == 90 and operand(left) == at - 5 => {
+            do fix(left, operand(at));
+            mem[Layout.instructions + jump] -> 90;
+            do fix(jump, operand(at));
+            mem[Layout.instructions + at - 5] -> 0;
+            mem[Layout.instructions + at] -> 0;
+            0;
+        }
+    }
+    // A or B. A true comparison jumps past the final test of B.
+    // Invert only when the branch has exactly one comparison as input.
+    test = jump - 10;
+    opcode(test) != 90 or operand(test) != jump + 5 => 0;
+    opcode(test + 5) != 105 or operand(test + 5) != 1 => 0;
+    mem[bias +% test:le32] != 0 or mem[bias +% (test + 5):le32] != 0 or mem[bias +% jump:le32] != 0 => 0;
+    cmp = opcode(test - 5);
+    inverse = {
+        cmp == 1 => 2;
+        cmp == 2 => 1;
+        cmp == 3 => 62;
+        cmp == 4 => 60;
+        cmp == 60 => 4;
+        cmp == 62 => 3;
+        0;
+    };
+    inverse == 0 => 0;
+    mem[Layout.instructions + test - 5] -> inverse;
+    do fix(test, at + 5);
+    mem[Layout.instructions + test + 5] -> 0;
+    mem[Layout.instructions + jump] -> 0;
+    // A or (B and C). The first edge now skips the entire guard.
+    // Prove that the second one is exactly C's jump over false,
+    // then send both B and C directly to the same failure target.
+    when pair and jump < at - 10 and opcode(at - 10) == 74 and operand(at - 10) == at
+        and opcode(at - 5) == 105 and operand(at - 5) == 0 {
+        left = mem[bias +% (at - 5):le32];
+        when left > jump and left < at - 10 and opcode(left) == 90 and operand(left) == at - 5 {
+            do fix(left,operand(at));
+            mem[Layout.instructions + at - 10] -> 90;
+            do fix(at - 10,operand(at));
+            mem[Layout.instructions + at - 5] -> 0;
+            mem[Layout.instructions + at] -> 0;
+        }
+    }
+    0;
+}
+// A development session can reparse just one function. Normalize
+// short-circuit edges before the body is cached so a patch sees the same
+// instruction stream as a fresh build. The expression scratch window is
+// free once the closing token has been parsed. Larger bodies use the
+// regular lowering. Release mode already visits the entire graph.
+developmentGuards(frame) = {
+    span = here() - frame;
+    span > 7400 or span < 20 => 0;
+    bias = 41600 -% frame;
+    each i < (span + 3) / 4 { mem[41600 + 4 * i:le32] -> 0; }
+    each i in 1..span / 5 {
+        at = frame + 5 * i;
+        op = opcode(at);
+        when op == 74 or op == 90 {
+            dest = operand(at);
+            dest <= frame or dest >= here() => 0;
+            ptr = bias +% dest;
+            old = mem[ptr:le32];
+            from = { old == 0 => at; old > 1 and old < 0x8000_0000 => old | 0x8000_0000; 1; };
+            mem[ptr:le32] -> from;
+        }
+    }
+    each i in 1..span / 5 {
+        at = here() - 5 * i;
+        when opcode(at) == 90 and mem[bias +% at:le32] != 0 { do nativeGuard(at, bias); }
+    }
+    0;
+}
+
+// For a whole, fixed owner the borrow checker has already excluded
+// writes for the duration of this loop. The immutable item occupies
+// consecutive local slots. Sparse readers can project straight from
+// the owner. Keep normal unpacking for whole or repeatedly used rows.
+projectFields(at) = {
+    opcode(at - 5) != 90 or opcode(at + 5) != 75 => 0;
+    end = operand(at - 5);
+    owner = operand(at + 5);
+    width = recordWidth(owner);
+    start = at + 10 + width * 5;
+    width < 2 or start >= end => 0;
+    low = operand(start - 5);
+    count := 0;
+    each i < (end - start) / 5 {
+        use = start + i * 5;
+        when opcode(use) == 103 and operand(use) >= low and operand(use) - low < width {
+            count -> count + 1;
+            count >= width => 0;
+        }
+    }
+    index = operand(at);
+    each i < (end - start) / 5 {
+        use = start + i * 5;
+        when opcode(use) == 103 and operand(use) >= low and operand(use) - low < width {
+            field = operand(use) - low;
+            do fix(use, index * 65536 + field * 256 + owner);
+            mem[Layout.instructions + use] -> 123;
+        }
+    }
+    each i < width + 1 { mem[Layout.instructions + at + 5 + i * 5] -> 0; }
+    // Reuse the comparison register only for an immediate projection
+    // with no back edge or alternative entry into the load.
+    when opcode(start) != 123 or (operand(start) >> 16) != index or mem[labelBase() + 4 + start] != 0 {
+        mem[Layout.instructions + at] -> 0;
+    }
+    0;
+}
+
+nativeGuards() = {
+    count = here() / 5;
+    do clearLabels(labelBase(), here());
+    each i in 2..count {
+        at = i * 5;
+        op = opcode(at);
+        when op == 74 or op == 90 {
+            dest = operand(at);
+            old = label(dest);
+            link = { old == 0 => at; old > 1 and old < 0x8000_0000 => old | 0x8000_0000; 1; };
+            do setLabel(dest, link);
+        }
+    }
+    each i in 2..count {
+        at = here() + 5 - 5 * i;
+        when opcode(at) == 90 { do nativeGuard(at, labelBase()); }
+    }
+    // Discard only code following a terminal instruction, stopping
+    // at every possible entry. Validation has already seen both arms.
+    do nativeTargets();
+    dead := false;
+    each i in 2..count {
+        at = i * 5;
+        op = opcode(at);
+        when op == 70 or mem[labelBase() + 4 + at] == 1 { dead -> false; }
+        when !dead and op == 121 { do projectFields(at); }
+        when dead { mem[Layout.instructions + at] -> 0; }
+        when op == 74 or op == 82 or op == 120 { dead -> true; }
+    }
+    0;
+}
+
+// Release passes own the label area once input checking finishes.
+// Clear addresses and tag bytes together, including when a Wasm
+// invocation reuses memory. Each bulk copy reads a disjoint prefix.
+clearLabels(labels, size) = {
+    mem[labels:le32] -> 0;
+    done [n = 4] = {
+        n >= size => 0;
+        remaining = size - n;
+        step = { remaining < n => remaining; n; };
+        copy mem[labels..labels + step] into mem[labels + n];
+        next n + step;
+    };
+    done;
+}
+// The call operand in a delta may differ from that in the template.
+// Examine restored calls when constructing the release worklist. The
+// template itself need not be reachable as a function.
+deltaEdges(at, tail) = {
+    header = operand(at);
+    item = bodyEntry(header & 65535);
+    do toggleBody(at, item, header >> 16);
+    head := tail;
+    each i in bodyStart(item) / 5 + 1..bodyEnd(item) / 5 {
+        p = i * 5;
+        when opcode(p) == 99 {
+            dest = operand(p);
+            when label(dest) == 0 {
+                do setLabel(dest, head);
+                head -> dest;
+            }
+        }
+    }
+    do toggleBody(at, item, header >> 16);
+    head;
+}
+// A nonzero link marks a scheduled function. Frames start at byte
+// ten, leaving one as the end marker for the in-place work list.
+markReachable() = {
+    end = here();
+    origin = codeOrigin();
+    do clearLabels(labelBase() + origin, end - origin);
+    do setLabel(entry(), 1);
+    markFrames(entry(),end);
+}
+markFrames(first,end) = {
+    work [head = first] = {
+        head == 1 => 0;
+        todo [at = head + 5, tail = label(head)] = {
+            at >= end => tail;
+            op = mem[Layout.instructions +% at];
+            op == 70 => tail;
+            op == 131 => next at +% 5, deltaEdges(at, tail);
+            when op == 99 {
+                dest = operand(at);
+                label(dest) == 0 => {
+                    do setLabel(dest, tail);
+                    next at +% 5, dest;
+                }
+            }
+            next at +% 5, tail;
+        };
+        next todo;
+    };
+    work;
+}
+markFunctions() = markReachable();
+
+// Lay out all surviving frames before rewriting any forward call.
+placeFunctions() = {
+    pos := 10;
+    include := false;
+    each i in 2..here() / 5 {
+        at = 5 * i;
+        when opcode(at) == 70 {
+            dest = label(at);
+            include -> dest != 0;
+            when include { do setLabel(at, pos); }
+        }
+        when include {
+            when !isWasm() { do setLabel(at, pos); }
+            when opcode(at) != 0 { pos -> pos + 5; }
+        }
+    }
+    pos;
+}
+
+compactBuffers() = {
+    total := 0;
+    each i < bufferCount() {
+        when mem[1292 + i * 16:le32] != 0 {
+            when isList(i) {
+                mem[1920 + i * 4:le32] -> total;
+                total -> total + 4;
+            }
+            when !automatic(i) {
+                mem[1280 + i * 16:le32] -> total;
+                size = bufferSize(i) * stride(i);
+                total -> total + size;
+            }
+        }
+    }
+    mem[1148:le32] -> total;
+    retained := 0;
+    each i < bufferCount() {
+        when mem[1292 + i * 16:le32] != 0 and automatic(i) {
+            retained -> retained | (1 << i);
+            mem[1280 + i * 16:le32] -> total;
+            size = bufferSize(i) * stride(i);
+            total -> total + size;
+        }
+    }
+    mem[1144:le32] -> retained;
+    mem[192:le32] -> total;
+    0;
+}
+// The rule evaluator has finished by the time we prune unreachable frames.
+// Reuse five words for I/O reference counts, then absolute helper positions.
+ioSlot(op) = {
+    op == 73 => 8448;
+    op == 79 => 8452;
+    op == 114 => 8456;
+    op == 113 => 8464;
+    8460;
+}
+hasDecimal() = isRelease() and mem[8464:le32] != 0;
+sharedIO(op) = {
+    !isRelease() => op == 113 and mem[200:le32] != 0;
+    count = mem[ioSlot(op):le32];
+    count >= 2 or count == 1 and (op == 113 or op == 79 and hasDecimal());
+}
+noteLive(op, at) = {
+    when op == 110 { do noteHost(operand(at)); }
+    when op == 73 or op == 79 or op == 114 or op == 119 or op == 113 {
+        cell = ioSlot(op);
+        mem[cell:le32] -> mem[cell:le32] + 1;
+    }
+    // A printed literal needs its trailing LF in the shared text area.
+    when op == 109 {
+        textNode = operand(at);
+        mem[textNode:le32] -> mem[textNode:le32] | 0x8000_0000;
+    }
+    0;
+}
+
+// When no table is possible, rebuild just the live frames in consumed
+// source pages. Each template contains no jumps, so only complete
+// ordinary frames have internal branches to relocate. Map calls last.
+// A failed fit leaves the original instruction stream and directory intact.
+expandLive() = {
+    do markReachable();
+    limit = textCursor() - Layout.instructions;
+    size [frame = codeOrigin() + 10, nextPos = 10] = {
+        frame >= here() => nextPos;
+        end = frameEnd(frame);
+        label(frame) == 0 => next end, nextPos;
+        do setLabel(frame, nextPos);
+        dest = Layout.source + nextPos;
+        opcode(frame + 5) == 131 => {
+            bits = operand(frame + 5);
+            item = bodyEntry(bits & 65535);
+            first = Layout.instructions + bodyStart(item);
+            last = Layout.instructions + bodyEnd(item);
+            extent = last - first;
+            nextPos + extent > limit => 0;
+            do toggleBody(frame + 5, item, bits >> 16);
+            copy mem[first..last] into mem[dest];
+            do toggleBody(frame + 5, item, bits >> 16);
+            next end, nextPos + extent;
+        }
+        n = end - frame;
+        nextPos + n > limit => 0;
+        copy mem[Layout.instructions + frame..Layout.instructions + end] into mem[dest];
+        each i in 1..n / 5 {
+            p = dest + 5 * i;
+            when mem[p] == 74 or mem[p] == 90 {
+                branch = mem[p + 1:le32];
+                when branch >= frame { mem[p + 1:le32] -> branch - frame + nextPos; }
+            }
+        }
+        next end, nextPos + n;
+    };
+    size == 0 => false;
+    start = label(entry());
+    each i in 2..size / 5 {
+        p = Layout.source + 5 * i;
+        when mem[p] == 99 { targetPos = label(mem[p + 1:le32]); mem[p + 1:le32] -> targetPos; }
+    }
+    copy mem[Layout.source + 10..Layout.source + size] into mem[Layout.instructions + 10];
+    mem[Layout.instructions] -> 99;
+    do fix(0, start);
+    mem[Layout.instructions + 5] -> 120;
+    do fix(5, 0);
+    mem[152:le32] -> size;
+    mem[168:le32] -> start;
+    mem[504:le32] -> Layout.singleLabels;
+    mem[252:le32] -> 0;
+    true;
+}
+
+// A graph larger than the instruction window stays in its original
+// order. Keep the release encoders, text flags and shared I/O. Moving
+// individual frames would invalidate the encoded call differences.
+linkShared() = {
+    each i in codeOrigin() / 5 + 2..here() / 5 {
+        at = 5 * i;
+        do noteLive(opcode(at), at);
+    }
+    0;
+}
+
+releaseImage() = {
+    releaseByteImage() != 0 => 0;
+    reduced = directory() != 0 and resShared();
+    when !reduced and (directory() == 0 or expandLive()) { do reducePeriodic(); }
+    linkRelease();
+}
+linkRelease() = {
+    each i < 5 { mem[8448 + 4 * i:le32] -> 0; }
+    mem[8388:le32] -> 0;
+    mem[23140:le32] -> 0;
+    directory() != 0 => linkShared();
+    when !isWasm() { do nativeGuards(); }
+    do markFunctions();
+    each i < bufferCount() { mem[1292 + 16 * i:le32] -> 0; }
+    size = placeFunctions();
+    start = label(entry());
+    do fix(0, start);
+    mem[168:le32] -> start;
+    pos := 10;
+    include := false;
+    each i in 2..here() / 5 {
+        at = 5 * i;
+        op = opcode(at);
+        when op == 70 {
+            dest = label(at);
+            include -> dest != 0;
+        }
+        when include and op != 0 {
+            do noteLive(op, at);
+            when op == 67 {
+                pair = operand(at);
+                when (pair >> 8) < 32 { mem[1292 + 16 * (pair >> 8):le32] -> 1; }
+                when (pair & 255) != 32 { mem[1292 + 16 * (pair & 31):le32] -> 1; }
+            }
+            when op == 86 or op == 88 or op == 123 or op == 75 or op == 68 or op == 73 or op == 79 or op == 108 or op == 118 or op == 111 or op == 112 {
+                index = operand(at) & 255;
+                when index < 32 { mem[1292 + 16 * index:le32] -> 1; }
+            }
+            // A native branch can cross folded instructions. A removed
+            // instruction has the same destination as its successor.
+            arg = operand(at);
+            value = {
+                op == 99 => label(arg);
+                !isWasm() and (op == 74 or op == 90) => label(arg);
+                op == 74 or op == 90 => arg + pos - at;
+                arg;
+            };
+            mem[Layout.instructions + pos] -> op;
+            do fix(pos, value);
+            pos -> pos + 5;
+        }
+    }
+    do compactBuffers();
+    pos != size => stop 70;
+    mem[152:le32] -> size;
+    0;
+}

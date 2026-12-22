@@ -1,0 +1,36 @@
+// Read a decimal cut point. Keep the old end on the four-tick grid.
+rule edge(start, frames, ticks) = start + frames * ticks;
+
+use Std.IO.Console;
+use Std.Convert;
+
+trim(cut) = {
+    start := 100;
+    frames := 15;
+    ticks = 4;
+    moved = {
+        keep edge(start -> cut, frames -> ?, ticks) else false;
+        true;
+    };
+    when !moved { write "rejected "; }
+    fit edge(start, frames, ticks) == ?end => {
+        do Console.writeU32(start);
+        write "..";
+        do Console.writeU32(end);
+        write " ";
+        do Console.writeU32(frames);
+        print " frames";
+        0;
+    }
+    70;
+}
+
+reject(code) = { stop 65; }
+
+// Keep the original CLI contract: bad input and overflow both exit 65.
+main [cut = 0, seen = false] = {
+    byte = read;
+    byte == 10 or byte == 256 => { !seen => 65; trim(cut); }
+    updated = Convert.appendDigit(cut, byte) catch error => reject(error);
+    next updated, true;
+}

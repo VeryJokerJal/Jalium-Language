@@ -1,0 +1,568 @@
+
+    record BigInt(key);
+    record Decimal(key);
+
+    // A number is a shared immutable block. Three words before the least
+    // significant digit store coefficient length, decimal scale and sign.
+    // Digits are base ten throughout, including division and rounding.
+    _digits(key) = _base(key) + 3;
+    _len(p) = storageArena[p - 3];
+    _scale(p) = storageArena[p - 2];
+    _sign(p) = storageArena[p - 1];
+    _max(a,b) pure = { a > b => a; b; }
+    _flag(test:bool) pure = { test => 1; 0; }
+    _buffer(n)? = {
+        n > storageArena.size - 3 => fail 77;
+        key = _make(n + 3)?;
+        p = _digits(key);
+        each i < n { storageArena[p + i] -> 0; }
+        key;
+    }
+    _trim(p,n) [i=n] = {
+        i == 0 or storageArena[p+i-1] != 0 => i;
+        next i-1;
+    }
+    _normal(p,negative,count,scale) = {
+        n = _trim(p,count);
+        skip [i=0] = {
+            i == n or i == scale or storageArena[p+i] != 0 => i;
+            next i+1;
+        };
+        when skip > 0 {
+            each i < n-skip { storageArena[p+i] -> storageArena[p+i+skip]; }
+        }
+        storageArena[p-3] -> n-skip;
+        storageArena[p-2] -> (scale-skip)*_flag(n!=0);
+        storageArena[p-1] -> negative*_flag(n!=0);
+        p;
+    }
+    _finish(key,negative,count,scale) = {
+        do _normal(_digits(key),negative,count,scale);
+        key;
+    }
+    _small(value)? = {
+        key = _buffer(10)?;
+        p = _digits(key);
+        n [i=0,v=value] = {
+            v == 0 => i;
+            storageArena[p+i] -> v%10;
+            next i+1,v/10;
+        };
+        _finish(key,0,n,0);
+    }
+    _radix(src:[u8],radix,neg)? = {
+        // The scanner validated the prefix, digits and separators.
+        key = _buffer(src.size * 2)?;
+        p = _digits(key);
+        n := 0;
+        each j in 2..src.size {
+            c = src[j];
+            when c != '_' {
+                v = { c <= '9' => c-'0'; (c|32)-87; };
+                carry := v;
+                each i < n {
+                    part = storageArena[p+i]*radix + carry;
+                    storageArena[p+i] -> part%10;
+                    carry -> part/10;
+                }
+                when carry != 0 {
+                    storageArena[p+n] -> carry%10;
+                    n -> n+1;
+                    when carry >= 10 { storageArena[p+n] -> 1; n -> n+1; }
+                }
+            }
+        }
+        _finish(key,neg,n,0);
+    }
+    // Validate before allocating. Decimal accepts [+-]digits[.digits][e[+-]digits].
+    _parse(src:[u8],fraction:bool,neg,literal:bool)? = {
+        src.size == 0 => fail 65;
+        when literal and !fraction and src.size > 2 and src[0]=='0' {
+            (src[1]|32)=='x' => _radix(src,16,neg)?;
+            (src[1]|32)=='b' => _radix(src,2,neg)?;
+        }
+        first = _flag(src[0]=='-' or src[0]=='+');
+        negative = neg ^ _flag(src[0]=='-');
+        count := 0;
+        places := 0;
+        dot := false;
+        stopAt [i=first] = {
+            i == src.size => i;
+            c = src[i];
+            literal and c=='_' => next i+1;
+            c=='.' and fraction and !dot and count>0 => { dot -> true; next i+1; }
+            (c|32)=='e' and fraction => i;
+            c<'0' or c>'9' => fail 65;
+            count -> count+1;
+            when dot { places -> places+1; }
+            next i+1;
+        };
+        count==0 or dot and places==0 => fail 65;
+        exponent := 0;
+        down := false;
+        when stopAt<src.size {
+            at = stopAt+1;
+            at==src.size => fail 65;
+            down -> src[at]=='-';
+            start = at+_flag(down or src[at]=='+');
+            start==src.size => fail 65;
+            each i in start..src.size {
+                c = src[i];
+                when !literal or c!='_' {
+                    c<'0' or c>'9' => fail 65;
+                    when exponent<=storageArena.size { exponent -> exponent*10+(c-'0'); }
+                }
+            }
+        }
+        exponent>storageArena.size => fail 77;
+        zeros = { !down and exponent>places => exponent-places; 0; };
+        scale = { down => places+exponent; places+zeros-exponent; };
+        scale>storageArena.size => fail 77;
+        key = _buffer(count+zeros)?;
+        p = _digits(key);
+        cursor := count+zeros;
+        each i in first..stopAt {
+            c = src[i];
+            when c>='0' and c<='9' {
+                cursor -> cursor-1;
+                storageArena[p+cursor] -> c-'0';
+            }
+        }
+        _finish(key,negative,count+zeros,scale);
+    }
+    _big(src:[u8],neg)? = BigInt(_parse(src,false,neg,true)?);
+    _dec(src:[u8],neg)? = Decimal(_parse(src,true,neg,true)?);
+
+    _width(p) = _sign(p)+_max(_len(p),_scale(p)+1)+_flag(_scale(p)>0);
+    _char(p,i) = {
+        i<_sign(p) => '-';
+        back = _width(p)-1-i;
+        places = _scale(p);
+        places>0 and back==places => '.';
+        j = back-_flag(places>0 and back>places);
+        j>=_len(p) => '0';
+        '0'+storageArena[p+j];
+    }
+    _emitInto(edit dst:[u8],p)? noalloc = {
+        n = _width(p);
+        n>dst.size => fail 75;
+        each i<n { dst[i] -> _char(p,i); }
+        n;
+    }
+    _formatInto(edit dst:[u8],key)? noalloc = _emitInto(edit dst,_digits(key))?;
+    _formatDigits(p)? = {
+        n = _width(p);
+        other = _make(n)?;
+        dst = _base(other);
+        each i<n { storageArena[dst+i] -> _char(p,i); }
+        Shared(other);
+    }
+
+    _format(key)? = _formatDigits(_digits(key))?;
+
+    // Compare magnitudes with virtual zero padding. Codes 0, 1, 2 mean
+    // less, equal and greater. Zero has no coefficient digits.
+    _digit(p,i,pad) = {
+        i<pad or i-pad>=_len(p) => 0;
+        storageArena[p+i-pad];
+    }
+    _magnitude(x,y,left,right) = {
+        _len(x)==0 => { _len(y)==0 => 1; 0; }
+        _len(y)==0 => 2;
+        a = _len(x)+left;
+        b = _len(y)+right;
+        a!=b => 2*_flag(a>b);
+        each j<a {
+            i = a-j-1;
+            u = _digit(x,i,left);
+            v = _digit(y,i,right);
+            u!=v => 2*_flag(u>v);
+        }
+        1;
+    }
+    _order(a,b) = {
+        x = _digits(a);
+        y = _digits(b);
+        _sign(x)!=_sign(y) => 2*_sign(y);
+        scale = _max(_scale(x),_scale(y));
+        result = _magnitude(x,y,scale-_scale(x),scale-_scale(y));
+        _sign(x)!=0 => 2-result;
+        result;
+    }
+    _choose(a,b,high:bool) = {
+        (_order(a,b)==2)==high => _inc(a);
+        _inc(b);
+    }
+    _clamp(value,lo,hi)? = {
+        _order(lo,hi)>1 => fail 65;
+        _order(value,lo)<1 => _inc(lo);
+        _order(value,hi)>1 => _inc(hi);
+        _inc(value);
+    }
+    _difference(x,y,negative,scale)? = {
+        left = scale-_scale(x);
+        right = scale-_scale(y);
+        n = _len(x)+left;
+        key = _buffer(n)?;
+        dst = _digits(key);
+        borrow := 0;
+        each i<n {
+            d = 10+_digit(x,i,left)-_digit(y,i,right)-borrow;
+            storageArena[dst+i] -> d%10;
+            borrow -> _flag(d<10);
+        }
+        _finish(key,negative,n,scale);
+    }
+    _sum(a,b,subtract)? = {
+        x = _digits(a);
+        y = _digits(b);
+        scale = _max(_scale(x),_scale(y));
+        left = scale-_scale(x);
+        right = scale-_scale(y);
+        neg = _sign(y)^subtract;
+        _sign(x)!=neg => {
+            _magnitude(x,y,left,right)==0 => _difference(y,x,neg,scale)?;
+            _difference(x,y,_sign(x),scale)?;
+        }
+        n = _max(_len(x)+left,_len(y)+right);
+        key = _buffer(n+1)?;
+        dst = _digits(key);
+        carry := 0;
+        each i<n {
+            d = _digit(x,i,left)+_digit(y,i,right)+carry;
+            storageArena[dst+i] -> d%10;
+            carry -> d/10;
+        }
+        storageArena[dst+n] -> carry;
+        _finish(key,neg,n+1,scale);
+    }
+    _product(a,b)? = {
+        x = _digits(a);
+        y = _digits(b);
+        m = _len(x);
+        n = _len(y);
+        m==0 or n==0 => _small(0)?;
+        _scale(x)+_scale(y)>storageArena.size => fail 77;
+        key = _buffer(m+n)?;
+        dst = _digits(key);
+        each i<m {
+            carry := 0;
+            each j<n {
+                pos = dst+i+j;
+                d = storageArena[x+i]*storageArena[y+j]+storageArena[pos]+carry;
+                storageArena[pos] -> d%10;
+                carry -> d/10;
+            }
+            storageArena[dst+i+n] -> carry;
+        }
+        _finish(key,_sign(x)^_sign(y),m+n,_scale(x)+_scale(y));
+    }
+    _power(a,n)? = {
+        n==0 => _small(1)?;
+        n==1 => _inc(a);
+        half = _power(a,n/2)?;
+        defer _del(half);
+        square = _product(half,half)?;
+        (n&1)==0 => square;
+        defer _del(square);
+        _product(square,a)?;
+    }
+
+    // Round the unnormalised coefficient once. A nonzero remainder beyond
+    // the guard digit distinguishes an exact tie from a value above half.
+    _rounded(src,count,negative,scale,pad,precision,sticky:bool)? = {
+        n = _trim(src,count);
+        n==0 => _small(0)?;
+        drop = { precision>0 and n>precision => n-precision; 0; };
+        upward = {
+            drop==0 => false;
+            guard = storageArena[src+drop-1];
+            guard!=5 => guard>5;
+            sticky or (storageArena[src+drop]&1)!=0 or _trim(src,drop-1)!=0;
+        };
+        offset = pad+drop;
+        zeros = { offset>scale => offset-scale; 0; };
+        length = n-drop+zeros;
+        scale+zeros-offset>storageArena.size => fail 77;
+        key = _buffer(length+1)?;
+        p = _digits(key);
+        carry := 0;
+        when upward { carry -> 1; }
+        each i<n-drop {
+            d = storageArena[src+drop+i]+carry;
+            storageArena[p+zeros+i] -> d%10;
+            carry -> d/10;
+        }
+        storageArena[p+length] -> carry;
+        _finish(key,negative,length+1,scale+zeros-offset);
+    }
+    _round(key,precision)? = {
+        precision==0 => fail 65;
+        p = _digits(key);
+        _len(p)<=precision => _inc(key);
+        _rounded(p,_len(p),_sign(p),_scale(p),0,precision,false)?;
+    }
+    // Shift a nonnegative scratch magnitude by one decimal place.
+    _push(p,n,d) = {
+        each i<n { storageArena[p+n-i] -> storageArena[p+n-i-1]; }
+        storageArena[p] -> d;
+        n==0 and d==0 => 0;
+        n+1;
+    }
+    _less(x,m,y,n) = {
+        m!=n => m<n;
+        each i<m {
+            j = m-i-1;
+            a = storageArena[x+j];
+            b = storageArena[y+j];
+            a!=b => a<b;
+        }
+        false;
+    }
+    _take(x,m,y,n) = {
+        borrow := 0;
+        each i<m {
+            v = { i<n => storageArena[y+i]; 0; };
+            d = 10+storageArena[x+i]-v-borrow;
+            storageArena[x+i] -> d%10;
+            borrow -> _flag(d<10);
+        }
+        _trim(x,m);
+    }
+    // Modes 0 and 1 truncate the integer quotient toward zero and give
+    // the remainder the dividend's sign. Mode 2 divides decimal values.
+    _divide(a,b,mode,precision)? = {
+        x = _digits(a);
+        y = _digits(b);
+        m = _len(x);
+        n = _len(y);
+        n==0 => fail 65;
+        m==0 => _small(0)?;
+        // After cancellation a terminating denominator contains only
+        // factors 2 and 5. Their exponents are below 4*n for n digits.
+        shift = {
+            mode!=2 => 0;
+            precision==0 => 4*n;
+            precision>storageArena.size => fail 77;
+            precision+1+n>m => precision+1+n-m;
+            0;
+        };
+        total = m+shift;
+        work = _buffer(total+n+1)?;
+        defer _del(work);
+        q = _digits(work);
+        rem = q+total;
+        length := 0;
+        each j<total {
+            i = total-1-j;
+            digit = { i<shift => 0; storageArena[x+i-shift]; };
+            size = _push(rem,length,digit);
+            taken [k=0,width=size] = {
+                _less(rem,width,y,n) => { length -> width; k; }
+                next k+1,_take(rem,width,y,n);
+            };
+            storageArena[q+i] -> taken;
+        }
+        mode==1 => _rounded(rem,length,_sign(x),0,0,0,false)?;
+        mode==2 and precision==0 and length!=0 => fail 76;
+        places = shift+_scale(x);
+        pad = { _scale(y)>places => _scale(y)-places; 0; };
+        _rounded(q,total,_sign(x)^_sign(y),places+pad-_scale(y),pad,precision,length!=0)?;
+    }
+
+    // Decimal square root by pairs. Choose the greatest d such that
+    // (20*root + d)*d fits the partial remainder. No floating estimate.
+    _trial(root,n,d,tmp) = {
+        storageArena[tmp] -> (d*d)%10;
+        carry := (d*d)/10;
+        each i<n {
+            v = storageArena[root+i]*2*d+carry;
+            storageArena[tmp+1+i] -> v%10;
+            carry -> v/10;
+        }
+        storageArena[tmp+1+n] -> carry%10;
+        storageArena[tmp+2+n] -> carry/10;
+        _trim(tmp,n+3);
+    }
+    _root(key,precision,floorOnly:bool)? = {
+        x = _digits(key);
+        _sign(x)!=0 => fail 65;
+        _len(x)==0 => _small(0)?;
+        precision>storageArena.size => fail 77;
+        odd = _scale(x)&1;
+        pairs = (_len(x)+odd+1)/2;
+        steps = { precision>0 => _max(pairs,precision+1); pairs; };
+        extra = steps-pairs;
+        work = _buffer(3*(steps+4))?;
+        defer _del(work);
+        root = _digits(work);
+        rem = root+steps+4;
+        tmp = rem+steps+4;
+        size := 0;
+        each j<steps {
+            i = 2*(steps-1-j);
+            upper = _push(rem,size,_digit(x,i+1,odd+2*extra));
+            width = _push(rem,upper,_digit(x,i,odd+2*extra));
+            digit [d=9] = {
+                len = _trial(root,j,d,tmp);
+                _less(rem,width,tmp,len) => next d-1;
+                left = _take(rem,width,tmp,len);
+                size -> left;
+                d;
+            };
+            do _push(root,j,digit);
+        }
+        !floorOnly and precision==0 and size!=0 => fail 76;
+        _rounded(root,steps,0,(_scale(x)+1)/2+extra,0,precision,size!=0)?;
+    }
+    // Operator entry points use the same coefficient routines as Math.
+    _ord(a,b) noalloc = _order(a,b);
+    _ops(a,b,op,decimal)? = {
+        op=='+' => _sum(a,b,0)?;
+        op=='-' => _sum(a,b,1)?;
+        op=='*' => _product(a,b)?;
+        op=='%' => _divide(a,b,1,0)?;
+        _divide(a,b,2*decimal,0)?;
+    }
+
+    // Conversion is exact unless an explicit binary-float target is given.
+    _from128(value:u128,negative)? = {
+        key = _buffer(39)?;
+        p = _digits(key);
+        count [v=value,i=0] = {
+            v==u128(0) => i;
+            digit = u32.cast(v%u128(10));
+            storageArena[p+i] -> digit;
+            next v/u128(10),i+1;
+        };
+        _finish(key,negative,count,0);
+    }
+    _abs128(v:i128) noalloc = {
+        v<i128(0) => u128.cast(-(v+i128(1)))+u128(1);
+        u128.cast(v);
+    }
+    _uip(v:u128)? = BigInt(_from128(v,0)?);
+    _sip(v:i128)? = BigInt(_from128(_abs128(v),_flag(v<i128(0)))?);
+    _unsigned(key)? noalloc = {
+        p = _digits(key);
+        _scale(p)!=0 => fail 76;
+        _sign(p)!=0 => fail 75;
+        answer [n=_len(p),v=u128(0)] = {
+            n==0 => v;
+            next n-1,v*u128(10)+u128.cast(storageArena[p+n-1]);
+        };
+        answer;
+    }
+    // Accumulating a negative number directly preserves the i128 minimum.
+    _signed(key)? noalloc = {
+        p = _digits(key);
+        _scale(p)!=0 => fail 76;
+        answer [n=_len(p),v=i128(0)] = {
+            n==0 => v;
+            digit = i128.cast(storageArena[p+n-1]);
+            _sign(p)!=0 => next n-1,v*i128(10)-digit;
+            next n-1,v*i128(10)+digit;
+        };
+        answer;
+    }
+    _print128(edit dst:[u8],value:u128,neg)? noalloc = {
+        count [v=value,i=1] = {
+            v<u128(10) => i+neg;
+            next v/u128(10),i+1;
+        };
+        count>dst.size => fail 75;
+        when neg!=0 { dst[0] -> '-'; }
+        result [v=value,i=count] = {
+            digit = u32.cast(v%u128(10));
+            dst[i-1] -> '0'+digit;
+            i==neg+1 => count;
+            next v/u128(10),i-1;
+        };
+        result;
+    }
+
+    // Finite IEEE values are (integer significand)*2^exponent. For a
+    // negative exponent multiply by 5 and advance the decimal point.
+    _times(p,n,factor) = {
+        carry := 0;
+        each i<n {
+            d = storageArena[p+i]*factor+carry;
+            storageArena[p+i] -> d%10;
+            carry -> d/10;
+        }
+        carry==0 => n;
+        storageArena[p+n] -> carry;
+        n+1;
+    }
+    _binaryDigits(lo,hi,frac,bias)? noalloc = {
+        upper = { frac>32 => hi; lo; };
+        shift = frac&31;
+        negative = (upper >> shift)/(2*bias+2);
+        field = (upper >> shift)&(2*bias+1);
+        field==2*bias+1 => fail 65;
+        mant = (upper & ((1<<shift)-1))+(_flag(field!=0)<<shift);
+        value = {
+            frac>32 => u64.cast(mant)*u64(4294967296)+u64.cast(lo);
+            u64.cast(mant);
+        };
+        p = 4107;
+        size [v=value,i=0] = {
+            v==u64(0) => i;
+            digit = u32.cast(v%u64(10));
+            storageArena[p+i] -> digit;
+            next v/u64(10),i+1;
+        };
+        size==0 => {
+            do _normal(p,0,0,0);
+            storageArena[p-1] -> negative;
+            p;
+        }
+        exp = _max(field,1);
+        base = bias+frac;
+        scale = { exp<base => base-exp; 0; };
+        factor = { scale>0 => 5; 2; };
+        steps = { scale>0 => scale; exp-base; };
+        n [i=0,len=size] = {
+            i==steps => len;
+            next i+1,_times(p,len,factor);
+        };
+        _normal(p,negative,n,scale);
+    }
+    _binaryDecimal(lo,hi,frac,bias)? = {
+        p = _binaryDigits(lo,hi,frac,bias)?;
+        _rounded(p,_len(p),_sign(p),_scale(p),0,0,false)?;
+    }
+    // Bring the exact decimal significand into [1,2), or stop at the
+    // minimum exponent for subnormal values. Multiplication by 5/10
+    // performs exact halving. Emit one guard bit, retaining the tail.
+    record FloatParts(low,high,exponent);
+    _parts(key,frac,bias)? = {
+        x = _digits(key);
+        n = _len(x);
+        scale = _scale(x);
+        n==0 or scale>n+330 => FloatParts(0,0,bias+frac);
+        n>scale+310 => fail 75;
+        scratch = _buffer(n+1100)?;
+        defer _del(scratch);
+        p = _digits(scratch);
+        each i<n { storageArena[p+i] -> storageArena[x+i]; }
+        result [width=n,places=scale,exp=bias] = {
+            exp>2*bias => fail 75;
+            width>places+1 or width==places+1 and storageArena[p+places]>=2
+                => next _times(p,width,5),places+1,exp+1;
+            width<=places and exp>1 => next _times(p,width,2),places,exp-1;
+            value [len=width,k=0,v=u64(0)] = {
+                bit = _flag(len>places);
+                when bit!=0 { storageArena[p+places] -> 0; }
+                rest = _trim(p,len);
+                k==frac+1 => {
+                    bit!=0 and (rest!=0 or (bits(v)&1)!=0) => v+u64(1);
+                    v;
+                }
+                next _times(p,rest,2),k+1,v*u64(2)+u64.cast(bit);
+            };
+            exp==2*bias and value==(u64(1)<<u64.cast(frac+1)) => fail 75;
+            FloatParts(bits(value),bits(value,1),exp);
+        };
+        result;
+    }

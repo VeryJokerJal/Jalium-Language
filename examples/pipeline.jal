@@ -1,0 +1,44 @@
+// A report gives absolute counters. Each stage owns its total and
+// progress rule. The pipeline checks the two reports together.
+object Progress(done, pending) {
+    edit {
+        keep done + pending else fail 41;
+        done < before(done) => fail 42;
+    }
+
+    count() = done;
+    left() = pending;
+    mark(n)? -> { keep done -> n, pending -> ?; }
+}
+
+object Pipeline(encode:Progress, upload:Progress) {
+    ready() = encode.count();
+    sent() = upload.count();
+    remaining() = upload.left();
+
+    report(a, b)? -> {
+        edit encode.mark(a), upload.mark(b) {
+            upload.count() > encode.count() => fail 43;
+            upload.count() - before(upload).count() > 10 => fail 44;
+        }?;
+    }
+}
+
+main noalloc = {
+    job := Pipeline(Progress(80, 20), Progress(75, 25));
+    print job.report(90, 85)?.sent();
+    print job.sent();
+
+    tooFast = {
+        edit job.report(90, 88) catch code => code;
+        0;
+    };
+    print tooFast;
+    print job.ready();
+
+    edit job.report(90, 85)?;
+    print job.ready();
+    print job.sent();
+    print job.remaining();
+    0;
+}

@@ -1,0 +1,91 @@
+use Orders as Ledger;
+
+// Consume exactly one request before making its reply visible. The status,
+// ID and requested quantity are stable across retries. '?' reads live counts.
+reply(at) = {
+    op = frames[at];
+    id = { op == '?' => stock[0].available(); op == '+' or op == '-' => frames[at + 1]; 0; };
+    amount = { op == '?' => stock[0].booked(); op == '+' => frames[at + 2]; 0; };
+    status = {
+        op == '+' => Ledger.reserve(Ledger.Request(id, amount));
+        op == '-' => Ledger.cancel(id);
+        op == '?' => 200;
+        400;
+    };
+    frames[at] -> status >> 8;
+    frames[at + 1] -> status;
+    frames[at + 2] -> id;
+    frames[at + 3] -> amount;
+    3;
+}
+
+// Steps 0..2 count request bytes. Steps 3..6 track a pending four-byte
+// response. A partial frame belongs to one peer and never touches the ledger.
+advance(peer:Peer, at) = {
+    step = peer.step;
+    step >= 3 => {
+        n = tcp.send(peer.handle, frames[at + step - 3..at + 4]);
+        n == tcp.again => step;
+        n == tcp.error or n == 0 => 7;
+        step + n == 7 => 0;
+        step + n;
+    }
+    need = { step == 0 => 1; frames[at] == '+' => 3; 2; };
+    n = tcp.recv(peer.handle, edit frames[at + step..at + need]);
+    n == tcp.again => step;
+    n == tcp.error or n == 0 => 7;
+    got = step + n;
+    frames[at] == '+' and got < 3 => got;
+    frames[at] == '-' and got < 2 => got;
+    reply(at);
+}
+
+// Each live connection advances once per turn. A slow peer cannot prevent
+// others from completing requests. Sleep on the listener when nobody moved.
+serve(listener) = {
+    spare := capacity;
+    active := 0;
+    progress := false;
+    each i < capacity {
+        peer = peers[i];
+        when peer.handle == 0 { spare -> i; }
+        when peer.handle != 0 {
+            step = advance(peer, 4 * i);
+            when step != peer.step { progress -> true; }
+            when step == 7 {
+                do tcp.close(peer.handle);
+                peers[i] -> Peer(0, 0);
+                spare -> i;
+            }
+            when step != 7 {
+                peers[i].step -> step;
+                active -> active + 1;
+            }
+        }
+    }
+    timeout = { progress => 0; active == 0 => 10000; 1; };
+    ready = tcp.poll(listener, tcp.readable, timeout);
+    ready == tcp.error => 74;
+    ready != 1 => next listener;
+    client = tcp.accept(listener);
+    client == tcp.error => 74;
+    client == tcp.again => next listener;
+    when spare < capacity { peers[spare] -> Peer(client, 0); }
+    when spare == capacity { do tcp.close(client); }
+    next listener;
+}
+
+close(handle) = tcp.close(handle);
+
+main = {
+    read into config[0..7] != 7 => 65;
+    initial = config[0];
+    stock[0] -> Stock(initial, 0);
+    ip = (config[1] << 24) | (config[2] << 16) | (config[3] << 8) | config[4];
+    port = (config[5] << 8) | config[6];
+    listener = tcp.listen(ip, port);
+    listener == tcp.error => 69;
+    defer close(listener);
+    print tcp.port(listener);
+    serve(listener);
+}

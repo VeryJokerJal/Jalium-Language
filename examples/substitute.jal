@@ -1,0 +1,22 @@
+// Replace non-overlapping markers without growing a second buffer.
+marker = "{{name}}";
+buffer input[64 * 1024];
+
+replace(data:[u8], key:[u8], value:[u8]) noalloc [start = 0, at = 0] = {
+    key.size == 0 => 65;
+    data.size - at < key.size => {
+        write data[start..data.size];
+        0;
+    }
+    end = at + key.size;
+    data[at..end] != key => next start, at + 1;
+    write data[start..at];
+    write value;
+    next end, end;
+}
+
+main noalloc = {
+    n = read into input[0..input.size];
+    n == input.size and read != 256 => 75;
+    replace(input[0..n], marker, "Jalium");
+}

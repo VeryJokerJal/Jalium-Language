@@ -1,0 +1,183 @@
+// A top-level binding without an argument list denotes an evaluated
+// scalar. The parser shares tokenization, precedence and nesting limits
+// with expressions. It writes no temporary instructions over cached code.
+// 8240 holds the scalar type, 8244 suppresses evaluation across a short
+// circuit. Both arms must still be well formed and type correct.
+isConstant(id) = kind(id) == 16 or kind(id) == 17;
+constantType() = mem[8240:le32];
+constantValue(type, value) = { mem[8240:le32] -> type; value; }
+
+// Only source arithmetic is checked. Constant folding of internal JIR
+// and the explicit wrapping operators still uses machine-word semantics.
+integerOverflow(op, a, b) =
+    op == '+' and a > 0xffff_ffff - b or op == '-' and a < b
+        or op == '*' and b != 0 and a > 0xffff_ffff / b;
+checkInteger(op, a, b, line) = {
+    integerOverflow(op, a, b) => {
+        mem[136:le32] -> line;
+        do location();
+        print "integer overflow";
+        stop 65;
+    }
+    0;
+}
+constantOp(op, a, b) = {
+    op == '+' => a +% b;
+    op == '-' => a -% b;
+    op == '*' => a *% b;
+    op == '/' or op == '%' => {
+        mem[8244:le32] != 0 => 0;
+        b == 0 => failConstantDivisor();
+        op == '/' => a / b;
+        a % b;
+    }
+    op == '&' or op == 9 => a & b;
+    op == '|' or op == 10 => a | b;
+    op == '^' => a ^ b;
+    op == 5 => a << b;
+    op == 6 => a >> b;
+    op == 1 => { a == b => 1; 0; }
+    op == 2 => { a != b => 1; 0; }
+    op == 3 => { a <= b => 1; 0; }
+    op == 4 => { a >= b => 1; 0; }
+    op == '<' => { a < b => 1; 0; }
+    op == '>' => { a > b => 1; 0; }
+    failConstant();
+}
+
+constantAtom() = {
+    t = token();
+    hint = mem[8676:le32];
+    mem[8676:le32] -> 0;
+    t == 'F' => {
+        v = nmRealLiteral(mem[8688:le32],cursor(),hint,false,true);
+        do advance(); constantValue(mem[8684:le32],v);
+    }
+    t == 'W' or t == 'N' and hint != 0 => {
+        v = nmReadInt(hint,false,t == 'W',numberValue(),true);
+        do advance();
+        constantValue(mem[8684:le32],v);
+    }
+    t == 'N' => { n = numberValue(); do advance(); constantValue(1, n); }
+    t == 'T' or t == 'B' => {
+        do advance();
+        t == 'T' => constantValue(2, 1);
+        constantValue(2, 0);
+    }
+    t == '(' => {
+        do advance();
+        n = constantExpr(0);
+        do need(')');
+        n;
+    }
+    t == '-' or t == '!' => {
+        line = lineNumber();
+        do advance();
+        t == '-' and token() == 'F' => {
+            v = nmRealLiteral(mem[8688:le32],cursor(),hint,true,true);
+            do advance(); constantValue(mem[8684:le32],v);
+        }
+        t == '-' and (token() == 'W' or hint != 0 and token() == 'N') => {
+            v = nmReadInt(hint,true,token() == 'W',numberValue(),true);
+            do advance();
+            constantValue(mem[8684:le32],v);
+        }
+        n = constantExpr(10);
+        t == '-' and constantType() >= 65536 => {
+            type = constantType();
+            v = nmEvaluate(0,1,n,type,14,line,nmShape(type));
+            constantValue(type,v);
+        }
+        t == '-' => { do requireInt(constantType()); when mem[8244:le32] == 0 { do checkInteger(t, 0, n, line); } 0; }
+        do requireBool(constantType());
+        n ^ 1;
+    }
+    t < 65536 => failConstant();
+    cast = castShape(t);
+    cast != 0 => {
+        line = lineNumber();
+        do castOpen(cast);
+        value = constantExpr(0);
+        do need(')');
+        v = nmEvaluate(value,constantType(),0,1,0,line,cast);
+        constantValue(mem[8684:le32],v);
+    }
+    shape = literalShape(t);
+    shape != 0 => {
+        type = numericLiteral(shape);
+        v = nmSave(nmMagnitude(),shape);
+        do advance();
+        constantValue(type,v);
+    }
+    id = referenceName();
+    kind(id) == 21 => { do advance(); constantValue(flags(id),slot(id)); }
+    isText(id) => {
+        do advance();
+        do need('.');
+        !word4(token(), le"size") => failBufferSize();
+        do advance();
+        constantValue(1, mem[flags(id):le32]);
+    }
+    !isConstant(id) => failConstant();
+    do advance();
+    token() == '(' => failConstant();
+    constantValue(kind(id) - 15, slot(id));
+}
+
+constantExpr(minimum) = {
+    do enter();
+    defer leave();
+    result [a = constantAtom()] = {
+        op = token();
+        op >= 128 or mem[op] <= minimum => a;
+        left = constantType();
+        line = lineNumber();
+        skipped = mem[8244:le32];
+        when op == 9 and a == 0 or op == 10 and a != 0 { mem[8244:le32] -> 1; }
+        do advance();
+        when left >= 65536 and op != 5 and op != 6 { mem[8676:le32] -> nmHint(left); }
+        b = constantExpr(mem[op]);
+        mem[8244:le32] -> skipped;
+        left >= 65536 or constantType() >= 65536 => {
+            value = nmEvaluate(a,left,b,constantType(),op,line,0);
+            next constantValue(mem[8684:le32],value);
+        }
+        left != constantType() => failType();
+        logic = op == 9 or op == 10;
+        logic and left != 2 or !logic and op > 2 and left != 1 => failType();
+        type = { logic or op <= 4 or op == '<' or op == '>' => 2; 1; };
+        when skipped == 0 { do checkInteger(op, a, b, line); }
+        next constantValue(type, constantOp(scalarOperator(op), a, b));
+    };
+    result;
+}
+
+defineConstant(id) = {
+    kind(id) != 0 => failDuplicate();
+    do advance();
+    do need('=');
+    token() == '"' => {
+        do literalBinding(id, readText());
+        terminator();
+    }
+    when token() == '-' { mem[8676:le32] -> 1; }
+    inferred = nFlag(token() == 'N');
+    value = constantExpr(0);
+    constantType() >= 65536 => {
+        mem[id + 4:le32] -> 21;
+        mem[id + 8:le32] -> value;
+        mem[id + 12:le32] -> constantType();
+        terminator();
+    }
+    mem[id + 4:le32] -> constantType() + 15;
+    mem[id + 8:le32] -> value;
+    mem[id + 12:le32] -> inferred;
+    terminator();
+}
+
+fixedExtent() = {
+    size = constantExpr(0);
+    do requireInt(constantType());
+    size == 0 => failRange();
+    size;
+}

@@ -1,0 +1,70 @@
+// Q is a read-only parser query. Its memory is disjoint from the source,
+// symbol arena and JIR. No executable is emitted or run. The client sends
+// the UTF-8 replacement range, optional enclosing body, mode and prefix.
+// In the second parse a synthetic identifier is recognized by position,
+// never by spelling. The surrounding expression goes through the usual parser.
+module Query {
+    base = Layout.image;
+    offset = base;
+    end = base + 4;
+    body = base + 8;
+    tail = base + 12;
+    options = base + 16;
+    prefix = base + 20;
+    phase = base + 24;
+    expected = base + 28;
+    argument = base + 32;
+    nameIndex = base + 36;
+    owner = base + 40;
+    param = base + 44;
+    rows = base + 48;
+    blocked = base + 52;
+    inserted = base + 61;
+    capture = base + 62;
+    laterRead = base + 64;
+    laterWrite = base + 68;
+    laterInput = base + 72;
+    laterEdit = base + 76;
+    // The temporary name and flag tables are indexed by symbol number.
+    named = base + 1024;
+    summaries = base + 131072;
+    // 1 byte per five-byte instruction, then up to 2M parameter names.
+    growth = base + Layout.MiB;
+    names = base + 4 * Layout.MiB;
+    scratch = base + 13 * Layout.MiB;
+    limit = 8 * Layout.MiB;
+}
+qOptions() = mem[Query.options:le32];
+qMode() = qOptions() & 15;
+qHole() = target() == 'Q' and mem[Query.phase] == 2 and mem[220:le32] == mem[Query.offset:le32];
+
+qInQuery() = mem[Query.phase] == 2 and mem[8560] == 0 and mem[220:le32]<=mem[Query.offset:le32];
+qCallee(id) = { mem[Query.owner:le32] -> id; 0; }
+qTakeCallee() = {
+    target()!='Q' => 0;
+    id = mem[Query.owner:le32];
+    mem[Query.owner:le32] -> 0;
+    id;
+}
+qPush() = {
+    target()!='Q' => 0;
+    base = Query.base+81920+nesting()*12;
+    mem[base:le32] -> mem[Query.expected:le32];
+    mem[base+4:le32] -> mem[Query.param:le32];
+    mem[base+8:le32] -> mem[Query.argument:le32];
+    base;
+}
+qPop(base) = {
+    when base!=0 {
+        mem[Query.expected:le32] -> mem[base:le32];
+        mem[Query.param:le32] -> mem[base+4:le32];
+        mem[Query.argument:le32] -> mem[base+8:le32];
+    }
+    0;
+}
+qCapture(channel,mask) = {
+    mem[Query.capture]==0=>0;
+    p=Query.laterRead+4*channel;
+    mem[p:le32] -> mem[p:le32] | mask;
+    0;
+}

@@ -1,0 +1,271 @@
+// Portable fixed-width arithmetic. This file is also the source of the
+// freestanding runtime and the seed evaluator (tools/numeric-kernel.py).
+// Words are little endian. No global data, host FP or unchecked narrowing.
+record NumQuad(a,b,c,d);
+record NumResult(a,b,c,d,status);
+nFlag(test:bool) = { test => 1; 0; }
+nSmall(x) = NumQuad(x,0,0,0);
+nResult(x:NumQuad,code) = NumResult(x.a,x.b,x.c,x.d,code);
+nValue(r:NumResult) = NumQuad(r.a,r.b,r.c,r.d);
+nZero(x:NumQuad) = (x.a | x.b | x.c | x.d) == 0;
+nLess(x:NumQuad,y:NumQuad) = {
+    x.d != y.d => x.d < y.d;
+    x.c != y.c => x.c < y.c;
+    x.b != y.b => x.b < y.b;
+    x.a < y.a;
+}
+nEqual(x:NumQuad,y:NumQuad) = x.a == y.a and x.b == y.b and x.c == y.c and x.d == y.d;
+nNot(x:NumQuad) = NumQuad(0xffff_ffff ^ x.a,0xffff_ffff ^ x.b,0xffff_ffff ^ x.c,0xffff_ffff ^ x.d);
+nAdd(x:NumQuad,y:NumQuad) = {
+    a = x.a +% y.a;
+    b = x.b +% y.b +% nFlag(a < x.a);
+    c = x.c +% y.c +% nFlag(b < x.b or b == x.b and a < x.a);
+    carry = c < x.c or c == x.c and (b < x.b or b == x.b and a < x.a);
+    NumQuad(a,b,c,x.d +% y.d +% nFlag(carry));
+}
+nNeg(x:NumQuad) = nAdd(nNot(x),nSmall(1));
+nSub(x:NumQuad,y:NumQuad) = nAdd(x,nNeg(y));
+nLeft(x:NumQuad,k) = {
+    k >= 128 => nSmall(0);
+    k >= 32 => next NumQuad(0,x.a,x.b,x.c),k - 32;
+    k == 0 => x;
+    j = 32 - k;
+    NumQuad(x.a << k,(x.b << k) | (x.a >> j),(x.c << k) | (x.b >> j),(x.d << k) | (x.c >> j));
+}
+nRight(x:NumQuad,k) = {
+    k >= 128 => nSmall(0);
+    k >= 32 => next NumQuad(x.b,x.c,x.d,0),k - 32;
+    k == 0 => x;
+    j = 32 - k;
+    NumQuad((x.a >> k) | (x.b << j),(x.b >> k) | (x.c << j),(x.c >> k) | (x.d << j),x.d >> k);
+}
+nTrim(x:NumQuad,w) = {
+    w == 128 => x;
+    w == 64 => NumQuad(x.a,x.b,0,0);
+    w == 32 => nSmall(x.a);
+    nSmall(x.a & ((1 << w) - 1));
+}
+nMinus(x:NumQuad) = x.d >= 0x80000000;
+nExtend(x:NumQuad,s) = {
+    s < 256 or s == 384 => x;
+    w = s & 255;
+    nRight(x,w - 1).a == 0 => x;
+    nSub(x,nLeft(nSmall(1),w));
+}
+nAbs(x:NumQuad,neg:bool) = { neg => nNeg(x); x; }
+nBitLen(v) [x=v,n=0] = {
+    x == 0 => n;
+    x >= 65536 => next x >> 16,n + 16;
+    x >= 256 => next x >> 8,n + 8;
+    next x >> 1,n + 1;
+}
+nLength(x:NumQuad) = {
+    x.d != 0 => 96 + nBitLen(x.d);
+    x.c != 0 => 64 + nBitLen(x.c);
+    x.b != 0 => 32 + nBitLen(x.b);
+    nBitLen(x.a);
+}
+// Shift and add with a sticky overflow bit. Only remaining nonzero
+// multiplier bits can make a lost high multiplicand bit significant.
+nProduct(a:NumQuad,b:NumQuad) [x=a,y=b,z=nSmall(0),lost=0] = {
+    nZero(y) => nResult(z,lost);
+    sum = { (y.a & 1) == 0 => z; nAdd(z,x); };
+    rest = nRight(y,1);
+    next nLeft(x,1),rest,sum,lost | nFlag(nLess(sum,z) or nMinus(x) and !nZero(rest));
+}
+// Long division aligns the denominator first. Status is the sticky bit
+// for FP division. Integer callers check the divisor before entry.
+nDivide(a:NumQuad,b:NumQuad,rem:bool) = {
+    size = nLength(a);
+    width = nLength(b);
+    width == 0 => nResult(nSmall(0),76);
+    size < width => { rem => nResult(a,0); nResult(nSmall(0),nFlag(!nZero(a))); }
+    q := nSmall(0);
+    r := a;
+    each i < size - width + 1 {
+        k = size - width - i;
+        v = nLeft(b,k);
+        when !nLess(r,v) {
+            diff = nSub(r,v); r -> diff;
+            sum = nAdd(q,nLeft(nSmall(1),k)); q -> sum;
+        }
+    }
+    rem => nResult(r,0);
+    nResult(q,nFlag(!nZero(r)));
+}
+nCompare(op,less:bool,equal:bool) = {
+    op == 1 => equal;
+    op == 2 => !equal;
+    op == 3 => less or equal;
+    op == 4 => !less;
+    op == 60 => less;
+    !less and !equal;
+}
+nComparison(op) = op <= 4 or op == 60 or op == 62;
+nTruth(b:bool) = nResult(nSmall(nFlag(b)),0);
+nLogic(op,x,y) = { op == 38 => x & y; op == 94 => x ^ y; x | y; }
+nFits(v:NumQuad,s) = nEqual(nExtend(nTrim(v,s & 255),s),v);
+nChecked(v:NumQuad,s,bad:bool) = {
+    bad or !nFits(v,s) => nResult(nSmall(0),75);
+    nResult(nTrim(v,s & 255),0);
+}
+nInteger(x:NumQuad,y:NumQuad,s,op) = {
+    signed = s >= 256;
+    w = s & 255;
+    a = signed and nMinus(x);
+    b = signed and nMinus(y);
+    nComparison(op) => { lt = { a != b => a; nLess(x,y); }; nTruth(nCompare(op,lt,nEqual(x,y))); }
+    op == 43 or op == 11 => {
+        v = nAdd(x,y);
+        op == 11 => nResult(nTrim(v,w),0);
+        bad = { signed => a == b and nMinus(v) != a; nLess(v,x); };
+        nChecked(v,s,bad);
+    }
+    op == 45 or op == 12 => {
+        v = nSub(x,y);
+        op == 12 => nResult(nTrim(v,w),0);
+        bad = { signed => a != b and nMinus(v) != a; nLess(x,y); };
+        nChecked(v,s,bad);
+    }
+    op == 38 or op == 94 or op == 124 => {
+        v = NumQuad(nLogic(op,x.a,y.a),nLogic(op,x.b,y.b),nLogic(op,x.c,y.c),nLogic(op,x.d,y.d));
+        nResult(nTrim(v,w),0);
+    }
+    op == 5 or op == 6 => {
+        k = y.a & (w - 1);
+        op == 5 => nResult(nTrim(nLeft(x,k),w),0);
+        a => nResult(nTrim(nNot(nRight(nNot(x),k)),w),0);
+        nResult(nTrim(nRight(x,k),w),0);
+    }
+    ax = nAbs(x,a);
+    by = nAbs(y,b);
+    op == 42 or op == 13 => {
+        r = nProduct(ax,by);
+        v = nAbs(nValue(r),a != b);
+        op == 13 => nResult(nTrim(v,w),0);
+        nChecked(v,s,r.status != 0 or signed and !nZero(v) and nMinus(v) != (a != b));
+    }
+    nZero(by) => nResult(nSmall(0),76);
+    a and b and nEqual(ax,nLeft(nSmall(1),w - 1)) and nEqual(by,nSmall(1)) => nResult(nSmall(0),75);
+    q = nValue(nDivide(ax,by,op == 37));
+    neg = { op == 37 => a; a != b; }; nChecked(nAbs(q,neg),s,false);
+}
+
+// Internal binary floats keep their leading bit at bit 60, and jam all
+// discarded low bits into bit zero. status = exponent * 2 + sign.
+// Bias 4096 covers intermediate products and quotients without wrapping.
+nFraction(s) = { s == 528 => 10; s == 544 => 23; 52; }
+nBias(s) = { s == 528 => 15; s == 544 => 127; 1023; }
+nJam(x:NumQuad,k) = {
+    q = nRight(x,k);
+    NumQuad(q.a | nFlag(!nEqual(nLeft(q,k),x)),q.b,q.c,q.d);
+}
+nSpecial(exp,sign) = nResult(nSmall(0),2 * exp + sign);
+nNormalize(x:NumQuad,e,sign) = {
+    len = nLength(x);
+    len == 0 => nSpecial(0,sign);
+    v = { len > 61 => nJam(x,len - 61); nLeft(x,61 - len); };
+    nResult(v,(e + len - 61) * 2 + sign);
+}
+nUnpack(x:NumQuad,s) = {
+    s < 512 => {
+        neg = s >= 256 and nMinus(x);
+        nNormalize(nAbs(x,neg),4156,nFlag(neg));
+    }
+    f = nFraction(s);
+    bias = nBias(s);
+    sig = nLeft(nSmall(1),f);
+    exp = nRight(x,f).a & (2 * bias + 1);
+    sign = nRight(x,(s & 255) - 1).a;
+    frac = nSub(x,nLeft(nRight(x,f),f));
+    exp == 2 * bias + 1 => nSpecial(8192 + nFlag(!nZero(frac)),sign);
+    exp == 0 => nNormalize(frac,4157 - bias - f,sign);
+    nNormalize(nAdd(sig,frac),4156 + exp - bias - f,sign);
+}
+// One rounding step, including gradual underflow and ties to even.
+nPack(r:NumResult,s) = {
+    f = nFraction(s);
+    bias = nBias(s);
+    sign = nLeft(nSmall(r.status & 1),(s & 255) - 1);
+    e = r.status >> 1;
+    inf = nLeft(nSmall(bias * 2 + 1),f);
+    e == 8193 => nResult(nAdd(inf,nLeft(nSmall(1),f - 1)),0);
+    e > 4096 + bias => nResult(nAdd(sign,inf),0);
+    e == 0 => nResult(sign,0);
+    shift = { e + bias <= 4096 => 4097 - e - bias; 0; };
+    hi = { shift != 0 => 0; e + bias - 4097; };
+    v = nJam(nValue(r),58 - f + shift);
+    round = (v.a & 3) == 3 or (v.a & 7) == 6;
+    body = nAdd(nLeft(nSmall(hi),f),nRight(v,2));
+    nResult(nAdd(sign,nAdd(body,nSmall(nFlag(round)))),0);
+}
+nReal(x:NumResult,y:NumResult,op) = {
+    ex = x.status >> 1;
+    ey = y.status >> 1;
+    sx = x.status & 1;
+    sy = (y.status & 1) ^ nFlag(op == 45);
+    sign = sx ^ sy;
+    a = nValue(x);
+    b = nValue(y);
+    smaller = ex < ey or ex == ey and nLess(a,b);
+    nan = ex == 8193 or ey == 8193;
+    nComparison(op) => {
+        nan => nTruth(op == 2);
+        same = ex == ey and nEqual(a,b) and (ex == 0 or sign == 0);
+        less = { sign != 0 => sx != 0; smaller != (sx != 0); };
+        nTruth(nCompare(op,less and !same,same));
+    }
+    nan => nSpecial(8193,0);
+    op == 42 => {
+        ex == 8192 and ey == 0 or ex == 0 and ey == 8192 => nSpecial(8193,0);
+        ex == 8192 or ey == 8192 => nSpecial(8192,sign);
+        ex == 0 or ey == 0 => nSpecial(0,sign);
+        nNormalize(nValue(nProduct(a,b)),ex + ey - 4156,sign);
+    }
+    op == 47 => {
+        ex == 8192 and ey == 8192 or ex == 0 and ey == 0 => nSpecial(8193,0);
+        ex == 8192 or ey == 0 => nSpecial(8192,sign);
+        ex == 0 or ey == 8192 => nSpecial(0,sign);
+        q = nDivide(nLeft(a,62),b,false);
+        nNormalize(NumQuad(q.a | q.status,q.b,q.c,q.d),ex + 4094 - ey,sign);
+    }
+    ex == 8192 and ey == 8192 and sign != 0 => nSpecial(8193,0);
+    smaller => next nResult(b,2 * ey + sy),x,43;
+    ex == 8192 => x;
+    v = nJam(b,ex - ey);
+    sign == 0 => nNormalize(nAdd(a,v),ex,sx);
+    nEqual(a,v) => nSpecial(0,0);
+    nNormalize(nSub(a,v),ex,sx);
+}
+nCast(x:NumQuad,src,dst) = {
+    dst >= 512 => nPack(nUnpack(x,src),dst);
+    src < 512 => {
+        neg = src >= 256 and nMinus(x);
+        invalid = neg and dst < 256 or src < 256 and dst >= 256 and nMinus(x);
+        nChecked(x,dst,invalid);
+    }
+    r = nUnpack(x,src);
+    e = r.status >> 1;
+    e < 4096 => nResult(nSmall(0),0);
+    e >= 4224 => nResult(nSmall(0),75);
+    neg = (r.status & 1) != 0;
+    mag = { e < 4156 => nRight(nValue(r),4156 - e); nLeft(nValue(r),e - 4156); };
+    v = nAbs(mag,neg);
+    nChecked(v,dst,neg and dst < 256 or dst >= 256 and nMinus(v) != neg);
+}
+nExtendInput(x:NumQuad,s) = { s >= 512 => x; nExtend(x,s); }
+// Codes 0 and 14 denote conversion and negation. Others are scanner tokens.
+nCalculate(a:NumQuad,b:NumQuad,src,other,dst,op) = {
+    x = nExtendInput(a,src);
+    op == 0 => nCast(x,src,dst);
+    op == 14 and dst >= 512 => {
+        mask = nLeft(nSmall(1),(dst & 255) - 1);
+        nResult(NumQuad(b.a ^ mask.a,b.b ^ mask.b,0,0),0);
+    }
+    y = nExtendInput(b,other);
+    op == 14 => nInteger(x,y,dst,45);
+    dst < 512 => nInteger(x,y,dst,op);
+    r = nReal(nUnpack(x,src),nUnpack(y,other),op);
+    nComparison(op) => r;
+    nPack(r,dst);
+}

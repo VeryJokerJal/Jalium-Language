@@ -1,0 +1,188 @@
+table(b:L.Box,s:W.Style)? noalloc = {
+    count=min(7,b.height/30-1);
+    pickRow=options[1]%count;
+    treeGrid=isType("TreeDataGrid") or isType("TreeDataGridRow") or isType("TreeDataGridCellPresenter");
+    do V.order(edit scratch,plotData[0..count],options[0]==1)?;
+    do V.table(edit frame,b,s,3,count,pickRow)?;
+    do node(111,A.button,A.centered,V.cell(b,3,count,0,0)?,14,s.text,"编号","")?;
+    do node(112,A.button,A.centered,V.cell(b,3,count,1,0)?,14,s.text,"数值 ↕","按数值排序")?;
+    do caption(113,V.cell(b,3,count,2,0)?,14,s.text,"启用")?;
+    each i<count {
+        idx=scratch[i];
+        active=i==pickRow;
+        ink=pick(active,s.onAccent,s.text);
+        n=Convert.formatInto(edit digits,idx+1)?;
+        cell=V.cell(b,3,count,0,i+1)?;
+        when !treeGrid {do node(121+i,A.button,A.centered,cell,14,ink,digits[0..n],"")?;}
+        when treeGrid {do V.treeItem(edit tree,edit frame,121+i,1,cell,s,i%2,active,(options[13]&(1<<idx))!=0,digits[0..n])?;}
+        do num(131+i,V.cell(b,3,count,1,i+1)?,15,ink,plotData[idx])?;
+        check=V.cell(b,3,count,2,i+1)?;
+        enabled=(options[13]&(1<<idx))!=0;
+        when enabled {do node(141+i,A.button,A.centered|A.selected|A.selectable,check,16,ink,"✓","启用")?;}
+        when !enabled {do node(141+i,A.button,A.centered|A.selectable,check,16,ink,"○","启用")?;}
+    }
+    0;
+}
+treeView(b:L.Box,s:W.Style)? noalloc = {
+    rowH=min(38,b.height/5);
+    expand=(options[13]&1)!=0;
+    json=isType("JsonTreeViewer") or isType("JsonTreeNodePresenter");
+    head=L.Box(b.x,b.y,b.width,rowH);
+    when json {do V.treeItem(edit tree,edit frame,120,1,head,s,0,options[1]==0,expand,"project   { 3 }")?;}
+    when !json {do V.treeItem(edit tree,edit frame,120,1,head,s,0,options[1]==0,expand,"Jalium")?;}
+    when expand {
+        each i<3 {
+            box=L.Box(b.x+27,b.y+(i+1)*rowH,b.width-27,rowH);
+            on=options[1]==i+1;
+            when !json and i==0 {do item(121,box,s,on,"Std.UI")?;}
+            when !json and i==1 {do item(122,box,s,on,"Std.Text")?;}
+            when !json and i==2 {do item(123,box,s,on,"Std.Math")?;}
+            when json and i==0 {do item(121,box,s,on,"name    Jalium")?;}
+            when json and i==1 {do item(122,box,s,on,"version    2")?;}
+            when json and i==2 {do item(123,box,s,on,"active    true")?;}
+        }
+    }
+    do item(124,L.Box(b.x,b.y+pick(expand,4,1)*rowH,b.width,rowH),s,options[1]==4,"示例")?;
+    0;
+}
+visibleColumns(b:L.Box) noalloc = {
+    isType("VirtualizingWrapPanel")=>min(5,(b.width-12)/72);
+    1;
+}
+visibleRows(b:L.Box) noalloc = {
+    isType("VirtualizingStackPanel") => min(10,(b.height-28)/28);
+    min(10,b.height/pick(isType("ScrollViewer"),44,32));
+}
+listTrack(b:L.Box) noalloc = L.Box(b.x+b.width-10,b.y,10,b.height);
+listView(b:L.Box,s:W.Style)? noalloc = {
+    cols=visibleColumns(b);
+    rows=visibleRows(b);
+    n=cols*rows;
+    windowed=isType("VirtualizingStackPanel");
+    area=L.Box(b.x,b.y,b.width-16,b.height-pick(windowed,28,0));
+    detail=isType("ListView") or isType("ListViewItem");
+    start=min(options[11],10000-n);
+    model[67] -> 10000-n;
+    options[11] -> start;
+    options[23] -> start;
+    when windowed {
+        line=L.Box(area.x,b.y+b.height-26,area.width,26);
+        do num(261,L.row(line,5,0,0)?,13,s.secondary,start+1)?;
+        do caption(262,L.row(line,5,1,0)?,13,s.secondary,"–")?;
+        do num(263,L.row(line,5,2,0)?,13,s.secondary,start+n)?;
+        do caption(264,L.row(line,5,3,0)?,13,s.secondary,"/")?;
+        do num(265,L.row(line,5,4,0)?,13,s.secondary,10000)?;
+    }
+    each i<n {
+        v=i+start;
+        cell=L.grid(area,cols,rows,i,3)?;
+        len=Convert.formatInto(edit digits,v+1)?;
+        do F.row(edit tree,edit frame,120+i,1,A.item,pick(v==options[1],A.selected,0)|A.centered,cell,s,0,digits[0..len])?;
+        do dot(cell.x+12,cell.y+cell.height/2,4,pick(v==options[1],s.onAccent,s.border))?;
+        when detail {
+            w=cell.width/4;
+            box=L.Box(cell.x+cell.width-w-8,cell.y+cell.height/2-3,w,6);
+            do pill(box,3,s.track)?;
+            do pill(L.Box(box.x,box.y,8+(w-8)*(v%13)/12,6),3,pick(v==options[1],s.onAccent,s.accent))?;
+        }
+    }
+    when isType("ScrollViewer") {do rect(b.x,b.y,3,b.height,s.border)?;}
+    B.scrollBar(edit frame,listTrack(b),s,10000,n,start,true)?;
+}
+tabs(b:L.Box,s:W.Style)? noalloc = {
+    pos=options[1]%3;
+    rail=isType("NavigationView") or isType("NavigationViewItem") or isType("NavigationViewItemHeader") or isType("NavigationViewItemSeparator") or isType("NavigationWindow");
+    when rail {
+        strip=L.Box(b.x,b.y,84,min(132,b.height));
+        do U.items(edit tree,edit frame,120,1,strip,s,"常规\n外观\n通知",A.tab,pos,0,3,false)?;
+        do B.separator(edit frame,L.Box(b.x+87,b.y,4,b.height),s.border,true)?;
+    }
+    bar=L.Box(b.x,b.y,b.width,40);
+    when !rail {do U.tabs(edit tree,edit frame,120,1,bar,s,"常规\n外观\n通知",pos)?;}
+    area={rail=>L.Box(b.x+98,b.y,b.width-98,b.height);L.Box(b.x,b.y+44,b.width,b.height-44);};
+    c=center(area,268,64);
+    on=(options[0]&(1<<pos))!=0;
+    pos==0 => F.choice(edit tree,edit frame,123,1,0,c,s,F.toggleSwitch,on,"自动保存")?;
+    pos==1 => F.choice(edit tree,edit frame,123,1,0,c,s,F.toggleSwitch,on,"紧凑布局")?;
+    F.choice(edit tree,edit frame,123,1,0,c,s,F.toggleSwitch,on,"声音提醒")?;
+}
+toolbar() noalloc = isType("ToolBar") or isType("ToolBarTray") or isType("ToolBarPanel") or isType("ToolBarLayoutPanel") or isType("CommandBar") or isType("WindowCommandBar") or isType("RibbonQuickAccessToolBar") or isType("ToolBarOverflowPanel") or isType("CommandBarFlyout");
+ribbon() noalloc = isType("Ribbon") or isType("RibbonTab") or isType("RibbonGroup") or isType("RibbonContextualTabGroup");
+commandRow(b:L.Box,s:W.Style)? noalloc = {
+    line=L.Box(b.x,b.y,b.width,38);
+    hasMore=b.width<380 or isType("ToolBarOverflowPanel") or isType("CommandBarFlyout");
+    cols=pick(hasMore,3,4);
+    do item(120,L.row(line,cols,0,4)?,s,(options[0]&1)!=0,"粗体")?;
+    do item(121,L.row(line,cols,1,4)?,s,(options[0]&2)!=0,"居中")?;
+    when hasMore {do button(122,L.row(line,cols,2,4)?,s,options[12]!=0,"更多")?;}
+    when !hasMore {
+        do item(123,L.row(line,cols,2,4)?,s,(options[0]&4)!=0,"强调")?;
+        do button(124,L.row(line,cols,3,4)?,s,false,"清除")?;
+    }
+    hasMore and options[12]!=0 => {
+        second=L.Box(b.x,b.y+44,b.width,36);
+        do item(123,L.row(second,2,0,4)?,s,(options[0]&4)!=0,"强调")?;
+        button(124,L.row(second,2,1,4)?,s,false,"清除")?;
+    }
+    flags=pick((options[0]&1)!=0,A.bold,0)|pick((options[0]&2)!=0,A.centered,0);
+    node(152,A.label,flags,L.Box(b.x,b.y+50,b.width,b.height-50),20,pick((options[0]&4)!=0,s.accent,s.text),"山海之间","")?;
+}
+menus(b:L.Box,s:W.Style)? noalloc = {
+    toolbar() => commandRow(b,s)?;
+    ribbon() => {
+        do U.tabs(edit tree,edit frame,140,1,L.Box(b.x,b.y,b.width,34),s,"开始\n视图",options[11])?;
+        part=L.Box(b.x,b.y+42,b.width,b.height-42);
+        options[11]==0 => commandRow(part,s)?;
+        do F.choice(edit tree,edit frame,145,1,0,L.Box(part.x,part.y,part.width,38),s,F.checkBox,options[16]==1,"显示标尺")?;
+        when options[16]==1 {do B.ticks(edit frame,L.Box(part.x,part.y+52,part.width,16),40,5,s.secondary)?;}
+        0;
+    }
+    bar=L.Box(b.x,b.y,b.width,36);
+    opened=options[12];
+    do button(120,L.row(bar,3,0,6)?,s,opened==1,"文件")?;
+    do button(121,L.row(bar,3,1,6)?,s,opened==2,"编辑")?;
+    do button(122,L.row(bar,3,2,6)?,s,opened==3,"查看")?;
+    opened==0 => {do caption(151,center(b,b.width,30),14,s.secondary,"上次选择")?;num(152,L.Box(b.x,b.y+b.height/2+20,b.width,30),18,s.text,options[10])?;}
+    panel=L.Box(b.x+(b.width-156)*(opened-1)/2,b.y+40,156,min(126,b.height-40));
+    do pill(panel,10,s.base)?;
+    opened==1 => U.menu(edit tree,edit frame,130,1,panel,s,"新建\n打开\n保存")?;
+    opened==2 => U.menu(edit tree,edit frame,130,1,panel,s,"撤销\n复制\n粘贴")?;
+    U.menu(edit tree,edit frame,130,1,panel,s,"放大\n缩小\n适合窗口")?;
+}
+notice(b:L.Box,s:W.Style)? noalloc = {
+    vertical=isType("AppBarSeparator") or isType("RibbonSeparator");
+    isType("SeparatorLinePanel")=>Z.divider(edit tree,edit frame,232,1,b,s,"章节")?;
+    isType("MenuFlyoutSeparator")=>B.separator(edit frame,L.inset(b,18)?,s.border,false)?;
+    isType("AppBarSeparator")=>pill(center(b,4,38),2,s.accent)?;
+    vertical or isType("Separator") or isType("SeparatorLinePanel") or isType("MenuFlyoutSeparator") => B.separator(edit frame,b,s.border,vertical)?;
+    box=center(b,342,144);
+    isType("ToolTip") => {
+        anchor=center(b,136,36);
+        do button(120,anchor,s,false,"查看提示")?;
+        when options[12]!=0 or indexState[7]==120 and options[30]==0 {
+            tip=U.popup(anchor,b,164,36)?;
+            do pill(tip,7,s.text)?;
+            do caption(121,tip,14,s.control,"按 Esc 关闭提示")?;
+        }
+        0;
+    }
+    isType("StatusBar") or isType("StatusBarItem") => {
+        line={isType("StatusBarItem")=>center(b,220,38);L.Box(b.x,b.y+b.height-38,b.width,38);};
+        do rect(line.x,line.y,line.width,1,s.border)?;
+        do node(121,A.status,0,L.Box(line.x+6,line.y,line.width-126,38),14,s.secondary,"已保存","")?;
+        do num(122,L.Box(line.x+line.width-108,line.y,42,38),14,s.text,options[10])?;
+        button(120,L.Box(line.x+line.width-64,line.y+2,64,34),s,false,"更新")?;
+    }
+    options[12]==0 => button(120,center(b,156,40),s,true,"打开")?;
+    isType("ContentDialog") or isType("FontDialogWindow") or isType("Window") => U.dialog(edit tree,edit frame,120,1,box,s,"是否保留更改？","仅修改当前预览","确定","取消")?;
+    toast=isType("ToastNotificationHost") or isType("ToastNotificationItem");
+    when toast and clock[4]==Anim.playing {do Anim.request(edit frame)?;}
+    when toast and clock[4]==Anim.finished and options[29]==0 {
+        options[12] -> 0;
+        do button(120,center(b,156,40),s,true,"打开")?;
+    }
+    options[12]==0=>0;
+    isType("ToastNotificationItem")=>B.infoBar(edit tree,edit frame,122,1,center(b,290,60),s,"文档已保存","关闭通知")?;
+    line={toast=>L.Box(b.x+b.width-box.width,b.y+b.height-58,box.width,58);center(box,box.width,58);};
+    B.infoBar(edit tree,edit frame,122,1,line,s,"内容已更新","关闭通知")?;
+}

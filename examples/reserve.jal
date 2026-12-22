@@ -1,0 +1,23 @@
+// Each byte requests that many units. A rejection leaves both counts intact.
+number(value) = {
+    when value >= 10 { do number(value / 10); }
+    write 48 + value % 10;
+    0;
+}
+
+main [available = 8, reserved = 2] = {
+    n = read;
+    n == 256 => 0;
+    free := available;
+    held := reserved;
+    accepted = {
+        keep (free -> ?) + (held -> held + n) else false;
+        true;
+    };
+    when !accepted { write "rejected "; }
+    do number(free);
+    write " free, ";
+    do number(held);
+    print " held";
+    next free, held;
+}

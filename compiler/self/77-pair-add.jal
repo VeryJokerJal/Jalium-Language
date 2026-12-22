@@ -1,0 +1,51 @@
+// A two-word wrapping sum often materializes its carry as an unsigned
+// comparison. Verify the entire leaf, including both constants and both
+// join edges. Neither a checked sum nor a different low limb is eligible.
+// The incoming arguments are W11..W14 in a register leaf, and W6..W3
+// in reverse order at a call with four words already on the value stack.
+pairAddReg(slotNo,local:bool) = { local => slotNo - 118; 135 - slotNo; }
+pairAddPlan(frame) = {
+    operand(frame) != 66561 or frame + 105 >= here() => false;
+    opcode(frame + 5) != 103 or opcode(frame + 10) != 103 or opcode(frame + 15) != 43
+        or opcode(frame + 20) != 103 or opcode(frame + 25) != 60 or opcode(frame + 30) != 90
+        or operand(frame + 30) != frame + 50 => false;
+    x = operand(frame + 5);
+    y = operand(frame + 10);
+    x < 129 or x > 132 or y < 129 or y > 132
+        or (operand(frame + 20) != x and operand(frame + 20) != y) => false;
+    each i < 2 {
+        p = frame + 35 + 15 * i;
+        opcode(p) != 105 or operand(p) != 1 - i or opcode(p + 5) != 115 or operand(p + 5) != 1
+            or opcode(p + 10) != 74 or operand(p + 10) != frame + 65 => false;
+    }
+    opcode(frame + 65) != 103 or opcode(frame + 70) != 103 or opcode(frame + 75) != 43
+        or opcode(frame + 80) != 103 or operand(frame + 80) != 1 or opcode(frame + 85) != 43
+        or opcode(frame + 90) != 103 or opcode(frame + 95) != 103 or opcode(frame + 100) != 43
+        or opcode(frame + 105) != 82 or operand(frame + 105) != 260
+        or (frame + 110 < here() and opcode(frame + 110) != 70) => false;
+    a = operand(frame + 65);
+    b = operand(frame + 70);
+    a < 129 or a > 132 or b < 129 or b > 132 => false;
+    u = operand(frame + 90);
+    v = operand(frame + 95);
+    (u != x or v != y) and (u != y or v != x) => false;
+    true;
+}
+pairAddLeaf(frame,local:bool) = {
+    !pairAddPlan(frame) => false;
+    x = operand(frame + 5);
+    y = operand(frame + 10);
+    a = operand(frame + 65);
+    b = operand(frame + 70);
+    // W4 is the low result. It must not destroy a high input.
+    highA = pairAddReg(a,local);
+    highB = pairAddReg(b,local);
+    highA == 4 or highB == 4 => false;
+    do word32(0x2b00_0004 + pairAddReg(x,local) * 32 + pairAddReg(y,local) * 65536);
+    do word32(0x1a00_0003 + highA * 32 + highB * 65536);
+    when local {
+        do word32(0xd65f_03c0);
+        do combine(21);
+    }
+    true;
+}

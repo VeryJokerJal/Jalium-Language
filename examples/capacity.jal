@@ -1,0 +1,39 @@
+object Track(frames, stride) {
+    size() = frames * stride;
+    resize(n)? -> {
+        stride != 0 and n > 0xffff_ffff / stride => fail 52;
+        frames -> n;
+    }
+}
+
+object Cache(free, video:Track, audio:Track) {
+    edit {
+        keep free + video.size() + audio.size() else fail 51;
+    }
+
+    available() = free;
+    used() = video.size() + audio.size();
+
+    resize(pictures, samples)? -> {
+        edit video.resize(pictures), audio.resize(samples)?;
+        keep free -> ?;
+    }
+}
+
+main noalloc = {
+    cache := Cache(60, Track(6, 5), Track(5, 2));
+    print cache.resize(8, 5)?.available();
+    print cache.available();
+
+    edit cache.resize(9, 6)?;
+    print cache.available();
+
+    rejected = {
+        edit cache.resize(20, 6) catch code => code;
+        0;
+    };
+    print rejected;
+    print cache.available();
+    print cache.used();
+    0;
+}

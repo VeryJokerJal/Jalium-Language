@@ -1,0 +1,94 @@
+// Read offsets on demand. After a trap mode 9 exposes every byte of
+// the same destination so the caller can check for partial writes.
+record Item(code, value);
+buffer unused[7];
+buffer bytes[8];
+buffer out[8];
+buffer rows[8]:Item;
+buffer words[8]:u32;
+buffer calls[1];
+
+take() = {
+    index = calls[0];
+    calls[0] -> index + 1;
+    read;
+}
+dump() = {
+    write from out[0..out.size];
+    write calls[0];
+    0;
+}
+
+main = {
+    mode = read;
+    mode == 9 => dump();
+    calls[0] -> 0;
+    each i < 8 {
+        bytes[i] -> 32 + i;
+        out[i] -> 97 + i;
+        rows[i] -> Item(i, 255 - i);
+        words[i] -> 0x10000 + 3 * i;
+    }
+    mode == 0 => {
+        frame = bytes[take()..take()];
+        alias = frame;
+        copy alias[take()..take()] into out[take()];
+        dump();
+    }
+    mode == 1 => {
+        view = bytes[take()..take()];
+        nextView = view[take()..take()];
+        copy nextView into out[1];
+        dump();
+    }
+    mode == 2 => {
+        data = bytes[2..7];
+        write from data[take()..take()];
+        0;
+    }
+    mode == 3 => {
+        data = bytes[1..6];
+        print data[take():le32];
+        0;
+    }
+    mode == 4 => {
+        data = bytes[2..7];
+        write data[take()];
+        0;
+    }
+    mode == 5 => {
+        view = rows[1..7];
+        items = view[1..5];
+        index = take();
+        item = items[index];
+        write item.code;
+        write items[index].value;
+        0;
+    }
+    mode == 6 => {
+        view = words[2..6];
+        print view[take()];
+        0;
+    }
+    mode == 7 => {
+        view = bytes[2..7];
+        write view[0xffff_ffff];
+        0;
+    }
+    mode == 8 => {
+        view = bytes[1..4];
+        print view[0:le32];
+        0;
+    }
+    mode == 10 => { empty = bytes[8..8]; write empty[0]; 0; }
+    mode == 11 => { view = bytes[2..6]; sub = view[1..0xffff_ffff]; sub.size; }
+    mode == 12 => {
+        view = rows[2..7];
+        copy view[1..5] into rows[4];
+        each i < rows.size { write rows[i].code; }
+        0;
+    }
+    mode == 13 => { view = bytes[2..6]; print view[0xffff_ffff:le32]; 0; }
+    mode == 14 => { view = words[1..6]; nextView = view[2..4]; copy nextView into words[0]; print words[1]; 0; }
+    stop 65;
+}

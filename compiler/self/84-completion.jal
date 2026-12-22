@@ -1,0 +1,680 @@
+qScope(id) = {
+    tag = mem[327680 + (id - 65536) / 4:le32];
+    tag == 0 => 0;
+    65536 + ((tag - 1) >> 14) * 16;
+}
+qNamed(id) = Query.named + (id - 65536) / 4;
+qSummary(id) = Query.summaries + (id - 65536);
+qFunction(t) = t == 3 or t == 9 or t == 10 or (t >= 4096 and t < 65536);
+qSignature(id, count) = {
+    id == 384 => 0;
+    when mem[Query.phase] == 1 {
+        mem[qSummary(id):le32] -> mem[220:le32];
+    }
+    p = mem[Query.nameIndex:le32];
+    p + count * 4 > Query.scratch => failTooLarge();
+    mem[qNamed(id):le32] -> p;
+    each i < count { mem[p + 4 * i:le32] -> binding(i); }
+    mem[Query.nameIndex:le32] -> p + count * 4;
+    0;
+}
+// Same edges and allocation operations as checkAllocation. A monotone
+// fixed point handles recursive components without recursive stack walks.
+// Unpatched forward calls and a work-budget overflow are unsafe in noalloc.
+qGrowth() = {
+    first = codeOrigin() + 10;
+    when mem[23028:le32] != 0 { mem[Query.growth + slot(mem[23028:le32]) / 5] -> 1; }
+    pass [budget = 32000000] = {
+        changed := 0;
+        frame := first;
+        each i < (here() - first) / 5 {
+            at = first + i * 5;
+            op = opcode(at);
+            when op == 70 { frame -> at; }
+            p = Query.growth + frame / 5;
+            when mem[p] == 0 and (op == 86 or op == 99) {
+                v = operand(at);
+                when (op == 86 and v >= 131072) or
+                    (op == 99 and (v < first or v >= here() or opcode(v) != 70 or mem[Query.growth + v / 5] != 0)) {
+                    mem[p] -> 1;
+                    changed -> 1;
+                }
+            }
+        }
+        changed == 0 => 0;
+        budget <= here() / 5 => { mem[Query.blocked] -> 1; 0; }
+        next budget - here() / 5;
+    };
+    pass;
+}
+qSave() = {
+    // A caller may impose noalloc even when the edited function has
+    // no explicit contract. Propagate roots through the resolved JIR.
+    roots [at=mem[1156:le32]] = {
+        at==0 => 0;
+        mem[Query.growth + slot(mem[at:le32])/5] -> 1;
+        next mem[at+8:le32];
+    };
+    pass [budget=32000000] = {
+        frame:=10;changed:=0;
+        each i in 2..here()/5 {
+            pos=i*5;
+            when opcode(pos)==70 {frame -> pos;}
+            when opcode(pos)==99 and mem[Query.growth + frame/5]!=0 {
+                v=operand(pos);
+                when v>=10 and v<here() and opcode(v)==70 and mem[Query.growth+v/5]==0 {
+                    mem[Query.growth+v/5] -> 1;changed -> 1;
+                }
+            }
+        }
+        changed==0 => 0;
+        budget<=here()/5 => { mem[Query.blocked+1] -> 1;0; }
+        next budget-here()/5;
+    };
+    each i < 16384 {
+        id=65536+i*16;
+        pos=mem[qSummary(id):le32];
+        when pos>=Layout.source+mem[Query.body:le32]-1 and pos<Layout.source+mem[Query.tail:le32] and
+            qFunction(kind(id)) and mem[Query.growth + slot(id)/5]!=0 {mem[Query.blocked+1] -> 1;}
+    }
+    each i<here()/5 {mem[Query.growth+i] -> 0;}
+    do qGrowth();
+    each i < 16384 {
+        id = 65536 + i * 16;
+        when qFunction(kind(id)) {
+            p = qSummary(id);
+            mem[p + 4:le32] -> mem[id:le32];
+            mem[p + 8:le32] -> qScope(id);
+            mem[p + 12] -> mem[Query.growth + slot(id) / 5];
+            // A forward call has only the plain word ABI.
+            when kind(id) == 3 and !fallible(id) and (flags(id) & 0x0fffffff) < 256 {
+                mem[p + 13] -> 1;
+                mem[p + 14] -> flags(id) & 255;
+            }
+        }
+    }
+    0;
+}
+qParse(size, phase) = {
+    mem[Query.phase] -> phase;
+    mem[Query.nameIndex:le32] -> Query.names;
+    mem[196:le32] -> 'Q';
+    mem[136:le32] -> 1;
+    mem[504:le32] -> Layout.singleLabels;
+    mem[128:le32] -> Layout.source;
+    mem[132:le32] -> Layout.source + size;
+    mem[sourceEnd():le32] -> 0;
+    mem[sourceEnd() + 4:le32] -> 0;
+    parseSource();
+}
+completionQuery() = {
+    read into mem[Query.base..Query.base + 24] != 24 => stop 64;
+    begin = Layout.source;
+    size = read into mem[begin..begin + Query.limit];
+    size == Query.limit and read != 256 => stop 64;
+    do checkSourceBytes(begin,size);
+    a = mem[Query.offset:le32];
+    b = mem[Query.end:le32];
+    from = mem[Query.body:le32];
+    tail = mem[Query.tail:le32];
+    n = mem[Query.prefix:le32];
+    a > b or b > size or n > b - a or n > 127 => stop 64;
+    mem[Query.offset:le32] -> begin + a;
+    // Parse the other definitions first if a later definition is present.
+    // Keep all byte offsets stable, including names after the active body.
+    // Insert the hole before either pass so names beyond an empty
+    // replacement range retain identical byte offsets.
+    copy mem[begin + a..begin + a + n] into mem[Query.base + 256];
+    when b == a { mem[Query.inserted] -> 1; copy mem[begin + b..begin + size] into mem[begin + b + 1]; }
+    when b > a { each i < b - a { mem[begin + a + i] -> 32; } }
+    mem[begin + a] -> '_';
+    total = { b == a => size + 1; size; };
+    when tail != 0 {
+        from > a or tail < b or tail > size or tail < from + 2 => stop 64;
+        last = { b==a => tail+1; tail; };
+        mem[Query.tail:le32] -> last;
+        saved = Query.scratch;
+        copy mem[begin + from..begin + last] into mem[saved];
+        each i < last - from { mem[begin + from + i] -> 32; }
+        mem[begin + from] -> '0';
+        mem[begin + from + 1] -> ';';
+        length = stdSize();
+        do qParse(total,1);
+        do qSave();
+        copy mem[saved..saved + last - from] into mem[begin + from];
+        // Restore a cold front end without overwriting the package bytes.
+        each i < stdBase / 4 { mem[i * 4:le32] -> 0; }
+        each i < (Layout.source - 720896) / 4 { mem[720896 + i * 4:le32] -> 0; }
+        mem[8552:le32] -> length;
+        when length != 0 { mem[8556] -> 1; }
+    }
+    do qParse(total,2);
+    stop 65;
+}
+
+qMatch(at) = {
+    each i < mem[Query.prefix:le32] {
+        !isWord(mem[at+i]) or (mem[at+i] | 32) != (mem[Query.base+256+i] | 32) => false;
+    }
+    true;
+}
+qType(t) = {
+    (t & 0x80000000)!=0 => writeName(t & 0x7fffffff);
+    t==3 => { write "u32 / [u8]"; 0; }
+    when (t & 0x40000000) != 0 {
+        write '[';
+        do qType(t & 0xfffff);
+        write ']';
+        true => 0;
+    }
+    t == 0 => { write "u8"; 0; }
+    t == 1 => { write "u32"; 0; }
+    t == 2 => { write "bool"; 0; }
+    s = nmHint(t);
+    s != 0 => {
+        c = { s >= 512 => 'f'; s >= 256 => 'i'; 'u'; };
+        write c;
+        decimal(s & 255);
+    }
+    when t >= 65536 and t < 327680 {
+        scope = qScope(t);
+        when scope != 0 and scope < 327680 and qScope(scope) == 0 {
+            do writeName(scope);
+            write '.';
+        }
+        do writeName(t);
+    }
+    0;
+}
+qFit(actual) = {
+    dst = mem[Query.expected:le32];
+    dst == 0 or dst == actual => true;
+    dst==3 => actual==1 or actual==0x40000000;
+    when (dst & 0x80000000)!=0 {
+        roleType=dst & 0x7fffffff;
+        each i<variants(roleType) {variant(roleType,i)==actual=>true;}
+        true=>false;
+    }
+    dst == mem[23124:le32] and actual == mem[23120:le32] => true;
+    dst != 1 and nmHint(dst) == 0 or actual != 1 and nmHint(actual) == 0 => false;
+    x = nmShape(actual);
+    y = nmShape(dst);
+    x > y => false;
+    y >= 512 => x >= 512 or (x & 255) <= nFraction(y) + 1 + nFlag(x >= 256);
+    y < 256 or x >= 256 or (y & 255) > x;
+}
+qAdvance(t) = { (t & 0x40000000) != 0 => 2; wordCount(t); }
+qArgs(id, signature, first, count) [i = first] = {
+    i >= count => 0;
+    when i != first { write ", "; }
+    t = argumentExpected(signature,i);
+    when (t & 0x20000000) != 0 { write "edit "; }
+    name = {
+        signature >= 0x80000000 => mem[slot(id) + i*8:le32];
+        mem[qNamed(id):le32] == 0 => 0;
+        mem[mem[qNamed(id):le32]+4*i:le32];
+    };
+    when name != 0 { do writeName(name); write ": "; }
+    do qType(t);
+    next i + qAdvance(t);
+}
+qLabel(name,category) = {
+    mem[Query.rows:le32] -> mem[Query.rows:le32]+1;
+    do writeName(name);
+    write 9;
+    write category;
+    write 9;
+    t = mem[Query.expected:le32];
+    when t != 0 and mem[Query.param:le32]!=0 {
+        when (t & 0x20000000) != 0 { write "edit "; }
+        p = mem[Query.param:le32];
+        when p != 0 { do writeName(p); write ": "; }
+        do qType(t);
+        write "  ·  ";
+    }
+    0;
+}
+qSimple(name,category,t) = {
+    do qLabel(name,category);
+    when (mem[Query.expected:le32] & 0xdfffffff)==t and mem[Query.param:le32]!=0 { do writeName(name); }
+    when (mem[Query.expected:le32] & 0xdfffffff)!=t or mem[Query.param:le32]==0 { do qType(t); }
+    write "\t0\n";
+    0;
+}
+// An existing argument list is parsed once. Store its logical arguments,
+// then walk each candidate's physical ABI (including hidden receivers).
+// A trailing comma or empty parentheses are unfinished input.
+qExisting() = {
+    (qOptions() & 256) == 0 => 0;
+    do advance();
+    token() != '(' => 0;
+    do advance();
+    args [n=0] = {
+        token() == ')' or token() == 256 => n;
+        n == 127 => failBadArgs();
+        mode = editArgument();
+        start = token();
+        type = expression();
+        value = { type == 5 => 0x40000000 | mode | elementType((mem[380:le32] >> 8) & 255); type; };
+        when type==5 {do holdView((mem[380:le32] >> 8) & 255,mode);}
+        mode!=0 and type!=5 => failEditInput();
+        mem[Query.base + 512 + 4*n:le32] -> value;
+        mem[Query.base + 128 + n] -> nFlag(start=='N' or start=='F');
+        token() != ',' => {
+            when token()==')' { mem[Query.base+60] -> 1; }
+            n+1;
+        }
+        do advance();
+        next n+1;
+    };
+    mem[Query.base+56:le32] -> args;
+    0;
+}
+qCallFits(sig,first,count) = {
+    (qOptions() & 256) == 0 => true;
+    saved = mem[Query.expected:le32];
+    fits [n=0,i=first] = {
+        n == mem[Query.base+56:le32] => mem[Query.base+60]==0 or i==count;
+        i >= count => false;
+        t = argumentExpected(sig,i);
+        mem[Query.expected:le32] -> t;
+        !qFit(mem[Query.base+512+4*n:le32]) and
+            !(mem[Query.base+128+n]!=0 and nmHint(t)!=0) => false;
+        next n+1,i+qAdvance(t);
+    };
+    mem[Query.expected:le32] -> saved;
+    fits;
+}
+
+// A live subview is not invalidated until its owner changes version.
+// Reserve only owners of actual subsequent uses. A mere declaration of a
+// view never locks its storage for the rest of the block. This lookahead
+// must tolerate incomplete literals, and must not intern any new names.
+qReserveAlias(id) = {
+    index=bufferOwner(id);
+    index==textOwner or flags(id)!=version(index)=>0;
+    when index<32 {
+        mem[Query.laterRead:le32] -> mem[Query.laterRead:le32] | (1<<index);
+        true=>0;
+    }
+    when editMask(index)!=0 and binding(index-32)!=id {
+        mem[Query.laterInput:le32] -> mem[Query.laterInput:le32] | editMask(index);
+    }
+    0;
+}
+qLaterUses() = {
+    mem[Query.capture+1]!=0=>0;
+    mem[Query.capture+1] -> 1;
+    any [i=0]={
+        i>=live()=>false;
+        kind(binding(i))==5=>true;
+        next i+1;
+    };
+    !any=>0;
+    begin=mem[Query.offset:le32]+1;
+    limit={sourceEnd()-begin>65536=>begin+65536;sourceEnd();};
+    scanTail [p=begin,depth=0,prev=0,quote=0]={
+        p>=limit=>0;
+        c=mem[p];
+        when quote!=0 {
+            c==quote or c==10 or c==13=>next p+1,depth,0,0;
+            c==92=>next p+2,depth,prev,quote;
+            true=>next p+1,depth,prev,quote;
+        }
+        c<=32=>next p+1,depth,prev,0;
+        c=='/' and mem[p+1]=='/'=>next gap(p,false),depth,prev,0;
+        c=='"' or c=='\''=>next p+1,depth,prev,c;
+        c=='}' and depth==0=>0;
+        c=='}'=>next p+1,depth-1,c,0;
+        c=='{'=>next p+1,depth+1,c,0;
+        !isLetter(c)=>next p+1,depth,c,0;
+        end [j=p+1]={j>=limit or !isWord(mem[j])=>j;next j+1;};
+        when prev!='.' and end-p<=127 {
+            each i<live() {
+                id=binding(i);
+                when id>=65536 and kind(id)==5 and sameName(p,mem[id:le32],end-p) {
+                    do qReserveAlias(id);
+                }
+            }
+        }
+        next end,depth,c,0;
+    };
+    scanTail;
+}
+// Captures on the loop's back edge also constrain nested loops. A write
+// through an edit argument has the same effect as a direct owner write.
+qLoopMask(inputs:bool) = {
+    at={inputs=>981748;6148;};
+    mask [depth=loopDepth(),bits=0]={
+        depth==0=>bits;
+        next depth-1,bits | mem[at+depth*8:le32];
+    };
+    mask;
+}
+qApplicable(id,owner,ctor:bool) = {
+    method = owner != 0 and objectType(owner);
+    first = { method => flags(owner); 0; };
+    result = { ctor => id; resultType(id); };
+    failed = !ctor and fallible(id);
+    when qMode() == 2 {
+        ctor or method or failed or owningType(result) => false;
+    }
+    qMode()==1 and owningType(result) => false;
+    qMode() == 3 and (!method or !transition(id)) => false;
+    !ctor and (pureRegion() or mem[8192:le32] != 0 or qMode()==6) and !pureFunction(id) => false;
+    !qFit(result) => false;
+    (qOptions() & 128) != 0 and !failed => false;
+    failed and (qOptions() & 1024) != 0 and functionName()!=384 and !fallible(functionName()) => false;
+    when !ctor {
+        // Calls may observe or invalidate any of the views already passed
+        // to an outer call or captured by a deferred cleanup.
+        (mem[readSlot(id):le32] & mem[1176:le32]) != 0 or
+            (mem[effectSlot(id):le32] & (mem[496:le32] | mem[Query.laterRead:le32] | qLoopMask(false))) != 0 => false;
+        when (qOptions() & 64) != 0 {
+            p = qSummary(id);
+            mem[Query.blocked] != 0 => false;
+            when mem[Query.tail:le32] == 0 { mem[Query.growth + slot(id)/5] != 0 => false; }
+            when mem[Query.tail:le32] != 0 {
+                mem[p+12] != 0 or mem[p+4:le32] != mem[id:le32] or mem[p+8:le32] != owner => false;
+            }
+        }
+    }
+    sig = { ctor => 0x80000000 | id; flags(id) & 0x0fffffff; };
+    count = { ctor => flags(id); sig & 255; };
+    qCallFits(sig,first,count);
+}
+
+qCallable(id,name,owner,ctor:bool) = {
+    method = owner != 0 and objectType(owner);
+    first = { method => flags(owner); 0; };
+    result = { ctor => id; resultType(id); };
+    failed = !ctor and fallible(id);
+    !qApplicable(id,owner,ctor) => 0;
+    sig = { ctor => 0x80000000 | id; flags(id) & 0x0fffffff; };
+    count = { ctor => flags(id); sig & 255; };
+    category = { ctor => 'C'; method => 'M'; 'F'; };
+    do qLabel(name,category);
+    do writeName(name);
+    write '(';
+    do qArgs(id,sig,first,count);
+    write ')';
+    when failed { write '?'; }
+    write " → ";
+    do qType(result);
+    when !ctor and pureFunction(id) and !method { write " pure"; }
+    write 9;
+    write 48 + nFlag(count > first) + 2*nFlag(failed);
+    write 10;
+    0;
+}
+// A view passed here remains live through *later* arguments. Evaluate
+// their nested expressions with the real front end and retain their holds.
+// qInQuery is false to the right of the hole. This path terminates in
+// qComplete or the edit-marker reply, never resuming normal parsing.
+qRight(sig,index,t) = {
+    (t & 0x40000000)==0 or !qHole() or (qOptions() & 8192)!=0=>0;
+    mem[gap(cursor(),false)]!=','=>0;
+    do advance();
+    mem[Query.capture] -> 1;
+    args [i=index+2]={
+        token()!=',' or i>=(sig & 255)=>0;
+        do advance();
+        token()==')' or token()==256 or token()==','=>0;
+        mode=editArgument();
+        expected=argumentExpected(sig,i);
+        actual=hintedExpression(nmHint(expected));
+        when actual==5 {do holdView((mem[380:le32] >> 8) & 255,mode);}
+        next i+qAdvance(expected);
+    };
+    mem[Query.capture] -> 0;
+    mem[Query.expected:le32] -> t;
+    0;
+}
+qView(id,writing:bool) = {
+    writing and !editable(id) => false;
+    index = bufferOwner(id);
+    index == textOwner => !writing;
+    when index < 32 {
+        pureRegion() and methodOwner()==0 => false;
+        mask = 1 << index;
+        // passView holds the argument until invoke applies callEffects.
+        // The callee can reach the owner through several other functions.
+        callee = mem[Query.argument:le32];
+        when callee>=65536 and callee<327680 {
+            (mem[effectSlot(callee):le32] & mask)!=0 => false;
+            writing and (mem[readSlot(callee):le32] & mask)!=0 => false;
+        }
+        ((mem[1176:le32] | mem[Query.laterWrite:le32]) & mask) != 0 => false;
+        writing and ((mem[496:le32] | mem[Query.laterRead:le32] | qLoopMask(false)) & mask) != 0 => false;
+        when kind(id)==5 and (slot(id) & 255)<loopDepth() {
+            each d in (slot(id) & 255)+1..loopDepth()+1 {
+                (mem[6144+d*8:le32] & mask)!=0=>false;
+            }
+        }
+        true => kind(id) == 4 or flags(id) == version(index);
+    }
+    mask = editMask(index);
+    ((mem[1188:le32] | mem[Query.laterEdit:le32]) & mask) != 0 => false;
+    writing and ((mem[1184:le32] | mem[Query.laterInput:le32] | qLoopMask(true)) & mask) != 0 => false;
+    when mask!=0 and binding(index-32)!=id and (slot(id) & 255)<loopDepth() {
+        each d in (slot(id) & 255)+1..loopDepth()+1 {
+            (mem[981744+d*8:le32] & mask)!=0=>false;
+        }
+    }
+    mask == 0 or binding(index-32) == id or flags(id) == version(index);
+}
+qSequence(id) = 0x40000000 | elementType(bufferOwner(id));
+// A qualifier is useful only when it can lead to a valid completion.
+qUseful(owner) [node=slot(owner)] = {
+    node==0 => false;
+    name=mem[node:le32];
+    id=moduleMember(owner,name);
+    t=kind(id);
+    when qScope(owner)==0 or mem[mem[name:le32]]!='_' {
+        qMode()==4 and valueLayout(id) and !managedType(id) => true;
+        qMode()!=4 and qFunction(t) and qApplicable(id,owner,false) => true;
+        when qMode()==0 or qMode()==6 or qMode()==7 {
+            (t==13 or t==18) and !managedType(id) and qApplicable(id,owner,true) => true;
+            (t==16 or t==17) and qFit(t-15) => true;
+            t==21 and qFit(flags(id)) => true;
+            isText(id) and qFit(qSequence(id)) => true;
+        }
+    }
+    next mem[node+4:le32];
+}
+qMember(name,id,scope) = {
+    t = kind(id);
+    id==mem[23040:le32] => 0;
+    t == 0 or t == 11 or t == 8 or t == 20 => 0;
+    mem[Query.rows:le32] >= 256 or !qMatch(mem[name:le32]) => 0;
+    when scope != 0 and mem[mem[id:le32]] == '_' and qScope(scope)!=0 { true => 0; }
+    when qMode()==8 {
+        (t==12 and flags(id)!=0 or t==14) and scope==0 and id!=currentModule() => qSimple(name,'N',id);
+        true=>0;
+    }
+    when qMode()==9 { true=>qSimple(name,'K',id); }
+    when qMode() == 4 {
+        t==15 => qSimple(name,'T',slot(id));
+        valueLayout(id) and !managedType(id) => qSimple(name,'T',id);
+        (scope==0 or name!=id) and t==12 and flags(id)!=0 and qUseful(id) => qSimple(name,'N',id);
+        true => 0;
+    }
+    when qMode() == 3 and scope == 0 {
+        when t>=65536 and objectType(t) and flags(id)!=0 {
+            each r<16384 {
+                method=65536+r*16;
+                qScope(method)==t and qFunction(kind(method)) and transition(method) and qApplicable(method,t,false) => qSimple(name,'E',t);
+            }
+        }
+        true => 0;
+    }
+    when t==4 or t==5 {
+        qMode()==1 or qMode()==2 or (qOptions() & 256) != 0 => 0;
+        !qView(id,qMode()==5) => 0;
+        type = qSequence(id) | (nFlag(qMode()==5) << 29);
+        !qFit(type) => 0;
+        true => qSimple(name,'S',type);
+    }
+    qMode()==5 => 0;
+    t==12 and flags(id)!=0 and (scope==0 or name!=id) and (qOptions() & 256)==0 and qUseful(id) => qSimple(name,'N',id);
+    qFunction(t) => qCallable(id,name,scope,false);
+    qMode()==1 or qMode()==2 or qMode()==3 => 0;
+    when t==19 and qFit(id) and (qOptions() & 256)==0 {
+        do qLabel(name,'C');
+        do writeName(name);
+        write '(';
+        each i<variants(id) {when i!=0 {write " | ";} do qType(variant(id,i));}
+        write ")\t1\n";
+        true=>0;
+    }
+    (t==13 or t==18) and !managedType(id) => qCallable(id,name,scope,true);
+    (qOptions() & 256) != 0 => 0;
+    value = { t==16 or t==17 => t-15; t==21 => flags(id); t==1 or t==2 or t>=65536 => t; 0; };
+    value==0 or !qFit(value) => 0;
+    cat = { t>=16 and t<=21 => 'K'; slot(id)>128 => 'P'; 'V'; };
+    qSimple(name,cat,value);
+}
+qForward(owner) = {
+    mem[Query.tail:le32]==0 or qMode()==2 or qMode()==3 or qMode()==4 or qMode()==5 or
+        qMode()>=6 or !qFit(1) or pureRegion() or mem[8192:le32]!=0 or
+        mem[496:le32]!=0 or mem[Query.laterRead:le32]!=0 or qLoopMask(false)!=0 or (qOptions() & 128)!=0 => 0;
+    each i<16384 {
+        id = 65536+i*16;
+        p = qSummary(id);
+        when mem[p+13]!=0 and mem[p:le32] >= Layout.source+mem[Query.tail:le32] and
+            mem[p+8:le32]==owner and mem[Query.rows:le32]<256 and
+            ((qOptions() & 64)==0 or (mem[p+12]==0 and mem[Query.blocked]==0)) {
+            at = mem[p+4:le32];
+            count = mem[p+14];
+            when at>=Layout.source and qMatch(at) and qCallFits(count,0,count) {
+                saved = mem[id:le32];
+                mem[id:le32] -> at;
+                do qLabel(id,'F');
+                do writeName(id);
+                write '(';
+                each j<count { when j!=0 { write ", "; } write "u32"; }
+                write ") → u32\t";
+                write 48+nFlag(count!=0);
+                write 10;
+                mem[id:le32] -> saved;
+            }
+        }
+    }
+    0;
+}
+qExpected(sig,index,marker,owner) = {
+    when sig < 0x80000000 and index >= (sig & 255) {
+        // An unresolved call before the cursor may be patched later.
+        when !qHole() and owner!=0 and kind(owner)==11 {true=>qContext(1);}
+        when owner<65536 or kind(owner)!=11 or mem[qSummary(owner)+13]==0 or index>=mem[qSummary(owner)+14] {
+            write "X\n"; true => stop 0;
+        }
+    }
+    t = argumentExpected(sig,index);
+    mem[Query.expected:le32] -> t;
+    mem[Query.argument:le32] -> owner;
+    mem[Query.param:le32] -> 0;
+    when sig>=0x80000000 {
+        mem[Query.param:le32] -> mem[slot(sig & 0x7fffffff) + index*8:le32];
+    }
+    when owner>=65536 and mem[qNamed(owner):le32]!=0 and kind(owner)!=11 {
+        mem[Query.param:le32] -> mem[mem[qNamed(owner):le32]+index*4:le32];
+    }
+    atHole=qHole();
+    when atHole and (t & 0x40000000)!=0 {
+        do qLaterUses();
+        do qRight(sig,index,t);
+        mem[Query.argument:le32] -> owner;
+    }
+    when atHole and (t & 0x20000000)!=marker {
+        when marker==0 {
+            each i<16384 {
+                id=65536+i*16;
+                when (kind(id)==4 or kind(id)==5) and qScope(id)==0 and qView(id,true)
+                    and (qSequence(id) | 0x20000000)==t {
+                    write "B\n";
+                    true=>stop 0;
+                }
+            }
+        }
+        write "X\n"; true => stop 0;
+    }
+    atHole and (t & 0x40000000)!=0=>qComplete(0);
+    0;
+}
+qContext(t) = {
+    mem[Query.expected:le32] -> t;
+    mem[Query.param:le32] -> 0;
+    0;
+}
+qComplete(owner) = {
+    do qLaterUses();
+    when mem[Query.blocked+1]!=0 { mem[Query.options:le32] -> qOptions() | 64; }
+    when mem[1156:le32]!=0 and mem[mem[1156:le32]:le32]==functionName() {
+        mem[Query.options:le32] -> qOptions() | 64;
+    }
+    when (qOptions() & 64)!=0 and mem[Query.tail:le32]==0 { do qGrowth(); }
+    when mem[Query.expected:le32]==0 {
+        when (qOptions() & 16)!=0 { do qContext(2); }
+        when (qOptions() & 32)!=0 { do qContext(1); }
+        when (qOptions() & 512)!=0 { do qContext(0x40000000); }
+        when (qOptions() & 2048)!=0 {
+            when functionName()==384 { do qContext(1); }
+            when functionName()!=384 and kind(functionName())!=10 { do qContext(resultType(functionName())); }
+        }
+    }
+    savedType = mem[Query.expected:le32];
+    savedName = mem[Query.param:le32];
+    do qExisting();
+    mem[Query.expected:le32] -> savedType;
+    mem[Query.param:le32] -> savedName;
+    t = mem[Query.expected:le32];
+    cat = { t==0 => 'A'; t==1 or t==3 => 'I'; t==2 => 'L'; 'T'; };
+    write cat; write 10;
+    when owner>=65536 and kind(owner)==13 {
+        when !managedType(owner) and nmHint(owner)==0 and qMode()!=3 and (qOptions() & 256)==0 {
+            each i<flags(owner) {
+                field = mem[slot(owner)+8*i:le32];
+                when qMatch(mem[field:le32]) and qFit(fieldType(owner,i)) {
+                    do qSimple(field,'D',fieldType(owner,i));
+                }
+            }
+        }
+        true => stop 0;
+    }
+    when owner!=0 and (kind(owner)==4 or kind(owner)==5) {
+        when qMode()!=3 and qView(owner,false) and qFit(1) and (qOptions() & 256)==0 {
+            write "size\tD\tu32\t0\n";
+            when kind(owner)==4 and isList(bufferOwner(owner)) { write "limit\tD\tu32\t0\n"; }
+        }
+        true => stop 0;
+    }
+    when owner!=0 and (kind(owner)!=12 and !objectType(owner) or kind(owner)==12 and flags(owner)==0) { true => stop 0; }
+    // Locals and formal parameters first, innermost to outermost.
+    when owner==0 {
+        each k<live() {
+            i = live()-k-1;
+            name = binding(i);
+            when name>=65536 and name<327680 and (i==0 or binding(i-1)!=name) { do qMember(name,name,0); }
+        }
+    }
+    each i<16384 {
+        id = 65536+i*16;
+        when kind(id)!=0 and qScope(id)==owner and mem[id:le32]!=0 {
+            local = kind(id)==1 or kind(id)==2 or kind(id)>=65536 or (kind(id)==5 and !isText(id));
+            when !local and (owner==0 or kind(id)!=20) {
+                actual = { kind(id)==20 => slot(id); id; };
+                when currentModule()==0 or owner!=0 or kind(id)==20 or !qFunction(kind(id)) {
+                    do qMember(id,actual,qScope(actual));
+                }
+            }
+        }
+        when owner==0 and currentModule()!=0 and qScope(id)==currentModule() and kind(id)!=0 {
+            actual = { kind(id)==20 => slot(id); id; };
+            do qMember(id,actual,qScope(actual));
+        }
+    }
+    ns = { owner==0 => currentModule(); owner; };
+    do qForward(ns);
+    stop 0;
+}

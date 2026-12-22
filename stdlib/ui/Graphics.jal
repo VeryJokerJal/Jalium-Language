@@ -1,0 +1,136 @@
+module UI.Graphics {
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Animation;
+    use UI.Window;
+    use System;
+    _min(a,b) noalloc = {a<b=>a;b;}
+    _max(a,b) noalloc = {a>b=>a;b;}
+    _checked(b:Layout.Box) noalloc = b.width>=24 and b.height>=24 and b.width<=4096 and b.height<=4096;
+    hue(angle) noalloc = {
+        n=angle%360;
+        a=(n%60)*255/60;
+        b=255-a;
+        n<60 => 0xffff0000|(a<<8);
+        n<120 => 0xff00ff00|(b<<16);
+        n<180 => 0xff00ff00|a;
+        n<240 => 0xff0000ff|(b<<8);
+        n<300 => 0xff0000ff|(a<<16);
+        0xffff0000|b;
+    }
+    hsv(angle,saturation,brightness)? noalloc = {
+        saturation>1000 or brightness>1000 => fail System.invalid;
+        c=Animation.color(0xffffffff,hue(angle),saturation)?;
+        Animation.color(0xff000000,c,brightness)?;
+    }
+    spectrum(edit dst:[u8],b:Layout.Box,angle)? noalloc = {
+        !_checked(b) => fail System.invalid;
+        n=_min(256,b.width);
+        each i<n {
+            c=hsv(angle,i*1000/(n-1),1000)?;
+            do Drawing.gradient(edit dst,b.x+b.width*i/n,b.y,b.width*(i+1)/n-b.width*i/n,b.height,c,0xff000000)?;
+        }
+        0;
+    }
+    ramp(edit dst:[u8],b:Layout.Box)? noalloc = {
+        b.width<6 or b.width>4096 or b.height==0 => fail System.invalid;
+        n=_min(360,b.width);
+        each i<n {
+            do Drawing.rect(edit dst,b.x+b.width*i/n,b.y,b.width*(i+1)/n-b.width*i/n,b.height,hue(i*360/n))?;
+        }
+        0;
+    }
+    // Caller-owned ink. Coordinates are normalized, so the same strokes
+    // survive layout and scale changes. The high bit starts a new stroke.
+    ink(edit points:[u32],e:Window.Event,b:Layout.Box)? noalloc = {
+        !_checked(b) or points.size<3 or points[0]>points.size-2 => fail System.invalid;
+        when e.kind==Window.pointerDown {
+            points[1] -> 0;
+            when Layout.contains(b,e.x,e.y) {points[1] -> 1;}
+        }
+        when e.kind==Window.pointerUp or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized {points[1] -> 0;}
+        points[1]==0 or e.kind!=Window.pointerMove and e.kind!=Window.pointerDown => points[0];
+        n=points[0];
+        n>=points.size-2 => fail System.exhausted;
+        x=(Layout.constrain(e.x,b.x,b.x+b.width-1)?-b.x)*10000/b.width;
+        y=(Layout.constrain(e.y,b.y,b.y+b.height-1)?-b.y)*10000/b.height;
+        first={e.kind==Window.pointerDown=>0x80000000;0;};
+        points[n+2] -> first|(x<<16)|y;
+        points[0] -> n+1;
+        n+1;
+    }
+    undoInk(edit points:[u32])? noalloc = {
+        points.size<2 or points[0]>points.size-2 => fail System.invalid;
+        points[1] -> 0;
+        n=points[0];
+        each i<n {
+            (points[n+1-i]&0x80000000)!=0 => {
+                points[0] -> n-1-i;
+                n-1-i;
+            }
+        }
+        points[0] -> 0;
+        0;
+    }
+    inkView(edit dst:[u8],b:Layout.Box,points:[u32],weight,color)? noalloc = {
+        !_checked(b) or points.size<2 or points[0]>points.size-2 or weight==0 or weight>16 => fail System.invalid;
+        ox:=b.x; oy:=b.y;
+        do Drawing.clip(edit dst,b.x,b.y,b.width,b.height)?;
+        each i<points[0] {
+            p=points[2+i];
+            x=b.x+((p>>16)&32767)*b.width/10000;
+            y=b.y+(p&65535)*b.height/10000;
+            when (p&0x80000000)!=0 {ox -> x;oy -> y;}
+            do Drawing.line(edit dst,ox,oy,x,y,weight,color)?;
+            ox -> x; oy -> y;
+        }
+        do Drawing.restore(edit dst)?;
+        points[0];
+    }
+    // A graph uses normalized coordinate pairs and pairs of zero-based
+    // vertex indices. Render links first so endpoints stay under nodes.
+    graph(edit dst:[u8],b:Layout.Box,points:[u32],edges:[u32],selected,flow:bool,accent,link)? noalloc = {
+        !_checked(b) or b.width<72 or b.height<56 or points.size%2!=0 or edges.size%2!=0 => fail System.invalid;
+        each p in points {p>1000=>fail System.invalid;}
+        each j in edges {j>=points.size/2=>fail System.invalid;}
+        x=b.x+28;
+        y=b.y+18;
+        w=b.width-56;h=b.height-36;
+        each j<edges.size/2 {
+            a=edges[j*2]*2; c=edges[j*2+1]*2;
+            ax=x+w*points[a]/1000; ay=y+h*points[a+1]/1000;
+            cx=x+w*points[c]/1000; cy=y+h*points[c+1]/1000;
+            when flow {
+                mid=(ax+cx)/2;
+                do Drawing.line(edit dst,ax,ay,mid,ay,2,link)?;
+                do Drawing.line(edit dst,mid,ay,mid,cy,2,link)?;
+                do Drawing.line(edit dst,mid,cy,cx,cy,2,link)?;
+            }
+            when !flow {do Drawing.line(edit dst,ax,ay,cx,cy,2,link)?;}
+        }
+        each i<points.size/2 {
+            px=x+w*points[2*i]/1000;py=y+h*points[2*i+1]/1000;
+            ink={selected==i=>accent;link;};
+            r={selected==i=>14;10;};
+            when flow {do Drawing.rounded(edit dst,px-26,py-14,52,28,7,ink)?;}
+            when !flow {do Drawing.rounded(edit dst,px-r,py-r,2*r,2*r,r,ink)?;}
+        }
+        points.size/2;
+    }
+    ellipse(edit dst:[u8],b:Layout.Box,color)? noalloc = {
+        !_checked(b) => fail System.invalid;
+        h=b.height/2;w=b.width/2;
+        // Integer ellipse in normalized coordinates, one span per scanline.
+        each i<b.height {
+            y=(_max(i,h)-_min(i,h))*1000/h;
+            width:=0;
+            each j<11 {
+                test=width+(1024>>j);
+                when test*test+y*y<=1000000 {width -> test;}
+            }
+            dx=width*w/1000;
+            when dx!=0 {do Drawing.rect(edit dst,b.x+w-dx,b.y+i,dx*2,1,color)?;}
+        }
+        0;
+    }
+}

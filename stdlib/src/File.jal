@@ -1,0 +1,75 @@
+module IO.File {
+    use System;
+    use Text;
+    use Encoding;
+
+    record Handle(key);
+    _validate(path:[u8])? noalloc = {
+        path.size == 0 or path.size > 1023 or !Text.validateUtf8(path) => fail System.invalid;
+        each i < path.size { path[i] == 0 => fail System.invalid; }
+        0;
+    }
+    _open(path:[u8],mode)? noalloc = {
+        do _validate(path)?;
+        Handle(System.checked(host(16,mode,path))?);
+    }
+    open(path:[u8])? noalloc = _open(path,0)?;
+    create(path:[u8])? noalloc = _open(path,1)?;
+    replace(path:[u8])? noalloc = _open(path,2)?;
+    update(path:[u8])? noalloc = _open(path,4)?;
+    readInto(file:Handle,edit dst:[u8])? noalloc = {
+        n = System.checked(host(17,file.key,edit dst))?;
+        n == 0 and dst.size != 0 => fail System.ended;
+        n;
+    }
+    close(file:Handle)? noalloc = System.checked(host(18,file.key))?;
+    dispose(file:Handle) noalloc = close(file) catch code => code;
+    writeSome(file:Handle,src:[u8])? noalloc = {
+        n=System.checked(host(26,file.key,src))?;
+        n>src.size or n==0 and src.size!=0 => fail System.ioError;
+        n;
+    }
+    seek(file:Handle,offset)? noalloc = System.checked(host(27,file.key,offset))?;
+    flush(file:Handle)? noalloc = System.checked(host(28,file.key))?;
+    writeAll(file:Handle,src:[u8])? noalloc [at=0] = {
+        at==src.size => at;
+        n=writeSome(file,src[at..src.size])?;
+        next at+n;
+    }
+    _store(file:Handle,src:[u8])? noalloc = {
+        n=writeAll(file,src)?;
+        do flush(file)?;
+        n;
+    }
+    _save(path:[u8],src:[u8],mode)? noalloc = {
+        !System.supports(System.fileWrite|System.fileFlush) => fail System.unsupported;
+        file=_open(path,mode)?;
+        result=_store(file,src) catch error=>error;
+        closed=dispose(file);
+        result>=0x80000000 => fail result;
+        closed!=0 => fail closed;
+        result;
+    }
+    save(path:[u8],src:[u8])? noalloc = _save(path,src,1)?;
+    saveReplacing(path:[u8],src:[u8])? noalloc = _save(path,src,2)?;
+    // The caller chooses an unused sibling name. A failed publish leaves
+    // the staging file available for inspection, never truncate the target.
+    saveStaged(edit scratch:[u8],staging:[u8],path:[u8],src:[u8])? noalloc = {
+        !System.supports(System.fileWrite|System.fileFlush|System.filePublish) => fail System.unsupported;
+        do _validate(staging)?;
+        do _validate(path)?;
+        staging==path => fail System.invalid;
+        format={System.platform()==System.windows => Encoding.utf16LE; Encoding.utf8;};
+        unit={format==Encoding.utf8 => 1; 2;};
+        split=Encoding.sizeOf(staging,Encoding.utf8,format)?+unit;
+        size=split+Encoding.sizeOf(path,Encoding.utf8,format)?+unit;
+        size>scratch.size => fail 75;
+        do Encoding.transcode(edit scratch,staging,Encoding.utf8,format)?;
+        do Encoding.encode(edit scratch,split-unit,0,format)?;
+        do Encoding.transcode(edit scratch[split..size],path,Encoding.utf8,format)?;
+        do Encoding.encode(edit scratch,size-unit,0,format)?;
+        count=save(staging,src)?;
+        do System.checked(host(30,split,scratch[0..size]))?;
+        count;
+    }
+}

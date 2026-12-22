@@ -1,0 +1,53 @@
+module IO.Path {
+    use Memory;
+    use Text;
+
+    // Lexical slash paths, independent of the compilation host. A trailing
+    // slash denotes an empty final component. Offsets are UTF-8 bytes.
+    fileNameStart(src:[u8])? noalloc = {
+        !Text.validateUtf8(src) => fail 65;
+        start := 0;
+        each i < src.size {
+            src[i] == 0 => fail 65;
+            when src[i] == '/' { start -> i + 1; }
+        }
+        start;
+    }
+    fileName(src:[u8])? = {
+        start = fileNameStart(src)?;
+        Memory.bytes(src[start..src.size])?;
+    }
+    fileNameInto(edit dst:[u8],src:[u8])? noalloc = {
+        start = fileNameStart(src)?;
+        Memory.copy(edit dst,src[start..src.size])?;
+    }
+
+    // Explicit Windows parsing keeps a backslash legal in Unix filenames.
+    _slash(c) noalloc = c==47 or c==92;
+    windowsRoot(src:[u8])? noalloc = {
+        do fileNameStart(src)?;
+        src.size==0 => 0;
+        src.size>=2 and src[1]==58 => {
+            c=src[0]|32;
+            c<97 or c>122 => fail 65;
+            src.size>2 and _slash(src[2]) => 3;
+            2;
+        }
+        !_slash(src[0]) => 0;
+        src.size==1 or !_slash(src[1]) => 1;
+        src.size<5 or _slash(src[2]) => fail 65;
+        server [i=2] = { i==src.size or _slash(src[i]) => i; next i+1; };
+        server+1>=src.size or _slash(src[server+1]) => fail 65;
+        share [i=server+1] = { i==src.size or _slash(src[i]) => i; next i+1; };
+        share==src.size => share;
+        share+1;
+    }
+    windowsFileNameStart(src:[u8])? noalloc = {
+        root=windowsRoot(src)?;
+        start:=root;
+        each i in root..src.size {
+            when _slash(src[i]) { start -> i+1; }
+        }
+        start;
+    }
+}

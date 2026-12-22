@@ -1,0 +1,329 @@
+reset(flags)? noalloc = {
+    each i<options.size {options[i] -> 0;}
+    options[1] -> 2;options[2] -> 45;options[3] -> 78;
+    options[4] -> 2026;options[5] -> 12;options[6] -> 22;
+    options[7] -> 151;options[8] -> 720;options[9] -> 795;
+    options[12] -> 1;options[13] -> 5;
+    options[17] -> 10;options[18] -> 30;
+    hold[0] -> 0;
+    strokes[0] -> 0;strokes[1] -> 0;drag[0] -> 0;
+    do Memory.fill(edit secret,0)?;
+    each i<model.size {model[i] -> 0;}
+    do gridStart()?;
+    do initSeries();
+    do setValue("Jalium")?;
+    when category()==familyService or mapType() {do surfaceStart()?;}
+    when isType("FontDialogWindow") {model[9] -> 22;}
+    when gridEdit() {do setValue("排版")?;}
+    when isType("HexEditor") or isType("HexEditorTextView") {
+        each i<16 {bufferBytes[i] -> 65+i;}
+        do setValue("41")?;
+    }
+    when isType("Terminal") or isType("TerminalView") {
+        n=E.writeLine(edit scrollback,0,"文本终端 · 本地回显")?;
+        options[21] -> n;do setValue("")?;
+    }
+    when isType("AutoCompleteBox") or isType("EditorCompletionList") {do setValue("J")?;}
+    when category()==familyMarkdown {
+        do setValue("月光落在海面上。")?;
+        when isType("Markdown") or isType("MarkdownHeadingPresenter") {do setValue("# 山海之间")?;}
+        when isType("MarkdownQuotePresenter") {do setValue("> 风从山的另一侧吹来。")?;}
+        when isType("MarkdownListPresenter") or isType("MarkdownListItemPresenter") {do setValue("- 潮汐")?;}
+        when isType("MarkdownRulePresenter") {do setValue("---")?;}
+        when isType("MarkdownTablePresenter") or isType("MarkdownTableCellPresenter") {do setValue("日期|风向|潮位")?;}
+        when isType("MarkdownCodePresenter") or isType("MarkdownCodeTextPresenter") {do setValue("main = { print 42; 0; }")?;}
+    }
+    when isType("MarkdownTableCellPresenter") {do setValue("潮位")?;}
+    when isType("MarkdownHeadingPresenter") {do setValue("山海之间")?;}
+    when isType("MarkdownImagePresenter") {do setValue("插图 · 远山")?;}
+    when isType("MermaidDiagram") {do setValue("开始-->处理-->完成")?;}
+    when isType("MarkdownDiagramPresenter") {do setValue("草稿-->发布")?;}
+    when category()==familyDocument {options[1] -> 0;options[14] -> 16;options[15] -> 1;}
+    when category()==familyTypography or category()==familyEffects {do setValue("山海之间")?;}
+    when isType("RibbonSplitButton") or isType("RibbonSplitMenuItem") {options[12] -> 0;}
+    when isType("RibbonApplicationSplitMenuItem") or isType("RibbonSplitMenuItem") {options[10] -> 1;options[22] -> 122;}
+    when isType("ItemsPresenter") {model[12] -> 5;}
+    when treeChoice() or isType("ListBoxItem") or isType("ListItem") {model[2] -> 0;}
+    when isType("GroupItem") {model[0] -> 1;}
+    when isType("Menu") {options[12] -> 2;}
+    when isType("MenuFlyout") {options[12] -> 3;}
+    when isType("MenuFlyoutSubItem") {model[1] -> 1;}
+    when isType("RibbonMenuButton") {options[12] -> 0;}
+    when isType("DockItem") {model[11] -> 1;}
+    when isType("DockTabLayoutPanel") {model[11] -> 3;}
+    when isType("PageContent") {model[6] -> 0;}
+    when isType("SwipeActionButton") {model[0] -> 1;}
+    when isType("EditorTextHint") {do setValue("")?;}
+    when isType("EditorSyntaxPreviewView") {do setValue("36 + 6")?;}
+    when isType("EditorCompletionList") {do setValue("Ja")?;}
+    when isType("RibbonComboBox") {options[12] -> 0;}
+    when isType("DatePickerTextBox") {do setValue("2026-12-22")?;}
+    when isType("Italic") {do setValue("Jalium")?;}
+    when isType("AccessText") {do setValue("保存 (S)")?;}
+    when isType("Paragraph") {do setValue("月光落在海面上，像一条通向远方的路。")?;}
+    when isType("FontIcon") or isType("FontIconSource") {do setValue("♫")?;}
+    when category()==familyChart {options[1] -> 6;}
+    when toolbar() or ribbon() {options[12] -> 0;}
+    when dateEntry() {options[12] -> 0; do setValue("2026-12-22")?;}
+    when isType("SegmentedTrackBar") {options[2] -> 50;}
+    when category()==familyRange and isType("RangeSlider") {options[2] -> 25;}
+    options[29] -> pick(Theme.reduced(flags),1,0);
+    do Anim.start(edit clock,pick(category()==familyStatus,4000,1200),1,false,Theme.reduced(flags))?;
+    0;
+}
+selectRow(idx,flags)? noalloc = {
+    idx>=indexState[2] => 0;
+    indexState[4] -> filtered[idx];
+    indexState[8] -> 0;
+    do reset(flags)?;
+    0;
+}
+page(back:bool) noalloc = {
+    count=indexState[2]; start=indexState[3]; rows=indexState[9];
+    when back and start>=rows {indexState[3] -> start-rows;}
+    when back and start<rows {indexState[3] -> 0;}
+    when !back and start+rows<count {indexState[3] -> start+rows;}
+    0;
+}
+month(back:bool)? noalloc = {
+    m=options[5];y=options[4];
+    when back and m>1 {options[5] -> m-1;}
+    when back and m==1 and y>1 {options[5] -> 12;options[4] -> y-1;}
+    when !back and m<12 {options[5] -> m+1;}
+    when !back and m==12 and y<9999 {options[5] -> 1;options[4] -> y+1;}
+    last=F.days(options[4],options[5])?;
+    when options[6]>last {options[6] -> last;}
+    0;
+}
+bump(v,back:bool) noalloc = {back and v<5=>0;back=>v-5;v>95=>100;v+5;}
+adjust(back:bool)? noalloc = {
+    g=category();
+    g==familyDate => month(back)?;
+    g==familyDocument and !isType("Figure") and !isType("Floater") => {
+        v=V.move(options[15],options[1],back,false);
+        options[1] -> v;0;
+    }
+    when g==familyChart {
+        i=options[1];v=bump(plotData[i],back);plotData[i] -> v;
+    }
+    g==familyList and listGroup() => {
+        v=V.move(model[67]+1,options[11],back,false);
+        options[11] -> v;0;
+    }
+    when g==familyList {
+        old=options[11];
+        when back {options[11] -> 0;}
+        when back and old>=4 {options[11] -> old-4;}
+        limit={isType("ScrollContentPresenter") or isType("ScrollViewerLayoutPanel") or isType("ScrollBarLayoutPanel") or isType("SelectiveScrollingGrid")=>80;model[67];};
+        when !back and old<limit {options[11] -> min(limit,old+4);}
+    }
+    when g==familyNavigation or g==familyMarkdown or g==familyTree or g==familyDiagram or g==familyInspector or g==familyCheck {
+        count=pick(g==familyDiagram,4,3);
+        v=V.move(count,options[1],back,true);options[1] -> v;
+    }
+    when g==familyColor {options[7] -> (options[7]+pick(back,345,15))%360;}
+    inc=bump(options[2],back);
+    nv={isType("SegmentedTrackBar")=>bump(inc,back);inc;};
+    options[2] -> nv;
+    when isType("RangeSlider") and nv>options[3] {options[2] -> options[3];}
+    0;
+}
+action(id,flags)? noalloc = {
+    id==3 => {indexState[8] -> indexState[8]^1;0;}
+    id==4 => {
+        mode=pick(Theme.isDark(indexState[6],flags),Theme.light,Theme.dark);
+        indexState[6] -> mode;0;
+    }
+    id==6 => {indexState[5] -> 0;do filter();0;}
+    id==20 or id==21 => page(id==20);
+    id>=30 and id<50 => selectRow(indexState[3]+id-30,flags)?;
+    id==90 => reset(flags)?;
+    g=category();
+    g==familyInk and id==91 => G.undoInk(edit strokes)?;
+    g==familyEffects and id==91 => Anim.start(edit clock,1200,1,false,Theme.reduced(flags))?;
+    g==familyChart and id==93 => {options[1] -> (options[1]+1)%7;0;}
+    when isType("TabItem") and id==200 {model[11] -> model[11]^7;}
+    isType("TabItem") and id==200=>0;
+    isType("DockTabChrome") and id==201=>{model[11] -> 0;0;}
+    id>=200 and (soloMenu() or isType("NavigationViewItem") or isType("NavigationViewItemHeader") or isType("NavigationViewItemSeparator"))=> {
+        when id<220 {model[0] -> model[0]^1;}
+        when id>=220 {model[8] -> id-220;}
+        0;
+    }
+    hasJournal() or swipe() or dockTabs() or dockPoint() and id>=200 => paneEvent(id,flags)?;
+    splitGrip() and (id==91 or id==92) => {
+        at=pick(isType("DockSplitPanel"),10,9);
+        v=E.step(model[at],25,85,5,id==91)?;
+        model[at] -> v;0;
+    }
+    id==91 or id==92 => adjust(id==91)?;
+    id>=200 and (partCommand() or inputPart() or isType("CalendarDayButton"))=>partEvent(id)?;
+    isType("CalendarButton") and id==201=>month(false)?;
+    isType("CalendarItem") and id>=220 and id<232=> {
+        model[29] -> id-219;
+        options[5] -> model[29];
+        last=F.days(options[4],options[5])?;
+        when options[6]>last {options[6] -> last;}
+        0;
+    }
+    id>=200 and (g==familyService or mapType())=>surfaceEvent(id,flags)?;
+    id>=200 and (g==familyShapes or g==familyDocument or g==familyTypography or g==familyLayout or g==familyStatus or isType("TitleBarButton"))=>panelAction(id,flags)?;
+    isType("ListViewItem") and id==210=> {options[1] -> pick(options[1]==90,0,90);0;}
+    treeChoice() and id>=215 and id<=217 => {model[2] -> model[2]&(7^(1<<(id-215)));0;}
+    (treeChoice() or listGroup()) and id>=200 => selectionAction(id)?;
+    (galleryMenu() or flyout()) and id>=200 => flyAction(id)?;
+    g==familyInspector and id>=200 => inspectorAction(id)?;
+    id>=200 and (g==familyTable or gridEdit()) => {
+        id==201=>{model[14] -> 0;0;}
+        gridAction(id)?;
+    }
+    do toolEvent(id)?;
+    when g==familyDocument {
+        pt=E.step(options[14],12,24,2,id==120)?;
+        options[14] -> pt;
+    }
+    when g==familyCommand {
+        when id==121 {options[12] -> options[12]^1;}
+        when id!=121 {options[22] -> id;options[0] -> options[0]^1;options[10] -> options[10]+1;options[12] -> 0;}
+    }
+    when g==familyCheck {
+        options[1] -> id-120;
+        options[0] -> options[0]^(1<<(id-120));
+    }
+    when g==familyInput {
+        when id==121 {options[12] -> options[12]^1;}
+        when id>=122 and id<=124 {
+            options[1] -> id-122; options[12] -> 0;
+            when id==122 {do setValue("Jalium")?;}
+            when id==123 {do setValue("Java")?;}
+            when id==124 {do setValue("Julia")?;}
+        }
+        when id==125 {options[0] -> options[0]^1;}
+        when id==126 {options[0] -> options[0]^2;}
+    }
+    when g==familyRange and isType("NumberBox") {do adjust(id==121)?;}
+    g==familyDate and dateEntry() and id==121 => {
+        ok=applyDate()?;
+        options[16] -> 1-ok;0;
+    }
+    g==familyDate and dateEntry() and id==122 => {options[12] -> 1;0;}
+    when g==familyDate {
+        when id==118 or id==119 {do month(id==118)?;}
+        when id>=130 {
+            options[6] -> id-129;
+            when dateEntry() {
+                n=Convert.formatInto(edit digits,options[4])?;
+                digits[n] -> '-';
+                m=Convert.formatInto(edit digits[n+1..64],options[5])?;
+                digits[n+m+1] -> '-';
+                k=Convert.formatInto(edit digits[n+m+2..64],options[6])?;
+                do setValue(digits[0..n+m+k+2])?;
+                options[12] -> 0;options[16] -> 0;
+            }
+        }
+        when id>=120 and id<=123 {
+            pos=17+(id-120)/2; limit=pick(pos==17,24,60);
+            options[pos] -> (options[pos]+pick(id%2==0,1,limit-1))%limit;
+        }
+    }
+    when g==familyTable {
+        when id==111 or id==112 {options[0] -> options[0]^1;}
+        when id>=121 and id<130 {options[1] -> id-121;}
+        when id>=141 {options[13] -> options[13]^(1<<scratch[id-141]);}
+    }
+    when g==familyTree {options[1] -> id-120;when id==120 {options[13] -> options[13]^1;}}
+    when g==familyList {options[1] -> options[23]+id-120;}
+    when g==familyNavigation {
+        when id==123 {options[0] -> options[0]^(1<<(options[1]%3));}
+        when id!=123 {options[1] -> id-120;}
+    }
+    isType("CommandBarFlyout") and id==200=>{model[0] -> model[0]^1;options[12] -> 0;0;}
+    g==familyMenu and (toolbar() or ribbon()) => {
+        when id==120 or id==121 {options[0] -> options[0]^(1<<(id-120));}
+        when id==122 {options[12] -> options[12]^1;}
+        when id==123 {options[0] -> options[0]^4;options[12] -> 0;}
+        when id==124 {options[0] -> 0;options[12] -> 0;}
+        when id==140 or id==141 {options[11] -> id-140;}
+        when id==145 {options[16] -> options[16]^1;}
+        0;
+    }
+    when g==familyMenu {
+        when id<130 {options[12] -> id-119;}
+        when id>=130 {options[10] -> (options[12]-1)*3+id-129;options[12] -> 0;}
+    }
+    when g==familyStatus {
+        options[30] -> 1;
+        options[10] -> options[10]+1;
+        options[12] -> options[12]^1;
+        when id==120 {do Anim.start(edit clock,4000,1,false,Theme.reduced(flags))?;}
+    }
+    when g==familyLayout or g==familyEditors {
+        options[1] -> id-120;
+        when id==120 {options[12] -> options[12]^1;}
+        when id==121 or id==132 {options[0] -> options[0]^1;}
+    }
+    0;
+}
+pointer(e:Window.Event,b:L.Box)? noalloc = {
+    g=category();
+    mapType()=>mapTap(e,b)?;
+    splitGrip() or swipe() => paneDrag(e,b)?;
+    isType("RepeatButton") => {
+        increment=U.repeatTick(edit hold,e,center(b,178,42),450,95)?;
+        options[10] -> options[10]+increment;
+        0;
+    }
+    g==familyInk => {
+        n=G.ink(edit strokes,e,b) catch err=>0;
+        n;
+    }
+    isType("ScrollBarLayoutPanel") or isType("ScrollViewerLayoutPanel") => {
+        horiz=isType("ScrollBarLayoutPanel");
+        track={horiz=>center(b,b.width,12);L.Box(b.x+b.width-12,b.y,12,b.height-20);};
+        offset=B.scroll(edit drag,e,track,100,20,options[11],!horiz)?;
+        options[11] -> offset;0;
+    }
+    g==familyList and !listGroup() => {
+        n=visibleRows(b)*visibleColumns(b);
+        v=B.scroll(edit drag,e,listTrack(b),10000,n,min(options[11],10000-n),true)?;
+        options[11] -> v;0;
+    }
+    isType("ScrollBar") or isType("Thumb") => {
+        v=B.scroll(edit drag,e,center(rangeBox(b),rangeBox(b).width,16),125,25,options[2],false)?;
+        options[2] -> v;0;
+    }
+    when isType("Track") and e.kind==Window.pointerDown and L.contains(rangeBox(b),e.x,e.y) {
+        c=rangeBox(b);
+        options[2] -> (e.x-c.x)*100/c.width;
+    }
+    g==familyRange and isType("RangeSlider") => {
+        r=F.dragRange(edit drag,e,rangeBox(b),options[2],options[3],100)?;
+        options[2] -> r.low;options[3] -> r.high;0;
+    }
+    g==familyRange and C.find(tree,120)?!=0 and !isType("NumberBox") => {
+        v=W.slide(tree,edit drag,120,e,options[2],100,pick(isType("SegmentedTrackBar"),10,5),indexState[7])?;
+        options[2] -> v;0;
+    }
+    when isType("ChartTooltip") and e.kind==Window.pointerMove and L.contains(b,e.x,e.y) {
+        near=P.nearest(graphBox(b),7,e.x)?;
+        options[1] -> near;
+    }
+    when e.kind==Window.pointerDown and L.contains(b,e.x,e.y) {
+        drag[0] -> 1;
+        when g==familyColor and (e.y>=b.y+b.height-72 or isType("ColorRamp")) {drag[0] -> 2;}
+        when g==familyChart {
+            at=P.nearest(graphBox(b),7,e.x)?;
+            options[1] -> at;
+        }
+    }
+    when e.kind==Window.pointerUp or e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended {drag[0] -> 0;}
+    drag[0]==0 or e.kind!=Window.pointerDown and e.kind!=Window.pointerMove => 0;
+    x=L.constrain(e.x,b.x,b.x+b.width)?-b.x;
+    when g==familyColor {
+        y=L.constrain(e.y,b.y,b.y+b.height-78)?-b.y;
+        when drag[0]==1 {options[8] -> x*1000/b.width;options[9] -> 1000-y*1000/(b.height-78);}
+        when drag[0]==2 {options[7] -> x*359/b.width;}
+    }
+    when g==familyDock or g==familyLayout or g==familyDiagram {options[2] -> x*100/b.width;}
+    0;
+}

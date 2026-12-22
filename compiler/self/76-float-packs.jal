@@ -1,0 +1,468 @@
+// Vectorize sums of independent calls to a bounded floating-point
+// first-hit loop. There is no intrinsic and no change to the caller ABI.
+// The scalar leaf planner has already verified each register and branch.
+// A batch may run past a lane's return only through nontrapping f64
+// arithmetic. Reject unrecognized instructions, memory effects, new
+// branches, escaping FP values and any observable arithmetic overflow.
+//
+// Reuse numeric/Flow scratch after the scalar plan. V0..23 contain
+// immutable inputs and lane-private locals. V24..26 are expression
+// temporaries, V27..28 masks, V29..30 counts and V31 remaining steps.
+module PackFP {
+    args = 30720;
+    regs = args + 32;
+    body = regs + 32;
+    test = body + 4;
+    update = body + 8;
+    step = body + 12;
+    begin = body + 16;
+    bound = body + 20;
+    init = body + 24;
+    common = body + 28;
+    first = 31744;
+}
+fpPackCalls(callAt,callee,argc) [p=callAt,n=0] = {
+    p >= here() => 0;
+    opcode(p) == 82 => {
+        n != 4 and n != 8 or p + 5 != here() and opcode(p + 5) != 70 => 0;
+        p + 5;
+    }
+    n >= 8 or p < argc * 5 or opcode(p) != 99 or operand(p) != callee => 0;
+    each i < argc { opcode(p - 5 * (i + 1)) != 103 => 0; }
+    q = { n == 0 => p + 5; p + 10; };
+    q >= here() => 0;
+    n != 0 and opcode(p + 5) != 141 and opcode(p + 5) != 43 => 0;
+    opcode(q) == 82 => next q,n + 1;
+    next q + argc * 5,n + 1;
+}
+fpPackOp(w) = {
+    masked = w & 0xffe0_fc00;
+    masked == 0x1e60_0800 => 0x6e60_dc00;
+    masked == 0x1e60_1800 => 0x6e60_fc00;
+    masked == 0x1e60_2800 => 0x4e60_d400;
+    masked == 0x1e60_3800 => 0x4ee0_d400;
+    (w & 0xffff_fc00) == 0x1e60_4000 => 0x4ea0_1c00;
+    0;
+}
+// The prefix consists exclusively of f64 assignments and the suffix
+// passes the same number of complete low/high word pairs to each call.
+fpPackArgs(frame,shape,start,argc,n) = {
+    !fpPlan(frame,shape,start) => false;
+    each i in DoubleFrame.first / 4..mem[DoubleFrame.code:le32] / 4 {
+        fpPackOp(mem[4 * i:le32]) == 0 => false;
+    }
+    each i < n {
+        skip = { i == 0 => 0; i * 10 - 5; };
+        p = start + i * argc * 5 + skip;
+        each j < argc / 2 {
+            low = operand(p + 10 * j);
+            high = operand(p + 10 * j + 5);
+            low <= 128 and mem[DoubleFrame.slots + low] == 0 => false;
+            r = fpPair(low,high);
+            r == 0 => false;
+            mem[PackFP.args + j * 8 + i] -> r;
+        }
+    }
+    true;
+}
+fpPackRun(p,end) [at=p] = {
+    at >= end or fpPackOp(mem[at:le32]) == 0 => at;
+    next at + 4;
+}
+// Prove a single unsigned counter with +1 step. At the header the
+// upper bound and at the inner guard the current index must be returned.
+// Test exact resolved branch destinations, including the overflow exit.
+fpPackShape(last) = {
+    init = fpPackRun(DoubleFrame.first,last);
+    // The shortest shared header, guard and back edge take 3+4+2 words.
+    init + 36 > last => false;
+    firstWord = mem[init:le32];
+    cmp = mem[init + 4:le32];
+    skip = mem[init + 8:le32];
+    // The bound may return immediately or share its answer with
+    // the floating guard (i == high or predicate => i). In both
+    // forms the branch destinations must be exact and there are no
+    // intervening stores visible outside this pure frame.
+    sharedReturn = (skip & 15) == 0 or (skip & 15) == 2;
+    (firstWord & 0xffe0_001f) != 0x5280_0009 or (cmp & 0xffc0_03ff) != 0x7100_013f => false;
+    when !sharedReturn {
+        skip != 0x5400_0061 and skip != 0x5400_0063
+            or mem[init + 12:le32] != 0x2a09_03e0 or mem[init + 16:le32] != 0xd65f_03c0 => false;
+    }
+    low = (firstWord >> 5) & 65535;
+    high = (cmp >> 10) & 4095;
+    low >= high => false;
+    body = { sharedReturn => init + 12; init + 20; };
+    test = fpPackRun(body,last);
+    sharedReturn and (skip & 0xffff_fff0) != 0x5400_0000 + (test - init) * 8 => false;
+    test + 24 > last or (mem[test:le32] & 0xffe0_fc1f) != 0x1e60_2000
+        or (mem[test + 4:le32] & 0xffff_fff0) != 0x5400_0060
+        or mem[test + 8:le32] != 0x2a09_03e0 or mem[test + 12:le32] != 0xd65f_03c0 => false;
+    update = test + 16;
+    inc = fpPackRun(update,last);
+    inc + 8 > last => false;
+    more = {
+        mem[inc:le32] == 0x1100_0529 => inc + 4;
+        mem[inc:le32] == 0x3100_0529 and inc + 12 <= last
+            and mem[inc + 4:le32] == 0x5400_0002 + (last - inc - 4) * 8 => inc + 8;
+        0;
+    };
+    more == 0 or fpPackRun(more,last) != last - 4 => false;
+    mem[last - 4:le32] != 0x5500_000e - (last - init - 8) * 8 => false;
+    mem[PackFP.begin:le32] -> low;
+    mem[PackFP.bound:le32] -> high;
+    mem[PackFP.body:le32] -> body;
+    mem[PackFP.init:le32] -> init;
+    mem[PackFP.test:le32] -> test;
+    mem[PackFP.update:le32] -> inc;
+    mem[PackFP.step:le32] -> more;
+    true;
+}
+// ZIP1 reads both scalar inputs before any V9..31 source can be
+// overwritten. A single broadcast is enough for an invariant argument.
+fpPackInputs(groups) = {
+    used := 0;
+    each i < 32 { mem[PackFP.regs + i] -> 255; }
+    each i < 3 { mem[PackFP.regs + i] -> 24 + i; }
+    each i < mem[DoubleFrame.count:le32] {
+        p = DoubleFrame.literals + i * 12;
+        when mem[p:le32] == 2 {
+            reg = mem[p + 4:le32];
+            reg < 3 or reg > 7 or (reg & 1) == 0 => 255;
+            arr = PackFP.args + (reg - 3) * 4;
+            shared := true;
+            each k < groups * 2 { when mem[arr + k] != mem[arr] { shared -> false; } }
+            width = { shared => 1; groups; };
+            used + width > 9 => 255;
+            // 0..23 lane locals, 24..26 temporaries, 64..87 broadcast,
+            // 96 and higher are read-only inputs varying between pairs.
+            mem[PackFP.regs + 31 - i] -> 64 + used + (width - 1) * 32;
+            each j < width {
+                do fpPut(0x4ec0_3800 + mem[arr + 2 * j] * 32 + mem[arr + 2 * j + 1] * 65536 + used + j);
+            }
+            used -> used + width;
+        }
+    }
+    used;
+}
+fpPackWord(w,r) = {
+    do fpPut(0x5280_0000 + (w & 65535) * 32 + r);
+    when w > 65535 { do fpPut(0x72a0_0000 + (w >> 16) * 32 + r); }
+    0;
+}
+// Keep an identical pair of independent arithmetic results across
+// the guard and update. Give both temporaries their own registers in
+// each lane group. Only the test's final expression uses the transient
+// V24. The update then resumes with the original pair intact.
+fpPackCommon(used,groups) = {
+    mem[PackFP.common] -> 0;
+    body = mem[PackFP.body:le32];
+    test = mem[PackFP.test:le32];
+    used + groups*2 > 24 or body+12 != test or test+24 > mem[PackFP.update:le32]
+        or (mem[body+8] & 31) != 0 => 0;
+    each i < 2 {
+        w = mem[body+i*4:le32];
+        w != mem[test+16+i*4:le32] or (w & 31) != i or ((w >> 5) & 31) < 3
+            or ((w >> 16) & 31) < 3 or fpPackOp(w) == 0 or fpPackOp(w) == 0x4ea0_1c00 => 0;
+    }
+    mem[PackFP.regs] -> used;
+    mem[PackFP.regs+1] -> used+groups;
+    mem[PackFP.common] -> 1;
+    0;
+}
+fpPackSlots(groups) = {
+    used := fpPackInputs(groups);
+    used > 9 => false;
+    each i < mem[DoubleFrame.count:le32] {
+        p = DoubleFrame.literals + i * 12;
+        mode = mem[p:le32];
+        when mode == 0 {
+            used + groups > 24 => false;
+            mem[PackFP.regs + 31 - i] -> used;
+            used -> used + groups;
+        }
+        when mode == 1 {
+            used >= 24 => false;
+            mem[PackFP.regs + 31 - i] -> 64 + used;
+            lo = mem[p+4:le32];
+            hi = mem[p+8:le32];
+            when lo == 0 and hi == 0 { do fpPut(0x4f00_0400 + used); }
+            when lo != 0 or hi != 0 {
+                immediate = fpImmediate(lo,hi);
+                when immediate != 0 { do fpPut(immediate + used); }
+                when immediate == 0 {
+                    do fpPackWord(lo,1);
+                    do fpPut(0x1e27_0020 + used);
+                    do fpPackWord(hi,1);
+                    do fpPut(0x4e0c_1c20 + used);
+                }
+                do fpPut(0x4ec0_3800 + used * 65569);
+            }
+            used -> used + 1;
+        }
+    }
+    do fpPackCommon(used,groups);
+    true;
+}
+fpPackRead(reg,g) = {
+    desc = mem[PackFP.regs + reg];
+    desc == 255 => 255;
+    desc < 24 or desc >= 96 => (desc & 31) + g;
+    desc & 31;
+}
+fpPackBody(begin,end,g) = {
+    each i in begin / 4..end / 4 {
+        w = mem[i * 4:le32];
+        op = fpPackOp(w);
+        d = w & 31;
+        dst = { mem[PackFP.common] != 0 and i*4+4 == mem[PackFP.test:le32] => 24; fpPackRead(d,g); };
+        x = fpPackRead((w >> 5) & 31,g);
+        y = { op == 0x4ea0_1c00 => x; fpPackRead((w >> 16) & 31,g); };
+        op == 0 or x >= 32 or y >= 32 or dst >= 32 or mem[PackFP.regs + d] >= 64 => false;
+        do fpPut(op + x * 32 + y * 65536 + dst);
+    }
+    true;
+}
+fpPackGuard(at,g) = {
+    w = mem[at:le32];
+    lhs = (w >> 5) & 31;
+    rhs = (w >> 16) & 31;
+    x = { mem[PackFP.common] != 0 and lhs == 0 => 24; fpPackRead(lhs,g); };
+    y = { mem[PackFP.common] != 0 and rhs == 0 => 24; fpPackRead(rhs,g); };
+    x >= 32 or y >= 32 => false;
+    skip = mem[at + 4] & 15;
+    // The branch skips the hit. Ordered < and <= reverse the operands.
+    test = {
+        skip == 1 or skip == 0 => 0x4e60_e400;
+        skip == 8 or skip == 11 => 0x6e60_e400;
+        skip == 2 or skip == 13 => 0x6ee0_e400;
+        0;
+    };
+    test == 0 => false;
+    args = { skip == 2 or skip == 8 => y * 32 + x * 65536; x * 32 + y * 65536; };
+    do fpPut(test + args + 27 + (g & 1));
+    when (g & 1) != 0 {
+        // Narrow two masks. For != use the complement of FCMEQ,
+        // preserving the true result on an unordered comparison.
+        acc = 29 + g / 2;
+        do fpPut(0x4e80_1800 + 28 * 65536 + 27 * 32 + 27);
+        mask = { skip == 0 => 0x4e60_1c00; 0x4e20_1c00; };
+        do fpPut(mask + 27 * 65536 + 31 * 32 + 27);
+        do fpPut(0x6ea0_6400 + 27 * 65536 + acc * 33);
+    }
+    true;
+}
+// The greatest observed (bound - iteration) in each lane is precisely
+// its first hit. Zero denotes no hit, including at the bound itself.
+// Since bound <= 4095, all partial sums fit in a single unsigned word.
+fpPackLoop(groups,last) = {
+    body = mem[PackFP.body:le32];
+    test = mem[PackFP.test:le32];
+    stepAt = mem[PackFP.update:le32];
+    more = mem[PackFP.step:le32];
+    high = mem[PackFP.bound:le32];
+    mem[DoubleFrame.code:le32] -> PackFP.first;
+    !fpPackSlots(groups) => false;
+    each g < groups {
+        !fpPackBody(DoubleFrame.first,mem[PackFP.init:le32],g) => false;
+    }
+    do fpPut(0x5280_0009 + (high - mem[PackFP.begin:le32]) * 32);
+    do fpPut(0x4f00_041d);
+    when groups == 4 { do fpPut(0x4f00_041e); }
+    loopAt = mem[DoubleFrame.code:le32];
+    do fpPut(0x4e04_0d3f);
+    each g < groups {
+        !fpPackBody(body,test,g) or !fpPackGuard(test,g) => false;
+    }
+    when groups == 4 { do fpPut(0x6ebe_6fbb); }
+    source = { groups == 4 => 27; 29; };
+    do fpPut(0x6eb1_a800 + source * 32 + 27);
+    do fpPut(0x1e26_036a);
+    exitAt = mem[DoubleFrame.code:le32];
+    do fpPut(0);
+    update = test+16+8*mem[PackFP.common];
+    each g < groups {
+        !fpPackBody(update,stepAt,g) or !fpPackBody(more,last - 4,g) => false;
+    }
+    do fpPut(0x7100_0529);
+    do fpPut(0x5500_0001 - (mem[DoubleFrame.code:le32] - loopAt) * 8);
+    mem[exitAt:le32] -> 0x3500_000a + (mem[DoubleFrame.code:le32] - exitAt) * 8;
+    when groups == 4 { do fpPut(0x4ebe_87bd); }
+    do fpPut(0x4eb1_bbbd);
+    do fpPut(0x1e26_03aa);
+    do fpPut(0x5280_0000 + groups * 64 * high);
+    do fpPut(0x4b0a_0000);
+    do fpPut(0xd65f_03c0);
+    true;
+}
+fpBatch(frame,shape,callAt) = {
+    callAt < frame + 15 or callAt + 5 >= here()
+        or opcode(callAt - 5) != 103 or opcode(callAt + 5) != 103 => false;
+    callee = operand(callAt);
+    callee >= here() or callee == frame or opcode(callee) != 70 => false;
+    header = operand(callee);
+    argc = header >> 8;
+    argc == 0 or argc > 6 or (argc & 1) != 0 or callAt < frame + 5 + argc * 5 => false;
+    start = callAt - argc * 5;
+    stop = fpPackCalls(callAt,callee,argc);
+    stop == 0 => false;
+    n = (stop - start) / ((argc + 2) * 5);
+    n != 4 and n != 8 => false;
+    end = fpEnd(callee);
+    end == 0 or end > here() => false;
+    !fpPackArgs(frame,shape,start,argc,n) or !fpPlan(callee,header,end) => false;
+    last = mem[DoubleFrame.code:le32];
+    !fpPackShape(last) or !fpPackLoop(n / 2,last) => false;
+    finishAt = mem[DoubleFrame.code:le32];
+    // Recreate the validated scalar prefix after borrowing its scratch
+    // for the callee. Leave the output image untouched on any failure.
+    !fpPackArgs(frame,shape,start,argc,n) => false;
+    do fpInit();
+    each i in DoubleFrame.first / 4..mem[DoubleFrame.code:le32] / 4 { do word32(mem[i * 4:le32]); }
+    each i in PackFP.first / 4..finishAt / 4 { do word32(mem[i * 4:le32]); }
+    do combine((stop - frame) / 5 - 1);
+    true;
+}
+fpLeaf(frame,shape) = {
+    shape >= 1792 or frame == entry() => false;
+    end = fpEnd(frame);
+    end == 0 => false;
+    end >= 0x8000_0000 => fpBatch(frame,shape,end & 0x7fff_ffff);
+    fpPlan(frame,shape,end) and fpCommit(frame,end);
+}
+// Reduce a run of consecutive inputs to a pure first-hit function.
+// The ordinary scalar body is the tail. Leave at least one iteration
+// to write every temporary exactly as before, even after the last batch.
+// A checked sum can overflow iff one of its nonnegative partial sums
+// overflows. There are no other effects or faults in a validated batch.
+fpRangeInput(at,pair,n,shared) = {
+    // W3..5 hold index, limit and sum across the packed computation.
+    each j < n {
+        when j != 0 { do word32(0x1100_0066 + j * 1024); }
+        src = { j == 0 => 3; 6; };
+        do word32(0x1e63_0000 + src * 32 + 9 + j);
+    }
+    each k < (pair-at-30)/15 {
+        p = at+30+15*k;
+        lo = operand(p);
+        hi = operand(p+5);
+        tag = operand(p+10) & 255;
+        // Dividing by a signed power of two and multiplying by its
+        // exactly representable reciprocal round the same real value.
+        e = (hi >> 20) & 2047;
+        exact = tag == 47 and lo == 0 and (hi & 0xfffff) == 0 and e >= 1 and e <= 2045;
+        bits = { exact => (hi & 0x8000_0000) | ((2046-e) << 20); hi; };
+        immediate = fpImmediate(lo,bits);
+        when immediate != 0 { do word32(immediate); }
+        when immediate == 0 {
+            when lo != 0 { do armLiteral(6,lo); do word32(0x1e27_00c0); }
+            when lo == 0 { do word32(0x1e27_03e0); }
+            when bits != 0 { do armLiteral(6,bits); do word32(0x4e0c_1cc0); }
+        }
+        mathTag = { exact => 42; tag; };
+        op = fpArmOp(mathTag) + 0x0040_0000;
+        each j < n { do word32(op + (9+j)*33); }
+    }
+    when shared != 0 {
+        do armLocal(103,operand(shared),6);
+        do armLocal(103,operand(shared+5),7);
+        do word32(0x1e27_00d1);
+        do word32(0x4e0c_1cf1);
+    }
+    0;
+}
+fpRangeEmit(at,pair,callAt,n,shared) = {
+    cur = operand(at);
+    acc = operand(callAt+10);
+    do armLocal(103,cur,3);
+    do armLocal(103,operand(at+5),4);
+    do word32(0x6b03_0086);
+    do armBranch(at,operand(at+15),0x5400_0009);
+    do word32(0x7100_00df + n*1024);
+    tail = position();
+    do word32(0);
+    do armLocal(103,acc,5);
+    begin = position();
+    do fpRangeInput(at,pair,n,shared);
+    // fpPackLoop ends with RET. Its preceding W0 is the exact sum.
+    each i in PackFP.first/4..mem[DoubleFrame.code:le32]/4-1 { do word32(mem[i*4:le32]); }
+    when opcode(callAt+20) == 141 {
+        do word32(0x2b00_00a5);
+        do armTrap(71,0x5400_0002,0x5400_0003);
+    }
+    when opcode(callAt+20) != 141 { do word32(0x0b00_00a5); }
+    do word32(0x1100_0063 + n*1024);
+    do word32(0x4b03_0086);
+    do word32(0x7100_00df + n*1024);
+    do word32(0x5500_0008 - (position()-begin)*8);
+    do armLocal(115,cur,3);
+    do armLocal(115,acc,5);
+    do image32(tail,0x5400_0009 + (position()-tail)*8);
+    do combine(3);
+    true;
+}
+fpRange(at,cur) = {
+    at+65 > here() or opcode(at+5) != 103 or !scanOp(at,2,60,0) or opcode(at+15) != 90
+        or !scanOp(at,4,103,cur) or !scanOp(at,5,149,264) or mem[8705] != 0 => false;
+    limit = operand(at+5);
+    exit = operand(at+15);
+    exit > here() or exit < at+65 or exit > at+190 or limit == cur
+        or !scanOp(exit-10,0,65,256+cur) or !scanOp(exit-5,0,74,at) => false;
+    packed = opcode(exit-20) == 130;
+    callAt = { packed => exit-35; exit-40; };
+    opcode(callAt) != 99 or opcode(callAt+5) != 115 or opcode(callAt+10) != 103
+        or !scanOp(exit-15,0,115,operand(callAt+10)) => false;
+    when packed { operand(exit-20) != 11008 + operand(callAt+5) => false; }
+    when !packed {
+        !scanOp(callAt,3,103,operand(callAt+5)) or opcode(callAt+20) != 141 and opcode(callAt+20) != 43 => false;
+    }
+    callee = operand(callAt);
+    callee >= here() or opcode(callee) != 70 => false;
+    header = operand(callee);
+    argc = header >> 8;
+    argc != 2 and argc != 4 => false;
+    // The first f64 argument may be a temporary pair or the result
+    // of the expression immediately before the invariant argument.
+    sharedAt = callAt-(argc-2)*5;
+    named = sharedAt >= at+50 and opcode(sharedAt-20) == 115;
+    pair = { named => sharedAt-20; sharedAt; };
+    pair < at+30 or (pair-at-30)%15 != 0 => false;
+    lo = { named => operand(pair+5); 0; };
+    hi = { named => operand(pair); 0; };
+    named and (opcode(pair+5) != 115 or !scanOp(pair,2,103,lo) or !scanOp(pair,3,103,hi)) => false;
+    // No written slot may alias the counter, limit, or an invariant.
+    // Only the original header may have an incoming edge.
+    each i in 1..(exit-at)/5 { mem[labelBase()+4+at+i*5] == 1 => false; }
+    value = operand(callAt+5);
+    sum = operand(callAt+10);
+    first = { named => 0; 2; };
+    each i in first..4 {
+        x = { i == 0 => lo; i == 1 => hi; i == 2 => value; sum; };
+        x == 0 or x == cur or x == limit or i > 0 and x == lo or i > 1 and x == hi or i > 2 and x == value => false;
+    }
+    shared = { argc == 4 => sharedAt; 0; };
+    when argc == 4 {
+        each i < 2 {
+            p = sharedAt+5*i;
+            slotNo = operand(p);
+            opcode(p) != 103 or slotNo == 0 or slotNo == cur or slotNo == lo or slotNo == hi
+                or slotNo == sum or slotNo == value => false;
+        }
+    }
+    each k < (pair-at-30)/15 {
+        p = at+30+15*k;
+        op = operand(p+10);
+        opcode(p) != 105 or opcode(p+5) != 105 or opcode(p+10) != 149
+            or op != 298 and op != 299 and op != 301 and op != 303 => false;
+    }
+    end = fpEnd(callee);
+    end == 0 or end > here() or !fpPlan(callee,header,end) => false;
+    last = mem[DoubleFrame.code:le32];
+    !fpPackShape(last) => false;
+    each i < 8 {
+        mem[PackFP.args+i] -> 9+i;
+        mem[PackFP.args+8+i] -> 17;
+    }
+    fpPackLoop(4,last) => fpRangeEmit(at,pair,callAt,8,shared);
+    fpPackLoop(2,last) and fpRangeEmit(at,pair,callAt,4,shared);
+}

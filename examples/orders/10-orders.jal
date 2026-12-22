@@ -1,0 +1,27 @@
+module Orders {
+    record Request(id, amount);
+
+    // States are unused (0), reserved (1), cancelled (2) and declined (3).
+    // An identical retry replays the first response, even after cancellation.
+    reserve(request:Request) = {
+        request.amount == 0 => 400;
+        state = states[request.id];
+        state != 0 and quantities[request.id] != request.amount => 409;
+        state == 3 => 422;
+        state != 0 => 201;
+
+        quantities[request.id] -> request.amount;
+        edit stock[0].take(request.amount) catch code => { states[request.id] -> 3; 422; }
+        states[request.id] -> 1;
+        201;
+    }
+
+    cancel(id) = {
+        state = states[id];
+        state == 2 => 204;
+        state != 1 => 404;
+        edit stock[0].release(quantities[id]) catch code => stop 70;
+        states[id] -> 2;
+        204;
+    }
+}

@@ -1,0 +1,523 @@
+// Count a union of divisibility tests across a contiguous interval.
+// A verified predicate compares only its argument, literal divisors
+// and an increasing induction variable. At a given divisor d, the
+// input values satisfying d*d <= n and n%(d+k) == 0 form one finite
+// arithmetic progression. Overlaps count once, even for non-coprime
+// strides. Reuse scalar planner scratch only during this proof.
+module Divisors {
+    cutoff = 24704;
+    early = cutoff+4;
+    first = cutoff+8;
+    delta = cutoff+12;
+    strict = cutoff+16;
+    normal = cutoff+20;
+    fixed = cutoff+24;
+    varying = cutoff+28;
+    terms = cutoff+32;
+}
+// Verify one atom. Allow the short-circuit jump of an OR expression
+// only when every taken edge reaches the same literal return.
+armPinDivTerm(at,moving:bool) = {
+    at+30 > here() or !scanOp(at,0,103,129) => 0;
+    moving => {
+        !scanOp(at,1,103,1) => 0;
+        opcode(at+10) == 105 => {
+            at+40 > here() or operand(at+10)>4095 or opcode(at+15) != 43 and opcode(at+15) != 141
+                or !scanOp(at,4,37,0) => 0;
+            at+25;
+        }
+        !scanOp(at,2,37,0) => 0;
+        at+15;
+    }
+    v = operand(at+5);
+    opcode(at+5) != 105 or v>4095 => 0;
+    !scanOp(at,2,37,0) and (!scanOp(at,2,38,0) or (v & (v+1)) != 0) => 0;
+    v == 0 and opcode(at+10) == 37 => 0;
+    at+15;
+}
+armPinDivTerms(at,moving:bool) [p=at,total=0,link=0] = {
+    q = armPinDivTerm(p,moving);
+    q == 0 => {
+        link != 0 => 0;
+        cell = { moving => Divisors.varying; Divisors.fixed; };
+        mem[cell:le32] -> total;
+        p;
+    }
+    total == 4 or q+15 >= here() or !scanOp(q,0,105,0) or opcode(q+10) != 90 => 0;
+    offset = {
+        !moving and opcode(p+10) == 38 => operand(p+5)+1;
+        !moving => operand(p+5);
+        q == p+15 => 0;
+        operand(p+10);
+    };
+    slotNo = { moving => 4+total; total; };
+    mem[Divisors.terms+4*slotNo:le32] -> offset;
+    dest = operand(q+10);
+    scanOp(q,1,2,0) => {
+        dest <= q+15 or dest >= here() or link != 0 and dest != link => 0;
+        next q+15,total+1,dest;
+    }
+    dest != q+25 or dest > here() or !scanOp(q,1,1,0) or link != 0 and link != q+15
+        or opcode(q+15) != 105 or !scanOp(q,4,82,1) => 0;
+    hit = operand(q+15);
+    hit > 1 or (moving or total != 0) and hit == mem[Divisors.normal:le32] => 0;
+    mem[Divisors.normal:le32] -> 1-hit;
+    next dest,total+1,0;
+}
+// Recognize the frame before testing if the divisor system is
+// complete. Repeated factors and partial coverage are both valid.
+armPinDivPlan(root) = {
+    root+95 > here() or !scanOp(root,0,70,257) or opcode(root+5) != 105
+        or !scanOp(root,2,115,1) => false;
+    initial = operand(root+5);
+    initial == 0 or initial>4095 => false;
+    mem[Divisors.first:le32] -> initial;
+    head = root+15;
+    prefix = scanOp(head,0,103,129) and opcode(head+5) == 105
+        and (scanOp(head,2,60,0) or scanOp(head,2,3,0));
+    mem[Divisors.cutoff:le32] -> 0;
+    when prefix {
+        !scanOp(head,3,90,head+30) or opcode(head+20) != 105 or operand(head+20)>1
+            or !scanOp(head,5,82,1) or operand(head+5)>4095 => false;
+        extra = { opcode(head+10) == 3 => 1; 0; };
+        mem[Divisors.cutoff:le32] -> operand(head+5)+extra;
+        mem[Divisors.early:le32] -> operand(head+20);
+    }
+    start = { prefix => head+30; head; };
+    mem[Divisors.normal:le32] -> 2;
+    test = armPinDivTerms(start,false);
+    test == 0 or test+40 > here() or !scanOp(test,5,90,test+40)
+        or opcode(test+30) != 105 or operand(test+30)>1 or !scanOp(test,7,82,1) => false;
+    inverted = scanOp(test,0,103,129);
+    when inverted {
+        !scanOp(test,4,60,0) and !scanOp(test,4,3,0) => false;
+    }
+    when !inverted {
+        !scanOp(test,3,103,129) or !scanOp(test,4,62,0) and !scanOp(test,4,4,0) => false;
+    }
+    square = { inverted => test+5; test; };
+    !scanOp(square,0,103,1) or !scanOp(square,1,103,1)
+        or !scanOp(square,2,143,0) and !scanOp(square,2,42,0) => false;
+    strict = { opcode(test+20) < 5 => 1; 0; };
+    mem[Divisors.strict:le32] -> strict;
+    keep = operand(test+30);
+    mem[Divisors.fixed:le32] != 0 and keep != mem[Divisors.normal:le32] => false;
+    mem[Divisors.normal:le32] -> keep;
+    tail = armPinDivTerms(test+40,true);
+    tail == 0 or tail+10 > here() or mem[Divisors.varying:le32] == 0 => false;
+    small = opcode(tail) == 65;
+    step = { small => operand(tail) >> 8; operand(tail+5); };
+    step == 0 or step>4095 => false;
+    when small {
+        !scanOp(tail,0,65,step*256+1) or !scanOp(tail,1,74,head) or !scanEnd(tail,2) => false;
+    }
+    when !small {
+        tail+25 > here() or !scanOp(tail,0,103,1) or opcode(tail+5) != 105
+            or !scanOp(tail,2,141,0) and !scanOp(tail,2,43,0) or !scanOp(tail,3,115,1)
+            or !scanOp(tail,4,74,head) or !scanEnd(tail,5) => false;
+    }
+    mem[Divisors.delta:le32] -> step;
+    true;
+}
+// For a block [W3,W7) mark each position congruent to zero mod
+// W15, beginning at W13. W8 is the length. The first mark is at
+// ceil(W13/W15)*W15-W3. The last increment cannot wrap.
+armPinDivMark() = {
+    do word32(0x0b0f_01ae); do word32(0x5100_05ce);
+    do word32(0x1acf_09ce);
+    do word32(0x1b0f_7dce);
+    do word32(0x4b03_01ce);
+    do word32(0x6b08_01df); do word32(0x5400_00a2);
+    do word32(0x382e_4bea);
+    do word32(0x0b0f_01ce); do word32(0x6b08_01df);
+    word32(0x54ff_ffa3);
+}
+// W3 = next start, W4 = end, W5 = marked, W6 = original length.
+// Use exactly one page of private storage, released before any trap.
+// Zero the full block so a short final block needs no padded inputs.
+armPinDivSweep() = {
+    do word32(0xd140_07ff);
+    do word32(0x5280_002a);
+    do word32(0x4f00_0400);
+    block = position();
+    do word32(0x1140_0467); do word32(0x6b04_00ff);
+    do word32(0x1a84_30e7); do word32(0x4b03_00e8);
+    do word32(0x9100_03e0);
+    do word32(0x5280_0802);
+    do word32(0xad01_0000); do word32(0xac82_0000);
+    do word32(0x7100_0442); do word32(0x54ff_ffa1);
+    when mem[Divisors.fixed:le32] != 0 {
+        do word32(0x2a03_03ed);
+        each j < mem[Divisors.fixed:le32] {
+            do armLiteral(15,mem[Divisors.terms+j*4:le32]);
+            do armPinDivMark();
+        }
+    }
+    do armLiteral(11,mem[Divisors.first:le32]);
+    trialAt = position();
+    do word32(0x1b0b_7d6c);
+    when mem[Divisors.strict:le32] != 0 { do word32(0x1100_058c); }
+    do word32(0x6b07_019f);
+    done = position(); do word32(0);
+    do word32(0x6b03_019f);
+    do word32(0x1a83_218d);
+    each j < mem[Divisors.varying:le32] {
+        do word32(0x1100_016f+mem[Divisors.terms+16+j*4:le32]*1024);
+        do armPinDivMark();
+    }
+    do word32(0x1100_016b+mem[Divisors.delta:le32]*1024);
+    do word32(0x1800_0000-(position()-trialAt)/4);
+    do image32(done,0x5400_0002+(position()-done)*8);
+    // A halfword lane can sum at most 512 ones. Widen once more
+    // before the horizontal sum. Keep V0 zero for the next block.
+    do word32(0x4f00_0401); do word32(0x4f00_0402);
+    do word32(0x9100_03e0); do word32(0x5280_1002);
+    do word32(0xacc1_1003);
+    do word32(0x6e20_6861); do word32(0x6e20_6881);
+    do word32(0x7100_0442); do word32(0x54ff_ff81);
+    do word32(0x6e60_6822);
+    do word32(0x4eb1_b842); do word32(0x1e26_0041);
+    do word32(0x0b01_00a5); do word32(0x2a07_03e3);
+    do word32(0x6b04_007f);
+    do word32(0x5500_0003-(position()-block)*8);
+    word32(0x9140_07ff);
+}
+// A complete system of tests permits a second reduction. Certify
+// every possible factor >= 2, including the prefix before the first
+// term of each progression. Beyond that prefix it suffices to check
+// one full period. Fixed divisors cover repeated classes only if
+// they divide the period. Bound the proof even for huge literals.
+armPinDivCovered(value,period,last) = {
+    each j < mem[Divisors.fixed:le32] {
+        f = mem[Divisors.terms+j*4:le32];
+        (value<last or period%f == 0) and value%f == 0 => true;
+    }
+    each j < mem[Divisors.varying:le32] {
+        base = mem[Divisors.first:le32]+mem[Divisors.terms+16+j*4:le32];
+        value>=base and (value-base)%period == 0 => true;
+    }
+    false;
+}
+armPinDivComplete() = {
+    first = mem[Divisors.first:le32];
+    period = mem[Divisors.delta:le32];
+    first<2 or first>64 or period>128 or mem[Divisors.strict:le32] != 0 => 0;
+    floorAt := 2;
+    each j < mem[Divisors.fixed:le32] {
+        f = mem[Divisors.terms+j*4:le32];
+        f<2 or f>4094 => 0;
+        when floorAt<=f { floorAt -> f+1; }
+    }
+    last := first;
+    each j < mem[Divisors.varying:le32] {
+        base = first+mem[Divisors.terms+16+j*4:le32];
+        // A tested divisor must be strictly smaller than its first
+        // candidate. This inequality strengthens as d increases.
+        base>=first*first or base>128 => 0;
+        when last<base { last -> base; }
+    }
+    each i in 2..last+period { !armPinDivCovered(i,period,last) => 0; }
+    // Each composite has a factor <= sqrt(n). The covering test
+    // for that factor begins no later than its square. Conversely
+    // all tested divisors lie strictly between 1 and n.
+    floorAt;
+}
+// Drop the scalar body only when both literal bounds immediately
+// precede the loop and no other path can enter after the first load.
+armPinDivKnown(at,tail,floorAt) = {
+    at<20 or opcode(at-20)!=105 or opcode(at-15)!=105
+        or !scanOp(at-10,0,115,operand(at+5)) or !scanOp(at-5,0,115,operand(at)) => 0;
+    lo = operand(at-20);
+    hi = operand(at-15);
+    hi>=0x4000_0000 or lo>=hi or hi-lo<64
+        or lo<floorAt and mem[Divisors.cutoff:le32]<floorAt => 0;
+    mem[Flow.visits:le32] -> 1024;
+    !flowClosed(at-15,tail+5) => 0;
+    hi;
+}
+// Each subtraction removes integers whose least factor is exactly
+// p. A[k] counts the remaining values of [2,k], B[k] of [2,n/k].
+// The latter are closed under division since floor(floor(n/i)/p)
+// equals floor(n/(i*p)). Read each entry before replacing it.
+// Pre-sieve by 2, 3, 5 and 7. For odd k >= 7, A[k] and A[k+1]
+// agree. Index j in A denotes 2*j+1. B needs only columns
+// coprime to 210 as their products remain coprime to 210.
+// SP = A (u16), X16 = B (u32), X4 = column indices (u16).
+// W6 = last column, W7 = n, W8 = largest odd <= sqrt(n), W9 = p.
+// W10 = A[p-1], W12 = column number, W2 = B[1].
+armPinDivSubtract(part) = {
+    src = { part == 0 => 0xb86d_5a0e; 0x7860_5bee; };
+    do word32(src);
+    do word32(0xb86c_5a0f);
+    do word32(0x4b0e_01ef); do word32(0x0b0a_01ef);
+    word32(0xb82c_5a0f);
+}
+armPinDivQuotients() = {
+    // Each 4 KiB page covers 1648 integers. A needs 1648 bytes.
+    // Eight periods of 48 columns per page take at most 1536
+    // bytes of B and 768 of indices, at offsets 1648 and 3296
+    // times the page count. Probe every page on Windows too.
+    do word32(0x9100_03f1);
+    do word32(0x5280_ce08);
+    allocateAt = position();
+    do word32(0xd140_07ff); do word32(0xb900_03ff);
+    do word32(0x1b08_7d00); do word32(0x6b04_001f);
+    enough = position(); do word32(0);
+    do word32(0x1119_c108);
+    do word32(0x1800_0000-(position()-allocateAt)/4);
+    do image32(enough,0x5400_0002+(position()-enough)*8);
+    do word32(0x9100_03f0); do word32(0x8b08_0210);
+    // Add the range length and subtract the number of survivors.
+    do word32(0x4b03_0080); do word32(0x0b00_00a5);
+    do word32(0x5100_0487);
+    // Keep the caller's exclusive end and length until both
+    // prefixes finish. Only V0..2 are needed by the grouped loop.
+    do word32(0x1e27_0087); do word32(0x1e27_00c6);
+    do word32(0x8b08_0204);
+    restart = position();
+    do word32(0x5280_0002); do word32(0x5280_002f); do word32(0x5280_0006);
+    do word32(0x5280_000c); do word32(0x5280_0028);
+    // Each full period of 105 odd values contributes 48.
+    // W9 addresses the prefix counts emitted below.
+    address = position(); do word32(0);
+    do word32(0x5280_0d2a); do word32(0x5280_060b);
+    initAt = position();
+    do word32(0x7101_a5ff);
+    do word32(0x1a9f_11ef); do word32(0x0b0b_00cd); do word32(0x1a86_01a6);
+    do word32(0x386f_4920); do word32(0x1100_05ef);
+    do word32(0x0b06_0000); do word32(0x782c_5be0);
+    // A duplicate rank means this odd number is not a column.
+    do word32(0x5100_0c00); do word32(0x6b02_001f);
+    duplicate = position(); do word32(0);
+    do word32(0x1ac8_08e1);
+    do word32(0x1100_0421); do word32(0x5301_7c21);
+    do word32(0x1aca_082e); do word32(0x1b0a_85cd); do word32(0x386d_492d);
+    do word32(0x1b0b_35c1); do word32(0xb822_5a01);
+    do word32(0x7822_5888); do word32(0x2a00_03e2);
+    do image32(duplicate,0x5400_0000+(position()-duplicate)*8);
+    do word32(0x1100_058c); do word32(0x1100_0908); do word32(0x1b08_7d00);
+    do word32(0x6b07_001f);
+    do word32(0x5500_0009-(position()-initAt)*8);
+    do word32(0x5100_0446); do word32(0xb940_0202);
+    // For a lower prefix ending at 2..6 use floor((n+1)/2).
+    do word32(0x7100_1cff); do word32(0x5400_0062);
+    do word32(0x1100_04e2); do word32(0x5301_7c42);
+    do word32(0x5100_0908); do word32(0x5280_008a);
+    loopAt = position();
+    // Up to the fourth root and the next prime (at most 67),
+    // every column after 1 is prime. A composite would be >= 121.
+    do word32(0x5100_0d4c); do word32(0x6b06_019f);
+    done = position(); do word32(0);
+    do word32(0x786c_5889);
+    // Once p*p exceeds the root, A is complete. Finish directly
+    // on its surviving indices without more scattered writes to B.
+    do word32(0x1b09_7d21); do word32(0x6b08_003f);
+    finalPass = position(); do word32(0);
+    do word32(0xb86c_5a0e); do word32(0x4b0e_0042); do word32(0x0b0a_0042);
+    do word32(0x1100_058c);
+    tableAt = position(); do word32(0);
+    do word32(0x5280_0d2b);
+    // First update B[i] from B[i*p], until i*p exceeds the root.
+    // Recover the column number from its initial rank minus 4.
+    // There is always a larger live column. Here root >= 121
+    // and the gap after floor(root/p) is at most 10.
+    first = position();
+    do word32(0x786c_588f); do word32(0x1b09_7ded);
+    do word32(0x6b08_01bf);
+    beyond = position(); do word32(0);
+    do word32(0x1100_05ad); do word32(0x5301_7dad);
+    do word32(0x1acb_09a0); do word32(0x1b0b_b40e); do word32(0x386e_482e);
+    do word32(0x0b00_0400); do word32(0x0b00_11cd); do word32(0x5100_11ad);
+    do armPinDivSubtract(0);
+    do word32(0x1100_058c); do word32(0x1800_0000-(position()-first)/4);
+    do image32(beyond,0x5400_0008+(position()-beyond)*8);
+    // Every remaining B[i] uses A[floor(floor(n/p)/i)].
+    do word32(0x1ac9_08e1);
+    large = position();
+    do word32(0x786c_588f);
+    do word32(0x1acf_0820); do word32(0x5100_0400); do word32(0x5301_7c00);
+    do armPinDivSubtract(1);
+    do word32(0x1100_058c); do word32(0x6b06_019f);
+    do word32(0x5500_0009-(position()-large)*8);
+    // A[j] uses A[floor((j-floor(p/2))/p)] for the reduction.
+    // Walk down to p*p in groups sharing one subtrahend. Divide
+    // once to locate the short group at the top of the table.
+    do word32(0x5301_7d0c); do word32(0x5301_7d21);
+    do word32(0x4b01_018d); do word32(0x1ac9_09ab); do word32(0x1b09_056d);
+    do word32(0x786b_5be0); do word32(0x4b0a_0000);
+    firstGroup = position();
+    do word32(0x786c_5bee); do word32(0x4b00_01ce); do word32(0x782c_5bee);
+    do word32(0x5100_058c); do word32(0x6b0d_019f);
+    do word32(0x5500_0002-(position()-firstGroup)*8);
+    do word32(0x6b01_017f);
+    noGroup = position(); do word32(0);
+    // All other groups have p >= 11 entries. Save the lowest
+    // eight before the downward pass. Its last store may overlap
+    // them, but both stores use the original lanes and the same delta.
+    do word32(0x9100_03ec); do word32(0x8b0d_058c);
+    groupAt = position();
+    do word32(0x5100_056b); do word32(0x786b_5be0); do word32(0x4b0a_0000);
+    do word32(0x4e02_0c00);
+    do word32(0xcb09_058d); do word32(0x3dc0_01a1);
+    do word32(0xd100_418c);
+    lanesAt = position();
+    do word32(0x3dc0_0182); do word32(0x6e60_8442); do word32(0x3d80_0182);
+    do word32(0xd100_418c); do word32(0xeb0d_019f);
+    do word32(0x5500_0008-(position()-lanesAt)*8);
+    do word32(0x6e60_8421); do word32(0x3d80_01a1); do word32(0xaa0d_03ec);
+    do word32(0x6b01_017f);
+    do word32(0x5500_0008-(position()-groupAt)*8);
+    do image32(noGroup,0x5400_0000+(position()-noGroup)*8);
+    do word32(0x1100_054a);
+    do word32(0x1800_0000-(position()-loopAt)/4);
+    // Use the gap after the back edge. The rank at z counts
+    // surviving odds in the first z slots. One stands for 2,
+    // and the extra three represent 3, 5 and 7.
+    do image32(tableAt,0x1000_0001+(position()-tableAt)*8);
+    do image32(address,0x1000_0009+(position()-address)*8);
+    rank := 3;
+    each j < 105 {
+        do byte8(rank);
+        odd = 2*j+1;
+        when odd%3 != 0 and odd%5 != 0 and odd%7 != 0 { rank -> rank+1; }
+    }
+    do byte8(0); do byte8(0); do byte8(0);
+    // B[j] is reduced only by earlier small factors. Subtract
+    // its contribution for each prime j first, reusing the retired
+    // part of B to collect the prime indices in increasing order.
+    do image32(finalPass,0x5400_0008+(position()-finalPass)*8);
+    do word32(0x2a0a_03ed); do word32(0x5280_000b);
+    collect = position();
+    do word32(0x786c_5889); do word32(0x5301_7d2f);
+    do word32(0x786f_5be0); do word32(0xb86c_5a0e);
+    do word32(0x4b0a_0001); do word32(0x4b0a_01ce);
+    do word32(0x1b0e_8822); do word32(0x2a00_03ea);
+    do word32(0xb82b_5a09); do word32(0x0b01_016b);
+    do word32(0x1100_058c); do word32(0x6b06_019f);
+    do word32(0x5500_0009-(position()-collect)*8);
+    // The list starts at or after 11, so the terminator always fits.
+    do word32(0x529f_ffe0); do word32(0xb82b_5a00);
+    do word32(0x2a0d_03ea); do word32(0x5280_0009);
+    // Restore the corrections from previous surviving factors p.
+    // Each ordered prime pair p < j with p*p*j <= n contributes
+    // A[floor(n/(p*j))]-A[p-1] exactly once. A no longer changes.
+    pairsAt = position();
+    do word32(0xb869_5a0e); do word32(0x1100_0529);
+    do word32(0x1ace_08e1); do word32(0x1ace_082c);
+    do word32(0x6b0e_019f);
+    pairsDone = position(); do word32(0);
+    do word32(0x2a09_03ed);
+    partners = position();
+    do word32(0xb86d_5a0e); do word32(0x6b0c_01df);
+    partnersDone = position(); do word32(0);
+    do word32(0x1ace_082f); do word32(0x5100_05ef); do word32(0x5301_7def);
+    do word32(0x786f_5bef); do word32(0x0b0f_0042);
+    do word32(0x1100_05ad); do word32(0x1800_0000-(position()-partners)/4);
+    do image32(partnersDone,0x5400_0008+(position()-partnersDone)*8);
+    do word32(0x4b09_01ad); do word32(0x1b0a_89a2);
+    do word32(0x1100_054a);
+    do word32(0x1800_0000-(position()-pairsAt)/4);
+    do image32(pairsDone,0x5400_0009+(position()-pairsDone)*8);
+    do image32(done,0x5400_0008+(position()-done)*8);
+    // B[1] is the survivor count through n. Subtract it on the
+    // upper pass, add it back on the lower pass. Below 2 it is zero.
+    do word32(0x6b03_00ff); do word32(0x5400_00c3);
+    do word32(0x4b02_00a5);
+    do word32(0x7100_0c7f); do word32(0x5400_0083);
+    do word32(0x5100_0467);
+    do word32(0x1800_0000-(position()-restart)/4);
+    do word32(0x0b02_00a5);
+    do word32(0x1e26_00e4); do word32(0x1e26_00c6);
+    word32(0x9100_023f);
+}
+armPinDivEmit(at,tail,cur,bound,state,op) = {
+    floorAt = armPinDivComplete();
+    knownEnd = armPinDivKnown(at,tail,floorAt);
+    do armLocal(103,cur,3);
+    do armLocal(103,bound,4);
+    do word32(0x6b03_0086);
+    empty = position();
+    testFloor = mem[Divisors.cutoff:le32] < floorAt;
+    when knownEnd == 0 {
+        // In the transformed range sqrt(n) < 32768. Even one
+        // final step of 4095 followed by squaring fits a u32.
+        do word32(0);
+        do word32(0x531e_7c89); do word32(0);
+        do word32(0x7101_00df); do word32(0);
+        when testFloor { do word32(0x7100_007f+floorAt*1024); do word32(0); }
+    }
+    do word32(0x5280_0005);
+    cutoff = mem[Divisors.cutoff:le32];
+    initial = position();
+    when cutoff != 0 {
+        do armLiteral(9,cutoff);
+        do word32(0x6b04_013f); do word32(0x1a84_3129);
+        do word32(0x6b03_0129); do word32(0x1a9f_8129);
+        when mem[Divisors.early:le32] != mem[Divisors.normal:le32] { do word32(0x2a09_03e5); }
+        do word32(0x0b09_0063);
+        do word32(0x6b04_007f);
+        do word32(0);
+    }
+    prefixDone = position()-4;
+    // A short slice near a large end costs less to sieve in place
+    // than computing two full prefixes. Emit one path for fixed bounds.
+    prefixes = knownEnd != 0 and knownEnd<=0x0100_0000
+        and knownEnd-operand(at-20) >= (knownEnd >> 9);
+    when floorAt == 0 or knownEnd != 0 and !prefixes { do armPinDivSweep(); }
+    when floorAt != 0 and prefixes { do armPinDivQuotients(); }
+    when floorAt != 0 and knownEnd == 0 {
+        // The end is exclusive. At exactly 2^24 the highest
+        // quotient is still 2^24-1, as in the constant case.
+        do word32(0x5100_0489); do word32(0x5318_7d29);
+        big = position(); do word32(0);
+        do word32(0x6b44_24df);
+        narrow = position(); do word32(0);
+        do armPinDivQuotients();
+        joined = position(); do word32(0);
+        do image32(big,0x3500_0009+(position()-big)*8);
+        do image32(narrow,0x5400_0003+(position()-narrow)*8);
+        do armPinDivSweep();
+        do image32(joined,0x1400_0000+(position()-joined)/4);
+    }
+    when prefixDone >= initial { do image32(prefixDone,0x5400_0000+(position()-prefixDone)*8); }
+    when mem[Divisors.normal:le32] != 0 { do word32(0x4b05_00c5); }
+    do armLocal(103,state,1);
+    when op == 43 { do word32(0x0b05_0021); }
+    when op != 43 {
+        do word32(0x2b05_0021);
+        status = { op == 144 => 75; 71; };
+        do armTrap(status,0x5400_0002,0x5400_0003);
+    }
+    do armLocal(115,state,1); do armLocal(115,cur,4);
+    knownEnd != 0 => { do combine((tail+5-at)/5); true; }
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do armBranch(at,tail+10,0x3400_001f);
+    high = empty+8;
+    short = empty+16;
+    when testFloor { do image32(empty+24,0x5400_0003+(position()-empty-24)*8); }
+    do image32(high,0x3500_0009+(position()-high)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    // Keep all scalar labels and the original back edge.
+    do combine(3);
+    true;
+}
+armPinDivRange(at,cur) = {
+    at+50 >= here() or opcode(at+25) != 99 or opcode(at+5) != 103 or !scanOp(at,2,60,0)
+        or !scanOp(at,4,103,cur) or mem[8705] != 0 or mem[8484:le32] != 0 => false;
+    direct = opcode(at+35) == 65;
+    tail = { direct => at+40; at+55; };
+    tail+10 >= here() or !scanOp(at,3,90,tail+10) or !scanOp(at,6,90,tail)
+        or !scanOp(tail,0,65,256+cur) or !scanOp(tail,1,74,at) => false;
+    bound = operand(at+5);
+    state = operand(at+35) & 255;
+    state == 0 or state == cur or state == bound or cur == bound => false;
+    op = { direct => 43; opcode(at+45); };
+    when direct { operand(at+35) != 256+state => false; }
+    when !direct {
+        op != 141 and op != 144 or !scanOp(at,7,103,state) or !scanOp(at,8,105,1)
+            or !scanOp(at,10,115,state) => false;
+    }
+    each i in 1..7 { mem[labelBase()+4+at+5*i] == 1 => false; }
+    !armPinDivPlan(operand(at+25)) => false;
+    armPinDivEmit(at,tail,cur,bound,state,op);
+}

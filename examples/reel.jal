@@ -1,0 +1,36 @@
+object Reel(start, frames, ticks, stride, free) {
+    edit {
+        keep free + frames * stride else fail 52;
+        keep start + frames * ticks else fail 51;
+    }
+
+    first() = start;
+    count() = frames;
+    available() = free;
+
+    trim(at)? -> { keep start -> at, frames -> ?, free -> ?; }
+    resize(n)? -> { keep frames -> n, start -> ?, free -> ?; }
+    reserve(n)? -> { keep free -> n, frames -> ?, start -> ?; }
+}
+
+main noalloc = {
+    clip := Reel(100, 15, 4, 3, 15);
+    preview = clip.trim(112)?;
+    print preview.count();
+    print preview.available();
+    print clip.available();
+
+    edit clip.trim(112)?;
+    print clip.resize(8)?.available();
+    print clip.reserve(36)?.first();
+
+    rejected = {
+        edit clip.trim(76) catch code => code;
+        0;
+    };
+    print rejected;
+    print clip.first();
+    print clip.count();
+    print clip.available();
+    0;
+}

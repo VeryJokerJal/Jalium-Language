@@ -1,0 +1,30 @@
+// A digit adds to the current value. '-' undoes one change and '+'
+// redoes it. A new addition after undo replaces the redo history.
+record Change(before, after);
+list undo:Change;
+list redo:Change;
+
+main [value = 0] = {
+    key = read;
+    key == 256 => { print value; 0; }
+    key == '-' => {
+        undo.size == 0 => next value;
+        change = undo[undo.size - 1];
+        redo[] -> change else stop 75;
+        undo.size -> undo.size - 1;
+        next change.before;
+    }
+    key == '+' => {
+        redo.size == 0 => next value;
+        change = redo[redo.size - 1];
+        undo[] -> change else stop 75;
+        redo.size -> redo.size - 1;
+        next change.after;
+    }
+    key == '\n' or key == '\r' => next value;
+    key < '0' or key > '9' => stop 65;
+    added = value + (key - '0');
+    undo[] -> Change(value, added) else stop 75;
+    redo.size -> 0;
+    next added;
+}

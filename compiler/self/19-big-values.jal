@@ -1,0 +1,84 @@
+// Preserve the original spelling, including all significant digits.
+// The signed i128 minimum is the only fitting magnitude with bit 127 set.
+bigToken(hint,negative:bool) = {
+    token()=='H' => { when hint>1 { do failNumericRange(); } true; }
+    token()!='W' or hint>1 or mem[8668:le32]<32768 => false;
+    !negative or mem[8668:le32]>32768 => true;
+    each i<7 { mem[8640+i*4:le32]!=0 => true; }
+    false;
+}
+
+// Managed arithmetic follows the same failure contract as checked
+// scalar arithmetic. main can propagate the status directly.
+bigResult(start,id,type) = {
+    do callEffects(id);
+    do emit(99,slot(id));
+    temp = localCount()+1;
+    when functionName()!=384 { do nmStatus(temp); }
+    when functionName()==384 {
+        do remember(temp);
+        do emit(115,temp);
+        do emit(103,temp);
+        branch = simple(90);
+        do errorReturn(temp);
+        do patch(branch);
+        when isWasm() { do simple(69); }
+    }
+    managedCall(start,type);
+}
+bigLiteral(tag,neg:bool,explicit:bool) = {
+    token()!='W' and token()!='N' and token()!='H' and (tag!=23056 or token()!='F') => failType();
+    start = here();
+    begin = mem[23076:le32];
+    begin!=mem[220:le32] or !isDigit(mem[begin]) => failType();
+    top = textCursor();
+    when top==Layout.image {
+        mem[8392:le32] -> textBuckets;
+        each i<256 { mem[textBuckets+4*i:le32] -> 0; }
+    }
+    n = cursor()-begin;
+    end = textCursor();
+    Layout.instructions+here()+128+n>=end => failTooLarge();
+    hash := 0;
+    each i<n {
+        c = mem[begin+i];
+        mem[end-i-1] -> c;
+        hash -> hash *% 31 +% c;
+    }
+    do advance();
+    when explicit { do need(')'); }
+    do textSpan(internText(end-n-12,hash,n));
+    do emit(105,nFlag(neg));
+    bigResult(start,mem[tag+8:le32],mem[tag:le32]);
+}
+// Promote only integers implicitly. A binary float always needs an
+// explicit conversion. Keep the other operand alive without replaying it.
+bigPromote(type) = {
+    shape = nmShape(type);
+    shape>=512 => failType();
+    dst = 128 + (shape & 256);
+    do nmRuntime(shape,32,dst,0,4);
+    id = { shape<256 => mem[23096:le32]; mem[23100:le32]; };
+    bigResult(0,id,mem[23052:le32]);
+}
+bigBinary(start,left,right,op) = {
+    when !bigType(left) {
+        saved = frameSlot(0);
+        do emit(115,saved);
+        do bigPromote(left);
+        do emit(103,saved);
+    }
+    when !bigType(right) { do bigPromote(right); }
+    nComparison(op) => {
+        do emit(99,slot(mem[23088:le32]));
+        do emit(105,1);
+        do simple(op);
+        2;
+    }
+    isDec = left==mem[23056:le32] or right==mem[23056:le32];
+    op!='+' and op!='-' and op!='*' and op!='/' and (op!='%' or isDec) => failType();
+    do emit(105,op);
+    do emit(105,nFlag(isDec));
+    result = { isDec => mem[23056:le32]; mem[23052:le32]; };
+    bigResult(start,mem[23084:le32],result);
+}

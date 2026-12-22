@@ -1,0 +1,39 @@
+module Diagnostics {
+    use System;
+
+    // Keep the original failure word intact, even across deferred closes.
+    raw(code) noalloc = {
+        code >= 0x80000000 and code < 0xffffff00 => code & 0x7fffffff;
+        0;
+    }
+    classify(os,code) noalloc = {
+        e = raw(code);
+        e == 0 => code;
+        os == System.windows => {
+            e == 80 or e == 183 => System.exists;
+            e == 39 or e == 112 => System.noSpace;
+            e == 5 or e == 1314 => System.denied;
+            e == 2 or e == 3 => System.missing;
+            e == 6 => System.closed;
+            e == 995 => System.cancelled;
+            e == 32 or e == 33 or e == 997 => System.retry;
+            System.ioError;
+        }
+        // Node exposes libuv errors on Windows and errno on Unix.
+        when os == System.node {
+            e == 4075 => System.exists;
+            e == 4055 => System.noSpace;
+            e == 4092 or e == 4048 => System.denied;
+            e == 4058 => System.missing;
+            e == 4088 or e == 35 => System.retry;
+        }
+        e == 17 => System.exists;
+        e == 28 => System.noSpace;
+        e == 1 or e == 13 => System.denied;
+        e == 2 => System.missing;
+        e == 9 => System.closed;
+        e == 4 or os == System.macOS and e == 35 or os != System.macOS and e == 11 => System.retry;
+        System.ioError;
+    }
+    kind(code) noalloc = classify(System.platform(),code);
+}

@@ -1,0 +1,45 @@
+record Row(enabled:bool, value, checked:bool);
+buffer before[1];
+list flags[260]:bool;
+buffer after[1];
+list rows[260]:Row;
+snapshot original[260]:bool;
+
+mark(i, bit:bool) = Row(bit, i, !bit);
+adjust(edit state:[bool], edit items:[Row], saved:[bool]) noalloc = {
+    each i, bit in saved {
+        state[i] -> bit != (i % 3 == 0);
+        items[i].enabled -> state[i];
+        items[i].checked -> items[i].enabled == bit;
+    }
+    0;
+}
+
+show() noalloc = {
+    original -> copy flags;
+    do adjust(edit flags, edit rows, original);
+    write before[0];
+    each i, row in rows {
+        write row.value;
+        when row.enabled { write 1; }
+        when !row.enabled { write 0; }
+        when row.checked { write 1; }
+        when !row.checked { write 0; }
+        when original[i] { write 1; }
+        when !original[i] { write 0; }
+    }
+    write after[0];
+    0;
+}
+
+main noalloc [index = 0, odd = false] = {
+    value = read;
+    value == 256 => show();
+    index == flags.limit => 75;
+    before[0] -> 81;
+    after[0] -> 82;
+    flag = (value != 0) != odd;
+    flags[] -> flag;
+    rows[] -> mark(index, flag);
+    next index + 1, !odd;
+}

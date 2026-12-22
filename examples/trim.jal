@@ -1,0 +1,42 @@
+// Read a decimal cut point. Keep the old end on the four-tick grid.
+rule edge(start, frames, ticks) = start + frames * ticks;
+
+number(value) = {
+    when value >= 10 { do number(value / 10); }
+    write 48 + value % 10;
+    0;
+}
+
+trim(cut) = {
+    start := 100;
+    frames := 15;
+    ticks = 4;
+    moved = {
+        keep edge(start -> cut, frames -> ?, ticks) else false;
+        true;
+    };
+    when !moved { write "rejected "; }
+    fit edge(start, frames, ticks) == ?end => {
+        do number(start);
+        write "..";
+        do number(end);
+        write " ";
+        do number(frames);
+        print " frames";
+        0;
+    }
+    70;
+}
+
+main [cut = 0, digits = 0] = {
+    byte = read;
+    byte < '0' or byte > '9' => {
+        digits == 0 => 65;
+        byte == 10 => trim(cut);
+        byte == 256 => trim(cut);
+        65;
+    }
+    digit = byte - 48;
+    cut > (4294967295 - digit) / 10 => 65;
+    next cut * 10 + digit, digits + 1;
+}

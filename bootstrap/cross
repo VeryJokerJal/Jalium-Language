@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Deliver six complete desktop compilers. Verify every executable against
+# the independent J0 seed without writing a second image.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+[[ $# -eq 0 || ( $# -eq 1 && "$1" == --replace ) ]] || { echo 'Usage: bootstrap/cross [--replace]' >&2; exit 64; }
+replace=${1:-}
+. bootstrap/products.sh
+[[ -x bin/jalc && -x bin/j0-self && -f bin/jalc.j0 ]] || { echo 'Run ./bootstrap/self first' >&2; exit 69; }
+emit_host() { { printf '%s' "$1"; cat compiler/self/*.jal; } | bin/jalc; }
+verify_host() {
+    { cat bin/jalc.j0; printf '\0%s' "$1"; cat compiler/self/*.jal; } | bin/j0-self | cmp - "$2"
+}
+deliver() {
+    local folder="bin/hosts/$1" path
+    path="$folder/jalc${3:-}"
+    mkdir -p "$folder"
+    write_product "$path" executable emit_host "$2"
+    verify_host "$2" "$path"
+    printf '%s  %s bytes\n' "$path" "$(wc -c < "$path" | tr -d ' ')"
+}
+deliver macos-arm64 m
+deliver macos-x64 d
+deliver linux-x64 l
+deliver linux-arm64 a
+deliver windows-x64 w .exe
+deliver windows-arm64 v .exe

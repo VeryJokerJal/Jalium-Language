@@ -1,0 +1,16 @@
+module Threading {
+    use System;
+    use Tasks;
+    use Time;
+
+    // Cooperative workers. Dispatch returns a key, zero on an idle timeout.
+    submit(edit pool:[u32],value)? noalloc = Tasks.schedule(edit pool,Time.milliseconds()?,0,value)?;
+    dispatch(edit pool:[u32],ms)? noalloc = {
+        now=Time.milliseconds()?;
+        delay=Tasks.delayUntilNext(pool,now,ms)?;
+        when delay!=0 { do System.wait(delay)?; }
+        Tasks.poll(edit pool,Time.milliseconds()?)?;
+    }
+    yieldWorker(edit pool:[u32],key,delay)? noalloc = Tasks.reschedule(edit pool,key,Time.milliseconds()?,delay)?;
+    signal(edit pool:[u32],key)? noalloc = Tasks.wake(edit pool,key,Time.milliseconds()?)?;
+}

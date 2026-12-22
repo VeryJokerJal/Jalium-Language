@@ -1,0 +1,25 @@
+
+    // Only package code can obtain the raw key or publish an Owned block.
+    _seal(key,n) noalloc = {
+        storageArena[key+3] -> n;
+        Shared(key);
+    }
+    _span(key,at,src:[u8]) noalloc = {
+        dst=_base(key)+at;
+        each i,c in src { storageArena[dst+i] -> c; }
+        at+src.size;
+    }
+    _part(key,src:[u8])? = {
+        part=bytes(src)?;
+        defer _del(part.key);
+        p=_base(key);
+        do _place(p,_count(p),0,part.key)?;
+        0;
+    }
+    _lineByte(key,at,c)? = {
+        when at==_length(key) {
+            do grow(Owned(key),_max(32,at*2))?;
+        }
+        storageArena[_base(key)+at] -> c;
+        0;
+    }

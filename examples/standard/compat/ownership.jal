@@ -1,0 +1,35 @@
+use Std.Memory as M;
+
+// Return the only mutable owner. The caller releases it on scope exit.
+make()? = {
+    data = M.allocate(1)?;
+    do M.put(data, 0, 42)?;
+    data;
+}
+
+demo()? = {
+    data = make()?;
+    view = data;
+    saved = M.freeze(data)?;
+    shared = saved;
+
+    do M.failAfter(0);
+    defer M.allowAllocations();
+    print M.grow(data, 4) catch error => error;
+    print M.at(view, 0)?;
+    do M.allowAllocations();
+
+    do M.grow(data, 4)?;
+    print M.at(view, 0) catch error => error;
+    do M.put(data, 0, 17)?;
+    print M.readAt(shared, 0)?;
+    print M.get(data, 0)?;
+    0;
+}
+
+main = {
+    do demo()?;
+    print M.allocations();
+    print M.releases();
+    M.liveBlocks();
+}

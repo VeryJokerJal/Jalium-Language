@@ -1,0 +1,420 @@
+// Fold an independent array of fixed-size transformations. The input,
+// scratch record and output are distinct owners. At loop entry the
+// iteration count, byte extent and initial scalar must all be known.
+// Check one backedge, no other entry, exactly one call in main and no
+// potentially failing subscript or arithmetic. The callee proof covers
+// every update, including each failure result and its status branch.
+module BatchCode {
+    used = 8716;
+    rows = Planes.encoded + 4;
+    span = rows + 4;
+    offset = span + 4;
+    sets = offset + 4;
+    high = sets + 4;
+    left = high + 4;
+    right = left + 16;
+}
+batchBuffer(id) = id < bufferCount() and !isList(id) and stride(id) == 1;
+batchPlan(at,n) = {
+    n < 16 or at+145 >= here() or !entryBody() or mem[8472:le32] != entry()
+        or directory() != 0 and previewByteRoot() == 0 or textBytes() != 0 or tcpUsed() != 0 or mem[1144:le32] != 0
+        or mem[300:le32] != 0 or mem[348:le32] != 0 or position() > Layout.MiB or here()-entry() > 8192
+        or opcode(at+5) != 115 or !scanOp(at,2,105,0) or opcode(at+15) != 115 => false;
+    end = operand(at+5);
+    i = operand(at+15);
+    pos = operand(at+55);
+    v = operand(at+105);
+    // All four loop locals are distinct. Their final values are visible
+    // to the continuation regardless of the front end's slot reuse.
+    end == 0 or i != end+1 or pos != i+1 or v != pos+1 or v > (operand(entry()) & 255)
+        or !scanOp(at,4,103,i) or !scanOp(at,5,103,end) or !scanOp(at,6,60,0)
+        or !scanOp(at,7,90,at+145) or !scanOp(at,8,103,i) or opcode(at+45) != 105
+        or !scanOp(at,10,143,0) or opcode(at+55) != 115 or !scanOp(at,12,103,pos) or !scanOp(at,13,103,pos)
+        or !scanOp(at,14,105,operand(at+45)) or !scanOp(at,15,141,0)
+        or !scanOp(at,16,105,0) or opcode(at+85) != 67 or opcode(at+90) != 105
+        or opcode(at+95) != 99 or !scanOp(at,20,126,0) or opcode(at+105) != 115
+        or !scanOp(at,22,103,i) or !scanOp(at,23,105,4) or !scanOp(at,24,143,0)
+        or !scanOp(at,25,103,v) or opcode(at+130) != 112 or !scanOp(at,27,65,256+i)
+        or !scanOp(at,28,74,at+20) => false;
+    recordSize = operand(at+45);
+    src = operand(at+85) >> 8;
+    dst = operand(at+85) & 255;
+    out = operand(at+130);
+    recordSize == 0 or !batchBuffer(src) or !batchBuffer(dst) or !batchBuffer(out)
+        or src == dst or src == out or dst == out or n > bufferSize(src)/recordSize
+        or recordSize > bufferSize(dst) or n > bufferSize(out)/4 => false;
+    root = operand(at+95);
+    root >= entry() or registerCallee(root) => false;
+    each j in entry()/5+1..here()/5 {
+        p = j*5;
+        op = opcode(p);
+        op == 131 or op == 70 or op == 99 and p != at+95 => false;
+        when (op == 74 or op == 90) and p != at+140 {
+            operand(p) > at and operand(p) < at+145 => false;
+        }
+    }
+    previewByteRoot() != root and !byteRunCheck(root) => false;
+    count = mem[ByteRun.count:le32];
+    width = mem[ByteRun.length:le32];
+    size = mem[ByteRun.size:le32];
+    start = mem[ByteRun.first:le32] -% bufferBase(dst);
+    (width & 3) != 0 or width > 112 or start >= recordSize or count > (recordSize-start)/width
+        or size > 32767 or size < 256 or (mem[ByteRun.add:le32] & 255) != 0
+        or mem[ByteRun.mask:le32] > 15 => false;
+    bias := 0;
+    tails := 0;
+    each j < count {
+        p = ByteRun.groupFlags+2*j;
+        when mem[p] != 0 { bias -> bias+%mem[ByteRun.add:le32]; }
+        when mem[p+1] != 0 { tails -> tails+1; }
+    }
+    // Low-byte arithmetic modulo 256 is independent of all higher
+    // bits. Aggregate the two possible carries of each step exactly.
+    each j < 16 {
+        axis = mem[ByteRun.shift:le32] + (j & mem[ByteRun.mask:le32]);
+        l = byteRunColumn(mem[ByteRun.left:le32],axis);
+        r := 0;
+        each field < mem[ByteRun.fields:le32] {
+            when (mem[ByteRun.right:le32] & (1 << field)) != 0 {
+                value = byteRunColumn(field,axis);
+                r -> r ^ value;
+            }
+        }
+        (l | r) > 255 => false;
+        mem[BatchCode.left+j] -> l;
+        mem[BatchCode.right+j] -> r;
+    }
+    period = byteRunPeriod(size,width);
+    area = (capacity()+64) & 0xffff_ffc0;
+    area+size > Layout.addressSpace => false;
+    encoded = patternPlan(period);
+    encoded + count > 12288 => false;
+    mem[Planes.area:le32] -> area;
+    mem[Planes.period:le32] -> period;
+    mem[Planes.encoded:le32] -> encoded;
+    mem[Planes.tails:le32] -> tails;
+    mem[BatchCode.offset:le32] -> start;
+    mem[BatchCode.span:le32] -> recordSize;
+    mem[BatchCode.rows:le32] -> n;
+    mem[BatchCode.high:le32] -> (operand(at+90) & 0xffff_ff00) +% bias;
+    // Above one group prefer three or four independent streams.
+    // Round each choice up to a whole group and minimize excess work.
+    sets = {
+        n <= 64 => (n+15)/16;
+        (n+47)/48*3 < (n+63)/64*4 => 3;
+        4;
+    };
+    mem[BatchCode.sets:le32] -> sets;
+    true;
+}
+
+// Compiler scratch immediately following the literal-plan workspace.
+module BatchScratch {
+    map = BatchCode.right + 16;
+    temp = map + 64;
+    header = temp + 4;
+}
+batchByte(reg,value) = word32(0x4f00_e400 + (value & 31)*32 + (value >> 5)*65536 + reg);
+batchBack(at,r) = {
+    do word32(0x7100_0400 + 33*r);
+    word32(0x5500_0001-(position()-at)*8);
+}
+// Cache only the literal column. The user record and results stay
+// in their original owners and are loaded afresh on every invocation.
+batchData() = {
+    area = mem[Planes.area:le32];
+    period = mem[Planes.period:le32];
+    encoded = mem[Planes.encoded:le32];
+    count = mem[ByteRun.count:le32];
+    size = mem[ByteRun.size:le32];
+    mem[348:le32] -> area-capacity()+size;
+    do armAddress(2,area);
+    do word32(0x385f_f04a);
+    branch = position(); do word32(0);
+    do word32(0x1000_0041);
+    jump = position(); do word32(0);
+    do byteLiterals(period,encoded);
+    each i < ((0 -% position()) & 15) { do byte8(0); }
+    mem[BatchScratch.header:le32] -> position();
+    each i < 32 { do byte8(mem[BatchCode.left+i]); }
+    when mem[Planes.tails:le32] != 0 {
+        each i < count { do byte8(mem[ByteRun.groupFlags+2*i+1]); }
+    }
+    each i < ((0 -% position()) & 3) { do byte8(0); }
+    do image32(jump,0x1400_0000 + (position()-jump)/4);
+    when encoded != period { do armByteDecode(period,encoded); }
+    when encoded == period { do planeBytes(period); }
+    when size != period {
+        do armAddress(1,area);
+        do armAddress(2,area+period);
+        do planeBytes(size-period);
+    }
+    do armAddress(2,area);
+    do word32(0x5280_002a); do word32(0x381f_f04a);
+    do image32(branch,0x3500_000a+(position()-branch)*8);
+    0;
+}
+batchTurn(i,d,op) = {
+    p = BatchScratch.map + i;
+    a = mem[p];
+    b = mem[p+d];
+    t = mem[BatchScratch.temp];
+    do planeOp(op,t,a,b);
+    do planeOp(op+0x4000,b,a,b);
+    mem[p] -> t;
+    mem[BatchScratch.temp] -> a;
+    0;
+}
+// Only full vectors are loaded. If the batch fits a single group,
+// shift the last vector back to end at the last record. X25 is free
+// in this case. The proven input and output ranges are disjoint.
+batchStep(s,sets) = {
+    s+1 == sets => 21;
+    s+2 == sets and mem[BatchCode.rows:le32] < 16*sets => 25;
+    20;
+}
+batchGather(sets) = {
+    // Each input register begins with records i,i+4,i+8,i+12.
+    // Two TRN stages put one column in each register. Rotate the
+    // free register through the plan instead of emitting copies.
+    each s < sets {
+        step = batchStep(s,sets);
+        each i < 16 {
+            r = s*4+(i & 3);
+            cell = ((i & 4)<<10) | ((i & 8)<<27);
+            do word32(0x0dc0_8000+cell+step*65536+i*32+r);
+        }
+    }
+    each i < sets*4 { mem[BatchScratch.map+i] -> i; }
+    mem[BatchScratch.temp] -> 16;
+    each i < sets*2 { do batchTurn(i*2,1,0x4e00_2800); }
+    each i < sets {
+        do batchTurn(i*4,2,0x4e40_2800);
+        do batchTurn(i*4+1,2,0x4e40_2800);
+    }
+    0;
+}
+batchUpdate(sets,chunk) = {
+    // V21 = mask, V22/V23 = maps, V24..27 = values, V28..31 =
+    // carry counts. A wrapped byte sum is below either addend if
+    // and only if it carried. SUB of the comparison mask adds one.
+    each j < chunk {
+        do word32(0x4ddf_c214);
+        each s < sets {
+            x = mem[BatchScratch.map+chunk*s+j];
+            v = 24+s;
+            c = 28+s;
+            do planeOp(0x4e20_8400,17,x,v);
+            do planeOp(Planes.both,17,17,21);
+            do planeOp(0x4e00_0000,18,22,17);
+            do planeOp(0x4e00_0000,17,23,17);
+            do planeOp(Planes.flip,v,v,18);
+            do planeOp(0x4e20_8400,19,x,20);
+            do planeOp(0x6e20_3400,18,x,19);
+            do planeOp(0x6e20_8400,c,c,18);
+            do planeOp(0x4e20_8400,v,v,19);
+            do planeOp(0x6e20_3400,18,19,v);
+            do planeOp(0x6e20_8400,c,c,18);
+            do planeOp(Planes.flip,v,v,17);
+        }
+    }
+    0;
+}
+batchTail(sets) = {
+    mem[Planes.tails:le32] == 0 => 0;
+    do word32(0x3840_163b);
+    skip = position(); do word32(0);
+    do word32(0x4e01_0f71);
+    do word32(0x4ddf_c214);
+    each s < sets {
+        v = 24+s;
+        c = 28+s;
+        do planeOp(Planes.flip,v,v,17);
+        do planeOp(0x4e20_8400,v,v,20);
+        do planeOp(0x6e20_3400,18,20,v);
+        do planeOp(0x6e20_8400,c,c,18);
+    }
+    do image32(skip,0x3400_001b+(position()-skip)*8);
+    0;
+}
+// Load adjacent pairs of four-byte columns. LD1 .8B breaks the
+// dependency on old lane contents. The following LD1 writes D[1].
+// Three TRN stages transpose 16x8 bytes. Up to two sets fit in
+// V0..V16. For larger groups, preassign the inputs so columns
+// 0..3 end in Vk..Vk+3. Spill only the latter half.
+batchGatherWide(sets) = {
+    compact = sets <= 2;
+    mem[BatchScratch.temp] -> 16;
+    each s < sets {
+        step = batchStep(s,sets);
+        k = { compact => s*8; s*4; };
+        when compact {
+            each j < 8 { mem[BatchScratch.map+k+j] -> k+j; }
+        }
+        when !compact {
+            each j < 8 { mem[BatchScratch.map+k+j] -> k+((0x8107_6543 >> (j*4)) & 15); }
+            mem[BatchScratch.temp] -> k+2;
+        }
+        each i < 16 {
+            r = mem[BatchScratch.map+k+(i & 7)];
+            code = { i < 8 => 0x0cc0_7000; 0x4dc0_8400; };
+            do word32(code+step*65536+i*32+r);
+        }
+        each i < 4 { do batchTurn(k+i*2,1,0x4e00_2800); }
+        each i < 2 {
+            do batchTurn(k+i*4,2,0x4e40_2800);
+            do batchTurn(k+i*4+1,2,0x4e40_2800);
+        }
+        each i < 4 { do batchTurn(k+i,4,0x4e80_2800); }
+        when !compact {
+            each i < 2 {
+                src = BatchScratch.map+k+4+2*i;
+                do word32(0xad00_03e0+(4+sets*3+k+i*2)*32768+mem[src]+mem[src+1]*1024);
+            }
+        }
+    }
+    0;
+}
+batchReload(sets) = {
+    each i < 2*sets {
+        do word32(0xad40_07e0+(4+sets*3+i*2)*32768+2050*i);
+        mem[BatchScratch.map+2*i] -> 2*i;
+        mem[BatchScratch.map+2*i+1] -> 2*i+1;
+    }
+    0;
+}
+
+batchFlush(sets) = {
+    each s < sets {
+        loc = (4+2*s)*32768;
+        do word32(0xad40_07e0+loc);
+        do planeOp(0x2e20_1000,0,0,28+s);
+        do planeOp(0x6e20_1000,1,1,28+s);
+        do word32(0xad00_07e0+loc);
+        do batchByte(28+s,0);
+    }
+    0;
+}
+// Keep a sixteen-bit count per lane. Each byte counter receives at
+// most two carries per step and is widened after at most 127 steps.
+batchRows(at,sets,chunk) = {
+    width = mem[ByteRun.length:le32];
+    strideBytes = mem[BatchCode.span:le32];
+    room = 127/(width+1);
+    do armLiteral(27,strideBytes);
+    each i in 1..16 { do word32(0x8b1b_0000 + (i-1)*32 + i); }
+    do armAddress(16,mem[Planes.area:le32]);
+    do planeAdr(17,mem[BatchScratch.header:le32]);
+    do word32(0xacc1_5e36);
+    do batchByte(21,mem[ByteRun.mask:le32]);
+    each s < sets {
+        do batchByte(24+s,operand(at+90) & 255);
+        do batchByte(28+s,0);
+        do word32(0xad00_73fc+(4+s*2)*32768);
+    }
+    do armLiteral(23,mem[ByteRun.count:le32]);
+    do armLiteral(24,room);
+    row = position();
+    when width > chunk { do armLiteral(22,width/chunk); }
+    block = position();
+    when chunk == 4 { do batchGather(sets); }
+    when chunk == 8 {
+        do batchGatherWide(sets);
+        when sets > 2 {
+            do batchUpdate(sets,4);
+            do batchReload(sets);
+        }
+    }
+    step = { sets <= 2 => chunk; 4; };
+    do batchUpdate(sets,step);
+    when width > chunk { do batchBack(block,22); }
+    do batchTail(sets);
+    do word32(0x7100_0718);
+    skip = position(); do word32(0);
+    do batchFlush(sets);
+    do armLiteral(24,room);
+    do image32(skip,0x5400_0001+(position()-skip)*8);
+    do batchBack(row,23);
+    when mem[ByteRun.count:le32]%room != 0 { do batchFlush(sets); }
+    each i < sets { do word32(0x3d80_13f8 + 2048*sets + 1025*i); }
+    do word32(0x9101_03f0);
+    do word32(0x9101_03f1 + sets*32768);
+    do armLiteral(21,mem[BatchCode.high:le32]);
+    do armLiteral(22,16*sets);
+    storeAt = position();
+    n = mem[BatchCode.rows:le32];
+    when n < 16*sets {
+        do word32(0x7100_42df);
+        do word32(0x5400_0041);
+        do word32(0xd100_035a + (16*sets-n)*4096);
+    }
+    do word32(0x7840_2618);
+    do word32(0x3840_1637);
+    do word32(0x0b18_22bb);
+    do word32(0x2a17_037b);
+    do word32(0xb800_475b);
+    batchBack(storeAt,22);
+}
+batchEmit(at) = {
+    n = mem[BatchCode.rows:le32];
+    bytes = mem[BatchCode.span:le32];
+    sets = mem[BatchCode.sets:le32];
+    group = sets*16;
+    groups = (n+group-1)/group;
+    source = bufferBase(operand(at+85)>>8);
+    dest = bufferBase(operand(at+85)&255);
+    results = bufferBase(operand(at+130));
+    mem[BatchCode.used] -> 1;
+    do batchData();
+    // X19 is the arena. Keep X18, FP and LR intact, and save eight
+    // user registers before borrowing X20..27. Each set needs 32
+    // bytes of counts and 16 final low bytes. Only groups too large
+    // for the register file need space for four extra vectors per set.
+    chunk = { (mem[ByteRun.length:le32] & 7) == 0 => 8; 4; };
+    spill = { chunk == 8 and sets > 2 => 64; 0; };
+    space = 64 + sets*(48+spill);
+    do word32(0xd100_03ff + space*1024);
+    each i < 4 { do word32(0xa900_57f4 + i*67586); }
+    do armAddress(0,source+mem[BatchCode.offset:le32]);
+    do armAddress(26,results);
+    when groups > 1 { do armLiteral(25,groups); }
+    when n < group { do armLiteral(25,(16+n-group)*bytes); }
+    when sets > 2 or n == 32 { do armLiteral(20,16*bytes); }
+    outer = position();
+    do armLiteral(21,chunk);
+    each i < sets-1 { do word32(0xcb00_02b5 + batchStep(i,sets)*65536); }
+    do batchRows(at,sets,chunk);
+    when groups != 1 {
+        delta = group*bytes-mem[ByteRun.count:le32]*mem[ByteRun.length:le32];
+        do armLiteral(22,delta);
+        do word32(0x8b16_0000);
+        // Right-align the last group. Every overlapping lane reads
+        // the same immutable input and stores the identical result.
+        // The last copy and locals still correspond to iteration n-1.
+        overlap = groups*group-n;
+        when overlap != 0 {
+            do word32(0x7100_0b3f);
+            branch = position(); do word32(0);
+            do armLiteral(22,overlap*bytes);
+            do word32(0xcb16_0000);
+            do word32(0xd100_035a + overlap*4096);
+            do image32(branch,0x5400_0001+(position()-branch)*8);
+        }
+        do batchBack(outer,25);
+    }
+    do word32(0x2a1b_03e0);
+    each i < 4 { do word32(0xa940_57f4 + i*67586); }
+    do word32(0x9100_03ff + space*1024);
+    // Reproduce the final copy, even if the caller reads the entire
+    // record, including all unprocessed leading or trailing bytes.
+    do armAddress(11,source+(n-1)*bytes);
+    do armAddress(9,dest);
+    do armKnownCopy(bytes);
+    do armLocal(115,operand(at+105),0);
+    do armLiteral(3,(n-1)*bytes);
+    do armLocal(115,operand(at+55),3);
+    do armLiteral(3,n);
+    do armLocal(115,operand(at+5),3);
+    do armLocal(115,operand(at+15),3);
+    combine(28);
+}

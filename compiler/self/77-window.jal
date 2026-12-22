@@ -1,0 +1,1090 @@
+// Compile a short straight-line counted loop in one pass. Hoist
+// invariant buffer addresses, literals and stack locals. The register
+// cache exists only inside this loop. A guarded suffix may call, return or
+// branch after all modified locals have been committed. No jump
+// from another block can observe a deferred local store. Buffer reads and
+// writes remain in source order, including their exact failure points.
+//
+// Reuse the scalar planner's scratch. W0..W4 are stack temporaries,
+// W5..W9 and W11..W17 hold loop values. W10 remains available to
+// armLocal for distant slots. In register frames W11..W17 already
+// belong to the frame, and W10 is available. Keep all promoted homes.
+module Window {
+    count = 24704;
+    nextReg = count + 4;
+    reads = count + 8;
+    writes = count + 12;
+    traps = count + 16;
+    side = count + 20;
+    condition = count + 24;
+    // 1 for closed roles, 2 for a row scan. Both reserve W9..W11.
+    role = count + 28;
+    // DoubleFrame.stack aliases count. roleArmValue uses bytes 32..35
+    // for its expression and 39..42 for register arguments. Never
+    // alias a pending output address or checkpoint with those bytes.
+    outputBase = count + 48;
+    state = count + 52;
+    low = count + 56;
+    high = count + 60;
+    reduction = count + 61;
+    stack = 24768;
+    entries = 25088;
+    fault = 0xffff_ffff;
+}
+// Each entry records kind, register, dirty and live-in bits, a slot or
+// immediate, and an inclusive upper bound known at the current point.
+armPinWinSlot(mode,value) = {
+    n = mem[Window.count];
+    each i < n {
+        p = Window.entries + i * 12;
+        mem[p] == mode and mem[p+4:le32] == value => p;
+    }
+    n >= 24 => 0;
+    home = {
+        mode == 0 => armPinSink(value);
+        mode == 1 and value == 0 => 19;
+        mode == 2 and value == 0 => 31;
+        3;
+    };
+    reg = {
+        home != 3 => home;
+        nextReg = mem[Window.nextReg];
+        // Windows reserves W21..W24 for I/O. A closed role window
+        // cannot perform I/O or call out. Keep W20 for recursive leaves.
+        inc = {
+            nextReg == 13 and mem[Window.role] == 1 and isWindows() and tcpUsed() == 0 => 8;
+            mem[Window.role] != 0 and nextReg == 8 => 4; nextReg == 9 and mem[8484:le32] == 0 => 2; 1;
+        };
+        mem[Window.nextReg] -> nextReg + inc;
+        nextReg;
+    };
+    when home == 3 {
+        mem[8484:le32] != 0 and reg > 10 => 0;
+        mem[Window.role] == 1 and reg > 13 and (reg < 21 or reg > 24) => 0;
+        mem[Window.role] != 1 and reg > 17 => 0;
+    }
+    item = Window.entries + n * 12;
+    mem[item:le32] -> mode + reg * 256;
+    mem[item+4:le32] -> value;
+    mem[item+8:le32] -> 0xffff_ffff;
+    mem[Window.count] -> n+1;
+    item;
+}
+armPinWinStack(i,reg,maximum) = {
+    p = Window.stack + i * 8;
+    mem[p:le32] -> reg;
+    mem[p+4:le32] -> maximum;
+    0;
+}
+armPinWinGet(i) = {
+    arg = mem[Window.stack + i * 8:le32];
+    arg < 32 => arg;
+    amount = (arg >> 8) & 31;
+    arg >= 8192 => {
+        do fpPut(0x5300_7c00 + amount*65536 + (arg & 31)*32 + i);
+        i;
+    }
+    do fpPut(0x5300_0000 + (32-amount)*65536 + (31-amount)*1024 + (arg & 31)*32 + i);
+    i;
+}
+armPinWinImm(i,op,value) = {
+    value == 0 and (op == 43 or op == 45 or op == 94 or op == 124) => true;
+    value == 0xffff_ffff and op == 38 => true;
+    // Keep a constant shift on its operand. Bit 13 selects LSR.
+    // Consume the delay in a shifted register or bit-field extraction.
+    p = Window.stack + i * 8;
+    op == 5 or op == 6 or op == 42 and value != 0 and (value & (value-1)) == 0 => {
+        amount = { op == 42 => armBitIndex(value); value & 31; };
+        amount == 0 => true;
+        x = armPinWinGet(i);
+        mode = { op == 6 => 8192; 0; };
+        ceiling = { op == 6 => mem[p+4:le32] >> amount; 0xffff_ffff; };
+        do armPinWinStack(i,x + amount*256 + mode,ceiling);
+        true;
+    }
+    heldShift = mem[p:le32];
+    when op == 38 and heldShift >= 8192 and value != 0 and value < 0xffff_ffff and (value & (value+1)) == 0 {
+        low = (heldShift >> 8) & 31;
+        high = low + armBitIndex(value+1) - 1;
+        high < 32 => {
+            do fpPut(0x5300_0000 + low*65536 + high*1024 + (heldShift & 31)*32 + i);
+            do armPinWinStack(i,i,value);
+            true;
+        }
+    }
+    // ADD/SUB immediate interpret register 31 as SP, never WZR.
+    (op == 43 or op == 45) and mem[p:le32] == 31 => false;
+    code = armPinAluImmediate(op,value);
+    code == 0 => false;
+    maximum = {
+        op == 43 and mem[p+4:le32] <= 0xffff_ffff-value => mem[p+4:le32]+value;
+        op == 38 => value;
+        0xffff_ffff;
+    };
+    do fpPut(code + armPinWinGet(i)*32 + i);
+    do armPinWinStack(i,i,maximum);
+    true;
+}
+armPinWinShift(item) = {
+    mode = { item >= 8192 => 0x0040_0000; 0; };
+    (item & 31)*65536 + ((item >> 8) & 31)*1024 + mode;
+}
+armPinWinMath(i,op) = {
+    left = mem[Window.stack + i*8:le32];
+    right = mem[Window.stack + i*8 + 8:le32];
+    code = armOpBits(op);
+    bits = {
+        right >= 32 and (op == 43 or op == 45 or op == 94 or op == 38 or op == 124) =>
+            armPinWinGet(i)*32 + armPinWinShift(right);
+        left >= 32 and right < 32 and (op == 43 or op == 94 or op == 38 or op == 124) =>
+            armPinWinShift(left) + right*32;
+        armPinWinGet(i)*32 + armPinWinGet(i+1)*65536;
+    };
+    do fpPut(code + bits + i);
+    armPinWinStack(i,i,0xffff_ffff);
+}
+armPinWinStore(slotNo) = {
+    slotNo == 0 or slotNo > 128 => false;
+    targetSlot = armPinWinSlot(0,slotNo);
+    targetSlot == 0 => false;
+    r = mem[targetSlot+1];
+    src = armPinWinGet(0);
+    // Only an arithmetic result or a load writes W0. There is no
+    // intervening instruction or alias, so retarget its last word.
+    when src == 0 {
+        last = mem[DoubleFrame.code:le32]-4;
+        last < DoubleFrame.first or (mem[last:le32] & 31) != 0 => false;
+        mem[last:le32] -> mem[last:le32] + r;
+    }
+    when src != 0 and src != r { do fpPut(0x2a00_03e0 + src*65536 + r); }
+    mem[targetSlot+2] -> 1;
+    mem[targetSlot+8:le32] -> mem[Window.stack+4:le32];
+    true;
+}
+armPinWinMemory(op,owner,i) = {
+    wide = op == 111 or op == 112;
+    width = { wide => 4; 1; };
+    owner >= 32 or isList(owner) or stride(owner) != width => false;
+    base = armPinWinSlot(1,bufferBase(owner));
+    base == 0 => false;
+    bound = bufferSize(owner);
+    index = armPinWinGet(i);
+    when mem[Window.stack+8*i+4:le32] >= bound {
+        offset = armOffset(bound);
+        when offset != 0xffff_ffff { do fpPut(0x7100_001f + offset + index*32); }
+        when offset == 0xffff_ffff {
+            limit = armPinWinSlot(2,bound);
+            limit == 0 => false;
+            do fpPut(0x6b00_001f + mem[limit+1]*65536 + index*32);
+        }
+        do fpPut(Window.fault);
+        mem[Window.traps] -> 1;
+        // A successful access narrows this register only for the
+        // rest of this iteration. Reassigning the local resets it.
+        when index >= 5 {
+            each j < mem[Window.count] {
+                p = Window.entries + j * 12;
+                when mem[p] == 0 and mem[p+1] == index { mem[p+8:le32] -> bound - 1; }
+            }
+        }
+    }
+    bits = index*65536 + mem[base+1]*32;
+    when op == 112 or op == 118 {
+        code = { wide => 0xb820_5800; 0x3820_4800; };
+        do fpPut(code + bits + armPinWinGet(i+1));
+        mem[Window.writes] -> 1;
+    }
+    when op == 111 or op == 108 {
+        code = { wide => 0xb860_5800; 0x3860_4800; };
+        do fpPut(code + bits + i);
+        maximum = { wide => 0xffff_ffff; 255; };
+        do armPinWinStack(i,i,maximum);
+        mem[Window.reads] -> 1;
+    }
+    true;
+}
+// A fixed upper bound can absorb a nonnegative index bias in the
+// base address. Never move the bias if u32 addition might wrap or
+// the last element could lie outside the buffer.
+// A store's value can have its own loads. Follow the expression
+// stack to prove that the biased loop index, untouched underneath,
+// belongs to this store. A read, call, or arithmetic operation that
+// might consume the index ends the proof.
+armPinWinOutput(p,end) [at=p,depth=0] = {
+    at >= end => 0;
+    op = opcode(at);
+    op == 103 or op == 105 => next at+5,depth+1;
+    depth == 0 => 0;
+    op == 118 or op == 112 => { depth == 1 => at; 0; }
+    op == 108 or op == 111 or op == 97 or op == 130 => next at+5,depth;
+    op == 99 and armPinShiftCount(operand(at)) != 0 => next at+5,depth;
+    depth < 2 or op != 141 and !armPinGatherOp(op) => 0;
+    next at+5,depth-1;
+}
+armPinWinBias(p,top,end) = {
+    opcode(p+5) != 105 or opcode(p+10) != 43 and opcode(p+10) != 141 => false;
+    load = opcode(p+15) == 108 or opcode(p+15) == 111;
+    targetAt = { load => p+15; top != 0 => 0; armPinWinOutput(p+15,end); };
+    targetAt == 0 => false;
+    op = opcode(targetAt);
+    owner = operand(targetAt);
+    width = { op == 111 or op == 112 => 4; 1; };
+    owner >= 32 or isList(owner) or stride(owner) != width => false;
+    delta = operand(p+5);
+    size = bufferSize(owner);
+    delta >= size or mem[Window.entries+8:le32] >= size-delta => false;
+    base = armPinWinSlot(1,bufferBase(owner)+delta*width);
+    base == 0 => false;
+    !load => {
+        mem[Window.outputBase] -> mem[base+1];
+        do armPinWinStack(0,mem[Window.entries+1],size-1);
+        true;
+    }
+    code = { op == 111 => 0xb860_5800; 0x3860_4800; };
+    do fpPut(code + mem[Window.entries+1]*65536 + mem[base+1]*32 + top);
+    maximum = { op == 111 => 0xffff_ffff; 255; };
+    do armPinWinStack(top,top,maximum);
+    mem[Window.reads] -> 1;
+    true;
+}
+// Packed JIR scalar pairs stay in the same register window. Both
+// words operate on the running value, not on each other's inputs.
+armPinWinPair(top,op,arg) = {
+    top >= 5 => false;
+    each k < 2 {
+        packed = (arg >> (16*k)) & 65535;
+        local = op == 130 and (k == 0 or (arg & 32768) != 0);
+        value = { local => packed & 255; packed & 8191; };
+        kindOp = { local => (packed >> 8) & 127; armPinStepOp(packed); };
+        !armPinGatherOp(kindOp) or local and (value == 0 or value > 134) => false;
+        when local or !armPinWinImm(top-1,kindOp,value) {
+            mode = { local => 0; 2; };
+            slotAt = armPinWinSlot(mode,value);
+            slotAt == 0 => false;
+            when local and mem[slotAt+2] == 0 { mem[slotAt+3] -> 1; }
+            do armPinWinStack(top,mem[slotAt+1],0xffff_ffff);
+            do armPinWinMath(top-1,kindOp);
+        }
+    }
+    true;
+}
+// Reuse the verified comparison body inside a register loop. X9 walks
+// the records and W11 holds the header or the reduced mask. Never
+// move a record load ahead of an earlier store or its bounds check.
+// The lane operations and CBZ preserve the header comparison flags,
+// so both exits can define the result with one register instruction.
+armPinWinRow(frame,depth) = {
+    shape = operand(frame);
+    mem[Window.role] == 0 or !armPinRowPlan(frame,shape) => false;
+    words = shape-257;
+    n = words/2;
+    head = words & 1;
+    owner = operand(frame+20);
+    begin = bufferBase(owner);
+    first = armPinWinSlot(1,begin + stride(owner)*operand(frame+5));
+    end = armPinWinSlot(1,begin + stride(owner)*bufferSize(owner));
+    first == 0 or end == 0 => false;
+    arg = armPinWinGet(depth);
+    a = frame+25+5*words;
+    base = a+head*30;
+    cmp = opcode(base+20);
+    result = operand(base+30);
+    do fpPut(0xaa00_03e9 + mem[first+1]*65536);
+    do fpPut(0x4e04_0c00 + arg*32);
+    loopAt = mem[DoubleFrame.code:le32];
+    do fpPut(0xeb00_013f + mem[end+1]*65536);
+    do fpPut(Window.fault);
+    when head != 0 {
+        do fpPut(0xb840_452b + n*32768);
+        do fpPut(0x6b00_017f + arg*65536);
+        do fpPut(0);
+    }
+    do armPinRowTests(n,opcode(base+10),cmp,head,true);
+    branch = { cmp == 2 => 0x3500_000b; 0x3400_000b; };
+    do fpPut(branch + ((loopAt -% mem[DoubleFrame.code:le32]) & 0x1f_fffc)*8);
+    mem[Window.traps] -> 1;
+    mem[Window.reads] -> 1;
+    mem[Window.writes] -> 1;
+    head == 0 => {
+        answer = armPinWinSlot(2,result);
+        answer == 0 => false;
+        do armPinWinStack(depth,mem[answer+1],result);
+        true;
+    }
+    cond = armFalse(opcode(a+10)) ^ 1;
+    mem[loopAt+16:le32] -> 0x5400_0000 + cond + (mem[DoubleFrame.code:le32]-loopAt-16)*8;
+    early = operand(a+20);
+    when (result | early) == 1 and result != early {
+        do fpPut(0x1a9f_07e0 + (cond ^ early)*4096 + depth);
+    }
+    when (result | early) != 1 or result == early {
+        x = armPinWinSlot(2,early);
+        y = armPinWinSlot(2,result);
+        x == 0 or y == 0 => false;
+        do fpPut(0x1a80_0000 + mem[y+1]*65536 + cond*4096 + mem[x+1]*32 + depth);
+    }
+    do armPinWinStack(depth,depth,result | early);
+    true;
+}
+
+// A just-produced predicate may be consumed only by one modular
+// counter update. Prove the temporary dead across the complete caller
+// before folding CSET + ADD into CSINC, preserving other live values.
+armPinWinIncrement(p) = {
+    temp = operand(p+5);
+    acc = operand(p+10);
+    opcode(p+5) != 115 or opcode(p+10) != 103 or temp == 0 or temp > 128
+        or acc == 0 or acc > 134 or temp == acc or !scanOp(p,3,130,43*256+temp)
+        or !scanOp(p,4,115,acc) => false;
+    last = mem[DoubleFrame.code:le32]-4;
+    ins = mem[last:le32];
+    (ins & 0xffff_0fff) != 0x1a9f_07e0 or !flowPrivate(p+5,p+20,temp,1) => false;
+    source = armPinWinSlot(0,acc);
+    source == 0 => false;
+    when mem[source+2] == 0 { mem[source+3] -> 1; }
+    mem[last:le32] -> 0x1a80_0400 + (ins & 0xf000) + mem[source+1]*65568;
+    do armPinWinStack(0,0,0xffff_ffff);
+    true;
+}
+// Bind a multi-result store without destroying any of the operands.
+// A destination invalidates the previous bounds proof for that slot.
+armPinWinDest(slotNo,index,limit) = {
+    slotNo == 0 or slotNo > 128 or slotNo == index or slotNo == limit => 0;
+    p = armPinWinSlot(0,slotNo);
+    p == 0 => 0;
+    mem[p+2] -> 1;
+    mem[p+8:le32] -> 0xffff_ffff;
+    mem[p+1];
+}
+// A list length is private. The window accepts neither size changes
+// nor calls that could mutate it. Hoist the length, but test each
+// index immediately before its load so earlier writes survive a trap.
+armPinWinList(p,slotNo,index,limit) = {
+    slotNo == 0 or slotNo > 134 or opcode(p+5) != 86 or !scanOp(p,2,111,32)
+        or !scanOp(p,3,4,0) or !scanOp(p,4,72,0) or !scanOp(p,5,103,slotNo)
+        or opcode(p+30) != 75 or opcode(p+35) != 115 or opcode(p+40) != 115 => false;
+    owner = operand(p+30);
+    header = operand(p+5);
+    owner >= 32 or header != owner+65536 or !isList(owner) or stride(owner) != 8 => false;
+    at = armPinWinSlot(0,slotNo);
+    length = armPinWinSlot(3,bufferBase(header));
+    data = armPinWinSlot(1,bufferBase(owner));
+    at == 0 or length == 0 or data == 0 => false;
+    when mem[at+2] == 0 { mem[at+3] -> 1; }
+    first = armPinWinDest(operand(p+40),index,limit);
+    second = armPinWinDest(operand(p+35),index,limit);
+    first == 0 or second == 0 or first == second => false;
+    r = mem[at+1];
+    do fpPut(0x6b00_001f + mem[length+1]*65536 + r*32);
+    do fpPut(Window.fault);
+    // If the low word is a private temporary consumed only by
+    // the total, inlined role, every use reads W, never X. Reusing
+    // it as the load destination needs no explicit zero extension.
+    direct = p >= 5 and p+65 <= here() and mem[Window.role] == 1 and first == r
+        and scanOp(p-5,0,115,slotNo) and scanOp(p,9,103,slotNo)
+        and scanOp(p,10,103,operand(p+35)) and opcode(p+55) == 103
+        and opcode(p+60) == 99 and operand(operand(p+60)) == 768
+        and flowPrivate(p-5,p+65,slotNo,1);
+    dst = { direct => first; 0; };
+    do fpPut(0xf860_7800 + r*65536 + mem[data+1]*32 + dst);
+    do fpPut(0xd360_fc00 + dst*32 + second);
+    // Other consumers can use the low word as a 64-bit address.
+    when !direct { do fpPut(0x2a00_03e0 + first); }
+    mem[Window.traps] -> 1;
+    mem[Window.reads] -> 1;
+    true;
+}
+// Preserve all inputs until both ADDs have read them. W4 is outside
+// this four-word expression and can resolve a low/high overlap.
+armPinWinWide(p,frame,index,limit) = {
+    opcode(p+5) != 115 or opcode(p+10) != 115 or !pairAddPlan(frame) => false;
+    lo = armPinWinDest(operand(p+5),index,limit);
+    hi = armPinWinDest(operand(p+10),index,limit);
+    lo == 0 or hi == 0 or lo == hi => false;
+    a = armPinWinGet(132-operand(frame+65));
+    b = armPinWinGet(132-operand(frame+70));
+    x = armPinWinGet(132-operand(frame+5));
+    y = armPinWinGet(132-operand(frame+10));
+    out = { lo == a or lo == b => 4; lo; };
+    do fpPut(0x2b00_0000 + x*32 + y*65536 + out);
+    do fpPut(0x1a00_0000 + a*32 + b*65536 + hi);
+    when out != lo { do fpPut(0x2a04_03e0 + lo); }
+    mem[Window.writes] -> 1;
+    true;
+}
+// Three-word closed roles reserve W3..W5 for arguments,
+// W0..W2 and W9..W11 for alternatives, W14..W17 for expressions.
+// Every variant has to pass the same totality proof as a standalone
+// dispatch. No input can still be on the evaluation stack afterwards.
+armPinWinRole(frame,top) = {
+    mem[Window.role] == 0 or top != 3 or operand(frame) != top*256 => false;
+    mem[DoubleFrame.stack+39] -> 1;
+    each i < top {
+        r = armPinWinGet(i);
+        reg = {
+            r >= 6 and r != 31 => r;
+            do fpPut(0x2a00_03e3 + r*65536 + i);
+            3+i;
+        };
+        mem[DoubleFrame.stack+40+i] -> reg;
+    }
+    !roleArmPlan(frame,top*256) or mem[DoubleFrame.count:le32] > 6 => false;
+    do armPinWinStack(0,0,0xffff_ffff);
+    mem[Window.writes] -> 1;
+    true;
+}
+// Two stores pop their operands in reverse order. Save the first
+// stack word if the first store would overwrite the second source.
+armPinWinCopy(p,index,limit) = {
+    opcode(p+5) != 115 => false;
+    a = armPinWinGet(0);
+    b = armPinWinGet(1);
+    y = armPinWinDest(operand(p),index,limit);
+    x = armPinWinDest(operand(p+5),index,limit);
+    x == 0 or y == 0 or x == y => false;
+    saved = { a == y and b != y => { do fpPut(0x2a00_03e4 + a*65536); 4; } a; };
+    when y != b { do fpPut(0x2a00_03e0 + b*65536 + y); }
+    when x != saved { do fpPut(0x2a00_03e0 + saved*65536 + x); }
+    true;
+}
+// A closed chain of comparisons assigning literals to one slot.
+// Each arm must join at the very same instruction. Walk backwards
+// so overlapping predicates still choose the first matching arm.
+// No test or value may trap, read memory or have a side effect.
+armPinWinChoice(p,end,index,limit) = {
+    p+50 > end or opcode(p+30) != 74 => 0;
+    join = operand(p+30);
+    join < p+50 or join > end or join > p+225 or (join-p-15)%35 != 0 => 0;
+    source = operand(p);
+    slotNo = operand(p+25);
+    source == 0 or source > 134 or slotNo == 0 or slotNo > 128
+        or slotNo == index or slotNo == limit => 0;
+    last = join-15;
+    opcode(last) != 105 or !scanOp(last,1,115,slotNo) or !scanOp(last,2,74,join) => 0;
+    entrySlot = armPinWinSlot(0,source);
+    otherwise = armPinWinSlot(2,operand(last));
+    entrySlot == 0 or otherwise == 0 => 0;
+    when mem[entrySlot+2] == 0 { mem[entrySlot+3] -> 1; }
+    maximum := operand(last);
+    each i < (last-p)/35 {
+        q = last-35*(i+1);
+        op = opcode(q+10);
+        !scanOp(q,0,103,source) or opcode(q+5) != 105
+            or !(op >= 1 and op <= 4 or op == 60 or op == 62)
+            or !scanOp(q,3,90,q+35) or opcode(q+20) != 105
+            or !scanOp(q,5,115,slotNo) or !scanOp(q,6,74,join) => 0;
+        bits = armOffset(operand(q+5));
+        value = operand(q+20);
+        yes = armPinWinSlot(2,value);
+        bits == 0xffff_ffff or yes == 0 => 0;
+        when value > maximum { maximum -> value; }
+        no = { i == 0 => mem[otherwise+1]; 0; };
+        do fpPut(0x7100_001f + bits + mem[entrySlot+1]*32);
+        do fpPut(0x1a80_0000 + no*65536 + (armFalse(op)^1)*4096 + mem[yes+1]*32);
+    }
+    do armPinWinStack(0,0,maximum);
+    !armPinWinStore(slotNo) => 0;
+    // Reading the discriminator also qualifies a store-only mapping.
+    mem[Window.reads] -> 1;
+    join;
+}
+// Reuse flags only when the last instruction itself produced the
+// temporary being compared. A local or a saved operand remains live.
+// (a & b) == a iff a & ~b == 0. For OR the roles are reversed.
+armPinWinTest(op,x,y) = {
+    last = mem[DoubleFrame.code:le32];
+    when op <= 2 and last >= DoubleFrame.first+4 {
+        w = mem[last-4:le32];
+        reg = w & 31;
+        when reg <= 1 and (reg == x or reg == y) {
+            other = { reg == x => y; x; };
+            insn = w & 0xffe0_fc00;
+            a = (w >> 5) & 31;
+            b = (w >> 16) & 31;
+            when other == 31 {
+                (w & 0xff80_0000) == 0x1200_0000 or insn == 0x0a00_0000 => {
+                    mem[last-4:le32] -> w | 0x6000_001f;
+                    0;
+                }
+                insn == 0x4a00_0000 or insn == 0x4b00_0000 => {
+                    mem[last-4:le32] -> 0x6b00_001f + a*32 + b*65536;
+                    0;
+                }
+            }
+            (insn == 0x0a00_0000 or insn == 0x2a00_0000) and (other == a or other == b) => {
+                forward = { insn == 0x0a00_0000 => other == a; other == b; };
+                bits = { forward => a*32 + b*65536; b*32 + a*65536; };
+                mem[last-4:le32] -> 0x6a20_001f + bits;
+                0;
+            }
+        }
+    }
+    fpPut(0x6b00_001f + x*32 + y*65536);
+}
+armPinWinPlan(begin,end,index,limit) [p=begin,top=0] = {
+    // Reserve room for one fully expanded role before staging more.
+    mem[DoubleFrame.code:le32] > DoubleFrame.first+3072 => false;
+    p == end => top == 0 and mem[Window.reads] != 0 and mem[Window.writes] != 0;
+    op = opcode(p);
+    arg = operand(p);
+    op == 103 and top == 0 and p+50 <= end and opcode(p+15) == 90 => {
+        resumeAt = armPinWinChoice(p,end,index,limit);
+        resumeAt == 0 => false;
+        next resumeAt,0;
+    }
+    op == 103 and top == 0 and p+45 <= end and armPinWinList(p,arg,index,limit) => next p+45,0;
+    op == 103 and arg == index and top < 5 and p+20 <= end and armPinWinBias(p,top,end) => {
+        top == 0 and mem[Window.outputBase] != 0 => next p+15,1;
+        next p+20,top+1;
+    }
+    when op == 105 and top != 0 and p+5 < end {
+        armPinWinImm(top-1,opcode(p+5),arg) => next p+10,top;
+    }
+    op == 105 or op == 103 => {
+        top >= 5 or op == 103 and (arg == 0 or arg > 134) => false;
+        mode = { op == 103 => 0; 2; };
+        slotAt = armPinWinSlot(mode,arg);
+        slotAt == 0 => false;
+        when mode == 0 and mem[slotAt+2] == 0 { mem[slotAt+3] -> 1; }
+        maximum = { mode == 0 => mem[slotAt+8:le32]; arg; };
+        do armPinWinStack(top,mem[slotAt+1],maximum);
+        next p+5,top+1;
+    }
+    op == 65 => {
+        dst = arg & 255;
+        top != 0 or dst == 0 or dst > 128 or dst == index or dst == limit or arg >= 0x200000 => false;
+        update = armPinWinSlot(0,dst);
+        update == 0 => false;
+        when mem[update+2] == 0 { mem[update+3] -> 1; }
+        do armPinWinStack(0,mem[update+1],mem[update+8:le32]);
+        kindOp = { arg >= 0x100000 => 45; 43; };
+        !armPinWinImm(0,kindOp,(arg >> 8) & 4095) or !armPinWinStore(dst) => false;
+        next p+5,0;
+    }
+    top == 0 => false;
+    op == 99 => {
+        top == 4 and p+15 <= end and opcode(p+5) == 115 and opcode(p+10) == 115 => {
+            // A temporary record used only by the following copy
+            // can deliver both words directly to the final homes.
+            first = operand(p+10);
+            relay = p+35 <= end and first > 0 and first < 128 and operand(p+5) == first+1
+                and scanOp(p,3,103,first) and scanOp(p,4,103,first+1)
+                and opcode(p+25) == 115 and opcode(p+30) == 115
+                and flowPrivate(p+5,p+25,first,2);
+            targetSite = { relay => p+20; p; };
+            !armPinWinWide(targetSite,arg,index,limit) => false;
+            next targetSite+15,0;
+        }
+        top == 3 and operand(arg) == 768 => {
+            !armPinWinRole(arg,top) => false;
+            next p+5,1;
+        }
+        operand(arg) >= 265 and operand(arg) <= 290 => {
+            !armPinWinRow(arg,top-1) => false;
+            top == 1 and p+25 <= end and armPinWinIncrement(p) => next p+20,1;
+            next p+5,top;
+        }
+        count = armPinShiftCount(arg);
+        count == 0 => false;
+        reg = armPinWinGet(top-1);
+        each j < count {
+            src = { j == 0 => reg; top-1; };
+            do fpPut(armPinShiftBits(arg+5+j*30) + src*65568 + top-1);
+        }
+        do armPinWinStack(top-1,top-1,0xffff_ffff);
+        next p+5,top;
+    }
+    op == 130 or op == 97 => {
+        !armPinWinPair(top,op,arg) => false;
+        next p+5,top;
+    }
+    op == 115 => {
+        top == 2 and p+10 <= end and armPinWinCopy(p,index,limit) => next p+10,0;
+        top != 1 or arg == index or arg == limit => false;
+        p+15 <= end and scanOp(p,1,103,arg) and opcode(p+10) == 115 and arg > 0 and arg <= 128
+            and flowPrivate(p,p+10,arg,1) => next p+10,1;
+        !armPinWinStore(arg) => false;
+        next p+5,0;
+    }
+    op == 111 or op == 108 => {
+        !armPinWinMemory(op,arg,top-1) => false;
+        next p+5,top;
+    }
+    op == 112 or op == 118 => {
+        top != 2 => false;
+        base = mem[Window.outputBase];
+        base != 0 => {
+            code = { op == 112 => 0xb820_5800; 0x3820_4800; };
+            do fpPut(code + mem[Window.entries+1]*65536 + base*32 + armPinWinGet(1));
+            mem[Window.outputBase] -> 0;
+            mem[Window.writes] -> 1;
+            next p+5,0;
+        }
+        !armPinWinMemory(op,arg,0) => false;
+        next p+5,0;
+    }
+    p+5 == end and mem[Window.side:le32] != 0 => {
+        top != 2 or !(op >= 1 and op <= 4 or op == 60 or op == 62) => false;
+        do armPinWinTest(op,armPinWinGet(0),armPinWinGet(1));
+        mem[Window.condition] -> armFalse(op) ^ 1;
+        next end,0;
+    }
+    top < 2 or !armPinGatherOp(op) => false;
+    do armPinWinMath(top-2,op);
+    next p+5,top-1;
+}
+armPinWinSave(count) = {
+    each i < count {
+        p = Window.entries + 12*i;
+        when mem[p+2] != 0 and mem[8484:le32] == 0 and !armPinned(mem[p+4:le32]) { do armLocal(115,mem[p+4:le32],mem[p+1]); }
+    }
+    0;
+}
+// The seed keeps the address of the last exit(71) at a different
+// slot. All branches into the planner's code must retain their exact
+// displacement, so only share a handler reachable by the entire body.
+windowHandler() = 304;
+// Detect repetitions in a deterministic read-only traversal. The
+// index can only contribute low bits. Any other changing live input,
+// except one independent reduction, must be compared in full.
+// Accept straight-line word code only after armPinWinPlan has proved
+// every indexed read and inlined every call.
+armPinCycleSum(first,end) = {
+    mem[Window.low] -> 0;
+    mem[Window.high] -> 0;
+    mem[Window.reduction] -> 0;
+    end < first+25 or opcode(end-5) != 115 => end;
+    // A word reduction or a two-word sum with explicit carry.
+    pair = {
+        end >= first+55 and opcode(end-35) == 99 and opcode(end-30) == 115
+            and opcode(end-25) == 115 and scanOp(end-20,0,103,operand(end-25))
+            and scanOp(end-15,0,103,operand(end-30)) and opcode(end-10) == 115 => end-35;
+        end >= first+35 and opcode(end-15) == 99 and opcode(end-10) == 115 => end-15;
+        0;
+    };
+    hi = { pair == 0 => 0; operand(end-5); };
+    lo = { pair == 0 => operand(end-5); operand(end-10); };
+    wide = pair != 0;
+    when wide {
+        when pair == end-35 {
+            temp = operand(pair+10);
+            temp == 0 or temp >= 128 or operand(pair+5) != temp+1
+                or !flowPrivate(pair+5,pair+25,temp,2) => end;
+        }
+        frame = operand(pair);
+        !pairAddPlan(frame) => end;
+        // Each operand of the accumulator has coefficient one.
+        a = operand(frame+65);
+        b = operand(frame+70);
+        x = operand(frame+5);
+        y = operand(frame+10);
+        !((a == 132 and b == 130 or a == 130 and b == 132)
+            and (x == 131 and y == 129 or x == 129 and y == 131)) => end;
+    }
+    // The local update pass may pack one operation with a local
+    // operand. Using all upper bits rejects any additional operation.
+    packed = !wide and opcode(end-10) == 130;
+    op = { wide => 43; packed => operand(end-10) >> 8; opcode(end-10); };
+    op != 43 and op != 45 and op != 38 and op != 124 and op != 94 => end;
+    packed => {
+        source = operand(end-10) & 255;
+        source == lo or source == 0 or source == mem[Window.entries+4:le32]
+            or !scanOp(end-15,0,103,lo) => end;
+        mem[Window.low] -> lo;
+        mem[Window.reduction] -> op;
+        end-15;
+    }
+    callAt = { wide => pair; end-10; };
+    value = { opcode(callAt-5) == 38 and opcode(callAt-10) == 105 => callAt-15; callAt-5; };
+    start = { wide => value-15; value-5; };
+    start < first or opcode(value) != 103 or operand(value) == hi or operand(value) == lo
+        or operand(value) == mem[Window.entries+4:le32] => end;
+    wide and (!scanOp(start,0,103,hi) or !scanOp(start,1,103,lo) or opcode(start+10) != 105) => end;
+    !wide and !scanOp(start,0,103,lo) => end;
+    mem[Window.low] -> lo;
+    mem[Window.high] -> hi;
+    mem[Window.reduction] -> op;
+    start;
+}
+armPinCyclePlan(at,exit) = {
+    mem[Window.side:le32] != 0 or mem[8484:le32] != 0 or mem[Window.role] != 1 => 0;
+    mem[Window.entries+20:le32] < 4096 => 0;
+    first = at+20;
+    end = armPinCycleSum(first,exit-10);
+    cur = mem[Window.entries+4:le32];
+    lo = mem[Window.low];
+    hi = mem[Window.high];
+    // Checkpoints are at multiples of a power of two. The operation
+    // immediately before a mask must preserve congruence modulo 2^k.
+    phase := 31;
+    calls := 0;
+    each j in first/5..end/5 {
+        p = j*5;
+        op = opcode(p);
+        arg = operand(p);
+        op == 130 or op == 90 or op == 74 or op == 118 or op == 112 => 0;
+        when op == 99 {
+            operand(arg) != 768 => 0;
+            calls -> calls+1;
+        }
+        when op == 103 or op == 115 or op == 65 {
+            id = { op == 65 => arg & 255; arg; };
+            id == lo or id == hi => 0;
+            when id == cur {
+                use = opcode(p+5);
+                q = { use == 43 or use == 45 or use == 42 or use == 38 or use == 94 or use == 124 => p+10; p+5; };
+                q+5 >= end or opcode(q) != 105 or opcode(q+5) != 38 => 0;
+                mask = operand(q);
+                when mask > phase { phase -> mask; }
+            }
+        }
+    }
+    calls == 0 or phase > 65535 => 0;
+    state := 0; lowReg := 0; highReg := 0;
+    each i in 2..mem[Window.count] {
+        p = Window.entries + i*12;
+        when mem[p] == 0 and mem[p+2] != 0 and mem[p+3] != 0 {
+            id = mem[p+4:le32];
+            r = mem[p+1];
+            when id == lo { lowReg -> r; }
+            when id == hi { highReg -> r; }
+            when id != hi and id != lo {
+                state != 0 => 0;
+                state -> r;
+            }
+        }
+    }
+    state == 0 or lo != 0 and lowReg == 0 or hi != 0 and highReg == 0 => 0;
+    mem[Window.state] -> state;
+    // AND and OR have already seen a complete period. Replaying any
+    // subset of that period cannot change the current result, so keep
+    // it in its home without reserving a column in the table.
+    op = mem[Window.reduction];
+    when op == 38 or op == 124 { lowReg -> 0; }
+    mem[Window.low] -> lowReg;
+    mem[Window.high] -> highReg;
+    bits [k=5] = { phase < (1<<k) => k; next k+1; };
+    bits;
+}
+// A cycle boundary is at most 65536 steps away. Accumulate an
+// independent low limb in Xlo until that boundary. Starting with
+// one u32, even 65536 more u32 values leave the total below 2^49.
+// Only the exact zero-high, ADD-with-carry sequence is eligible.
+// Fold an optional byte or halfword mask on the fourth argument.
+armPinCycleWide(last) = {
+    hi = mem[Window.high];
+    lo = mem[Window.low];
+    hi == 0 or lo == 0 or last < DoubleFrame.first+8 => 0;
+    carry = mem[last-4:le32];
+    carry != 0x1a1f_0000+hi*33 and carry != 0x1a00_03e0+hi*65537 => 0;
+    add = mem[last-8:le32];
+    (add & 0xffe0_fc1f) != 0x2b00_0000+lo => 0;
+    a = (add >> 5) & 31;
+    b = (add >> 16) & 31;
+    a != lo and b != lo => 0;
+    extra = { a == lo => b; a; };
+    extra == hi or extra == lo => 0;
+    mask = { extra != 3 or last < DoubleFrame.first+12 => 0; mem[last-12:le32]; };
+    prefix = mask & 0xffff_fc1f;
+    op = {
+        prefix == 0x1200_1c03 => 0x8b20_0000;
+        prefix == 0x1200_3c03 => 0x8b20_2000;
+        0x8b20_4000;
+    };
+    fold = op != 0x8b20_4000;
+    src = { fold => (mask>>5) & 31; extra; };
+    p = { fold => last-12; last-8; };
+    mem[p:le32] -> op + src*65536 + lo*33;
+    last-p-4;
+}
+armPinCycleFlush() = {
+    hi = mem[Window.high];
+    lo = mem[Window.low];
+    do word32(0xd360_fc00+lo*32);
+    do word32(0x0b00_0000+hi*33);
+    word32(0x2a00_03e0+lo*65537);
+}
+// Keep 32 checkpoints with an accumulator, or 64 without one.
+// The timestamp is strictly positive. A collision can evict a candidate,
+// but a jump requires equality of the complete word and the index phase.
+// No state or user data survives a new invocation of the loop.
+armPinCycleHead(index,bound,wide) = {
+    state = mem[Window.state];
+    lo = mem[Window.low];
+    hi = mem[Window.high];
+    // Omit both sum limbs when there is no independent reduction.
+    // The stack footprint stays fixed regardless of the trip count.
+    compact = lo == 0;
+    parity = mem[Window.reduction] == 94;
+    // W0..W5 are volatile at the back edge. Role frames start at W6.
+    // One 512-byte allocation, restored before the normal exit.
+    // A failed access terminates the process at the usual bounds trap.
+    do word32(0x5280_0400);
+    do word32(0xa9bf_7fff);
+    do word32(0x7100_0400);
+    do word32(0x54ff_ffc1);
+    when wide != 0 { do word32(0x2a00_03e0+lo*65537); }
+    enterAt = position(); do word32(0);
+    check = position();
+    when wide != 0 { do armPinCycleFlush(); }
+    do word32(0x4a40_4000 + state*65568);
+    do armLiteral(1,0x9e37_79b1);
+    do word32(0x1b01_7c00);
+    when compact { do word32(0x531a_7c00); do word32(0x8b20_0fe4); }
+    when !compact { do word32(0x531b_7c00); do word32(0x8b20_13e4); }
+    do word32(0x2940_0480);
+    emptyAt = position(); do word32(0);
+    do word32(0x6b00_003f + state*65536);
+    equalAt = position(); do word32(0);
+    // Thin the sample as the traversal grows. For index 2^k..2^(k+1)
+    // replace at multiples of 2^(k-4) or 2^(k-6) for the larger
+    // table. Never replace at a different phase.
+    do word32(0x5ac0_1001 + index*32);
+    mask = { compact => 0x01ff_ffff; 0x07ff_ffff; };
+    do armLiteral(0,mask);
+    do word32(0x1ac1_2400);
+    do word32(0x6a00_001f + index*65536);
+    resumeAt = position(); do word32(0);
+    do image32(emptyAt,0x3400_0000+(position()-emptyAt)*8);
+    do word32(0x2900_0080+index+state*1024);
+    when lo != 0 and hi == 0 { do word32(0xb900_0880+lo); }
+    when hi != 0 { do word32(0x2901_0080+lo+hi*1024); }
+    savedAt = position(); do word32(0);
+    do image32(equalAt,0x5400_0000+(position()-equalAt)*8);
+    // m is the matched index. With P=index-m and K=(bound-1-m)/P,
+    // the desired last input is at U=bound-1-K*P in [m,index).
+    // W2=K, W3=U. Always run the final iteration for all live-outs.
+    do word32(0x4b00_0001+index*32);
+    do word32(0x5100_0403+bound*32);
+    do word32(0x4b00_0062);
+    do word32(0x1ac1_0842);
+    do word32(0x1b02_8c23);
+    do word32(0x1b02_7c20+index);
+    when lo != 0 {
+        do word32(0x2941_0480);
+        delta = { parity => 0x4a00_0000; 0x6b00_0000; };
+        do word32(delta+lo*33);
+        when hi != 0 { do word32(0x5a01_0000+hi*33); }
+    }
+    // Find the largest saved t <= U. The matching cell guarantees
+    // m <= t. Resume at t+K*P with sum(t)+K*(sum(index)-sum(m)).
+    do word32(0x5280_0000+state);
+    do word32(0x9100_03e1);
+    cells = { compact => 64; 32; };
+    do armLiteral(5,cells);
+    search = position();
+    do word32(0xb940_0020);
+    do word32(0x6b03_001f);
+    do word32(0x5400_00a8);
+    do word32(0x6b00_001f+state*65536);
+    do word32(0x5400_0069);
+    do word32(0x2a00_03e0+state);
+    do word32(0xaa01_03e4);
+    inc = { compact => 0x9100_2021; 0x9100_4021; };
+    do word32(inc);
+    do word32(0x7100_04a5);
+    do word32(0x5500_0001-(position()-search)*8);
+    do word32(0x2940_0080+state*1024);
+    do word32(0x0b00_0000+index*33);
+    when lo != 0 {
+        do word32(0x2941_0480);
+        // XOR only needs the parity of K. A wrapping subtraction
+        // uses the same modular delta as a wrapping addition.
+        when parity {
+            do word32(0x3700_0042); do word32(0x5280_0000+lo);
+            do word32(0x4a00_0000+lo*33);
+        }
+        when hi == 0 and !parity { do word32(0x1b02_0000+lo*33); }
+        when hi != 0 {
+            do word32(0x1b02_0400+hi*33);
+            do word32(0x9ba2_0000+lo*32);
+            do word32(0xd360_fc01);
+            do word32(0x2a00_03e0+lo);
+            do word32(0x0b01_0000+hi*33);
+        }
+    }
+    do image32(enterAt,0x1400_0000+(position()-enterAt)/4);
+    do image32(savedAt,0x1400_0000+(position()-savedAt)/4);
+    do image32(resumeAt,0x5400_0001+(position()-resumeAt)*8);
+    check;
+}
+armPinWinWrite(index,bound,at,exit) = {
+    // If the first action in every iteration is a check of the
+    // induction variable, run only the in-bounds prefix. The original
+    // upper bound remains live. Check it at the end, so earlier writes
+    // and guarded exits still happen before a possible failing access.
+    last = mem[DoubleFrame.code:le32];
+    first = DoubleFrame.first;
+    check = mem[first:le32];
+    literal = (check & 0xff80_03ff) == 0x7100_001f + index*32;
+    register = (check & 0xffe0_ffff) == 0x6b00_001f + index*32;
+    slotAt = {
+        last < first+24 or mem[first+4:le32] != Window.fault or !(literal or register) => 0;
+        armPinWinSlot(4,0);
+    };
+    clipped = slotAt != 0;
+    count = mem[Window.count];
+    each i < count {
+        p = Window.entries + 12*i;
+        mode = mem[p];
+        r = mem[p+1];
+        x = mem[p+4:le32];
+        when mode == 0 and mem[p+3] != 0 and mem[8484:le32] == 0 and !armPinned(x) { do armLocal(103,x,r); }
+        when mode == 1 and r != 19 { do armAddress(r,x); }
+        when mode == 2 and r != 31 { do armLiteral(r,x); }
+        when mode == 3 { do armAddress(r,x); do word32(0xb940_0000 + r*33); }
+    }
+    cmp = 0x6b00_001f + bound*65536 + index*32;
+    do word32(cmp);
+    empty = position(); do word32(0);
+    effective = {
+        !clipped => bound;
+        dst = mem[slotAt+1];
+        source = {
+            register => (check >> 16) & 31;
+            n = (check >> 10) & 4095;
+            shift = { (check & 0x0040_0000) != 0 => 12; 0; };
+            do armLiteral(dst,n << shift);
+            dst;
+        };
+        do word32(0x6b00_001f + bound*65536 + source*32);
+        do word32(0x1a80_3000 + bound*65536 + source*32 + dst);
+        dst;
+    };
+    loopCmp = 0x6b00_001f + effective*65536 + index*32;
+    when clipped { do word32(loopCmp); do word32(0); }
+    bits = { clipped => 0; armPinCyclePlan(at,exit); };
+    wide = { bits == 0 => 0; armPinCycleWide(last); };
+    anchor = { bits == 0 => 0; armPinCycleHead(index,bound,wide); };
+    start = { clipped => first+8; first; };
+    loopAt = position();
+    side = mem[Window.side:le32];
+    extra = { side != 0 => 4; 0; };
+    branchAt = loopAt + (last-wide-start);
+    suffix = { clipped => 8; wide != 0 => 28; bits != 0 => 16; 0; };
+    tail = branchAt + 16 + extra + suffix;
+    trapCell = windowHandler();
+    prior = mem[trapCell:le32];
+    localTrap = prior == 0 or tail-prior > 0x10_0000;
+    trapAt = { localTrap => tail; prior; };
+    when clipped { do image32(loopAt-4,0x5400_0002 + ((trapAt -% (loopAt-4)) & 0x1f_fffc)*8); }
+    each i in start/4..(last-wide)/4 {
+        w = mem[4*i:le32];
+        when w == Window.fault { do word32(0x5400_0002 + ((trapAt -% position()) & 0x1f_fffc)*8); }
+        when w != Window.fault { do word32(w); }
+    }
+    when side != 0 { do word32(0); }
+    do word32(0x1100_0400 + index*33);
+    do word32(loopCmp);
+    when bits == 0 { do word32(0x5500_0003 - (position()-loopAt)*8); }
+    when bits != 0 {
+        do word32(0x5400_0082);
+        do word32(0x7200_001f + (bits-1)*1024 + index*32);
+        do word32(0x5500_0001 - (position()-loopAt)*8);
+        do word32(0x1800_0000 - (position()-anchor)/4);
+        do word32(0x9108_03ff);
+        when wide != 0 { do armPinCycleFlush(); }
+    }
+    when clipped {
+        do word32(cmp);
+        do word32(0x5400_0003 + ((trapAt -% position()) & 0x1f_fffc)*8);
+    }
+    when localTrap and mem[Window.traps] != 0 {
+        done = position(); do word32(0);
+        mem[trapCell:le32] -> position();
+        do word32(0x5280_08e0);
+        do armExit();
+        do image32(done,0x1400_0000 + (position()-done)/4);
+    }
+    do armPinWinSave(count);
+    do image32(empty,0x5400_0002 + (position()-empty)*8);
+    when side != 0 {
+        // Both the empty path and a normal completion have HS from
+        // the index comparison. Local stores preserve NZCV. On a hit
+        // resume the original code with the current index unchanged.
+        do armBranch(at,exit,0x5400_0002);
+        do image32(branchAt,0x5400_0000 + mem[Window.condition] + (position()-branchAt)*8);
+        do armPinWinSave(count);
+    }
+    0;
+}
+armPinWindow(at,cur) = {
+    mem[8484:le32] >= 9 or mem[8705] != 0 or mem[8700:le32] != 4 or at + 50 >= here() or opcode(at+5) != 103
+        or !scanOp(at,2,60,0) or opcode(at+15) != 90 => false;
+    end = operand(at+5);
+    exit = operand(at+15);
+    end == cur or cur == 0 or cur > 128 or end == 0 or end > 134
+        or exit < at+50 or exit > here() or exit > at+760
+        or !scanOp(exit-10,0,65,256+cur) or !scanOp(exit-10,1,74,at) => false;
+    // Either cache a full straight-line body or the prefix that
+    // branches directly to the induction update on a false guard.
+    // The unconsumed suffix still owns its labels and original back edge.
+    branch [p=at+20] = {
+        p >= exit-10 => 0;
+        opcode(p) == 90 => p;
+        next p+5;
+    };
+    // Only a fully verified choice may consume internal labels.
+    // Reject any incoming edge to the body, even from after the loop.
+    choice = branch != 0 and operand(branch) != exit-10;
+    side = { choice => 0; branch; };
+    side != 0 and (side <= at+30 or side >= exit-15 or operand(side) != exit-10) => false;
+    stopAt = { side != 0 => side+5; exit; };
+    when choice {
+        branch+15 >= exit-10 or opcode(branch+15) != 74 => false;
+        mem[Flow.visits:le32] -> 1024;
+        !flowClosed(at+5,exit-5) => false;
+    }
+    when !choice {
+        each i in 1..(stopAt-at)/5 { mem[labelBase()+4+at+5*i] == 1 => false; }
+    }
+    mem[Window.side:le32] -> side;
+    mem[Window.count] -> 0;
+    mem[Window.role] -> 0;
+    mem[Window.outputBase] -> 0;
+    mem[Window.nextReg] -> 5;
+    when mem[8484:le32] == 0 {
+        each j in 4..(stopAt-at)/5 {
+            p = at+5*j;
+            when opcode(p) == 99 and mem[Window.role] == 0 {
+                shape = operand(operand(p));
+                when shape >= 265 and shape <= 290 { mem[Window.role] -> 2; }
+            }
+            when opcode(p) == 99 and operand(operand(p)) == 768 {
+                mem[Window.role] -> 1;
+                mem[Window.nextReg] -> 6;
+            }
+        }
+    }
+    mem[Window.reads] -> 0;
+    mem[Window.writes] -> 0;
+    mem[Window.traps] -> 0;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    a = armPinWinSlot(0,cur);
+    b = armPinWinSlot(0,end);
+    mem[a+2] -> 1;
+    mem[a+3] -> 1;
+    mem[b+3] -> 1;
+    // Prove that every entry traverses both initializers, even in a
+    // loop nested under a conditional. A dynamic limit simply retains
+    // the normal checks. Bound the extra scan for large functions.
+    when side == 0 and at >= mem[8472:le32]+25 and opcode(at-20) == 105 and scanOp(at-5,0,115,cur) {
+        // 'each i < n' stores its limit before the zero. An explicit
+        // range first pushes both endpoints and then assigns both.
+        literal = {
+            scanOp(at-15,0,115,end) and opcode(at-10) == 105 => operand(at-20);
+            opcode(at-15) == 105 and scanOp(at-10,0,115,end) => operand(at-15);
+            0;
+        };
+        mem[Flow.visits:le32] -> 1024;
+        when literal != 0 and flowClosed(at-15,exit-5) {
+            mem[a+8:le32] -> literal-1;
+            mem[b+8:le32] -> literal;
+        }
+    }
+    planEnd = { side == 0 => exit-10; side; };
+    !armPinWinPlan(at+20,planEnd,cur,end) => false;
+    do armPinWinWrite(mem[a+1],mem[b+1],at,exit);
+    do combine((stopAt-at)/5-1);
+    true;
+}

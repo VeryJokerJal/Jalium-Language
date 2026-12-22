@@ -1,0 +1,42 @@
+// Both ways to change the plan must preserve the total and the reserve.
+object Plan(build, review, spare) {
+    edit {
+        keep build + review + spare else fail 41;
+        spare < 5 => fail 42;
+    }
+
+    available() = spare;
+    assigned() = build + review;
+
+    split(a, b, rest)? -> {
+        build -> a, review -> b, spare -> rest;
+    }
+    grant(n)? -> {
+        n > spare => fail 43;
+        build -> build + n, spare -> spare - n;
+    }
+}
+
+main noalloc = {
+    plan := Plan(60, 30, 10);
+    print plan.grant(4)?.available();
+    print plan.available();
+
+    wrong = {
+        edit plan.split(65, 30, 6) catch code => code;
+        0;
+    };
+    print wrong;
+
+    low = {
+        edit plan.grant(6) catch code => code;
+        0;
+    };
+    print low;
+    print plan.available();
+
+    edit plan.grant(4)?;
+    print plan.assigned();
+    print plan.available();
+    0;
+}

@@ -1,0 +1,266 @@
+
+    // Collection descriptors are unique owners. A Lens borrows one storage
+    // generation, never an address into a block that might move.
+    record Pack(key);
+    record Lens(key,stamp);
+    _eye(key) noalloc = Lens(key,storageArena[key+2]);
+    _view(v:Lens)? noalloc = {
+        storageArena[v.key]==0 or storageArena[v.key+2]!=v.stamp => fail 78;
+        _base(v.key);
+    }
+    // Header: kind, fixed flag, capacity, live count, ring head.
+    // Kinds 1..5: list, stack, queue, dictionary, set. The high bits
+    // select u32, Shared, BigInt or Decimal. Dictionary keys are u32.
+    _kind(p) noalloc = storageArena[p]&7;
+    _refs(p) noalloc = storageArena[p]>=8;
+    _count(p) noalloc = storageArena[p+3];
+    _cap(p) noalloc = storageArena[p+2];
+    _unit(p) noalloc = { _kind(p)==4 => 2; 1; }
+    _checkPack(p,tag)? noalloc = {
+        storageArena[p]!=tag => fail 65;
+        p;
+    }
+    _extent(tag,n)? noalloc = {
+        stride = { (tag&7)==4 => 4; (tag&7)==5 => 3; 1; };
+        n>(storageArena.size-5)/stride => fail 77;
+        5+n*stride;
+    }
+    _pos(p,i) noalloc = {
+        _kind(p)==3 => p+5+(storageArena[p+4]+i)%_cap(p);
+        p+5+i*_unit(p);
+    }
+    _value(p,i) noalloc = _pos(p,i)+_unit(p)-1;
+    _retain(p,v) noalloc = { _refs(p) => _inc(v); v; }
+    _release(p,v) noalloc = { _refs(p) => _del(v); 0; }
+
+    // A dense array gives deterministic insertion order. Hash buckets store
+    // index+1 so every u32 (including zero) is a valid key. A shared set
+    // compares all immutable words. Handles and hashes are never identities.
+    _buckets(p) noalloc = p+5+_cap(p)*_unit(p);
+    _hash(p,k) noalloc = {
+        _kind(p)!=5 or !_refs(p) => k;
+        // Numbers have canonical sign, scale and coefficient, but their
+        // backing blocks can have different amounts of unused space.
+        src = _base(k);
+        n = { storageArena[p]==13 => _length(k); 3+_len(_digits(k)); };
+        h := 0;
+        each i<n { h -> h *% 31 +% storageArena[src+i]; }
+        h;
+    }
+    _equalKey(p,a,b) noalloc = {
+        a==b => true;
+        _kind(p)!=5 => false;
+        storageArena[p]>13 => _order(a,b)==1;
+        storageArena[p]!=13 or _length(a)!=_length(b) => false;
+        x = _base(a);
+        y = _base(b);
+        each i<_length(a) { storageArena[x+i]!=storageArena[y+i] => false; }
+        true;
+    }
+    // At least half the buckets are empty. Call only for positive capacity.
+    _bucket(p,k) noalloc [i=_hash(p,k)%(2*_cap(p))] = {
+        slot = _buckets(p)+i;
+        index = storageArena[slot];
+        index==0 or _equalKey(p,storageArena[_pos(p,index-1)],k) => slot;
+        next (i+1)%(2*_cap(p));
+    }
+    _findKey(p,k) noalloc = {
+        _count(p)==0 => 0;
+        storageArena[_bucket(p,k)];
+    }
+    _indexPack(p) noalloc = {
+        _kind(p)<4 => 0;
+        start = _buckets(p);
+        each i<2*_cap(p) { storageArena[start+i] -> 0; }
+        each i<_count(p) {
+            slot = _bucket(p,storageArena[_pos(p,i)]);
+            storageArena[slot] -> i+1;
+        }
+        0;
+    }
+    _openPack(p,tag,fixed,n) noalloc = {
+        storageArena[p] -> tag;
+        storageArena[p+1] -> fixed;
+        storageArena[p+2] -> n;
+        storageArena[p+3] -> 0;
+        storageArena[p+4] -> 0;
+        0;
+    }
+    _pack(tag,fixed,n)? = {
+        key = _make(_extent(tag,n)?)?;
+        p = _base(key);
+        do _openPack(p,tag,fixed,n);
+        do _indexPack(p);
+        Pack(key);
+    }
+    _dropItems(p) noalloc = {
+        when _refs(p) {
+            each i<_count(p) { do _del(storageArena[_value(p,i)]); }
+        }
+        0;
+    }
+    _empty(p) noalloc = {
+        do _dropItems(p);
+        storageArena[p+3] -> 0;
+        storageArena[p+4] -> 0;
+        _indexPack(p);
+    }
+    _cut(key) noalloc = {
+        key==0 => 0;
+        do _dropItems(_base(key));
+        _del(key);
+    }
+    // Copy in logical order, linearising a wrapped queue. A relocation
+    // transfers references, while an independent copy retains them.
+    _transfer(dst,src,retain:bool) noalloc = {
+        each i<_count(src) {
+            from = _pos(src,i);
+            to = _pos(dst,i);
+            each j<_unit(src) { storageArena[to+j] -> storageArena[from+j]; }
+            when retain and _refs(src) { do _inc(storageArena[_value(src,i)]); }
+        }
+        storageArena[dst+3] -> _count(src);
+        _indexPack(dst);
+    }
+    _reserve(key,need)? = {
+        src = _base(key);
+        need<=_cap(src) => src;
+        storageArena[src+1]!=0 => fail 75;
+        n = _max(need,2*_cap(src));
+        size = _extent(storageArena[src],n)?;
+        block = _new(size)?;
+        dst = block+2;
+        do _openPack(dst,storageArena[src],0,n);
+        do _transfer(dst,src,false);
+        old = storageArena[key+1];
+        storageArena[key+1] -> block;
+        storageArena[key+2] -> storageArena[2];
+        storageArena[key+3] -> size;
+        do _free(old);
+        dst;
+    }
+    _copyWithin(key,v:Lens)? noalloc = {
+        src = _view(v)?;
+        dst = _checkPack(_base(key),storageArena[src])?;
+        src==dst => 0;
+        _count(src)>_cap(dst) => fail 75;
+        do _empty(dst);
+        _transfer(dst,src,true);
+    }
+    _copyPack(key,v:Lens)? = {
+        src = _view(v)?;
+        do _checkPack(_base(key),storageArena[src])?;
+        do _reserve(key,_count(src))?;
+        _copyWithin(key,v)?;
+    }
+    // The copy statement branches on this status, including its else arm.
+    _dup(key,v:Lens) = _copyPack(key,v) catch error=>error;
+    _clonePack(v:Lens)? = {
+        src = _view(v)?;
+        result = _pack(storageArena[src],storageArena[src+1],_cap(src))?;
+        do _transfer(_base(result.key),src,true);
+        result;
+    }
+
+    _item(v:Lens,tag,index)? noalloc = {
+        p = _checkPack(_view(v)?,tag)?;
+        index>=_count(p) => fail 66;
+        _retain(p,storageArena[_value(p,index)]);
+    }
+    _top(v:Lens,tag)? noalloc = {
+        p = _checkPack(_view(v)?,tag)?;
+        _count(p)==0 => fail 66;
+        _item(v,tag,_count(p)-1)?;
+    }
+    _overwrite(p,index,value)? noalloc = {
+        index>=_count(p) => fail 66;
+        at = _value(p,index);
+        old = storageArena[at];
+        storageArena[at] -> _retain(p,value);
+        do _release(p,old);
+        _count(p);
+    }
+    _place(p,index,k,value)? noalloc = {
+        n = _count(p);
+        index>n => fail 66;
+        n==_cap(p) => fail 75;
+        each j<n-index { storageArena[_pos(p,n-j)] -> storageArena[_pos(p,n-1-j)]; }
+        when _kind(p)==4 { storageArena[_pos(p,index)] -> k; }
+        storageArena[_value(p,index)] -> _retain(p,value);
+        when _kind(p)>=4 {
+            slot = _bucket(p,k);
+            storageArena[slot] -> index+1;
+        }
+        storageArena[p+3] -> n+1;
+        n+1;
+    }
+    _insertPack(key,tag,index,value)? = {
+        p = _checkPack(_base(key),tag)?;
+        index>_count(p) => fail 66;
+        dst = _reserve(key,_count(p)+1)?;
+        _place(dst,index,0,value)?;
+    }
+    // Removal transfers a shared element to the caller. Set deletion
+    // explicitly releases it since its public result is a boolean.
+    _erase(p,index)? noalloc = {
+        n = _count(p);
+        index>=n => fail 66;
+        removed = storageArena[_value(p,index)];
+        when _kind(p)==3 {
+            storageArena[p+4] -> (storageArena[p+4]+1)%_cap(p);
+        }
+        when _kind(p)!=3 {
+            each i in index+1..n {
+                at = _pos(p,i);
+                stride = _unit(p);
+                each j<stride { storageArena[at-stride+j] -> storageArena[at+j]; }
+            }
+        }
+        storageArena[p+3] -> n-1;
+        do _indexPack(p);
+        removed;
+    }
+    _popPack(p)? noalloc = {
+        _count(p)==0 => fail 66;
+        _erase(p,_count(p)-1)?;
+    }
+    _lookup(p,k)? noalloc = {
+        slot = _findKey(p,k);
+        slot==0 => fail 66;
+        slot-1;
+    }
+    _discardPack(p,k)? noalloc = {
+        slot = _findKey(p,k);
+        slot==0 => false;
+        value = _erase(p,slot-1)?;
+        do _release(p,value);
+        true;
+    }
+    _putWithin(p,k,value,unique:bool)? noalloc = {
+        slot = _findKey(p,k);
+        slot==0 => _place(p,_count(p),k,value)?;
+        unique => fail 65;
+        _overwrite(p,slot-1,value)?;
+    }
+    _putPack(key,tag,k,value,unique:bool)? = {
+        p = _checkPack(_base(key),tag)?;
+        _findKey(p,k)!=0 => _putWithin(p,k,value,unique)?;
+        dst = _reserve(key,_count(p)+1)?;
+        _place(dst,_count(dst),k,value)?;
+    }
+    _addWithin(p,value)? noalloc = {
+        _findKey(p,value)!=0 => false;
+        do _place(p,_count(p),value,value)?;
+        true;
+    }
+    _addPack(key,tag,value)? = {
+        p = _checkPack(_base(key),tag)?;
+        _findKey(p,value)!=0 => false;
+        dst = _reserve(key,_count(p)+1)?;
+        do _place(dst,_count(dst),value,value)?;
+        true;
+    }
+    _keyAt(p,index)? noalloc = {
+        index>=_count(p) => fail 66;
+        storageArena[_pos(p,index)];
+    }

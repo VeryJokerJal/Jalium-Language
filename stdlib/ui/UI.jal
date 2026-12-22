@@ -1,0 +1,22 @@
+module UI {
+    use Tasks;
+    use System;
+    // The same registry works for embedded hosts with multiple surfaces.
+    open(edit windows:[u32],id)? noalloc = {
+        id==0 => fail System.invalid;
+        each key in windows { key==id => fail System.exists; }
+        each i<windows.size {
+            when windows[i]==0 { windows[i] -> id; true => i; }
+        }
+        fail System.exhausted;
+    }
+    close(edit windows:[u32],id)? noalloc = {
+        id==0 => fail System.invalid;
+        each i<windows.size {
+            when windows[i]==id { windows[i] -> 0; true => i; }
+        }
+        fail System.closed;
+    }
+    tick(edit jobs:[u32],now)? noalloc = Tasks.poll(edit jobs,now)?;
+    cancel(edit jobs:[u32],key)? noalloc = Tasks.cancel(edit jobs,key)?;
+}

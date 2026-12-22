@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Bootstrap J0, JAS and both compilers. With --from, the other architecture
+# supplies only its matching native compiler. The rest is rebuilt locally.
+export LC_ALL=C
+set -euo pipefail
+usage() { echo 'Usage: bootstrap/self [--replace] [--from MATCHING_COMPILER]' >&2; exit 64; }
+from=; replace=
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --replace) [[ -z "$replace" ]] || usage; replace=--replace ;;
+        --from)
+            [[ $# -ge 2 && -z "$from" && -n "$2" ]] || usage
+            from=$2; shift
+            if [[ "$from" != /* ]]; then from="$PWD/$from"; fi ;;
+        *) usage ;;
+    esac
+    shift
+done
+cd "$(dirname "$0")/.."
+. bootstrap/products.sh
+case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) tag=m ;;
+    Darwin/x86_64) tag=d ;;
+    Linux/x86_64) tag=l ;;
+    Linux/aarch64|Linux/arm64) tag=a ;;
+    *) echo 'Unsupported bootstrap host' >&2; exit 69 ;;
+esac
+source_bytes() {
+    if [[ "$1" == compiler/self ]]; then cat compiler/self/*.jal; else cat "$1"; fi
+}
+compile_source() {
+    { cat bin/jalc.j0; printf '\0%s' "$2"; source_bytes "$3"; } | "$1"
+}
+compile_machine() {
+    compile_source "$1" "$2" runtime/j0.jal
+}
+produce() {
+    if [[ -n "$from" ]]; then
+        { printf '%s' "$1"; source_bytes "$2"; } | "$from"
+    else
+        compile_source bin/j0 "$1" "$2"
+    fi
+}
+assemble_seed() {
+    cat compiler/{frontend,answers,relations,native,arm64,x64,elf-pe,wasm,macho}.jas | bin/jas
+}
+if [[ -n "$from" ]]; then
+    [[ -f "$from" && -x "$from" ]] || { echo 'Need an executable Jalium compiler' >&2; exit 66; }
+    produce "$tag" compiler/self | cmp - "$from" || {
+        echo 'The supplied compiler does not rebuild itself from this source tree' >&2
+        exit 65
+    }
+    mkdir -p bin
+else
+    bootstrap/build ${replace:+"$replace"}
+fi
+write_product bin/j0-self executable produce "$tag" runtime/j0.jal
+write_product bin/jas executable produce "$tag" compiler/assembler.jal
+write_product bin/j0.wasm module produce b runtime/j0.jal
+write_product bin/jalc executable produce "$tag" compiler/self
+write_product bin/jalc.wasm module produce b compiler/self
+if [[ -n "$from" ]]; then
+    bin/jas < compiler/assembler.jas | cmp - bootstrap/assembler.j0
+    write_product bin/jalc.j0 program assemble_seed
+fi
+# Invoke the newly built compiler directly. No seed or J0 bytecode in this path.
+direct_compile() {
+    { printf '%s' "$1"; source_bytes "$2"; } | bin/jalc
+}
+# Refresh an already installed system-mode compiler without adding a
+# product to clean bootstraps. Keep the same replacement policy.
+if [[ -e bin/system-jalc || -L bin/system-jalc ]]; then
+    write_product bin/system-jalc executable direct_compile Rj compiler/self
+fi
+for pass in 1 2; do
+    bin/jas < compiler/assembler.jas | cmp - bootstrap/assembler.j0
+    assemble_seed | cmp - bin/jalc.j0
+    { cat bootstrap/assembler.j0; printf '\0'; cat compiler/assembler.jas; } |
+        bin/j0-self | cmp - bootstrap/assembler.j0
+    { cat bootstrap/assembler.j0; printf '\0'; cat compiler/{frontend,answers,relations,native,arm64,x64,elf-pe,wasm,macho}.jas; } |
+        bin/j0-self | cmp - bin/jalc.j0
+    compile_source bin/j0-self "$tag" compiler/self | cmp - bin/jalc
+    compile_machine bin/j0-self "$tag" | cmp - bin/j0-self
+    compile_machine bin/j0-self b | cmp - bin/j0.wasm
+    direct_compile "$tag" compiler/self | cmp - bin/jalc
+    direct_compile b compiler/self | cmp - bin/jalc.wasm
+    if [[ -f bin/system-jalc ]]; then direct_compile Rj compiler/self | cmp - bin/system-jalc; fi
+    direct_compile "$tag" runtime/j0.jal | cmp - bin/j0-self
+    direct_compile "$tag" compiler/assembler.jal | cmp - bin/jas
+    direct_compile b runtime/j0.jal | cmp - bin/j0.wasm
+    echo "Jalium pass $pass: J0, assembler, seed compiler and both self-hosted compilers match"
+done

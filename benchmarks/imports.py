@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Compare whole and explicit Std imports on a macOS or Linux host. Images stay in pipes."""
+import argparse
+from hashlib import sha256
+import json
+from pathlib import Path
+import statistics
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "benchmarks"), str(ROOT / "tools")]
+import compare
+import measure
+from wire import matrix
+
+# Exercise native image interpreters and Wasm outside the timed interval.
+# The system target carries a Wasm module inside its desktop launch script.
+RUN = r"""
+import {readFileSync} from "node:fs"
+import {machine} from "./tests/isa/host.mjs"
+import {strict as assert} from "node:assert"
+const [target,bytes,expected]=process.argv.slice(1)
+let image=readFileSync(0)
+const input=Buffer.from(bytes,"hex")
+if(target==="macos-system"){
+  const payload=/initWithBase64EncodedStringOptions\("([A-Za-z0-9+/]+=*)",0\)/.exec(image.toString())
+  assert(payload)
+  image=Buffer.from(payload[1],"base64")
+}
+if(target==="wasm32"||target==="macos-system"){
+  const out=[]
+  let index=0
+  const env={read:()=>input[index++]??256, write:n=>out.push(n&255)}
+  const instance=new WebAssembly.Instance(new WebAssembly.Module(image),{env})
+  assert.equal(instance.exports.main(),0)
+  assert.equal(Buffer.from(out).toString(),expected)
+}else{
+  const result=machine(target,image)(input,{chunk:1,maxSteps:30000000})
+  assert.equal(result.status,0)
+  assert.equal(result.stdout.toString(),expected)
+}
+"""
+
+
+def program(name, lines):
+    # Match package order so the development linker sees the same frame order.
+    if name == "core":
+        src = (ROOT / "examples/standard/core/main.jal").read_bytes()
+        names = ("Collections", "IO.Console", "Convert", "Math", "Memory", "Text")
+        return src, names, b"3\n42\n7\n", "42\n"
+    src, answer = measure.project_source(lines, True, objects=name == "objects",
+                                          proposals=name == "proposals", reels=name == "reels")
+    before, marker, end = src.rpartition(b"main = { print ")
+    if not marker or not end.endswith(b"; 0; }\n"):
+        raise ValueError("unexpected application entry")
+    call = end.split(b";", 1)[0]
+    src = (before + b'main = { n = Convert.parseU32("5")?; do Console.writeU32(Math.max(n, ' +
+           call + b')); 0; }\n')
+    if src.count(b"\n") != lines or b"(read)" not in call:
+        raise ValueError("line count or runtime input changed")
+    return src, ("IO.Console", "Convert", "Math"), b"\x07", str(max(5, answer))
+
+
+def build(compiler, request):
+    start = time.perf_counter_ns()
+    child = compare.measured_process([compiler], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    with child.stdin as stream:
+        stream.write(request)
+    with child.stdout as stream:
+        image = stream.read()
+    try:
+        peak = compare.finish(child)
+    except RuntimeError as exc:
+        raise RuntimeError(image[:300]) from exc
+    return image, dict(ms=(time.perf_counter_ns()-start)/1e6, peak_bytes=peak)
+
+
+def sources(src, names):
+    prefixes = {"explicit": "".join("use Std."+name+";" for name in names).encode(),
+                "group": b"use Std;", "star": b"use Std.*;"}
+    return {key: prefix+src for key, prefix in prefixes.items()}
+
+
+def test(compiler, header, case, target, release, rounds):
+    src, names, data, expected = case
+    tag = (b"R" if release else b"") + measure.TAGS[target]
+    units = sources(src, names)
+    inputs = {key: header + tag + unit for key, unit in units.items()}
+    reference = None
+    samples = {key: [] for key in inputs}
+    keys = list(inputs)
+    for iteration in range(rounds):
+        for key in keys:
+            image, sample = build(compiler, inputs[key])
+            sample["image_sha256"] = sha256(image).hexdigest()
+            samples[key].append(sample)
+            if reference is None:
+                reference = image
+            elif image != reference:
+                raise RuntimeError(f"{target} {release=} {key} image differs from explicit imports")
+        keys = keys[1:] + keys[:1]
+    execute(target, reference, data, expected)
+    return dict(target=target, release=release, lines=src.count(b"\n"), expected=expected,
+                source_sha256={k: sha256(v).hexdigest() for k, v in units.items()},
+                input_sha256=sha256(data).hexdigest(), image_bytes=len(reference), image_sha256=sha256(reference).hexdigest(),
+                median_ms={k: statistics.median(s["ms"] for s in group) for k, group in samples.items()},
+                samples=samples)
+
+
+def execute(target, image, data, expected):
+    subprocess.run(["node", "--input-type=module", "-e", RUN, target, data.hex(), expected],
+                   cwd=ROOT, input=image, check=True, timeout=120)
+
+
+def sessions(header, case, target, count):
+    src, names, data, answer = case
+    unit = sources(src, names)["group"]
+    _, _, baseline = matrix.build(header + measure.TAGS[target], unit)
+    for kind, edit in (("local", measure.local_edits), ("public", measure.project_edits)):
+        changes = list(edit(unit, count))
+        session, final, image = matrix.edit_session(
+            target, unit, baseline, ((offset, value) for offset, value, _ in changes), package=header)
+        expected = str(max(5, (int(answer) + changes[-1][2]) & 0xffffffff))
+        execute(target, image, data, expected)
+        yield dict(target=target, kind=kind, lines=unit.count(b"\n"), expected=expected,
+                   source_sha256=sha256(unit).hexdigest(), final_sha256=sha256(final).hexdigest(),
+                   input_sha256=sha256(data).hexdigest(), image_sha256=sha256(baseline).hexdigest(),
+                   session=session)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    targets = [key for key in measure.TAGS if key != "check"]
+    parser.add_argument("--target", choices=targets+["all"], default=compare.target())
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--rounds", type=int, default=3)
+    group.add_argument("--edits", type=int, help="measure this many local and public edits with use Std;")
+    parser.add_argument("--require-limits", action="store_true")
+    args = parser.parse_args()
+    if args.rounds < 1:
+        parser.error("positive rounds required")
+    if args.edits is not None and not 1 <= args.edits <= 5039:
+        parser.error("expected 1..5039 edits")
+    compiler = ROOT / "bin/jalc"
+    identity = sha256(compiler.read_bytes()).hexdigest()
+    lib = (ROOT / "stdlib/Std.jalpkg").read_bytes()
+    header = b"S%d\n" % len(lib) + lib
+    failed = False
+    projects = measure.PROJECTS if args.edits else (*measure.PROJECTS, "core")
+    for name in projects:
+        case = program(name, 100_000)
+        for target in targets if args.target == "all" else [args.target]:
+            if args.edits:
+                rows = sessions(header, case, target, args.edits)
+            else:
+                rows = (test(compiler, header, case, target, release, args.rounds) for release in (False, True))
+            for row in rows:
+                row.update(project=name, compiler_sha256=identity, stdlib_sha256=sha256(lib).hexdigest(),
+                           rss_method=compare.rss_method())
+                if args.edits:
+                    session = row["session"]
+                    limit = 10 if row["kind"] == "local" else 100
+                    failed |= (session["ms"]["max"] >= limit or session["open"]["ms"] >= 100
+                               or session["peak_bytes"] > 32*1024*1024 or session["max_idle_bytes"] > 8*1024*1024)
+                else:
+                    failed |= any(s["ms"] >= 100 or s["peak_bytes"] > 32*1024*1024
+                                  for samples in row["samples"].values() for s in samples)
+                print(json.dumps(row), flush=True)
+    if (ROOT / "stdlib/Std.jalpkg").read_bytes() != lib:
+        raise RuntimeError("standard library changed during measurement")
+    if sha256(compiler.read_bytes()).hexdigest() != identity:
+        raise RuntimeError("compiler changed during measurement")
+    return int(failed and args.require_limits)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

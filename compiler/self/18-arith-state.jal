@@ -1,0 +1,45 @@
+// Seed and self front ends have distinct cursor and frame locations.
+nmUncache() = { mem[1160] -> 1; 0; }
+nmRewind(start) = { mem[152:le32] -> start; 0; }
+nmLocation(line) = { mem[136:le32] -> line; 0; }
+nmStatus(tmp) = {
+    !fallible(functionName()) => simple(72);
+    do remember(tmp);
+    do emit(115,tmp);
+    do emit(103,tmp);
+    branch = simple(90);
+    do errorReturn(tmp);
+    do patch(branch);
+    when isWasm() { do simple(69); }
+    0;
+}
+
+// Relocate only instruction addresses. Function numbers, structured
+// depths, frame slots and immediates must remain unchanged.
+nmImage(data:[u8],offset) = {
+    base = here();
+    link = mem[8672:le32];
+    chain [at=link] = {
+        at == 0 => 0;
+        following = operand(at);
+        do fix(at,base + offset);
+        next following;
+    };
+    // Opcode zero is a real no-op left by folded control flow.
+    decode [i=0,value=0,shift=0,code=256] = {
+        i == data.size => 0;
+        digit = data[i] - 48;
+        n = value | ((digit & 31) << shift);
+        digit >= 32 => next i + 1,n,shift + 5,code;
+        code == 256 => next i + 1,0,0,n;
+        arg = { code == 99 or code == 74 or code == 90 or code == 81 or code == 87 => n + base; n; };
+        do emit(code,arg);
+        next i + 1,0,0,256;
+    };
+    decode;
+}
+nmSupport() = {
+    mem[8672:le32] == 0 => 0;
+    isWasm() => nmImage(nmCodeWasm,nmOffsetWasm);
+    nmImage(nmCodeNative,nmOffsetNative);
+}

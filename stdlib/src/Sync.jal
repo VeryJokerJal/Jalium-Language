@@ -1,0 +1,64 @@
+module Sync {
+    use System;
+
+    // A cooperative mutex and a change counter for checking a wakeup.
+    acquire(edit gate:[u32],owner)? noalloc = {
+        gate.size<2 or owner==0 => fail System.invalid;
+        gate[0]==owner => fail System.exists;
+        gate[0]!=0 => fail System.retry;
+        gate[0] -> owner;
+        owner;
+    }
+    notify(edit gate:[u32])? noalloc = {
+        gate.size<2 => fail System.invalid;
+        epoch=gate[1]+%1;
+        gate[1] -> epoch;
+        epoch;
+    }
+    unlock(edit gate:[u32],owner)? noalloc = {
+        gate.size<2 or owner==0 => fail System.invalid;
+        gate[0]!=owner => fail System.denied;
+        gate[0] -> 0;
+        notify(edit gate)?;
+    }
+    changed(gate:[u32],epoch)? noalloc = {
+        gate.size<2 => fail System.invalid;
+        gate[1]!=epoch;
+    }
+    // Fixed FIFO. A closed channel drains queued values before returning EOF.
+    channel(edit queue:[u32])? noalloc = {
+        queue.size<4 => fail System.invalid;
+        queue[0] -> 0;
+        queue[1] -> 0;
+        queue[2] -> 0;
+        queue.size-3;
+    }
+    count(queue:[u32])? noalloc = {
+        queue.size<4 or queue[0]>=queue.size-3 or queue[1]>queue.size-3 => fail System.invalid;
+        queue[1];
+    }
+    send(edit queue:[u32],value)? noalloc = {
+        n=count(queue)?;
+        queue[2]!=0 => fail System.closed;
+        n==queue.size-3 => fail System.retry;
+        at=3+(queue[0]+n)%(queue.size-3);
+        queue[at] -> value;
+        queue[1] -> n+1;
+        n+1;
+    }
+    receive(edit queue:[u32])? noalloc = {
+        n=count(queue)?;
+        n==0 and queue[2]!=0 => fail System.ended;
+        n==0 => fail System.retry;
+        head=queue[0];
+        value=queue[3+head];
+        queue[0] -> (head+1)%(queue.size-3);
+        queue[1] -> n-1;
+        value;
+    }
+    close(edit queue:[u32])? noalloc = {
+        n=count(queue)?;
+        queue[2] -> 1;
+        n;
+    }
+}

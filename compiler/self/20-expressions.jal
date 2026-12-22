@@ -1,0 +1,849 @@
+
+// TCP handles belong to the current application. The OS descriptors are
+// never exposed. JIR 110 consumes three words and pushes a u32 result.
+// Send and receive use checked byte spans, including explicit edit access.
+// After 32 pool globals at 8260. Slot 356 is cleared when a loop index expires.
+tcpUsed() = mem[8388:le32];
+failTcp() = { do location(); print "expected tcp.listen, port, accept, close, poll, recv or send"; stop 65; }
+tcpName(id) = {
+    !word3(id, le"tcp") or kind(id) != 0 => false;
+    at = gap(cursor(), false);
+    mem[at] != '.' or mem[at + 1] == '.' => false;
+    currentModule() == 0 or moduleValue(id) == id;
+}
+tcpOperation(id) = {
+    word4(id, le"port") => 2;
+    word4(id, le"poll") => 5;
+    word4(id, le"recv") => 6;
+    word4(id, le"send") => 7;
+    at = mem[id:le32];
+    head = mem[at:le32];
+    tail = mem[at + 4];
+    when !isWord(mem[at + 5]) {
+        head == le"clos" and tail == 'e' => 4;
+        head == le"erro" and tail == 'r' => 8;
+        head == le"agai" and tail == 'n' => 9;
+    }
+    when !isWord(mem[at + 6]) {
+        head == le"list" and tail == 'e' and mem[at + 5] == 'n' => 1;
+        head == le"acce" and tail == 'p' and mem[at + 5] == 't' => 3;
+    }
+    when !isWord(mem[at + 8]) {
+        low = mem[at + 4:le32];
+        head == le"read" and low == le"able" => 10;
+        head == le"writ" and low == le"able" => 11;
+        head == le"loop" and low == le"back" => 12;
+    }
+    failTcp();
+}
+tcpSpan(op) = {
+    held = mem[496:le32];
+    exclusive = mem[1176:le32];
+    inputs = mem[1184:le32];
+    edits = mem[1188:le32];
+    marker = editArgument();
+    expression() != 5 => failType();
+    expected = { op == 6 => 0x6000_0000; 0x4000_0000; };
+    do passView(expected, 0, marker, 0);
+    finishArguments(held, exclusive, inputs, edits);
+}
+// JIR 110 shares one dispatch entry. Track each family separately so
+// release linking can discard all unused services, including imports.
+socketUsed() = mem[23140:le32] & 1;
+systemUsed() = (mem[23140:le32] >> 1) & 1;
+noteHost(op) = {
+    mem[8388:le32] -> 1;
+    bit = { op >= 8 and op <= 10 => 7; op < 16 => 1; 2; };
+    mem[23140:le32] -> mem[23140:le32] | bit;
+    0;
+}
+// Only available inside a package body. A literal selects a fixed ABI.
+// User code cannot substitute a scalar for a borrowed address pair.
+hostCall() = {
+    do effectCheck();
+    do advance();
+    do need('(');
+    token() != 'N' => failType();
+    op = numberValue();
+    op < 8 or op > 10 and op < 16 or op > 30 => failType();
+    do advance();
+    do need(',');
+    do requireInt(expression());
+    // TCP extension: start(ip,port), pending error(key), shutdownWrite(key).
+    when op < 11 {
+        when op == 8 { do need(','); do requireInt(expression()); }
+        when op != 8 { do emit(105, 0); }
+        do emit(105, 0);
+    }
+    when op >= 16 and op <= 17 or op == 23 or op == 24 or op == 26 or op >= 29 {
+        do need(',');
+        mode = { op == 16 or op == 26 or op == 30 => 7; 6; };
+        do tcpSpan(mode);
+    }
+    when op == 27 {
+        do need(',');
+        do emit(105, 0);
+        do requireInt(expression());
+    }
+    when op > 17 and op < 23 or op == 25 or op == 28 { do emit(105, 0); do emit(105, 0); }
+    do need(')');
+    do noteHost(op);
+    mem[1160] -> 1;
+    do emit(110, op);
+    1;
+}
+tcpCall() = {
+    do advance();
+    do need('.');
+    op = tcpOperation(identifier());
+    do advance();
+    op >= 8 => {
+        value = { op < 10 => 7 -% op; op == 12 => 0x7f00_0001; op - 9; };
+        do emit(105, value);
+        1;
+    }
+    do effectCheck();
+    do need('(');
+    do requireInt(expression());
+    when op == 1 or op == 5 { do need(','); do requireInt(expression()); }
+    when op >= 2 and op <= 4 { do emit(105, 0); }
+    when op <= 4 { do emit(105, 0); }
+    when op == 5 { do need(','); do requireInt(expression()); }
+    when op >= 6 { do need(','); do tcpSpan(op); }
+    do need(')');
+    do noteHost(op);
+    mem[1160] -> 1;
+    do emit(110, op);
+    1;
+}
+
+// Expressions emit values in evaluation order, returning their static type.
+// Calls made before a definition share one chain of unpatched call sites.
+effectCheck() = { mem[8192:le32] != 0 => failRuleEffect(); 0; }
+deferCall(id) = {
+    mem[gap(cursor(), false)] != 40 => failUnknown();
+    when target()=='D' {mem[qSummary(id):le32] -> mem[220:le32];}
+    mem[id + 4:le32] -> 11;
+    mem[id + 8:le32] -> 0;
+    mem[id + 12:le32] -> lineNumber() * 256 + 255;
+    mem[180:le32] -> mem[180:le32] + 1;
+    0;
+}
+unresolved() = {
+    mem[180:le32] == 0 => 0;
+    each i < 16384 {
+        id = 65536 + i * 16;
+        when kind(id) == 11 and flags(id) / 256 < lineNumber() {
+            mem[136:le32] -> flags(id) / 256;
+        }
+    }
+    when target()=='D' {
+        each j<16384 {
+            id=65536+j*16;
+            when kind(id)==11 and flags(id)/256==lineNumber() {
+                mem[220:le32] -> mem[qSummary(id):le32];
+                true=>failUnknown();
+            }
+        }
+    }
+    failUnknown();
+}
+invoke(id, skip, start) = {
+    // A pure call observes its arguments and cannot mutate anything on
+    // the caller's pending write list. The arguments are checked as usual.
+    mem[8192:le32] != 0 and !pureFunction(id) => failRuleEffect();
+    signature = { kind(id) == 11 => 0; flags(id) & 0x0fffffff; };
+    held = mem[496:le32];
+    exclusive = mem[1176:le32];
+    inputs = mem[1184:le32];
+    edits = mem[1188:le32];
+    when target()=='Q' { do qCallee(id); }
+    count = argumentsFrom(signature, skip);
+    do callEffects(id);
+    do finishArguments(held, exclusive, inputs, edits);
+    kind(id) == 11 => {
+        token() == '?' or catchWord() => failForwardMark();
+        count > 127 => failBadArgs();
+        when (flags(id) & 255) == 255 { mem[id + 12:le32] -> flags(id) - 255 + count; }
+        (flags(id) & 255) != count => failBadArgs();
+        mem[id + 8:le32] -> emit(99, slot(id));
+        1;
+    }
+    count != (flags(id) & 255) => failBadArgs();
+    emitCall(id, start);
+}
+resultType(id) = {
+    kind(id) >= 4096 => { mem[368] -> 1; kind(id) * 16; }
+    kind(id) == 9 => 2;
+    1;
+}
+callFunction(id) = {
+    pureRegion() and !pureFunction(id) => failObjectEffect();
+    start = here();
+    do invoke(id, 0, start);
+    kind(id) == 11 => 1;
+    type = resultType(id);
+    managedCall(start, checkedCall(id, type));
+}
+
+// A subview stores two absolute endpoints in its creator's frame. All
+// indices are relative to the view and use the owner's logical units.
+viewSize(id) = {
+    isText(id) => emit(105, mem[flags(id):le32]);
+    first = viewSlot(id);
+    first == 0 => wholeSize(bufferOwner(id));
+    do emit(103, endSlot(first));
+    do emit(103, first);
+    do simple(45);
+    width = viewUnit(bufferOwner(id));
+    width == 1 => 0;
+    do emit(105, width);
+    simple(47);
+}
+scaleOffset(width) = {
+    width == 1 => 0;
+    do emit(105, width);
+    simple(42);
+}
+withOffset(temp, id) = {
+    do emit(103, temp);
+    isText(id) => { do textStart(flags(id)); simple(43); }
+    viewSlot(id) == 0 => 0;
+    do scaleOffset(viewUnit(bufferOwner(id)));
+    do emit(103, viewSlot(id));
+    simple(43);
+}
+// Check both limits before translating either. A bound of 0xffffffff
+// can never wrap into an apparently valid absolute index.
+checkedRange(id) = {
+    temp = localCount() + 1;
+    do remember(temp + 1);
+    do emit(115, temp + 1);
+    do emit(115, temp);
+    do emit(103, temp);
+    do emit(103, temp + 1);
+    do simple(62);
+    do emit(103, temp + 1);
+    do viewSize(id);
+    do simple(62);
+    do simple(124);
+    do simple(72);
+    do withOffset(temp, id);
+    withOffset(temp + 1, id);
+}
+offsetIndex(id, width) = {
+    first = viewSlot(id);
+    !needsRange(id) => 0;
+    temp = localCount() + 1;
+    do remember(temp);
+    do emit(115, temp);
+    do emit(103, temp);
+    do viewSize(id);
+    when width == 1 { do simple(4); }
+    when width == 4 {
+        do emit(105, 4);
+        do simple(45);
+        do simple(62);
+        do viewSize(id);
+        do emit(105, 4);
+        do simple(60);
+        do simple(124);
+    }
+    do simple(72);
+    withOffset(temp, id);
+}
+
+// Bit 15 is clear for every field (at most 127). A tagged scalar
+// access reuses an earlier, at least as strict check on the same argument.
+scalarKey(start, region) = {
+    prior = mem[2076:le32];
+    prior == 0 or region >= 32 or here() != start + 5 or isList(region) => region;
+    opcode(start) != 103 or operand(start) != operand(prior) => region;
+    accessLimit(operand(prior + 5), opcode(prior + 5)) > bufferSize(region) => region;
+    region | 32768;
+}
+// Below 65536 is a byte, bit 16 marks an integer, bit 17 a whole
+// row and bit 18 a checked pair of slice endpoints.
+parseIndex(id) = {
+    region = bufferOwner(id);
+    type = elementType(region);
+    start = here();
+    do need('[');
+    do requireInt(expression());
+    token() == '.' and mem[cursor()] == '.' => {
+        do advance();
+        do advance();
+        do requireInt(expression());
+        do need(']');
+        do checkedRange(id);
+        region + 262144;
+    }
+    token() == ':' => {
+        type != 0 => failByteRangeOnly();
+        do advance();
+        !word4(token(), le"le32") => failBadWidth();
+        region < 32 and bufferSize(region) < 4 => failShortWord();
+        do advance();
+        do need(']');
+        do offsetIndex(id, 4);
+        region + 65536;
+    }
+    do need(']');
+    do offsetIndex(id, 1);
+    type == 0 or type == 2 => scalarKey(start, region);
+    type == 1 => scalarKey(start, region) + 65536;
+    mem[368] -> 1;
+    token() != '.' or objectType(type) => region + 131072;
+    do advance();
+    field = fieldNumber(type, takeName());
+    region + field * 256 + 65536;
+}
+elementScalar(key) = {
+    type = elementType(key & 255);
+    type == 2 => 2;
+    type >= 65536 => fieldType(type, (key >> 8) & 255);
+    1;
+}
+loadViewRow(type, temp) = {
+    each i < flags(type) {
+        do emit(103, temp);
+        do emit(111, i * 256 + 32);
+    }
+    type;
+}
+readElement(key) = {
+    key >= 262144 => { mem[380:le32] -> 0x80000000 | ((key & 255) << 8); 5; }
+    region = key & 255;
+    key < 65536 => { do emit(108, (key & 32768) | memoryKey(region)); elementScalar(key); }
+    key < 131072 => { do emit(111, (key & 0xff00) | memoryKey(region)); elementScalar(key); }
+    region >= 32 => {
+        type = elementType(region);
+        flags(type) == 1 => { do emit(111, 32); type; }
+        temp = localCount() + 1;
+        do remember(temp);
+        do emit(115, temp);
+        loadViewRow(type, temp);
+    }
+    do emit(75, region);
+    elementType(region);
+}
+storeElement(key, actual) = {
+    region = key & 255;
+    key < 131072 => {
+        elementScalar(key) != actual => failType();
+        key < 65536 => emit(118, (key & 32768) | memoryKey(region));
+        emit(112, (key & 0xff00) | memoryKey(region));
+    }
+    elementType(region) != actual => failType();
+    region >= 32 => emit(68, 32 + 256 * wordCount(actual));
+    emit(68, region);
+}
+
+rangeLimits() = {
+    do need('[');
+    do requireInt(expression());
+    token() != '.' or mem[cursor()] != '.' => failRangeDots();
+    do advance();
+    do advance();
+    do requireInt(expression());
+    do need(']');
+    0;
+}
+// Evaluate both offsets once. Writes to a borrowed buffer are rejected.
+byteRange(op) = {
+    do advance();
+    id = sequenceSource();
+    kind(id) != 4 and kind(id) != 5 => failRangeBuffer();
+    elementType(bufferOwner(id)) != 0 => failByteRangeOnly();
+    do rangeLimits();
+    when needsRange(id) { do checkedRange(id); }
+    when op == 73 {
+        kind(id) != 4 and !editable(id) => failReadonly();
+        do mutateOwner(bufferOwner(id));
+    }
+    when op == 79 { do checkView(id); }
+    emit(op, memoryKey(bufferOwner(id)));
+}
+// Selecting from a computed record evaluates the call just once. Peel
+// later fields off the stack before saving the selected one, if necessary.
+// A scalar name cannot be a type, alias or private member. A dot or
+// call suffix still goes through normal module resolution. Leave
+// contextual numeric hints, implicit receivers and Std contracts alone.
+primary() = {
+    qHole() => qComplete(0);
+    t = token();
+    when t >= 65536 and kind(t) -% 1 < 2 and mem[8676:le32] == 0
+            and methodOwner() == 0 and mem[23000:le32] == 0 {
+        c = mem[gap(cursor(), false)];
+        c != '.' and c != '(' => {
+            do emit(103, slot(t));
+            do advance();
+            kind(t);
+        }
+    }
+    selectedField(here(), atom());
+}
+selectedField(start, initial) [type = initial] = {
+    type < 65536 or token() != '.' => type;
+    objectType(type) => next managedCall(start, observe(start, type));
+    mem[368] -> 1;
+    do advance();
+    qHole() => qComplete(type);
+    index = fieldNumber(type, takeName());
+    when !isRelease() or !projectArgument(start, flags(type), index) {
+        do selectWord(flags(type), index);
+    }
+    fieldType(type, index);
+}
+literalAtom() = {
+    node = readText();
+    token() == '.' and mem[cursor()] != '.' => {
+        do advance();
+        !word4(token(), le"size") => failBufferSize();
+        do advance();
+        do emit(105, mem[node:le32]);
+        1;
+    }
+    token() != '[' => textSpan(node);
+    previous = mem[8424:le32];
+    do literalBinding(8412, node);
+    op = parseIndex(8412);
+    mem[8424:le32] -> previous;
+    readElement(op);
+}
+
+// A pair of complementary shifts of the same local covers the full
+// word. Restrict both operands to single reads of that slot so there
+// are no intermediate effects to duplicate or discard.
+foldRotation(start, rhs) = {
+    rhs != start + 15 or here() != rhs + 15 => false;
+    opcode(start) != 103 or opcode(rhs) != 103 or operand(start) != operand(rhs) => false;
+    opcode(start + 5) != 105 or opcode(rhs + 5) != 105 => false;
+    left = opcode(start + 10);
+    right = opcode(rhs + 10);
+    !(left == 5 and right == 6 or left == 6 and right == 5) => false;
+    first = operand(start + 5) & 31;
+    second = operand(rhs + 5) & 31;
+    first + second != 32 => false;
+    rotation = { left == 6 => first; second; };
+    mem[152:le32] -> start + 5;
+    do emit(147, rotation);
+    true;
+}
+// Only the complete operand can be replaced. An earlier argument or a
+// literal at the end of a branch does not necessarily produce this value.
+// Discarding an identity operation preserves the entire left-hand code.
+scalarOp(start, rhs, op) = {
+    op == 124 and foldRotation(start, rhs) => start;
+    here() != rhs + 5 or opcode(rhs) != 105 => simple(op);
+    right = operand(rhs);
+    right == 0 and (op == '/' or op == '%') => simple(op);
+    rhs == start + 5 and opcode(start) == 105 => {
+        // A constant discovered only by inlining must still trap at run
+        // time, and only if execution reaches the original operation.
+        raw = wordOperator(op);
+        checkedOperator(op) and integerOverflow(raw, operand(start), right) => simple(op);
+        do fix(start, constantOp(raw, operand(start), right));
+        mem[152:le32] -> rhs;
+        start;
+    }
+    remove = {
+        right == 0 and (op == '+' or op == '-' or op == '|' or op == '^') => true;
+        right == 1 and (op == '*' or op == '/') => true;
+        right == 0xffff_ffff and op == '&' => true;
+        (op == 5 or op == 6) and (right & 31) == 0;
+    };
+    remove => { mem[152:le32] -> rhs; rhs; }
+    op != '*' and op != '/' and op != '%' => simple(op);
+    right == 0 or (right & (right - 1)) != 0 => simple(op);
+    op == '%' => { do fix(rhs, right - 1); simple('&'); }
+    shift [n = right, bits = 0] = {
+        n == 1 => bits;
+        next n >> 1, bits + 1;
+    };
+    do fix(rhs, shift);
+    op == '*' => simple(5);
+    simple(6);
+}
+
+// Both operands are already on the stack. In a fallible frame, preserve
+// them once across the guard and use the normal failure epilogue. Never
+// run a store or evaluate a following argument on the failure path.
+fallibleArithmetic(op) = {
+    // No deferred calls to unwind. JIR 144..146 perform one checked
+    // operation and return zero payload + status 75 on failure. The
+    // frame header already describes the final payload width.
+    ruleEnd() == cleanupBase() => {
+        op == '+' => simple(144);
+        op == '-' => simple(145);
+        simple(146);
+    }
+    temp = localCount() + 1;
+    do remember(temp + 1);
+    do emit(115, temp + 1);
+    do emit(115, temp);
+    do emit(103, temp);
+    when op != '-' { do emit(105, 0xffff_ffff); }
+    do emit(103, temp + 1);
+    when op == '+' { do simple(45); }
+    when op == '*' {
+        // MAX / (b | (b == 0)) is defined even for multiplication by zero.
+        do emit(103, temp + 1);
+        do emit(105, 0);
+        do simple(1);
+        do simple(124);
+        do simple(47);
+    }
+    when op == '-' { do simple(60); }
+    when op != '-' { do simple(62); }
+    branch = simple(90);
+    do returnFailure(emit(105, 75));
+    do patch(branch);
+    when isWasm() { do simple(69); }
+    do emit(103, temp);
+    do emit(103, temp + 1);
+    simple(op);
+}
+// Prove an upper bound for a short, straight-line masked expression,
+// optionally followed by a translation and multiplied by a literal.
+// Keep every earlier operation (and any earlier failure) in place.
+// Checking the complete span rules out a branch bypassing the mask.
+maskedBound(start, end) = {
+    end < start + 15 or end - start > 45 => 0xffff_ffff;
+    scaled = opcode(start) == 105 and opcode(end - 5) == 42;
+    factor = { scaled => operand(start); 1; };
+    low = { scaled => start + 5; start; };
+    right = { scaled => end - 5; end; };
+    translated = right >= low + 25 and opcode(right - 5) == 43 and opcode(right - 10) == 105;
+    add = { translated => operand(right - 10); 0; };
+    high = { translated => right - 10; right; };
+    high != low + 15 and high != low + 25 => 0xffff_ffff;
+    opcode(high - 5) != 38 or opcode(high - 10) != 105 => 0xffff_ffff;
+    opcode(low) != 103 and opcode(low) != 114 => 0xffff_ffff;
+    when high == low + 25 {
+        prior = opcode(low + 10);
+        opcode(low + 5) != 105 or !simpleOperator(prior) and !(prior >= 141 and prior <= 146) => 0xffff_ffff;
+    }
+    mask = operand(high - 10);
+    mask > 0xffff_ffff - add => 0xffff_ffff;
+    top = mask + add;
+    factor > 1 and top > 0xffff_ffff / factor => 0xffff_ffff;
+    top * factor;
+}
+sourceOp(start, rhs, op, line) = {
+    when (op == '/' or op == '%') and fallible(functionName()) {
+        when here() != rhs + 5 or opcode(rhs) != 105 or operand(rhs) == 0 {
+            tmp = localCount() + 1;
+            do remember(tmp + 1);
+            do emit(115,tmp + 1); do emit(115,tmp);
+            do emit(103,tmp + 1); do emit(105,0); do simple(1);
+            branch = simple(90);
+            do returnFailure(emit(105,76));
+            do patch(branch);
+            when isWasm() { do simple(69); }
+            do emit(103,tmp); do emit(103,tmp + 1);
+        }
+    }
+    op != '+' and op != '-' and op != '*' => scalarOp(start, rhs, scalarOperator(op));
+    when here() == rhs + 5 and opcode(rhs) == 105 {
+        b = operand(rhs);
+        rhs == start + 5 and opcode(start) == 105 => {
+            do checkInteger(op, operand(start), b, line);
+            scalarOp(start, rhs, op);
+        }
+        b == 0 or op == '*' and b == 1 => scalarOp(start, rhs, op);
+        op == '+' and rhs >= start + 15 and opcode(rhs - 5) == 38
+            and maskedBound(start, rhs) <= 0xffff_ffff - b => simple(op);
+    }
+    when rhs == start + 5 and opcode(start) == 105 and (op == '*' or op == '-') {
+        a = operand(start);
+        bound = maskedBound(rhs, here());
+        op == '-' and a >= bound => simple(op);
+        op == '*' and (a <= 1 or bound <= 0xffff_ffff / a) => simple(op);
+    }
+    fallible(functionName()) => fallibleArithmetic(op);
+    op == '+' => simple(141);
+    op == '-' => simple(142);
+    simple(143);
+}
+
+numericDestination(expected) = {
+    when target()=='Q' { do qContext(expected); }
+    hint = nmHint(expected);
+    hint == 0 => expression();
+    start = here();
+    type = hintedExpression(hint);
+    nmCoerce(start,expected,type,lineNumber());
+}
+hintedExpression(hint) = {
+    mem[8676:le32] -> hint;
+    expression();
+}
+numericBits() = {
+    do advance();
+    do need('(');
+    type = hintedExpression(1);
+    type != 1 and (type < 65536 or slot(type) != 8608) => failType();
+    index = {
+        token() != ',' => 0;
+        do advance();
+        token() != 'N' => failType();
+        value = numberValue();
+        do advance();
+        value;
+    };
+    index >= wordCount(type) => failBadArgs();
+    do need(')');
+    do selectWord(wordCount(type), index);
+    1;
+}
+atom() = {
+    t = token();
+    t == '"' => literalAtom();
+    hint = mem[8676:le32];
+    mem[8676:le32] -> 0;
+    when mem[23052:le32]!=0 and mem[8560]==0 {
+        hint==23056 and t=='F' => bigLiteral(23056,false,false);
+        bigToken(hint,false) => bigLiteral(23052,false,false);
+        tag = bigName(t);
+        tag!=0 and mem[gap(cursor(),false)]=='(' => {
+            do advance(); do need('(');
+            neg = token()=='-';
+            when neg { do advance(); }
+            bigLiteral(tag,neg,true);
+        }
+    }
+    t == 'F' => {
+        type = nmRealLiteral(mem[8688:le32],cursor(),hint,false,false);
+        do advance(); type;
+    }
+    t == 'W' or t == 'N' and hint != 0 => {
+        type = nmReadInt(hint,false,t == 'W',numberValue(),false);
+        do advance();
+        type;
+    }
+    t == 'N' => { do emit(105, numberValue()); do advance(); 1; }
+    t == 'T' or t == 'B' => {
+        value = { t == 'T' => 1; 0; };
+        do emit(105, value);
+        do advance();
+        2;
+    }
+    t == 40 => {
+        do advance();
+        type = expression();
+        do need(')');
+        type;
+    }
+    t == 45 => {
+        line = lineNumber();
+        do advance();
+        hint==23056 and (token()=='N' or token()=='W' or token()=='H') => bigLiteral(23052,true,false);
+        hint==23056 and token()=='F' => bigLiteral(23056,true,false);
+        mem[23052:le32]!=0 and bigToken(hint,true) => bigLiteral(23052,true,false);
+        token() == 'F' => {
+            type = nmRealLiteral(mem[8688:le32],cursor(),hint,true,false);
+            do advance(); type;
+        }
+        (token() == 'N' and hint != 0) or token() == 'W' => {
+            type = nmReadInt(hint,true,token() == 'W',numberValue(),false);
+            do advance();
+            type;
+        }
+        start = emit(105, 0);
+        type = binary(10);
+        bigType(type) => bigBinary(start,1,type,'-');
+        type >= 65536 => nmOperation(start,start + 5,1,type,14,line,nmShape(type));
+        do requireInt(type);
+        do sourceOp(start, start + 5, 45, line);
+        1;
+    }
+    t == 33 => {
+        do advance();
+        start = here();
+        do requireBool(binary(10));
+        do emit(105, 0);
+        do scalarOp(start, here() - 5, 1);
+        2;
+    }
+    t == 'D' => {
+        do effectCheck();
+        do advance();
+        token() == '(' => failReadForm();
+        word4(token(), le"into") and kind(token()) == 0 => { do byteRange(73); 1; }
+        do simple(114);
+        1;
+    }
+    methodOwner() != 0 and word4(t, le"self") => { do advance(); readSelf(); }
+    mem[205] != 0 and startsBefore(t) => beforeValue();
+    mem[8560] != 0 and word4(t, le"host") => hostCall();
+    tcpName(t) => tcpCall();
+    cast = castShape(t);
+    cast != 0 => {
+        line = lineNumber();
+        do castOpen(cast);
+        start = here();
+        type = expression();
+        do need(')');
+        nmOperation(start,here(),type,1,0,line,cast);
+    }
+    shape = literalShape(t);
+    shape != 0 => emitNumeric(numericLiteral(shape), 0);
+    word4(t, le"bits") and kind(t) == 0 and mem[gap(cursor(), false)] == '(' => numericBits();
+    id = referenceName();
+    when kind(id) == 0 { do deferCall(id); }
+    type = kind(id);
+    type == 13 or type == 18 => constructRecord(id);
+    type == 19 => constructRole(id);
+    type == 21 => emitNumeric(flags(id), slot(id));
+    type == 16 and hint != 0 and flags(id) == 1 => {
+        result = nmReadInt(hint,false,false,slot(id),false);
+        do advance(); result;
+    }
+    type == 16 or type == 17 => {
+        do emit(105, slot(id));
+        do advance();
+        type - 15;
+    }
+    type >= 65536 => recordRead(id);
+    type == 6 => failRuleOnly();
+    type == 8 => failUnready();
+    when type == 10 { mem[id + 4:le32] -> 3; }
+    type == 3 or type >= 9 => callFunction(id);
+    type == 4 or type == 5 => {
+        mem[gap(cursor(), false)] == 46 => {
+            do advance();
+            do advance();
+            qHole() => qComplete(id);
+            do sizeValue(id, token());
+            do advance();
+            1;
+        }
+        // Checked reads are pure. The index parser still rejects calls
+        // and input when computing simultaneous updates.
+        do advance();
+        token() != '[' and isText(id) => textSpan(flags(id));
+        token() != '[' => { do checkView(id); mem[380:le32] -> slot(id) & 0xffffff00; 5; }
+        op = parseIndex(id);
+        do checkView(id);
+        readElement(op);
+    }
+    when hint != 0 and type == 1 and slot(id) <= 127 {
+        at = mem[17408 + 4 * slot(id):le32];
+        at != 0 => {
+            result = nmReadInt(hint,false,false,operand(at),false);
+            do advance(); result;
+        }
+    }
+    do emit(103, slot(id));
+    do advance();
+    type;
+}
+
+shortCircuit(op, left) = {
+    mem[41216] -> 1;
+    do requireBool(left);
+    when target()=='Q' {do qContext(2);}
+    branch = { isWasm() => simple(81); simple(90); };
+    do advance();
+    mem[23092:le32] -> mem[23092:le32] + 1;
+    when op == 9 { do requireBool(binary(2)); }
+    when op == 10 { do emit(105, 1); }
+    jump = simple(74);
+    do patch(branch);
+    when op == 9 { do emit(105, 0); }
+    when op == 10 { do requireBool(binary(1)); }
+    mem[23092:le32] -> mem[23092:le32] - 1;
+    do patch(jump);
+    when isWasm() { do simple(69); }
+    2;
+}
+// Hold the left owner through right-hand evaluation. Both arguments use
+// the same byte endpoints as ordinary borrowed parameters.
+compareViews(op) = {
+    expected = 0x40000000 | elementType((mem[380:le32] >> 8) & 255);
+    held = mem[496:le32];
+    exclusive = mem[1176:le32];
+    inputs = mem[1184:le32];
+    edits = mem[1188:le32];
+    do passView(expected, 0, 0, 0);
+    do advance();
+    binary(mem[op]) != 5 => failType();
+    do passView(expected, 0, 0, 0);
+    do finishArguments(held, exclusive, inputs, edits);
+    mem[1160] -> 1;
+    mem[8444:le32] -> emit(99, mem[8444:le32]);
+    when op == 2 { do emit(105, 0); do simple(1); }
+    2;
+}
+
+binaryTail(minimum, start, initial) [left = initial] = {
+    when qHole() and left==2 {write "O\n";true=>stop 0;}
+    op = token();
+    op >= 128 or mem[op] <= minimum => left;
+    op == 9 or op == 10 => next shortCircuit(op, left);
+    left == 5 and op <= 2 => next compareViews(op);
+    line = lineNumber();
+    do advance();
+    rhs = here();
+    when left >= 65536 and op != 5 and op != 6 { mem[8676:le32] -> nmHint(left); }
+    when left>=65536 and left==mem[23056:le32] and (token()=='F' or token()=='-') {
+        mem[8676:le32] -> 23056;
+    }
+    when target()=='Q' { do qContext(left); }
+    right = binary(mem[op]);
+    bigType(left) or bigType(right) => next bigBinary(start,left,right,op);
+    left > 2 or right > 2 => next nmOperation(start,rhs,left,right,op,line,0);
+    // Blame the operator even if scanning the RHS has advanced past
+    // a line break, a comment, or the end of the expression.
+    left != right or right == 2 and op > 2 => {
+        mem[136:le32] -> line;
+        failType();
+    }
+    when mem[8692:le32] == start and left == 1 {
+        inferred = nmDefault(start,rhs,op,line);
+        inferred != 0 => next inferred;
+    }
+    do sourceOp(start, rhs, op, line);
+    op <= 4 or op == 60 or op == 62 => next 2;
+    next 1;
+}
+binary(minimum) = {
+    // A plain word literal can end the expression at this precedence
+    // without opening a second parser frame. Account for its nesting
+    // depth before scanning the following token, even on this path.
+    start = here();
+    token() == 'N' and mem[8676:le32] == 0 => {
+        nesting() >= 128 => failDepth();
+        do emit(105, numberValue());
+        do advance();
+        op = token();
+        op >= 128 or mem[op] <= minimum => 1;
+        do enter();
+        defer leave();
+        binaryTail(minimum, start, 1);
+    }
+    do enter();
+    defer leave();
+    binaryTail(minimum, start, primary());
+}
+continuedExpression(first) = {
+    do enter();
+    defer leave();
+    binaryTail(0, here() - 5, first);
+}
+expression() = binary(0);
+
+// Output is a statement. An initial group must participate in a larger
+// expression, as in print (a + b) * 2. Whitespace never selects the form.
+outputValue() = {
+    token() != '(' => expression();
+    do enter();
+    defer leave();
+    do advance();
+    start = here();
+    type = expression();
+    do need(')');
+    token() == ';' or token() == '}' or token() == 256 => failOutputForm();
+    binaryTail(0, start, selectedField(start, type));
+}

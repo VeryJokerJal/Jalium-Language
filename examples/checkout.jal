@@ -1,0 +1,43 @@
+// A checkout keeps stock and credit together. Each object owns its rules.
+object Stock(free, held) {
+    left() = free;
+    reserve(n)? -> {
+        keep (free -> ?) + (held -> held + n) else fail 41;
+    }
+}
+
+object Wallet(coins) {
+    balance() = coins;
+    pay(n)? -> {
+        n > coins => fail 42;
+        coins -> coins - n;
+    }
+}
+
+object Checkout(stock:Stock, wallet:Wallet, price) {
+    left() = stock.left();
+    funds() = wallet.balance();
+
+    buy(n)? -> {
+        n == 0 or price > 0xffff_ffff / n => fail 40;
+        edit stock.reserve(n), wallet.pay(price * n)?;
+    }
+}
+
+main noalloc = {
+    cart := Checkout(Stock(5, 0), Wallet(20), 6);
+    print cart.buy(2)?.funds();
+    print cart.funds();
+
+    result = {
+        edit cart.buy(4) catch code => code;
+        0;
+    };
+    print result;
+    print cart.left();
+
+    edit cart.buy(2)?;
+    print cart.left();
+    print cart.funds();
+    0;
+}

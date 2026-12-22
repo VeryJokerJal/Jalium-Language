@@ -1,0 +1,43 @@
+use Std.Net.Tcp;
+use Std.Net.Dns;
+use Std.Net.Http;
+use Std.System;
+use Std.Tasks;
+buffer bytes[512];
+malformed(text:[u8])? noalloc = {
+    m=Http.parse(text)?;
+    m.status;
+}
+main noalloc = {
+    Dns.parseIPv4("127.0.0.1")?!=Tcp.loopback => 1;
+    ip=Dns.parseIPv4("01.2.3.4") catch e=>e;
+    ip!=System.invalid => 2;
+    bad=Dns.queryInto(edit bytes,".bad",12) catch e=>e;
+    bad!=System.invalid => 3;
+    Dns.queryInto(edit bytes,"a.bc",1234)?!=24 => 4;
+    bytes[2..24]!="\x04\xd2\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x01a\x02bc\x00\x00\x01\x00\x01" => 5;
+    cycle=Dns.answer("\x04\xd2\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00\x01a\x02bc\x00\x00\x01\x00\x01\xc0\x16","a.bc",1234) catch e=>e;
+    cycle!=65 => 6;
+    n=Http.requestInto(edit bytes,"POST","example.test","/upload","你好")?;
+    msg=Http.parse(bytes[0..n])?;
+    msg.status!=0 or msg.length!=6 or bytes[msg.body..n]!="你好" => 7;
+    each i < n {
+        e=malformed(bytes[0..i]) catch err=>err;
+        e!=System.retry => 8;
+    }
+    dup=malformed("GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\ncontent-length: 0\r\n\r\n") catch e=>e;
+    dup!=65 => 9;
+    te=malformed("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n") catch e=>e;
+    te!=System.unsupported => 10;
+    smuggle=malformed("GET / HTTP/1.1\r\nHost: x\r\n\r\nx") catch e=>e;
+    smuggle!=65 => 11;
+    inject=Http.requestInto(edit bytes,"GET","host\r\nX: y","/","") catch e=>e;
+    inject!=System.invalid => 12;
+    small=Http.responseInto(edit bytes[0..8],404,"") catch e=>e;
+    small!=75 => 13;
+    info=Http.parse("HTTP/1.1 200 OK\r\ncOntent-lEngth: 3\r\n\r\na\x00b")?;
+    info.length!=3 or info.status!=200 => 14;
+    invalid=Http.get(Tcp.loopback,1,"GET / HTTP/1.1\r\n\r\n",edit bytes,Tasks.after(0,10)?,1) catch e=>e;
+    invalid!=System.invalid => 15;
+    0;
+}

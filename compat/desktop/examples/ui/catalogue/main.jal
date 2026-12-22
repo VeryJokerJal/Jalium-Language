@@ -1,0 +1,319 @@
+use Std.UI.Desktop as UI;
+use Std.Convert;
+use Std.Text;
+buffer names[65536];
+buffer data[65536];
+buffer starts[2048]:u32;
+buffer ends[2048]:u32;
+buffer rowName[2];
+buffer number[12];
+buffer cursor[3]:u32;
+
+label(text:[u8],pt:[u8])? noalloc = {
+    do UI.open("TextBlock")?;
+    do UI.property("Text",text)?;
+    do UI.property("FontSize",pt)?;
+    UI.end();
+}
+named(kind:[u8],name:[u8])? noalloc = {
+    do UI.open(kind)?;
+    UI.property("Name",name)?;
+}
+choice(kind:[u8],key:[u8],value:[u8])? noalloc = {
+    do UI.open(kind)?;
+    do UI.property(key,value)?;
+    UI.end();
+}
+fold(c) noalloc = {c>=65 and c<=90=>c+32;c;}
+matches(name:[u8],query:[u8]) noalloc = {
+    query.size==0 => true;
+    query.size>name.size => false;
+    each i<name.size-query.size+1 {
+        ok:=1;
+        each j<query.size {when fold(name[i+j])!=fold(query[j]) {ok -> 0;}}
+        ok==1 => true;
+    }
+    false;
+}
+// Pin common interactive examples on the first page; keep search alphabetical.
+pin(kind:[u8],target,n) noalloc = {
+    each i<n {
+        when i>target and names[starts[i]..ends[i]]==kind {
+            a=starts[i];
+            b=ends[i];
+            each j<i-target {
+                starts[i-j] -> starts[i-j-1];
+                ends[i-j] -> ends[i-j-1];
+            }
+            starts[target] -> a;
+            ends[target] -> b;
+        }
+    }
+    0;
+}
+filter(query:[u8])? noalloc = {
+    first:=0;
+    n:=0;
+    each i<cursor[0] {
+        when names[i]==10 {
+            when matches(names[first..i],query) {
+                n>=starts.size => fail 75;
+                starts[n] -> first;
+                ends[n] -> i;
+                n -> n+1;
+            }
+            first -> i+1;
+        }
+    }
+    when query.size==0 {
+        do pin("BarChart",0,n);
+        do pin("Calendar",1,n);
+        do pin("ColorPicker",2,n);
+        do pin("Slider",3,n);
+        do pin("TreeView",4,n);
+        do pin("TextBox",5,n);
+        do pin("QRCode",6,n);
+        do pin("ToggleSwitch",7,n);
+    }
+    cursor[1] -> n;
+    cursor[2] -> 0;
+    n;
+}
+row(i) noalloc = {
+    rowName[0] -> 'R';
+    rowName[1] -> '0'+i;
+    0;
+}
+rows=8;
+refresh()? noalloc = {
+    n=Convert.formatInto(edit number,cursor[1])?;
+    do UI.set("Count","Text",number[0..n])?;
+    when cursor[1]==0 {do UI.set("Count","Text","未找到控件")?;}
+    each i<rows {
+        do row(i);
+        at=cursor[2]+i;
+        when at<cursor[1] {
+            do UI.set(rowName,"Content",names[starts[at]..ends[at]])?;
+            do UI.set(rowName,"Visibility","Visible")?;
+        }
+        when at>=cursor[1] {do UI.set(rowName,"Visibility","Hidden")?;}
+    }
+    do UI.set("Prev","IsEnabled","False")?;
+    do UI.set("Next","IsEnabled","False")?;
+    when cursor[2]!=0 {do UI.set("Prev","IsEnabled","True")?;}
+    when cursor[2]+rows<cursor[1] {do UI.set("Next","IsEnabled","True")?;}
+    0;
+}
+needsOwner(kind:[u8]) noalloc = {
+    // This template part delegates measure to its nearest ScrollViewer.
+    // In a preview cell that would recursively measure the gallery itself.
+    kind=="ScrollViewerLayoutPanel" => true;
+    matches(kind,"IconSource") or matches(kind,"Effect") or matches(kind,"Definition") or matches(kind,"Flyout") or matches(kind,"Column") => true;
+    matches(kind,"Window") or matches(kind,"DevTools") or matches(kind,"Presenter") or matches(kind,"Host") or matches(kind,"Adorner") => true;
+    kind=="CameraView" or kind=="WebView" or kind=="WebBrowser" or kind=="MapView" or kind=="MediaElement" or kind=="NotifyIcon" or kind=="Terminal" or kind=="TerminalView" => true;
+    false;
+}
+feed(kind:[u8])? noalloc = {
+    when kind=="Sparkline" {
+        do UI.setData("Stage.Content","Values","[3,8,5,10,7,12,9]")?;
+    }
+    when kind=="LineChart" {
+        do UI.setData("Stage.Content","Series","[{\"Title\":\"访问次数\",\"DataPoints\":[{\"XValue\":0,\"YValue\":3},{\"XValue\":1,\"YValue\":8},{\"XValue\":2,\"YValue\":5},{\"XValue\":3,\"YValue\":10},{\"XValue\":4,\"YValue\":7},{\"XValue\":5,\"YValue\":12},{\"XValue\":6,\"YValue\":9}]}]")?;
+    }
+    when kind=="BarChart" {
+        do UI.setData("Stage.Content","Series","[{\"Title\":\"访问次数\",\"DataPoints\":[{\"XValue\":0,\"YValue\":3},{\"XValue\":1,\"YValue\":8},{\"XValue\":2,\"YValue\":5},{\"XValue\":3,\"YValue\":10},{\"XValue\":4,\"YValue\":7},{\"XValue\":5,\"YValue\":12},{\"XValue\":6,\"YValue\":9}]}]")?;
+    }
+    when kind=="ScatterPlot" {
+        do UI.setData("Stage.Content","Series","[{\"Title\":\"访问次数\",\"DataPoints\":[{\"XValue\":0,\"YValue\":3},{\"XValue\":1,\"YValue\":8},{\"XValue\":2,\"YValue\":5},{\"XValue\":3,\"YValue\":10},{\"XValue\":4,\"YValue\":7},{\"XValue\":5,\"YValue\":12},{\"XValue\":6,\"YValue\":9}]}]")?;
+    }
+    when kind=="PieChart" {
+        do UI.setData("Stage.Content","Series","{\"DataPoints\":[{\"Label\":\"上午\",\"Value\":3},{\"Label\":\"中午\",\"Value\":5},{\"Label\":\"傍晚\",\"Value\":7}]}")?;
+    }
+    when kind=="Heatmap" {
+        do UI.setData("Stage.Content","Data","[[1,5,9,12,16],[9,8,7,11,4],[5,9,12,8,2]]")?;
+    }
+    when kind=="TreeMap" {
+        do UI.setData("Stage.Content","Items","[{\"Label\":\"上午\",\"Value\":3},{\"Label\":\"中午\",\"Value\":5},{\"Label\":\"傍晚\",\"Value\":7}]")?;
+    }
+    when kind=="CandlestickChart" {
+        do UI.setData("Stage.Content","ItemsSource","[{\"Date\":\"2026-01-01\",\"Open\":3,\"High\":7,\"Low\":1,\"Close\":2},{\"Date\":\"2026-01-02\",\"Open\":8,\"High\":12,\"Low\":6,\"Close\":10},{\"Date\":\"2026-01-03\",\"Open\":5,\"High\":9,\"Low\":3,\"Close\":4},{\"Date\":\"2026-01-04\",\"Open\":10,\"High\":14,\"Low\":8,\"Close\":12},{\"Date\":\"2026-01-05\",\"Open\":7,\"High\":11,\"Low\":5,\"Close\":6},{\"Date\":\"2026-01-06\",\"Open\":12,\"High\":16,\"Low\":10,\"Close\":14},{\"Date\":\"2026-01-07\",\"Open\":9,\"High\":13,\"Low\":7,\"Close\":8}]")?;
+    }
+    when kind=="NetworkGraph" {
+        do UI.setData("Stage.Content","Nodes","[{\"Id\":\"0\",\"Label\":\"上午\"},{\"Id\":\"1\",\"Label\":\"中午\"},{\"Id\":\"2\",\"Label\":\"傍晚\"}]")?;
+        do UI.setData("Stage.Content","Links","[{\"SourceId\":\"0\",\"TargetId\":\"1\"},{\"SourceId\":\"1\",\"TargetId\":\"2\"}]")?;
+    }
+    when kind=="FlowchartDiagram" {
+        do UI.setData("Stage.Content","Nodes","[{\"Id\":\"0\",\"Label\":\"上午\"},{\"Id\":\"1\",\"Label\":\"中午\"},{\"Id\":\"2\",\"Label\":\"傍晚\"}]")?;
+        do UI.setData("Stage.Content","Edges","[{\"SourceId\":\"0\",\"TargetId\":\"1\"},{\"SourceId\":\"1\",\"TargetId\":\"2\"}]")?;
+    }
+    when kind=="SankeyDiagram" {
+        do UI.setData("Stage.Content","Nodes","[{\"Id\":\"0\",\"Label\":\"上午\"},{\"Id\":\"1\",\"Label\":\"中午\"},{\"Id\":\"2\",\"Label\":\"傍晚\"}]")?;
+        do UI.setData("Stage.Content","Links","[{\"SourceId\":\"0\",\"TargetId\":\"1\",\"Value\":5},{\"SourceId\":\"1\",\"TargetId\":\"2\",\"Value\":5}]")?;
+    }
+    when kind=="GanttChart" {
+        do UI.setData("Stage.Content","Tasks","[{\"Id\":\"0\",\"Name\":\"上午\",\"StartDate\":\"2026-01-01\",\"EndDate\":\"2026-01-03\",\"Progress\":0.4},{\"Id\":\"1\",\"Name\":\"中午\",\"StartDate\":\"2026-01-02\",\"EndDate\":\"2026-01-04\",\"Progress\":0.4},{\"Id\":\"2\",\"Name\":\"傍晚\",\"StartDate\":\"2026-01-03\",\"EndDate\":\"2026-01-05\",\"Progress\":0.4}]")?;
+    }
+    when kind=="HexEditor" {
+        do UI.setData("Stage.Content","Data","\"SmFsaXVtIFVJ\"")?;
+    }
+    0;
+}
+preview(kind:[u8])? noalloc = {
+    do UI.set("Heading","Text",kind)?;
+    do UI.describe(30,kind)?;
+    do UI.content("Stage")?;
+    needsOwner(kind) => label("请在所属窗口、模板或设备环境中使用此控件。","15")?;
+    kind=="Run" or kind=="Bold" or kind=="Italic" or kind=="Underline" or kind=="Span" => {
+        do UI.open("TextBlock")?;
+        do UI.property("FontSize","24")?;
+        when kind!="Run" {do UI.open(kind)?;}
+        do choice("Run","Text","Jalium · 山海之间")?;
+        when kind!="Run" {do UI.end();}
+        UI.end();
+    }
+    do UI.open(kind)?;
+    when kind=="TextBox" or kind=="AutoCompleteBox" {do UI.property("PlaceholderText","输入名称…")?;}
+    when kind=="TextBlock" or kind=="Label" or kind=="AccessText" {
+        when kind=="Label" {do UI.property("Content","山海之间")?;}
+        when kind!="Label" {do UI.property("Text","山海之间")?;}
+    }
+    when kind=="Button" or kind=="ToggleButton" or kind=="RepeatButton" or kind=="CheckBox" or kind=="RadioButton" or kind=="HyperlinkButton" or kind=="SplitButton" {do UI.property("Content","试一试")?;}
+    when kind=="ToggleSwitch" {do UI.property("Header","实时预览")?;do UI.property("IsOn","True")?;}
+    when kind=="ProgressBar" or kind=="Slider" or kind=="NumberBox" {do UI.property("Maximum","100")?;do UI.property("Value","65")?;}
+    when kind=="QRCode" {do UI.property("Text","Jalium")?;do UI.property("Height","170")?;}
+    when kind=="Markdown" {do UI.property("Text","## Jalium\n\n**中文** 与 *Markdown*")?;}
+    when kind=="JsonTreeViewer" {do UI.property("JsonText","[1,2,3]")?;}
+    when kind=="Expander" or kind=="GroupBox" {
+        do UI.property("Header","显示设置")?;
+        do choice("CheckBox","Content","深色模式")?;
+    }
+    when kind=="ComboBox" or kind=="ListBox" or kind=="ListView" {
+        do UI.property("SelectedIndex","0")?;
+        do choice("TextBlock","Text","北京")?;
+        do choice("TextBlock","Text","上海")?;
+        do choice("TextBlock","Text","深圳")?;
+    }
+    when kind=="TreeView" {
+        do UI.open("TreeViewItem")?;
+        do UI.property("Header","Jalium")?;
+        do UI.property("IsExpanded","True")?;
+        do choice("TreeViewItem","Header","Std.UI")?;
+        do choice("TreeViewItem","Header","Std.Text")?;
+        do UI.end();
+    }
+    when kind=="TabControl" {
+        do choice("TabItem","Header","常规")?;
+        do choice("TabItem","Header","外观")?;
+    }
+    when kind=="StackPanel" or kind=="WrapPanel" or kind=="UniformGrid" or kind=="DockPanel" {
+        do choice("Button","Content","保存")?;
+        do choice("Button","Content","取消")?;
+    }
+    when kind=="GaugeChart" {do UI.property("Value","68")?;}
+    when kind=="AppBarButton" or kind=="AppBarToggleButton" {do UI.property("Label","收藏")?;do UI.property("Content","收藏")?;}
+    when kind=="FontIcon" {do UI.property("Glyph","★")?;}
+    when kind=="InfoBar" {do UI.property("IsOpen","True")?;do UI.property("Title","已同步")?;do UI.property("Message","本地更改已保存。")?;}
+    when kind=="EditControl" {do UI.property("Text","main = { print 42; 0; }")?;}
+    when kind=="DiffViewer" {do UI.property("OriginalText","width = 640;")?;do UI.property("ModifiedText","width = 960;")?;}
+    when kind=="MermaidDiagram" {do UI.property("Source","graph LR\n A[输入] --> B[转换] --> C[输出]")?;}
+    when matches(kind,"Chart") or kind=="Sparkline" or kind=="TreeMap" or kind=="ScatterPlot" or kind=="Heatmap" or kind=="NetworkGraph" or matches(kind,"Diagram") {do UI.property("Height","250")?;}
+    do UI.end();
+    feed(kind)?;
+}
+build()? noalloc = {
+    do UI.open("Window")?;
+    do UI.property("Title","Jalium · 控件库")?;
+    do UI.property("Width","980")?;
+    do UI.property("Height","704")?;
+    do UI.open("ScrollViewer")?;
+    do UI.property("HorizontalScrollBarVisibility","Auto")?;
+    do UI.open("DockPanel")?;
+    do UI.property("Margin","28,22")?;
+    do UI.property("MinWidth","820")?;
+    do UI.open("StackPanel")?;
+    do UI.property("Width","256")?;
+    do UI.property("Spacing","9")?;
+    do UI.open("DockPanel")?;
+    do label("控件库","24")?;
+    do named("TextBlock","Count")?;
+    do UI.property("HorizontalAlignment","Right")?;
+    do UI.property("VerticalAlignment","Center")?;
+    do UI.property("FontWeight","Bold")?;
+    do UI.end();
+    do UI.end();
+    do named("TextBox","Query")?;
+    do UI.property("PlaceholderText","搜索控件…")?;
+    do UI.end();
+    each i<rows {
+        do row(i);
+        do named("Button",rowName)?;
+        do UI.property("Height","44")?;
+        do UI.property("HorizontalContentAlignment","Left")?;
+        do UI.end();
+    }
+    do UI.open("UniformGrid")?;
+    do UI.property("Columns","2")?;
+    do named("Button","Prev")?;
+    do UI.property("Content","上一页")?;
+    do UI.end();
+    do named("Button","Next")?;
+    do UI.property("Content","下一页")?;
+    do UI.end();
+    do UI.end();
+    do UI.end();
+    do UI.open("StackPanel")?;
+    do UI.property("Spacing","18")?;
+    do UI.property("Margin","36,0,0,0")?;
+    do UI.property("MaxWidth","620")?;
+    do named("TextBlock","Heading")?;
+    do UI.property("FontSize","30")?;
+    do UI.end();
+    do UI.open("Border")?;
+    do UI.property("Background","#13207245")?;
+    do UI.property("CornerRadius","16")?;
+    do UI.property("Padding","24")?;
+    do UI.property("Height","348")?;
+    do UI.open("ScrollViewer")?;
+    do named("ContentControl","Stage")?;
+    do UI.property("VerticalAlignment","Center")?;
+    do UI.property("HorizontalContentAlignment","Stretch")?;
+    do UI.end();
+    do UI.end();
+    do UI.end();
+    do label("类型与成员","18")?;
+    do named("TextBlock","Details")?;
+    do UI.property("TextWrapping","Wrap")?;
+    do UI.property("FontSize","15")?;
+    do UI.end();
+    do UI.end();
+    do UI.end();
+    do UI.end();
+    do UI.end();
+    do UI.watch(1,"Query","TextChanged","Text")?;
+    do UI.watch(2,"Prev","Click","")?;
+    do UI.watch(3,"Next","Click","")?;
+    each i<rows {do row(i);do UI.watch(10+i,rowName,"Click","")?;}
+    UI.show();
+}
+main noalloc = {
+    n=UI.catalogue(edit names)?;
+    cursor[0] -> n;
+    do filter("")?;
+    do build()?;
+    do refresh()?;
+    do preview("BarChart")?;
+    loop [i=0] = {
+        e=UI.receive(edit data)?;
+        e.id==0 => 0;
+        when e.id==1 {do filter(data[0..e.size])?;do refresh()?;}
+        when e.id==2 and cursor[2]>=rows {cursor[2] -> cursor[2]-rows;do refresh()?;}
+        when e.id==3 and cursor[2]+rows<cursor[1] {cursor[2] -> cursor[2]+rows;do refresh()?;}
+        when e.id>=10 and e.id<10+rows {
+            at=cursor[2]+e.id-10;
+            when at<cursor[1] {do preview(names[starts[at]..ends[at]])?;}
+        }
+        when e.id==30 {do UI.set("Details","Text",data[0..e.size])?;}
+        next i+1;
+    };
+    loop;
+}

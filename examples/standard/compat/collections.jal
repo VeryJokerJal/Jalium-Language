@@ -1,0 +1,52 @@
+use Std.Collections as C;
+use Std.Memory as M;
+
+// A caller-provided buffer holds two elements and a count.
+buffer recent[3]:u32;
+fixed()? noalloc = {
+    do C.initStack(edit recent)?;
+    do C.push(edit recent, 10)?;
+    do C.push(edit recent, 20)?;
+    print C.push(edit recent, 30) catch error => error;
+    print C.pop(edit recent)?;
+    0;
+}
+
+orders()? = {
+    pending = C.queue(2)?;
+    do C.queueEnqueue(pending, 10)?;
+    do C.queueEnqueue(pending, 20)?;
+    do C.queueDequeue(pending)?;
+    do C.queueEnqueue(pending, 30)?;
+    view = pending;
+    saved = C.fixedQueue(2)?;
+    saved -> copy view;
+    do C.queueEnqueue(pending, 40)?;
+    print C.count(view) catch error => error;
+    print C.queueDequeue(saved)?;
+    print C.queueFront(saved)?;
+    print C.queueFront(pending)?;
+
+    prices = C.dictionary(1)?;
+    seen = C.set(1)?;
+    totals = C.list(0)?;
+    undo = C.stack(0)?;
+    n = C.count(pending)?;
+    each i < n {
+        id = C.queueDequeue(pending)?;
+        do C.dictionaryPut(prices, id, id * 2)?;
+        when C.setAdd(seen, id)? {
+            do C.listAppend(totals, C.dictionaryGet(prices, id)?)?;
+            do C.stackPush(undo, id)?;
+        }
+    }
+    print C.listAt(totals, 0)?;
+    print C.stackPop(undo)?;
+    print C.count(seen)?;
+    0;
+}
+main = {
+    do fixed()?;
+    do orders()?;
+    M.liveBlocks();
+}

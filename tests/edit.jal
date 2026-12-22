@@ -1,0 +1,76 @@
+// 99 inspects the original storage after a failed edit.
+record Row(id, amount);
+buffer unused[3];
+buffer guard[2];
+buffer bytes[12];
+buffer src[8];
+list rows[6]:Row;
+buffer other[6]:Row;
+list words[8]:u32;
+snapshot seed[8];
+
+show() = {
+    write guard[0];
+    write from bytes[0..bytes.size];
+    write rows.size;
+    each i < rows.size { write rows[i].id; write rows[i].amount; }
+    write words.size;
+    each i < words.size { write words[i]; }
+    write guard[1];
+    0;
+}
+move(edit dst:[u8], data:[u8], start, end, pos) = {
+    copy data[start..end] into dst[pos];
+    0;
+}
+shift(edit data:[u8], start, end, pos) = {
+    copy data[start..end] into data[pos];
+    0;
+}
+setWord(edit data:[u8], i) = { data[i:le32] -> 0x2a0314fb; 0; }
+change(edit data:[Row], i) = { data[i] -> Row(135, 89); data[i].amount -> 90; 0; }
+set(edit data:[u32], i) = { data[i] -> 0x804202fe; 0; }
+assign(edit target:[Row], source:[Row], start, end, pos) = {
+    copy source[start..end] into target[pos];
+    0;
+}
+replace(edit body:[u8], start, end) = read into body[start..end];
+rotate(edit data:[u8]) = {
+    data.size == 0 => 0;
+    data[0] -> data[0] + 1;
+    next edit data[1..data.size];
+}
+apply(edit data:[u8])? = {
+    data.size == 0 => fail 65;
+    data[0] -> 222;
+    fail 74;
+}
+
+main noalloc = {
+    mode = read;
+    mode == 99 => show();
+    guard[0] -> 77;
+    guard[1] -> 78;
+    rows.size -> 0;
+    words.size -> 0;
+    each i < 12 { bytes[i] -> 20 + i; }
+    each i < 8 {
+        src[i] -> 100 + i;
+        words[] -> 60 + i;
+    }
+    each i < 6 {
+        rows[] -> Row(10 + i, 110 + i);
+        other[i] -> Row(50 + i, 150 + i);
+    }
+    seed -> copy src;
+    mode == 0 => { do move(edit bytes[2..9], seed[1..7], read, read, read); show(); }
+    mode == 1 => { do shift(edit bytes[3..10], read, read, read); show(); }
+    mode == 2 => { do setWord(edit bytes[3..10], read); show(); }
+    mode == 3 => { do change(edit rows[2..5], read); show(); }
+    mode == 4 => { do set(edit words[2..6], read); show(); }
+    mode == 5 => { do assign(edit rows[1..5], other[2..6], read, read, read); show(); }
+    mode == 6 => { write replace(edit bytes[3..9], read, read); show(); }
+    mode == 7 => { do rotate(edit bytes[read..read]); show(); }
+    mode == 8 => { write apply(edit bytes[read..read]) catch code => code; show(); }
+    stop 65;
+}

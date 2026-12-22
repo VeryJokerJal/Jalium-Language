@@ -1,0 +1,179 @@
+# 工程与增量编译
+
+[标准库](stdlib.md)的顶层导入对同一入口可见，和文件顺序无关。例如在 [imports.jal](../examples/standard/core/imports.jal) 中只写 `use Std;`，在 [main.jal](../examples/standard/core/main.jal) 中直接使用 `Convert`、`Console`、`Math` 等模块。普通项目模块仍按输入顺序声明，声明后写 `use Geometry;` 或 `use Geometry.*;` 可导入其直接声明的名字。
+
+## 一个目录就是一个编译输入
+
+```sh
+./jal check compiler/self
+./jal check examples/orders
+printf '\005+A\003+B\004+A\003-A-A+C\005' | ./jal run examples/orders
+./jal build examples/orders --target linux-x64 -o orders-linux
+```
+
+命令行只取当前目录直接包含的、文件名不以点开头且以小写 `.jal` 结尾的文件。POSIX 按 C 区域设置排序，PowerShell 按序号排序。建议使用 `00-stock.jal` 这样的 ASCII 文件名固定顺序。相邻文件之间额外插入一个换行，防止最后一行的注释吞掉下个文件。源码在内存或管道中连接，诊断行号按连接后的源码计算。需要一个顶层 `main`。
+
+POSIX 入口 `jal build` 和 `jal check` 用管道按顺序连接文件。安装带有单个换行字节的 [line-feed](../bootstrap/line-feed) 时，可在一次 `cat` 中插入多个分隔符。参数累计约 32 KiB 时分批，批次之间仍保留一个换行。精简安装缺少该文件时，逐个读取并显式插入换行。批量读取不创建拼接后的源文件，也不改变错误行号。
+
+在正常安装中，原生入口把本地标准库包和源码交给[编译器](../compiler/self/90-driver.jal)。编译器在内存中检查 `Std`、`Big`、`Dec` 及连续 32 个可能构成宽整数的字符。预检不影响名字绑定，标准库模块仍须用 `use` 显式导入。种子路径或超过 256 KiB 的异常包保留逐文件预检。[离线回归](../tests/stdlib-cli.mjs)覆盖缺失和损坏的包、目录、清单与分隔符回退。
+
+[预订工程](../examples/orders/)分为三部分。[Stock](../examples/orders/00-stock.jal) 为两种操作声明一条 `keep free + held` 规则。[Orders](../examples/orders/10-orders.jal) 定义请求记录和幂等逻辑。[入口](../examples/orders/90-main.jal) 用 `use Orders;` 导入库，直接调用 `reserve` 和 `cancel` 处理字节流。把库放在使用它的文件之前。`use` 在编译输入中解析名字，没有隐含的文件搜索或下载。需要显式前缀时，可以像 [TCP 入口](../examples/orders/tcp/90-main.jal)一样用 `use Orders as Ledger;` 并写 `Ledger.reserve`。更多写法见[用 `use` 导入库](language.md#用-use-导入库)。
+
+首字节给出初始库存。`+` 后接一个请求编号字节和一个数量字节，`-` 后接一个编号字节。示例中的 A、B、C 各为一个字节。每次操作打印一个结果，结束时打印可用和占用量。
+
+```text
+201
+422
+201
+204
+204
+201
+0
+5
+```
+
+相同编号和数量重试会重放第一次有效请求的结果。换数量返回 409，数量为零返回 400，库存不足返回 422。重复取消返回 204，取消未知或未成功的请求返回 404。协议截断时退出 65。这里的账本有 256 个编号，标准输入入口单进程顺序执行。需要监听端口时可选择下面的清单。
+
+## 一个工程的多个入口
+
+```sh
+./jal check examples/orders/server.jalproj
+./jal build examples/orders/server.jalproj --target linux-arm64 --release -o server-linux
+printf '\005\177\000\000\001\000\000' | ./jal run examples/orders/server.jalproj --release
+```
+
+[server.jalproj](../examples/orders/server.jalproj)逐行列出要读取的文件，按书写顺序连接。这里沿用库存对象和订单模块，把标准输入入口换成 TCP 服务。程序打印选中的端口并等待请求，按 Ctrl+C 退出。测试客户端见[库存服务](network.md)。
+
+```text
+tcp/00-peers.jal
+00-stock.jal
+10-orders.jal
+tcp/90-main.jal
+```
+
+清单使用 UTF-8，可带开头的 BOM。换行允许 LF 或 CRLF，空行忽略。路径相对清单所在目录，子目录用 `/` 分隔。每段以 ASCII 字母、数字、`_` 或 `-` 起头，后续还可以用点。文件名以小写 `.jal` 结尾。清单至少包含一个文件，不支持注释、引号、空白、绝对路径或 `..` 目录。命令行打开实际文件，Web 的 `projectPaths(manifest)` 只返回路径列表。调用方按次序读取源码，用 `joinSources(units)` 连接或直接把数组交给会话。传入目录仍然只取顶层的 `.jal` 文件。
+
+## macOS 系统脚本
+
+```sh
+./jal build examples/checkout.jal --target macos-system --release -o system-checkout
+./system-checkout
+```
+
+目标 `macos-system` 在标准输入协议中用 `j`，发布时用 `Rj`。生成单份可执行脚本，内含 Wasm 字节，由 macOS 自带的 `osascript` 和 JavaScriptCore 执行。开发版支持同一套会话协议。`macos-arm64` 与 `macos-x64` 仍直接输出 Mach-O。运行其他系统交叉生成的脚本时需要保留 LF 和可执行权限。
+
+## 本机常驻编译器
+
+从仓库根目录运行 `node --input-type=module` 并把以下代码送入标准输入，或在现有 ES 模块中按所在目录调整导入路径。
+
+```js
+import { openNativeSession } from "./tools/native-session.mjs"
+
+const session = openNativeSession("wasm32")
+try {
+  const units = ["twice(x) = x * 2;", "main = twice(21);"]
+  const before = await session.compile(units)
+  const offset = new TextEncoder().encode(units.join("\n").split("21")[0]).length
+  const after = await session.edit(offset, 2, "23")
+  for (const build of [before, after]) {
+    const { instance } = await WebAssembly.instantiate(build.bytes)
+    console.log(instance.exports.main(), build.functions, build.reused, build.backend)
+  }
+} finally {
+  await session.close()
+}
+```
+
+这两次运行分别得到 42 和 46。传入的字符串按 UTF-8 编码。编辑的偏移和删除长度按字节计数，从零开始。遇到中文时应使用编码后的长度。接口也接受 `Uint8Array`。
+
+## 浏览器与 Wasm 宿主
+
+```js
+import { openCompiler, joinSources } from "./web/compiler.mjs"
+import { openSession } from "./web/session.mjs"
+
+const units = ["square(x) = x * x;", "main = square(6);"]
+const compile = await openCompiler(compilerBytes)
+const single = compile(units, "wasm32")
+const session = await openSession(compilerBytes, "wasm32")
+try {
+  const first = await session.compile(joinSources(units))
+  const again = await session.repeat()
+  console.log(single.length, first.bytes.length, again.backend)
+} finally {
+  await session.close()
+}
+```
+
+`compilerBytes` 来自已获得的 `bin/jalc.wasm`，也可以传入编译好的 `WebAssembly.Module`。API 本身不访问网络或文件。单次编译也可用 `openCompiler(j0Bytes, seedBytes)` 装载 `bin/j0.wasm` 和 `bin/jalc.j0`。会话需要自托管编译器。所有会话共用同一套接口，按请求提交顺序处理。
+
+- `compile` 提交一份完整源码，或显式给出有序的源码数组。结果包含完整的 `bytes`、函数数 `functions`、复用数 `reused` 与后端操作 `backend`。
+- `edit(offset, remove, replacement)` 必须基于上次成功的源码。插入和删除可以不等长。越界编辑会被拒绝。语法错误抛出 `SyntaxError`，下一次有效编辑从上次成功的源码重新编译。
+- `repeat()` 取回上一次成功的镜像，不算一次真实编辑。调用 `close()` 等待队列完成并释放进程或实例。
+- `full` 表示重新生成目标镜像，仍可复用前端结果。`patch` 表示只修补受影响的代码、文本和签名。`unchanged` 表示检查后发现输出没有变化。`repeat` 只响应重复请求。
+
+在浏览器中分发接口时，保留 `web/compiler.mjs` 与 [`web/wasm-transport.mjs`](../web/wasm-transport.mjs) 的相对路径。使用会话还需要 `web/session.mjs`，Worker 另需 `web/session-worker.mjs`。宿主在内存里构建一小段 Wasm 代码，接收编译器原有的逐字节读写调用。独立的一页 64 KiB 内存平均分给输入和输出。JavaScript 只需按块拷贝，最后一个块按实际长度交付。此页属于编译宿主，生成的程序不包含它。
+
+单次提交的源码数组只拼接一次。当前线程的 Wasm 和本机进程可以分别读取可选的标准库包、协议头和源码。只有 Worker 需要单独的可转移副本，它一次分配整个请求。会话在排队前保留自己的源码和编辑内容，调用方随后修改原数组不会影响待处理请求。失败重试继续使用上次成功的版本。
+
+[导入检查](../web/compiler.mjs)按四个字节筛选可能包含大写首字母的区域，再逐字节核对 `Std`、`Big` 和 `Dec`。每段连续 32 字节必定覆盖一个下标为 `32k + 31` 的字节，因此识别可能需要大整数的字面量时可以先检查这些位置。编辑期间，[会话](../web/session.mjs)只检查新内容和两端各至多 31 个字节，删除操作也可能把两个片段接成导入。是否使用标准库由编译器解析后决定。
+
+## 取消、隔离与重启
+
+`openNativeSession`、`openSession` 和 `openWorkerSession` 都接受带有 `signal` 的最后一个选项参数，适用于 `compile`、`edit`、`repeat`。排队时取消只跳过该请求。处理中取消会丢弃未确认的结果，保留上一次成功的源码。下一次 `edit` 或 `repeat` 自动重建。调用 `restart()` 可以主动丢弃缓存，在新进程或新实例中重新编译上一次成功的源码。
+
+```js
+import { openWorkerSession } from "./web/session.mjs"
+
+const session = await openWorkerSession(compilerBytes, "windows-x64")
+try {
+  const first = await session.compile("main=42;")
+  const controller = new AbortController()
+  const pending = session.edit(5, 2, "43", {signal: controller.signal})
+  controller.abort()
+  try { await pending } catch (error) {
+    if (error.name !== "AbortError") throw error
+  }
+  const restored = await session.restart()
+  console.log(first.bytes.length, restored.bytes.length)
+} finally {
+  await session.close()
+}
+```
+
+`openSession` 在当前线程同步执行 Wasm，外部事件只能在执行前后生效。编辑器可用 `openWorkerSession` 隔离编译工作，取消时终止对应的 Worker。Node 下也可选择原生子进程，取消只终止该会话自己的进程。浏览器需要能加载同目录的 ES 模块和模块 Worker，编译器字节由调用方提供。
+
+## 哪些变化可以复用
+
+会话逐块核对标准库包的实际字节。同样长度的包也可能改变函数结果。切换包、移除包或改变已装入模块时，编译器会重新检查依赖。开发版裁剪库函数后还会比较保留函数的原始位置，避免两个函数恰好一样长时误用旧调用地址。重复读取上一份成品不会清除这份记录。参见[库包编辑测试](../tests/stdlib-paths.mjs)和[连续编辑测试](../tests/stdlib.mjs)。
+
+运行 `node tests/verify.mjs` 还会把[剪辑](../examples/clip.jal)变速操作里的 `ticks -> ?` 改成 `start -> ?`。每个目标都与全量编译比较，另在 Wasm 上核对开发和发布程序的实际输出。
+
+[会话实现](../compiler/self/85-session.jal) 在内存中保留源码、函数边界、名字、指令、目标地址和上次镜像。每个对象方法也进入函数目录。在方法签名只需要标量槽、没有新签名表等额外状态时，可复用本次编辑之前的方法。例如只改 `Orders.reserve` 的错误响应，四个 `Stock` 方法都可复用。改动 `Stock.take` 的方法体时，前面两个查询方法可复用。改动 `Stock` 字段或共享检查时，所有方法都重新检查。公共记录字段调整时，即便调用处没有变化，访问该字段的方法体仍会重查。对象开头 `edit { … }` 对应的共享检查位于首个方法之前。即使字段只在共享检查中使用，交换字段顺序也会重新核对该段指令，长度变化时重新生成。仅使用标量字段对象且没有其他布局依赖的函数可复用。这也包括参数显式写成同一对象类型的方法调用。若重查时方法指令发生改变，后面的调用者也会重新检查。修改方法定义时会重新检查可能受内联影响的后续调用。前端复用前会校验源区间和绑定，涉及未解析调用、记录参数等情形时重新分析。对前 124 份记录的字段列表，简单的名称、空白和逗号编辑可以复用与记录无关的函数。对其他布局变化保守地重新分析。
+
+一次联合提交可能先生成许多临时读写，再在函数结束时合并。重新编译一个函数时，编译器在覆盖下一个函数之前，先按需把可能被覆盖的区域保留在上次会话目录的空闲区。最终长度未变且校验通过时恢复后续内容。暂存超过 65,472 字节时放弃后续复用。[连续编辑测试](../tests/objects.mjs)把 128 次联合提交放进一个函数，后面接 12 个普通函数，交替改变实参、方法和公共记录顺序，与独立全量编译比较整个成品。
+
+较长的直线函数可以共用一段中间指令。编译器检查前四个函数及其引用的原始函数，只在指令形状、帧和调用约定相容时记录差异。函数入口保留独立位置。每条差异给出与上一处相差的指令数和操作数异或值，最多 128 处。短距离的小变化可以两处合为一条。输出时在会话内存中应用差异，再用同一组差异恢复原值。生成的程序没有解码器。
+
+修改被其他函数引用的函数时，会话在名字表中另留一段空间记录从当前指令还原到原始指令的差异。这些字不会作为名字重放。后续函数仍按原始指令生成，修改不会传到其他函数。超过差异预算、改变结构或目录空间不足时，重查后面的函数。[会话测试](../tests/session.mjs)连续修改引用源、恢复原值、改变调用目标和导入方式，每次都和新的全量编译逐字节比较。
+
+源码超过 1 MiB 的开发构建可以[合并有规律的连续更新](optimization.md#大工程的重复函数与增量更新)。编辑后仍保留前端目录，可重用已经验证的分组结果。紧凑镜像会重新生成，因此 `reused` 大于零时也可能返回 `full`。原生函数若把局部值放入跨调用保留的寄存器，就地修补时重新生成整个函数并核对位置，避免新旧指令使用不同的槽。
+
+常量、折叠运算、参数和局部槽编号的修改可在长度稳定时就地修补。改动公共记录的字段顺序会重查依赖记录布局的函数，复用其余函数。只有指令确实改变的函数才占用修补空间。Wasm 重写函数后核对长度，代码段长度超过 2 MiB 时也会计入段头扩展。原生镜像在重写整个函数时核对边界和跳转入口，逐条修补时核对各条指令的长度。x64 开发版为合并后的寄存器算术保留固定宽度的立即数，常量跨过 127 时也能原地更新。发布版仍可使用更短的编码。macOS 只重新计算触及的页和首部摘要，再更新签名。
+
+遇到文本字面量时，编译器逐一核对指令偏移和文本地址，检查标签位置、数据起点与长度。布局相同的编辑可以直接更新内容。即使所有指令都一样，只要文本改动也会返回 `patch`。字面量去重造成引用位置变化或引用表放不下时，改用 `full`。重复内容在扫描时可能暂用描述符下方的字节，计算标签位置时也会预留这部分空间。
+
+字段数量变化、修补后的边界或跳转入口变化、函数布局变化、已内联的读取可能失效或旧指令超过目录内的修补空间时，回退完整生成。每次成功仍然返回完整镜像，主机可直接保存最终产物。会话和单次编译的源码窗口均为 32 MiB 减 8 字节。超过 26 MiB 减 8 字节后每 1.25 MiB 分一档。编辑跨档时会重新布局。可容纳的源码量还取决于符号、指令、字面量、标签和镜像所需空间，见[内存布局](bootstrap.md)。
+
+## 管道协议
+
+可用任何能读写二进制管道的程序启动 `bin/jalc`。先写入单字节 `@` 进入会话，此后整数均为小端无符号 32 位。单次编译协议与目标代号见[自举手册](bootstrap.md)。
+
+| 请求首字节 | 后续内容 |
+| --- | --- |
+| 目标代号 | 源码字节数、源码 |
+| `+` | 偏移、删除字节数、插入字节数、插入内容 |
+| `=` | 无，取回现有结果 |
+| `Q` 或输入结束 | 关闭 |
+
+成功响应由 14 字节头和镜像组成。头依次为 `@`、镜像长度、函数数、复用数和一个模式字节。0 至 3 分别对应 `full`、`patch`、`unchanged`、`repeat`。前端检查的镜像长度为零。编译错误会输出以 `Jalium line` 开头的诊断并以 65 结束该进程。直接使用协议的调用方负责保留最后成功版本并在错误后重开进程。以上 JavaScript 接口已经处理恢复。

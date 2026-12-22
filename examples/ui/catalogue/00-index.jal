@@ -1,0 +1,280 @@
+use Std.UI.Presenters as U;
+use Std.UI.Bars as B;
+use Std.UI.Inspector as I;
+use Std.UI.Panels as Z;
+use Std.UI.Surfaces as S;
+use Std.UI.Workspace as X;
+buffer recordsData[4096];
+// 0..31 view state, 32..47 order, 48..65 journal, 66..71 drag, 72.. inspection
+buffer model[512]:u32;
+use Std.UI.Editing as E;
+use Std.UI.DataViews as V;
+use Std.UI.Graphics as G;
+use Std.UI.Window;
+use Std.UI.Controls as C;
+use Std.UI.Widgets as W;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Accessibility as A;
+use Std.UI.Theme;
+use Std.UI.Animation as Anim;
+use Std.UI.Forms as F;
+use Std.UI.Plots as P;
+use Std.UI.QRCode;
+use Std.Convert;
+use Std.Memory;
+use Std.Text;
+
+buffer secret[32];
+buffer masked[96];
+buffer scrollback[4096];
+buffer bufferBytes[16];
+buffer pair[2];
+buffer history[32]:u32;
+buffer hold[2]:u32;
+buffer frame[262144];
+buffer tree[2401]:u32;
+buffer names[12000];
+buffer offsets[512]:u32;
+buffer lengths[512]:u32;
+buffer family[512]:u32;
+buffer support[512]:u32;
+buffer filtered[512]:u32;
+buffer indexState[12]:u32;
+buffer query[4096];
+buffer value[4096];
+buffer digits[64];
+buffer options[32]:u32;
+buffer drag[1]:u32;
+buffer plotData[32]:u32;
+buffer colorData[8]:u32;
+buffer scratch[128]:u32;
+buffer qr[467];
+buffer strokes[2048]:u32;
+buffer clock[5]:u32;
+familyChart=1;
+familyDiagram=2;
+familyCommand=3;
+familyCheck=4;
+familyRange=5;
+familyInput=6;
+familyDate=7;
+familyColor=8;
+familyTable=9;
+familyTree=10;
+familyList=11;
+familyNavigation=12;
+familyMenu=13;
+familyStatus=14;
+familyLayout=15;
+familyDock=16;
+familyTypography=17;
+familyDocument=18;
+familyMarkdown=19;
+familyShapes=20;
+familyEffects=21;
+familyEditors=22;
+familyQr=23;
+familyInk=24;
+familyService=25;
+familyInspector=26;
+
+// Index words: total, bytes, matches, offset, selected, query length,
+// theme, focus, list on narrow screen, page size, text length, category filter.
+addNames(group,entries:[u8])? noalloc = {
+    n:=indexState[0]; pos:=indexState[1]; start:=0;
+    each i,c in entries {
+        when c==124 {
+            len=i-start-1;
+            support[n] -> entries[start]-48;
+            n>=offsets.size or len==0 or len>names.size-pos => fail 65;
+            do Memory.copy(edit names[pos..pos+len],entries[start+1..i])?;
+            offsets[n] -> pos; lengths[n] -> len; family[n] -> group;
+            n -> n+1; pos -> pos+len; start -> i+1;
+        }
+    }
+    indexState[0] -> n; indexState[1] -> pos;
+    0;
+}
+register()? noalloc = {
+    do addNames(familyChart,"1LineChart|1BarChart|1PieChart|1GaugeChart|1Sparkline|1ScatterPlot|1CandlestickChart|1Heatmap|1TreeMap|1GanttChart|1ChartLegend|2ChartPlotView|1ChartTooltip|2SparklinePlotView|")?;
+    do addNames(familyDiagram,"1FlowchartDiagram|1NetworkGraph|1SankeyDiagram|2MermaidDiagram|2GeographicHeatmap|2GeographicHeatmapView|2MiniMap|2MiniMapSurface|2MapScaleBar|2Viewport3D|")?;
+    do addNames(familyCommand,"1Button|1ToggleButton|1RepeatButton|2SplitButton|2HyperlinkButton|2AppBarButton|2AppBarToggleButton|2Hyperlink|2SwipeActionButton|2TitleBarButton|2DevToolsActionButton|2RibbonButton|2RibbonToggleButton|2RibbonSplitButton|2RibbonApplicationSplitMenuItem|2RibbonSplitMenuItem|")?;
+    do addNames(familyCheck,"1CheckBox|1RadioButton|1ToggleSwitch|2RibbonCheckBox|2ToggleMenuFlyoutItem|")?;
+    do addNames(familyRange,"1Slider|1RangeSlider|2NumberBox|1ProgressBar|1SegmentedTrackBar|2Thumb|2TickBar|2Track|1ScrollBar|")?;
+    do addNames(familyInput,"1TextBox|1AutoCompleteBox|1ComboBox|2ComboBoxItem|2EditControl|2EditControlView|2EditorCompletionList|2EditorSyntaxPreviewView|2EditorTextHint|2RichTextBox|2RichTextBoxView|2StickyNoteControl|2RibbonTextBox|2RibbonComboBox|")?;
+    do addNames(familyDate,"1Calendar|1DatePicker|1TimePicker|2CalendarButton|2CalendarDayButton|2CalendarItem|2DatePickerTextBox|")?;
+    do addNames(familyColor,"1ColorPicker|1ColorPreview|1ColorRamp|2ColorSpectrum|2DevToolsColorSampleView|")?;
+    do addNames(familyTable,"2DataGrid|2DataGridCell|2DataGridCellsPanel|2DataGridCellsPresenter|2DataGridCheckBoxColumn|2DataGridColumnDragIndicator|2DataGridColumnHeader|2DataGridColumnHeadersPresenter|2DataGridComboBoxColumn|2DataGridDetailsPresenter|2DataGridDropLocationIndicator|2DataGridHyperlinkColumn|2DataGridRow|2DataGridRowHeader|2DataGridRowsPresenter|2DataGridTemplateColumn|2DataGridTextColumn|2GridViewColumnHeader|2GridViewHeaderRowPresenter|2GridViewRowPresenter|2TreeDataGrid|2TreeDataGridCellPresenter|2TreeDataGridRow|2Table|2TableCell|2TableColumn|2TableRow|2TableRowGroup|")?;
+    do addNames(familyTree,"1TreeView|2TreeViewItem|2TreeSelector|2TreeSelectorItem|2TreeSelectorSelectionItem|2JsonTreeViewer|2JsonTreeNodePresenter|")?;
+    do addNames(familyList,"1ListBox|2ListBoxItem|2ListView|2ListViewItem|2ItemsControl|2ItemsPresenter|2List|2ListItem|2GroupItem|2HeaderedItemsControl|1VirtualizingStackPanel|1VirtualizingWrapPanel|2ScrollViewer|2ScrollContentPresenter|2ScrollViewerLayoutPanel|2ScrollBarLayoutPanel|2SelectiveScrollingGrid|")?;
+    do addNames(familyNavigation,"1TabControl|2TabItem|2TabPanel|2NavigationView|2NavigationViewItem|2NavigationViewItemHeader|2NavigationViewItemSeparator|2NavigationWindow|2Frame|2Page|2PageContent|2TransitioningContentControl|2SwipeControl|")?;
+    do addNames(familyMenu,"2Menu|2MenuBar|2MenuBarItem|2MenuFlyout|2MenuFlyoutItem|2MenuFlyoutSubItem|2MenuItem|2CommandBar|2CommandBarFlyout|2ContextMenu|2FlyoutPresenter|2Popup|2ToolBar|2ToolBarLayoutPanel|2ToolBarOverflowPanel|2ToolBarPanel|2ToolBarTray|2WindowCommandBar|2Ribbon|2RibbonApplicationMenu|2RibbonApplicationMenuItem|2RibbonContextualTabGroup|2RibbonGallery|2RibbonGalleryCategory|2RibbonGalleryItem|2RibbonGroup|2RibbonMenuButton|2RibbonMenuItem|2RibbonQuickAccessToolBar|2RibbonTab|")?;
+    do addNames(familyStatus,"1InfoBar|1ContentDialog|2ToolTip|2ToastNotificationHost|2ToastNotificationItem|2SplashScreenPresenter|2StatusBar|2StatusBarItem|2Window|2TitleBar|2FontDialogWindow|1Separator|1SeparatorLinePanel|1RibbonSeparator|1MenuFlyoutSeparator|1AppBarSeparator|")?;
+    do addNames(familyLayout,"1Grid|1StackPanel|1WrapPanel|1UniformGrid|2DockPanel|2FlexPanel|1Canvas|2Viewbox|2GroupBox|1Expander|2Border|2BulletDecorator|2ColumnDefinition|2RowDefinition|2ContentControl|2ContentPresenter|2Control|2Decorator|2FrameworkContentElement|2FrameworkElement|2HeaderedContentControl|2RetainedContentPresenter|2UIElement|2UserControl|2AdornedElementPlaceholder|2AdornerDecorator|2AdornerLayer|2BlockUIContainer|2InlineUIContainer|")?;
+    do addNames(familyDock,"2DockLayout|2DockIndicatorVisual|2DockItem|2DockSplitPanel|2DockTabChrome|2DockTabLayoutPanel|2DockTabPanel|1GridSplitter|2ResizeGrip|2Split|")?;
+    do addNames(familyTypography,"1TextBlock|1Label|2AccessText|1Bold|2Italic|1Underline|2Span|2Run|2LineBreak|2Paragraph|2Section|2Glyphs|")?;
+    do addNames(familyDocument,"2DocumentViewer|2DocumentPagePanel|2DocumentPageView|2DocumentReference|2Figure|2FixedDocument|2FixedDocumentSequence|2FixedPage|2Floater|2FlowDocument|2FlowDocumentPageViewer|2FlowDocumentReader|2FlowDocumentScrollViewer|")?;
+    do addNames(familyMarkdown,"2Markdown|2MarkdownCodePresenter|2MarkdownCodeTextPresenter|2MarkdownDiagramPresenter|2MarkdownFootnotePresenter|2MarkdownHeadingPresenter|2MarkdownImagePresenter|2MarkdownListItemPresenter|2MarkdownListPresenter|2MarkdownParagraphPresenter|2MarkdownQuotePresenter|2MarkdownRulePresenter|2MarkdownTableCellPresenter|2MarkdownTablePresenter|2MarkdownTextPresenter|")?;
+    do addNames(familyShapes,"1Ellipse|1Line|2Path|2Polygon|2Polyline|1Rectangle|2BitmapIcon|2BitmapIconSource|2FontIcon|2FontIconSource|2IconSourceElement|2Image|2ImageIcon|2ImageIconSource|2PathIcon|2PathIconSource|2SymbolIcon|2SymbolIconSource|")?;
+    do addNames(familyEffects,"1FadeInEffect|2PulsingBlurTextEffect|1RiseSettleEffect|2TextEffectPresenter|1TypewriterEffect|2WaveBounceEffect|")?;
+    do addNames(familyEditors,"2DiffViewer|2DiffContentView|1HexEditor|2HexEditorTextView|2PropertyGrid|2PropertyGridEditor|2PropertyGridRow|")?;
+    do addNames(familyQr,"1QRCode|2QRCodeView|")?;
+    do addNames(familyInk,"1InkCanvas|2InkPresenter|")?;
+    do addNames(familyService,"5CameraView|2MapView|2MapViewSurface|5MediaElement|2MediaVideoSurface|5NotifyIcon|2PasswordBox|2PasswordBoxView|2RazorItemsHost|2Terminal|2TerminalView|5WebBrowser|5WebView|")?;
+    do addNames(familyInspector,"4DevToolsAutomationPeerRow|4DevToolsAutomationView|4DevToolsBarSegmentPresenter|4DevToolsBindingFlow|4DevToolsBindingsView|4DevToolsBoxModel|4DevToolsBreadcrumb|4DevToolsCaptureGrid|4DevToolsDetailRow|4DevToolsDetailSection|4DevToolsDetailsList|4DevToolsDrawApiRow|4DevToolsElementSummary|4DevToolsEventNode|4DevToolsEventsView|4DevToolsFrameGraph|4DevToolsHeading|4DevToolsIcon|4DevToolsInspector|4DevToolsLayoutProfiler|4DevToolsMeasurementView|4DevToolsMeter|4DevToolsMeterRow|4DevToolsPerformanceBar|4DevToolsPerformanceView|4DevToolsPropertyGroup|4DevToolsPropertyRow|4DevToolsProportionalPanel|4DevToolsReadout|4DevToolsReplView|4DevToolsResourceRow|4DevToolsResourcesView|4DevToolsSegmentItem|4DevToolsSegmentedSelector|4DevToolsStackedBar|4DevToolsStatusIndicator|4DevToolsSurface|4DevToolsTag|4DevToolsToolsView|4DevToolsTreeItem|4DevToolsWorkspace|4DevToolsXamlView|")?;
+    0;
+}
+isType(name:[u8]) noalloc = {
+    i=indexState[4];
+    names[offsets[i]..offsets[i]+lengths[i]]==name;
+}
+category() noalloc = family[indexState[4]];
+lower(c) noalloc = {c>=65 and c<=90=>c+32;c;}
+match(name:[u8],q:[u8]) noalloc = {
+    q.size==0 => true;
+    name.size<q.size => false;
+    each i<name.size-q.size+1 {
+        same:=1;
+        each j<q.size {when lower(name[i+j])!=lower(q[j]) {same -> 0;}}
+        same==1 => true;
+    }
+    false;
+}
+categoryMatch(id,q:[u8]) noalloc = {
+    id==1 => match("图表",q);
+    id==2 => match("关系图",q);
+    id==3 => match("按钮",q);
+    id==4 => match("选择",q);
+    id==5 => match("数值",q);
+    id==6 => match("输入",q);
+    id==7 => match("日期和时间",q);
+    id==8 => match("颜色",q);
+    id==9 => match("表格",q);
+    id==10 => match("树形视图",q);
+    id==11 => match("列表",q);
+    id==12 => match("导航",q);
+    id==13 => match("菜单与工具栏",q);
+    id==14 => match("通知与弹窗",q);
+    id==15 => match("容器与布局",q);
+    id==16 => match("停靠与拆分",q);
+    id==17 => match("文本",q);
+    id==18 => match("文档",q);
+    id==19 => match("标记文本",q);
+    id==20 => match("图形与图标",q);
+    id==21 => match("文字动效",q);
+    id==22 => match("编辑器",q);
+    id==23 => match("二维码",q);
+    id==24 => match("墨迹",q);
+    id==25 => match("平台接口",q);
+    id==26 => match("诊断部件",q);
+    false;
+}
+pin(index,name:[u8],n) noalloc = {
+    each i<n {
+        j=filtered[i];
+        i>index and names[offsets[j]..offsets[j]+lengths[j]]==name => {
+            each k<i-index {filtered[i-k] -> filtered[i-k-1];}
+            filtered[index] -> j;
+            0;
+        }
+    }
+    0;
+}
+filter() noalloc = {
+    n:=0;
+    each i<indexState[0] {
+        when match(names[offsets[i]..offsets[i]+lengths[i]],query[0..indexState[5]]) or categoryMatch(family[i],query[0..indexState[5]]) {
+            // An exact name must also be reachable on a three-row viewport.
+            exact=lengths[i]==indexState[5] and match(names[offsets[i]..offsets[i]+lengths[i]],query[0..indexState[5]]);
+            when exact {
+                each j<n {filtered[n-j] -> filtered[n-1-j];}
+                filtered[0] -> i;
+            }
+            when !exact {filtered[n] -> i;}
+            n -> n+1;
+        }
+    }
+    when indexState[5]==0 {
+        do pin(1,"Calendar",n);
+        do pin(2,"ColorPicker",n);
+        do pin(3,"CheckBox",n);
+        do pin(4,"RangeSlider",n);
+        do pin(5,"DataGrid",n);
+        do pin(6,"TreeView",n);
+        do pin(7,"QRCode",n);
+        do pin(8,"InkCanvas",n);
+        do pin(9,"HexEditor",n);
+    }
+    indexState[2] -> n; indexState[3] -> 0;
+    n;
+}
+min(a,b) noalloc = {a<b=>a;b;}
+max(a,b) noalloc = {a>b=>a;b;}
+pick(test:bool,a,b) noalloc = {test=>a;b;}
+center(b:L.Box,w,h) noalloc = {
+    width=min(w,b.width);height=min(h,b.height);
+    L.Box(b.x+(b.width-width)/2,b.y+(b.height-height)/2,width,height);
+}
+pill(b:L.Box,r,ink)? noalloc = D.rounded(edit frame,b.x,b.y,b.width,b.height,min(r,min(b.width,b.height)/2),ink)?;
+rect(x,y,w,h,ink)? noalloc = D.rect(edit frame,x,y,w,h,ink)?;
+stroke(x,y,x2,y2,w,ink)? noalloc = D.line(edit frame,x,y,x2,y2,w,ink)?;
+dot(x,y,r,ink)? noalloc = D.rounded(edit frame,x-r,y-r,2*r,2*r,r,ink)?;
+node(id,role,flags,b:L.Box,pt,ink,title:[u8],info:[u8])? noalloc = {
+    do C.add(edit tree,id,1,role,flags,b)?;
+    C.emit(tree,edit frame,id,pt,ink,title,info)?;
+}
+label(id,b:L.Box,pt,ink,text:[u8])? noalloc = node(id,A.label,0,b,pt,ink,text,"")?;
+caption(id,b:L.Box,pt,ink,text:[u8])? noalloc = node(id,A.label,A.centered,b,pt,ink,text,"")?;
+num(id,b:L.Box,pt,ink,v)? noalloc = {
+    n=Convert.formatInto(edit digits,v)?;
+    caption(id,b,pt,ink,digits[0..n])?;
+}
+button(id,b:L.Box,s:W.Style,on:bool,title:[u8])? noalloc = W.button(edit tree,edit frame,id,1,0,b,s,on,title,"")?;
+item(id,b:L.Box,s:W.Style,on:bool,title:[u8])? noalloc = {
+    flags=pick(on,A.bold|A.selected,0);
+    F.row(edit tree,edit frame,id,1,A.button,flags|A.centered|A.selectable,b,s,0,title)?;
+}
+field(id,b:L.Box,s:W.Style,name:[u8])? noalloc = W.textBox(edit tree,edit frame,id,1,0,b,s,name,value[0..indexState[10]])?;
+categoryText(b:L.Box,s:W.Style)? noalloc = {
+    g=category();
+    g==1 => label(8,b,14,s.secondary,"图表")?;
+    g==2 => label(8,b,14,s.secondary,"关系图")?;
+    g==3 => label(8,b,14,s.secondary,"按钮")?;
+    g==4 => label(8,b,14,s.secondary,"选择")?;
+    g==5 => label(8,b,14,s.secondary,"数值")?;
+    g==6 => label(8,b,14,s.secondary,"输入")?;
+    g==7 => label(8,b,14,s.secondary,"日期和时间")?;
+    g==8 => label(8,b,14,s.secondary,"颜色")?;
+    g==9 => label(8,b,14,s.secondary,"表格")?;
+    g==10 => label(8,b,14,s.secondary,"树形视图")?;
+    g==11 => label(8,b,14,s.secondary,"列表")?;
+    g==12 => label(8,b,14,s.secondary,"导航")?;
+    g==13 => label(8,b,14,s.secondary,"菜单与工具栏")?;
+    g==14 => label(8,b,14,s.secondary,"通知与弹窗")?;
+    g==15 => label(8,b,14,s.secondary,"容器与布局")?;
+    g==16 => label(8,b,14,s.secondary,"停靠与拆分")?;
+    g==17 => label(8,b,14,s.secondary,"文本")?;
+    g==18 => label(8,b,14,s.secondary,"文档")?;
+    g==19 => label(8,b,14,s.secondary,"标记文本")?;
+    g==20 => label(8,b,14,s.secondary,"图形与图标")?;
+    g==21 => label(8,b,14,s.secondary,"文字动效")?;
+    g==22 => label(8,b,14,s.secondary,"编辑器")?;
+    g==23 => label(8,b,14,s.secondary,"二维码")?;
+    g==24 => label(8,b,14,s.secondary,"墨迹")?;
+    g==25 => label(8,b,14,s.secondary,"平台接口")?;
+    g==26 => label(8,b,14,s.secondary,"诊断部件")?;
+    fail 65;
+}
+levelText(b:L.Box,s:W.Style)? noalloc = {
+    level=support[indexState[4]];
+    level==1 => caption(11,b,13,s.accent,"基础实现")?;
+    level==2 => caption(11,b,13,s.secondary,"部分行为")?;
+    level==4 => caption(11,b,13,s.secondary,"诊断子集")?;
+    caption(11,b,13,s.secondary,"待接宿主")?;
+}
+setValue(text:[u8])? noalloc = {
+    n=Memory.copy(edit value,text)?;
+    indexState[10] -> n;
+    0;
+}

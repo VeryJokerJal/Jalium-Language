@@ -1,0 +1,140 @@
+// Input vectors are owned by the window. Chart changes survive focus and theme updates.
+initSeries() noalloc = {
+    plotData[0] -> 32;plotData[1] -> 49;plotData[2] -> 41;plotData[3] -> 72;
+    plotData[4] -> 56;plotData[5] -> 64;plotData[6] -> 90;
+    plotData[7] -> 17;plotData[8] -> 24;plotData[9] -> 22;plotData[10] -> 37;
+    plotData[11] -> 29;plotData[12] -> 45;plotData[13] -> 51;
+    colorData[0] -> 0xff217854; colorData[1] -> 0xff68cda3;
+    colorData[2] -> 0xffedb552; colorData[3] -> 0xff6277c4;
+    colorData[4] -> 0xffe87f72; colorData[5] -> 0xff86b6cf;
+    colorData[6] -> 0xff9759a4; colorData[7] -> 0xff445551;
+    0;
+}
+graphBox(b:L.Box) noalloc = L.Box(b.x+38,b.y+34,b.width-47,b.height-62);
+chart(b:L.Box,s:W.Style)? noalloc = {
+    isType("ChartPlotView")=> {
+        do P.grid(edit frame,b,5,8,s.track)?;
+        P.series(edit frame,b,P.line,plotData[0..7],100,options[1],s.accent,s.control)?;
+    }
+    isType("SparklinePlotView")=> {
+        do P.series(edit frame,center(b,b.width,56),P.sparkline,plotData[0..7],100,options[1],s.accent,s.control)?;
+        num(113,L.Box(b.x,b.y+b.height-32,b.width,32),16,s.accent,plotData[options[1]])?;
+    }
+    g=graphBox(b);
+    current=options[1];
+    ink=s.accent;
+    other=0xffc5852d;
+    do dot(b.x+6,b.y+12,5,ink)?;
+    do label(110,L.Box(b.x+18,b.y,62,24),14,s.secondary,"数据点")?;
+    do num(111,L.Box(b.x+78,b.y,34,24),16,s.text,current+1)?;
+    do label(112,L.Box(b.x+b.width-88,b.y,44,24),14,s.secondary,"数值")?;
+    do num(113,L.Box(b.x+b.width-44,b.y,44,24),17,ink,plotData[current])?;
+    when isType("PieChart") or isType("GaugeChart") {
+        size=min(b.width,b.height-30);
+        cell=center(L.Box(b.x,b.y+30,b.width,b.height-30),size,size);
+        when isType("PieChart") {do P.ring(edit frame,cell,plotData[0..7],colorData[0..7],44)?;}
+        when isType("GaugeChart") {
+            scratch[0] -> plotData[current];scratch[1] -> 100-plotData[current];
+            scratch[2] -> ink;scratch[3] -> s.track;
+            do P.ring(edit frame,cell,scratch[0..2],scratch[2..4],82)?;
+        }
+        do num(114,center(cell,66,32),21,s.text,plotData[current])?;
+    }
+    isType("PieChart") or isType("GaugeChart") => 0;
+    panel=L.Box(b.x,b.y+34,b.width,b.height-38);
+    isType("TreeMap") => P.treeMap(edit frame,panel,plotData[0..7],colorData[0..7])?;
+    isType("Heatmap") => {
+        each i<35 {scratch[i] -> (plotData[i%7]+i*13)%101;}
+        P.heatmap(edit frame,panel,scratch[0..35],7,100,s.base,ink)?;
+    }
+    isType("ChartLegend") => {
+        each i<7 {
+            cell=L.grid(panel,2,4,i,4)?;
+            do dot(cell.x+12,cell.y+cell.height/2,6,colorData[i])?;
+            do num(125+i,cell,15,s.text,plotData[i])?;
+        }
+        0;
+    }
+    spark=isType("Sparkline") or isType("SparklinePlotView");
+    spark => P.series(edit frame,panel,P.sparkline,plotData[0..7],100,current,ink,s.control)?;
+    do P.grid(edit frame,g,4,6,s.track)?;
+    each i<5 {do num(120+i,L.Box(b.x,g.y+g.height*i/4-10,34,20),12,s.secondary,100-25*i)?;}
+    each i<7 {do num(130+i,L.Box(g.x+g.width*i/6-10,g.y+g.height+4,20,22),12,s.secondary,i+1)?;}
+    isType("BarChart") => P.series(edit frame,g,P.bars,plotData[0..7],100,current,ink,other)?;
+    isType("ScatterPlot") => P.series(edit frame,g,P.scatter,plotData[0..14],100,current,ink,s.control)?;
+    isType("CandlestickChart") => {
+        each i<7 {
+            o=plotData[i];c=plotData[(i+1)%7];
+            scratch[i*4] -> o;scratch[i*4+1] -> max(o,c)+6;
+            scratch[i*4+2] -> min(o,c)*8/10;scratch[i*4+3] -> c;
+        }
+        P.candles(edit frame,g,scratch[0..28],110,ink,0xffcb564c)?;
+    }
+    isType("GanttChart") => {
+        each i<7 {scratch[i*2] -> i*8;scratch[i*2+1] -> i*8+plotData[i]/2+5;}
+        P.gantt(edit frame,g,scratch[0..14],110,ink,other)?;
+    }
+    do P.series(edit frame,g,P.area,plotData[0..7],100,current,ink,s.control)?;
+    do P.series(edit frame,g,P.line,plotData[7..14],100,9,other,s.control)?;
+    when isType("ChartTooltip") {
+        px=g.x+g.width*current/6;
+        py=g.y+g.height*(100-plotData[current])/100;
+        tip=U.popup(L.Box(px,py,1,6),g,72,32)?;
+        do pill(tip,10,ink)?;
+        do num(147,tip,16,s.onAccent,plotData[current])?;
+    }
+    0;
+}
+network(b:L.Box,s:W.Style)? noalloc = {
+    isType("GeographicHeatmap") or isType("GeographicHeatmapView") => {
+        each i<70 {scratch[i] -> (plotData[i%7]*13+options[2]+i*11)%101;}
+        P.heatmap(edit frame,b,scratch[0..70],10,100,0xffa8d9ce,0xffb24638)?;
+    }
+    isType("MiniMap") or isType("MiniMapSurface") or isType("MapScaleBar") => {
+        do P.grid(edit frame,b,5,8,s.track)?;
+        each j<17 {
+            do rect(b.x+4,b.y+4+j*(b.height-8)/17,20+(j*41)%min(b.width-30,128),3,s.border)?;
+        }
+        do pill(L.Box(b.x,b.y+(b.height-48)*options[2]/100,b.width,48),5,0x48209058)?;
+        isType("MiniMapSurface")=>0;
+        do rect(b.x+b.width-80,b.y+b.height-7,70,2,s.text)?;
+        num(140,L.Box(b.x+b.width-80,b.y+b.height-34,70,22),14,s.text,options[2]*10)?;
+    }
+    isType("Viewport3D") => {
+        side=min(b.width,b.height)/2;
+        x=b.x+(b.width-side)/2-side/6;y=b.y+(b.height-side)/2+side/6;
+        dx=side*options[2]/250;dy=side/3;
+        each i<4 {
+            px=x+side*(i%2);py=y+side*(i/2);
+            do stroke(px,py,px+dx,py-dy,2,s.accent)?;
+            do stroke(px,y,px,y+side,2,s.text)?;
+            do stroke(x,py,x+side,py,2,s.text)?;
+            do stroke(px+dx,y-dy,px+dx,y-dy+side,2,s.accent)?;
+            do stroke(x+dx,py-dy,x+dx+side,py-dy,2,s.accent)?;
+        }
+        0;
+    }
+    isType("SankeyDiagram") => {
+        h=b.height/3;
+        mid=b.y+b.height/2;
+        thick=4+options[2]/6;
+        each i<2 {
+            end={i==0=>mid-h;mid+h;};
+            size={i==0=>thick;24-thick;};
+            color={i==0=>s.accent;0xffc68944;};
+            each j<b.width-20 {
+                left=b.width-20;
+                py=(mid*(left-j)+end*j)/left;
+                do rect(b.x+10+j,py-size/2,1,size,color)?;
+            }
+            do rect(b.x+b.width-10,end-20,10,40,color)?;
+        }
+        rect(b.x,mid-30,10,60,s.text)?;
+    }
+    scratch[0] -> 0;scratch[1] -> 500;scratch[2] -> 500;scratch[3] -> 30;
+    scratch[4] -> 500;scratch[5] -> 970;scratch[6] -> 1000;scratch[7] -> options[2]*10;
+    scratch[8] -> 0;scratch[9] -> 1;scratch[10] -> 0;scratch[11] -> 2;
+    scratch[12] -> 1;scratch[13] -> 3;scratch[14] -> 2;scratch[15] -> 3;
+    do G.graph(edit frame,b,scratch[0..8],scratch[8..16],options[1]%4,!isType("NetworkGraph"),s.accent,s.border)?;
+    0;
+}

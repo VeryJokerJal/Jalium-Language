@@ -1,0 +1,1479 @@
+# Jalium seed compiler, shared scanner and expression parser. Input UTF-8 (ASCII identifiers).
+# JIR instructions are op:u8 plus immediate:u32 little endian, offsets in bytes.
+# Memory: precedence[0..127], local identifiers at 512, intern table at 65536,
+# source at 1 MiB, instruction stream at 4 MiB. All offsets are range checked.
+# p next source offset, z end, l line, t token, v literal, r JIR byte count.
+# u live slots, d arity, m max locals, y main address. Globals are scratch
+# across calls unless noted. The data stack holds recursive parser state.
+>start
+
+# Errors are reported only after discarding the uncommitted instruction stream.
+:decimal
+'?9> '[ '?10/ &decimal '] '10%48+#)
+:line
+'74# '97# '108# '105# '117# '109# '32# '108# '105# '110# '101# '32# 'l &decimal '58# '32# ')
+:syntax
+&line '117# '110# '101# '120# '112# '101# '99# '116# '101# '100# '32# '116# '111# '107# '101# '110# '10# '65!
+:badName
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '105# '100# '101# '110# '116# '105# '102# '105# '101# '114# '10# '65!
+:unknown
+&line '117# '110# '107# '110# '111# '119# '110# '32# '110# '97# '109# '101# '10# '65!
+:duplicate
+&line '100# '117# '112# '108# '105# '99# '97# '116# '101# '32# '110# '97# '109# '101# '10# '65!
+:readonly
+&line '99# '97# '110# '110# '111# '116# '32# '109# '111# '100# '105# '102# '121# '32# '97# '32# '114# '101# '97# '100# '45# '111# '110# '108# '121# '32# '98# '105# '110# '100# '105# '110# '103# '10# '65!
+:type
+'464@L &line '116# '121# '112# '101# '32# '109# '105# '115# '109# '97# '116# '99# '104# '10# '65!
+:badArgs
+&line '119# '114# '111# '110# '103# '32# '97# '114# '103# '117# '109# '101# '110# '116# '32# '99# '111# '117# '110# '116# '10# '65!
+:range
+&line '105# '110# '116# '101# '103# '101# '114# '32# '108# '105# '116# '101# '114# '97# '108# '32# '101# '120# '99# '101# '101# '100# '115# '32# '117# '51# '50# '10# '65!
+:tooLarge
+&line '99# '111# '109# '112# '105# '108# '101# '114# '32# '108# '105# '109# '105# '116# '32# '101# '120# '99# '101# '101# '100# '101# '100# '10# '65!
+:missing
+&line '101# '120# '112# '101# '99# '116# '101# '100# '32# '109# '97# '105# '110# '32# '61# '32# '46# '46# '46# '10# '65!
+:read_form
+&line '117# '115# '101# '32# '114# '101# '97# '100# '32# '119# '105# '116# '104# '111# '117# '116# '32# '112# '97# '114# '101# '110# '116# '104# '101# '115# '101# '115# '10# '65!
+:noname
+&line '105# '100# '101# '110# '116# '105# '102# '105# '101# '114# '32# '116# '111# '111# '32# '108# '111# '110# '103# '10# '65!
+:badByte
+&line '105# '110# '118# '97# '108# '105# '100# '32# '115# '111# '117# '114# '99# '101# '32# '98# '121# '116# '101# '10# '65!
+:depth
+&line '110# '101# '115# '116# '105# '110# '103# '32# '108# '105# '109# '105# '116# '32# '101# '120# '99# '101# '101# '100# '101# '100# '10# '65!
+
+# Character classes at 128..383. 1 for letters and underscore, 2 for
+# digits. Entries for non-ASCII and the zero sentinel stay zero.
+:digit
+'48-10<)
+:alpha
+'128+.1&)
+:word
+'128+.0=0=)
+
+# Interning uses linear probing. Compare lengths and every byte on collisions.
+# The record is { spelling, kind, slot or code offset, mutable or arity }.
+:intern
+'h16383& '16* '65536+T '0G
+'{
+'t@B 'b0= '[ 's 't: 'sB ']
+# Compare four bytes at a time. For a short final word keep only
+# the low n bytes. Both source areas have an eight-byte sentinel.
+'0I '1G
+'n4> '[ '{ 's 'i+@ 'b 'i+@=G 'i4+I 'i4+ 'n< 'g& '} ']
+'g '[ 's 'i+@ 'b 'i+@^ 'i4+ 'n-8*` '[ '0G '] ']
+'b 'n+.128+. '[ '0G ']
+'t4/311296+@ '[ '0G ']
+'g0= '[ 't16+T 't327680= '[ '65536T '] 't 'h16383&16*65536+ '= '[ &tooLarge '] ']
+'g0= '} ')
+
+:skip_gap
+# Test the current byte once. Only a slash can open a comment.
+'p.C 'c32> '[ 'c47= '[ >slash '] ') ']
+'c '[ '{ 'c10= '[ 'l1+L '] 'p1+P 'p.C 'c1-32< '} 'c47= '[ >slash '] '] ')
+:slash
+'p1+.47= '[ '{ 'p1+P 'p.10= 'p.0= '|0= '} >skip_gap '] ')
+:next
+'l '464: &skip_gap
+'p 'z= '[ '256T ')]
+'pS
+'c128+.1= '[ >identifier ']
+'c48-10< '[ '78T &integer_token ')]
+'c39= '[ &byte_token '78T ')]
+'c126> '[ &badByte ']
+'cT 'p1+P
+'p.33< '[ ') '] 'p.62> '[ ') ']
+# Explicit wrapping addition, subtraction and multiplication.
+'p.37= '[
+'c43= '[ '11T 'p1+P ')]
+'c45= '[ '12T 'p1+P ')]
+'c42= '[ '13T 'p1+P ')] ']
+# Multi-byte operators encoded as 1 ==, 2 !=, 3 <=, 4 >=, 5 <<, 6 >>, 7 ->, 8 =>.
+'c45= 'p.62= '& '[ '7T 'p1+P ')]
+'c61= 'p.62= '& '[ '8T 'p1+P ')]
+'p.61= '[
+'c61= '[ '1T 'p1+P ')]
+'c33= '[ '2T 'p1+P ')]
+'c60= '[ '3T 'p1+P ')]
+'c62= '[ '4T 'p1+P ')]
+']
+'c60= 'p.60= '& '[ '5T 'p1+P ')]
+'c62= 'p.62= '& '[ '6T 'p1+P ')]
+')
+:identifier
+'c108= 'c98= '| '[ 'p1+.101= 'p2+.34= '& '[ &packed_token '78T ')] ']
+'0H '{ 'h31* 'p.+H 'p1+P 'p.128+. '}
+'p 's-N 'n127> '[ &noname ']
+>keywords
+
+# Explicit radix prefixes and optional separators between digits.
+:literal_digit
+'p.C 'c48-10< '[ 'c48-) ']
+'c32|97-6< '[ 'c32|87-) ']
+'16)
+:packed_token
+'c108=G 'p3+P '0H '0V
+'p.34= '[ &packed_literal ']
+'{
+'p.C 'h4= 'c10= '| 'c13= '| 'c0= '| '[ &packed_literal ']
+'p1+P 'c92= '[ &decode_escape 'C 'c255> '[ &packed_literal '] ']
+'g '[ 'c 'h8*` 'v|V '] 'g0= '[ 'v8` 'c|V ']
+'h1+H 'p.34=0= '}
+'p1+P ')
+:byte_token
+'p1+P 'p.C 'p1+P
+'c32-95<0= 'c39= '| '[ &byte_literal ']
+'cV 'c92= '[ &decode_escape 'V ']
+'v255> 'p.39=0= '| '[ &byte_literal '] 'p1+P ')
+:decode_escape
+'p.C 'p1+P
+'c110= '[ '10) '] 'c114= '[ '13) '] 'c116= '[ '9) '] 'c48= '[ '0) ']
+'c34= 'c92= '| 'c39= '| '[ 'c) ']
+'c120=0= '[ '256) ']
+&literal_digit '?16= '[ ',256) '] '16* 'p1+P
+&literal_digit '?16= '[ ',,256) '] 'p1+P '+)
+:integer_token
+'p '23076:
+'10N 'p.48= '[ 'p1+.32|X
+'x120= '[ '16N 'p2+P '] 'x98= '[ '2N 'p2+P '] ']
+'n10= '[
+'pI '{ 'i1+I 'i. &digit 'i.95= '| '}
+'i.32|101= 'i.46= 'i1+. &digit '& '| '[
+'p '8688: 'p &num_nmDecimalEnd 'P 'p. &word '[ &bad_digit '] '70T ') '] ']
+'0V '4294967295 'n/X '4294967295 'n%G
+:integer_digit
+&literal_digit 'H 'h 'n<0= '[ &bad_digit ']
+'v 'x> 'v 'x= 'h 'g> '& '| '[ >wide_token ']
+'v 'n* 'h+V 'p1+P
+'p.95= '[ 'p1+P '1W '] 'p1-.95=0= '[ &literal_digit 'n<W '] 'w '[ >integer_digit ']
+'p. &word '[ &bad_digit '] ')
+:keywords
+'n1= '[ >intern ']
+'n4= '[ >word4 ']
+'n2= '[ 's@65535&29295= '[ '10T ')] >intern ']
+'n3= '[ 's@16777215&6581857= '[ '9T ')] >intern ']
+'n5= '[ 's4+.101= '[ 's@1936482662= '[ '66T ')] 's@1953067639= '[ 't46= 's1048576< 'p.40= '&| '[ >intern '] '80T ')] '] >intern ']
+'n6= '[ 's@1717990754= 's4+.101= '& 's5+.114= '& '[ '85T ')] ']
+>intern
+:word4
+'s@1702063205= '[ '69T ')] 's@1702195828= '[ '84T ')]
+'s@1684104562= '[ '68T ')] 's@1852399981= '[ '77T ')]
+>intern
+# Parser. A word ending in ) returns. The top value goes to the
+# rightmost argument. Register letters are scratch across calls.
+:need
+'t=0= '[ &syntax '] &next ')
+:id
+'t65536< '[ &badName '] 't)
+:enter
+'400@1+ '?128> '[ &depth '] '400: ')
+:leave
+'400@1-400: ')
+
+# operand, opcode -> append one instruction to the private output buffer.
+:emit
+'r '8408@> '[ &tooLarge ']
+'r4194304+; 'r4194305+: 'r5+R ')
+:simple
+'0\ &emit ')
+:patch
+'0 '1100: 'r\4194305+: ')
+:require_int
+'1=0= '[ &type '] ')
+:require_bool
+'2=0= '[ &type '] ')
+
+# Identifier, kind, mutable, slot -> register a local. No implicit shadowing.
+:bind
+'WOQ 'u &bind_at
+'u1+U 'u 'd- 'm> '[ 'u 'd-M '] ')
+# A proposal alias can name an existing placeholder in the scope stack.
+:bind_at
+'\ '2048@ '[ '? &is_self '[ &object_self '] ']
+'?4+@ '[ &duplicate ']
+'\ '?126> '[ &tooLarge '] '\
+'q1= 'w128< '& '[ '0 'w4*17408+: ']
+'? 'q\4+: '? 'w\8+: '? 'o\12+: '\4*512+: ')
+:pop_scope
+'O 'u 'o> '[ '{ 'u1-U '0 '512 'u4*+@4+: 'u 'o> '} '] ')
+
+# Epoch 440 changes after each write or function call. Live aliases crossing
+# a change are rejected at their next use. A loop also checks its back edge.
+# Address 444 is loop depth. 4096 + depth * 8 stores entry epoch and a read bit.
+:borrow_error
+'464@L &line '114# '101# '97# '100# '45# '111# '110# '108# '121# '32# '118# '105# '101# '119# '32# '99# '111# '110# '102# '108# '105# '99# '116# '115# '32# '119# '105# '116# '104# '32# '119# '114# '105# '116# '101# '32# '111# '114# '32# '99# '97# '108# '108# '10# '65!
+# Up to 32 buffers. Slots pack the owner number above the loop depth.
+# Each loop keeps two masks: writes and uses of external views.
+# Fixed limits reserve storage. Each automatic list gets a disjoint
+# interval at the end of the address space. Only the initial headers and
+# fixed buffers need pages at startup.
+:is_list
+'255& '?31> '[ ',0) '] '1\` '1140@&)
+:automatic
+'255& '?31> '[ ',0) '] '1\` '1144@&)
+:snapshot_start
+'t@@1885433459=0= '[ '0) ']
+'t@4+@1953458291= 't@8+. &word '0= &look '. &alpha '&& ')
+:list_start
+'t@@1953720684=0= '[ '0) ']
+'t@4+. &word '0= &look '. &alpha '& ')
+:define_list
+'480@ &storage_open '0= '| '[ &buffer_order ']
+&next &id &next '0
+'t91= '[ ', &next &fixed_extent '93 &need ']
+'0 't58= '[ ', &parameter_kind ']
+'496@31> '432@67108860> '| '[ &tooLarge ']
+'1 '496@` '1140@| '1140:
+'432@ '496@4*1920+: '432@4+ '432: 'BQ
+'q0= '[ '1 'b &add_storage
+'496@1-4*1920+@4+ '432:
+'1 '496@1-` '1144@| '1144: &terminator ') ']
+'q 'b &add_storage &terminator ')
+:place_lists
+'1144@0= '1152. '| '[ ') ']
+'1 '1152; '432@ '1148: '0I '0B
+'{ 'i &automatic '[ 'b1+B '] 'i1+I 'i '496@< '}
+'67108864 '432@- 'b/Q '0I
+'{
+'i &automatic '[
+'i &stride 'B 'q 'b/N 'n0= '[ &tooLarge ']
+'432@ 'i16*1280+: 'n 'i16*1284+:
+'432@ 'n 'b*+ '432: ']
+'i1+I 'i '496@< '} ')
+:list_header
+'65536+ '86 &emit ')
+:list_length
+&list_header '32 '111 &emit ')
+:whole_size
+'? &is_list '[ &list_length ') ']
+&region_size '105 &emit ')
+:needs_range
+'?8+@16~ '\8+@8~ &is_list '|)
+:size_name
+'?65536< '[ ',0) ']
+'?@@1702521203= '\@4+. &word '0=& ')
+:limit_name
+'?65536< '[ ',0) ']
+'@ '?@1768778092= '\ '?4+.116= '\5+. &word '0=&&)
+:size_value
+'\ '? &view_check ', '\ '? &size_name '[ ', &view_size ') ']
+&limit_name '0= '[ &buffer_size ']
+'?4+@4=0= '[ &buffer_size ']
+'8+@8~ '? &is_list '0= '[ &buffer_size ']
+&region_size '105 &emit ')
+:list_room
+'q &list_length 'q &region_size '105 &emit '60 &simple
+'416@98=0= 'q &automatic '0= '| '[ ') ']
+'r '81 &simple 'q &list_length '1 '105 &emit '43 &simple
+'q &stride &scale_offset 'q '88 &emit
+'r '74 &simple '\ &patch '0 '105 &emit &patch '69 &simple ')
+:check_list_dest
+'B 'u 'd-1+X 'x2+ &view_temp
+'x2+ '115 &emit 'x1+ '115 &emit 'x '115 &emit
+'x2+ '103 &emit 'q &list_length 'b &scale_offset '62 &simple
+'x1+ '103 &emit 'x '103 &emit '45 &simple
+'q &list_length 'b &scale_offset 'x2+ '103 &emit '45 &simple
+'62 &simple '124 &simple '72 &simple
+'x '103 &emit 'x1+ '103 &emit 'x2+ '103 &emit ')
+:define_buffer
+'480@0> '23044@0= '& &storage_open '0= '| '[ &buffer_order ']
+&next &id '23044@ '[ '23000@ '[ &std_bad '] '480@ '23000: '? '23040: '] &next '91 &need &fixed_extent '93 &need '0 't58= '[ ', &parameter_kind ']
+&add_storage &terminator ')
+:add_storage
+'BQX
+'x4+@ '[ &duplicate ']
+'q0= 'q67108864> '| '[ &range ']
+'1N 'b0> 'b2=0=& '[ 'b &word_count '4*N ']
+'496@32= 'q '67108864 '432@- 'n/> '| '[ &tooLarge ']
+'n '496@4*1792+: '4 'x4+: '496@256* 'x8+:
+'496@16*1280+X '432@ 'x: 'q 'x4+: '0 'x8+: 'b 'x12+:
+'496@1+ '496: '432@ 'q 'n*+ '432: ')
+:region_size
+'255& '?32= '[ ',67108864 '8396@+) ']
+'?31&16*1284+@ '\ '?128& '[ '31& &stride '*) '] ',)
+:region_base
+'?65535> '[ '31&4*1920+@) ']
+'?255&32= '[ '8~4*) ']
+'?31&16*1280+@ '\8~4*+)
+:stride
+'255& '?31> '[ ',1) '] '4*1792+@)
+:element_type
+'255& '?255= '[ ',0) '] '?31> '[ '32-4*512+@12+@1048575&) '] '16*1292+@)
+:memory_key
+'255& '?31> '[ ',32) '] ')
+:view_unit
+'255& '?32< '[ ',1) ']
+&element_type '?0= '[ ',1) '] '?2= '[ ',1) '] &word_count '4*)
+:end_slot
+'?128> '[ '1-) '] '1+)
+:scale_offset
+'?1= '[ ',) '] '105 &emit '42 &simple ')
+# Read summaries occupy a separate 64 KiB table. Each formal edit
+# parameter has a local version and a bit in each enclosing loop.
+:read_slot
+'?384= '[ ',1208) '] '4/966656+)
+:reads
+'? '1176@& '[ &borrow_error ']
+'1180@| '1180: ')
+:param_id
+'4*384+@)
+:edit_ordinal
+&param_id '12+@20~31&)
+:edit_mask
+'?255= '[ ',0) ']
+'?32< '[ ',0) ']
+'? &param_id '12+@536870912&0= '[ ',0) ']
+&edit_ordinal '1\`)
+:editable
+'?4+@4= '[ '8+@8~ '1\` '1168@&0=) ']
+'?4+@5=0= '[ ',0) ']
+'?8+@8~255& '? &edit_mask '0= '[ ',,0) ']
+&param_id '=)
+:record_width
+'?255&32= '[ '8~) ']
+&stride '4/)
+:edit_writes
+'? '1184@& '[ &borrow_error ']
+'444@0= '[ ',) ']
+'444@8*981744+X 'x@| 'x: ')
+:touch_edit
+'0I '{
+'? '1 'i`& '[ 'i4*982784+X 'x@1+ 'x: ']
+'i1+I 'i '1192@< '}
+&edit_writes ')
+:hold_view
+'q32< '[
+'1 'q`X 'x '1176@& '[ &borrow_error ']
+'w '[ 'x '1116@& '[ &borrow_error '] 'x '1176@| '1176: ']
+'x '1116@| '1116: ') ']
+'q &edit_mask 'X 'x0= '[ ') ']
+'x '1188@& '[ &borrow_error ']
+'w '[ 'x '1184@& '[ &borrow_error '] 'x '1188@| '1188: ']
+'x '1184@| '1184: ')
+:save_args
+'1116@ '\ '1176@ '\ '1184@ '\ '1188@ '\ ')
+:finish_args
+'? '1188@^Q '1188: '1184: '? '1176@^B '1176: '1116:
+'b '[ '0I '{
+'b '1 'i`& '[ 'i16*1288+X 'x@1+ 'x: ']
+'i1+I 'i '496@< '}
+'b &writes ']
+'q '[ 'q &touch_edit '] ')
+:region_version
+'?31> '[ '? &edit_mask '0= '[ ',0) '] &edit_ordinal '4*982784+@) ']
+'16*1288+@ '440@+)
+:writes
+'? '1116@& '[ &borrow_error ']
+'? '504@| '504:
+'444@0= '[ ',) ']
+'444@8*4096+X 'x@| 'x: ')
+:mutate
+'440@1+ '440: '0 '1- &writes ')
+:effect_slot
+'?384= '[ ',508) ']
+'4/376832+)
+:callee
+'496@0= '[ ',) ']
+'? &read_slot '@ &reads
+&effect_slot '@ '?0= '[ ',) ']
+'? '0 '1-= '[ ', &mutate ') ']
+'0I '{
+'? '1 'i`& '[ 'i16*1288+X 'x@1+ 'x: ']
+'i1+I 'i '496@< '}
+&writes ')
+:write_owner
+'?4+@5= '[ '? &editable '0= '[ &readonly ']
+'8+@8~255& '? &edit_mask &touch_edit ') ']
+'?4+@4=0= '[ &readonly ']
+'?8+@8~ '1\` '1168@& '[ &snapshot_write ']
+:replace_owner
+'8+@8~ '?16*1288+X 'x@1+ 'x: '? '1\` &writes ')
+:loop_enter
+'444@1+ '? '444: '8*4096+ '? '0\: '0\4+:
+'1192@ '[ '444@8*981744+ '? '0\: '0\4+: '] ')
+:loop_leave
+'444@8*4096+X 'x4+@ 'x@& '[ &borrow_error ']
+'x@ '444@1- '444:
+'1192@ '[ '444@8*981752+X 'x4+@ 'x@& '[ &borrow_error '] 'x@ &edit_writes ']
+&writes ')
+:view_check
+'?8+@8~255&Q
+'q32< '[ '1 'q` &reads ']
+'?4+@5=0= '[ ',q) ']
+'q31> '[
+'q &edit_mask '? '1188@& '[ &borrow_error '] '0= '[ ',q) ']
+'? 'q &param_id '= '[ ',q) '] ']
+'?12+@ 'q &region_version '=0= '[ &borrow_error ']
+'?8+@255& '444@< '[
+'8+@255&8* 'q32< '[ '4108+X '1 'q` 'x@| 'x: 'q) ']
+'981756+X 'q &edit_mask 'x@| 'x: 'q) ']
+',q)
+# Whole views carry no bounds. Slices use two absolute endpoint slots.
+:view_size
+'? &is_text '[ '12+@@ '105 &emit ') ']
+'?8+@16~0= '[ '8+@8~ &whole_size ') ']
+'?8+@16~ '? &end_slot '103 &emit '103 &emit '45 &simple
+'8+@8~ &view_unit '?1= '[ ',) '] '105 &emit '47 &simple ')
+:view_offset
+'103 &emit 'q &is_text '[ 'q12+@ '106 &emit '43 &simple ') ']
+'q8+@16~ '[ 'q8+@8~ &view_unit &scale_offset 'q8+@16~ '103 &emit '43 &simple '] ')
+:view_temp
+'?128> '[ &tooLarge '] '? 'm> '[ '?M '] ',)
+:checked_range
+'Q 'u 'd-1+X 'x1+ &view_temp
+'x1+ '115 &emit 'x '115 &emit
+'x '103 &emit 'x1+ '103 &emit '62 &simple
+'x1+ '103 &emit 'q &view_size '62 &simple '124 &simple '72 &simple
+'x &view_offset 'x1+ &view_offset ')
+:index_offset
+'BQ 'q &needs_range '0= '[ ') ']
+'u 'd-1+X 'x &view_temp
+'x '115 &emit 'x '103 &emit 'q &view_size
+'b1= '[ '4 &simple ']
+'b4= '[ '4 '105 &emit '45 &simple '62 &simple
+'q &view_size '4 '105 &emit '60 &simple '124 &simple ']
+'72 &simple 'x &view_offset ')
+# read into a[lo..hi] / write from a[lo..hi], end exclusive.
+:io_name
+'t65536< '[ ',0) ']
+'t@@= 't4+@0= '& 't@4+. &word '0=& ')
+:byte_range
+&next &sequence_source '?4+@4= '\?4+@5= 'Q '\q|0= '[ &range_buffer ']
+'?8+@8~ &element_type '[ &byte_only ']
+'91 &need &expression &require_int
+'t46=0= 'p.46=0= '| '[ &range_dots ']
+&next &next &expression &require_int '93 &need
+'? &needs_range '[ '? &checked_range ']
+'\ '?73= '[ '\ &write_owner '\ &emit ') ']
+'\ &view_check &memory_key '\ &emit ')
+# Bit 15 marks a scalar index already checked against an equal or
+# shorter fixed bound. Do not reuse a byte proof for a wider :le32 load.
+:index
+'r\ &raw_index 'BQX 'q 'b
+'2272@0= 'b131071> '| 'b65535&31> '| '[ ') ']
+'r 'x5+=0= 'b &is_list '| '[ ') ']
+'b &element_type '2> '[ ') ']
+'b65535> 'b &stride '1= '& '[ ') ']
+'x4194304+.103=0= 'x4194305+@ '2272@4194305+@=0= '| '[ ') ']
+'2272@4194310+@ &region_size
+'2272@4194309+.111= '2272@4194310+@ &stride '1= '& '[ '3- ']
+'b &region_size '> '[ ') '] '32768+)
+:raw_index
+'91 &need &expression &require_int
+'t46= 'p.46= '& '[
+&next &next &expression &require_int '93 &need
+'? &checked_range '?8+@8~255&262144+) ']
+'t58= '[ '?8+@8~ &element_type '[ &byte_only ']
+&next 't65536< '[ &bad_width ']
+'t@@842229100=0= 't@4+. &word '| '[ &bad_width ']
+'?8+@8~255&32< '[ '?8+@8~ &region_size '4< '[ &short_word '] ']
+&next '93 &need '? '4 &index_offset '?8+@8~255&65536+) ']
+'93 &need '? '1 &index_offset '?8+@8~255& '? &element_type 'B
+'b0= 'b2= '| '[ ') '] 'b1= '[ '65536+) ']
+'t46=0= 'b &is_object '| '[ '131072+) ']
+'b &next &id &next 'QB '0I '0X '{
+'b8+@ 'i8*+@ 'q= '[ 'i256*65536+X ']
+'i1+I 'i 'b12+@< '}
+'x0= '[ &bad_field '] 'x+)
+:element_scalar
+'? &element_type '?2= '[ '\,) ']
+'?65535> '[ '8+@ '\8~255&8*+4+@) ']
+',,1)
+:read_element
+'?262143> '[ '255&256*2147483648+ '500: '5) ']
+'?65536< '[ '? '?32768& '\ &memory_key '| '108 &emit &element_scalar ') ']
+'?131072< '[ '? '?65280& '\ &memory_key '+ '111 &emit &element_scalar ') ']
+'255& '?31> '[
+&element_type '?12+@1= '[ '32 '111 &emit ') ']
+'u 'd-1+X 'x &view_temp 'x '115 &emit >load_view_row ']
+'? '75 &emit &element_type ')
+:load_view_row
+'?12+@B '0I
+'{ 'x '103 &emit 'i256*32+ '111 &emit 'i1+I 'i 'b< '} ')
+:store_element
+'\ '?131072< '[ '? &element_scalar 'X '\x=0= '[ &type ']
+'?65536< '[ '?32768& '\ &memory_key '| '118 &emit ') ']
+'?65280& '\ &memory_key '+ '112 &emit ') ']
+'255& '?Q &element_type '=0= '[ &type ']
+'q31> '[ 'q &element_type &word_count '256*32+ '68 &emit ') ']
+'q '68 &emit ')
+
+# copy source[begin..end] into dest[offset]. The range and offset are
+# optional. Three scalar operands are evaluated before validating the views.
+# Transfer into the checked byte range of a writable slice.
+:copy_to_input
+'\ 'u 'd-3+X 'x &view_temp 'x '115 &emit
+'? &checked_range 'u 'd-3+ '103 &emit
+&view_check 'B '? &write_owner 'Q
+'b &element_type 'q &element_type '=0= '[ &type ']
+'u 'd-1+X 'x2+ &view_temp
+'x2+ '115 &emit 'x1+ '115 &emit 'x '115 &emit
+'q &view_unit 'Q
+'x2+ '103 &emit '? &view_size '62 &simple '72 &simple
+'8+@16~O
+'b32< '[
+'x '103 &emit 'q &scale_offset 'b '86 &emit '43 &simple 'x '115 &emit
+'x1+ '103 &emit 'q &scale_offset 'b '86 &emit '43 &simple 'x1+ '115 &emit ']
+'x2+ '103 &emit 'q &scale_offset 'o '103 &emit '43 &simple 'x2+ '115 &emit
+'x1+ '103 &emit 'x '103 &emit '45 &simple
+'o &end_slot '103 &emit 'x2+ '103 &emit '45 &simple '62 &simple '72 &simple
+'x '103 &emit 'x1+ '103 &emit 'x2+ '103 &emit
+'8224 '67 &emit &end_statement ')
+# q is the destination. Inspect the three emitted constants, so any
+# dynamic range, checked view or input operation stays on the slow path.
+:whole_transfer
+'r '1252@15+=0= '[ ',0) ']
+'?31> '[ ',0) ']
+'? &is_list 'q &is_list '| '[ ',0) ']
+&region_size '? 'q &region_size '> '[ ',0) ']
+'r4194295+@= 'r4194289+.105=& 'r4194290+@0=&
+'r4194294+.105=& 'r4194299+.105=& 'r4194300+@0=& ')
+:copy_line
+'r '1252:
+&next &sequence_source '?4+@4=0= '\?4+@5=0= 'Q '\q& '[ &range_buffer ']
+'t91=0= '[ '0 '105 &emit '? &view_size ']
+'t91= '[
+&next &expression &require_int
+'t46=0= 'p.46=0= '| '[ &range_dots ']
+&next &next &expression &require_int '93 &need ']
+'t65536< '[ &copy_into ']
+'t@@1869901417=0= 't@4+. &word '| '[ &copy_into ']
+&next &id '?4+@5= '[ '? &editable '0= '[ &readonly '] ']
+'?4+@4=0= 't4+@5=0= '& '[ &range_buffer '] &next
+'t91=0= '[ '0 '105 &emit ']
+'t91= '[ &next &expression &require_int '93 &need ']
+'?4+@5= '[ &copy_to_input ') ']
+'\ '? &needs_range '[
+'u 'd-3+X 'x &view_temp 'x '115 &emit
+'? &checked_range 'u 'd-3+ '103 &emit ']
+&view_check '256* '\ &write_owner 'Q 'q &element_type 'X
+'?8~ &element_type 'x=0= '[ &type ']
+'?8~ &whole_transfer '[
+'1252@R '?8~ 'q= '[ ', &end_statement ') ']
+'q+64+ '67 &emit &end_statement ') ']
+'?8~31> '[ ',8320
+'q &stride '1> '[
+'u 'd-1+X 'x &view_temp 'x '115 &emit 'x '103 &emit 'q &region_size '105 &emit
+'62 &simple '72 &simple 'x '103 &emit 'q &stride &scale_offset '] ']
+'q &is_list '[ '?8320= '[ 'q &stride &check_list_dest ']
+'?8320=0= '[ '1 &check_list_dest '] ']
+'q+ '67 &emit &end_statement ')
+
+# Expression parser. Type tags 1 u32 and 2 Bool.
+:expression
+'0 &binary ')
+:binary
+&enter 'r &primary >binary_loop
+:binary_tail
+# A continuation begins with a single slot read or a checked element.
+'r5-\
+:binary_loop
+'{
+'QXO 'o 'x 'q '0B 't128< '[ 't.B ']
+'b 'o> '?W '[
+&infix
+'1W
+']
+'w
+'}
+'\,\, &leave ')
+:compare_views
+'t '1116@ '1176@ '1184@ '1188@
+'500@8~255& &element_type '1073741824| '? '0W '0 &pass_view
+'t. &next &binary '5=0= '[ &type ']
+'0W '0 &pass_view &finish_args
+'8444@ 'r '8444: '99 &emit
+'2= '[ '0 '105 &emit '1 &simple '] '2)
+:scalar_operator
+'o11= '[ '43O ') ']
+'o12= '[ '45O ') ']
+'o13= '[ '42O '] ')
+:infix
+'?5= 't3< '& '[ ', &compare_views ') ']
+'t9= 't10= '| '[ &logic ') ']
+'?65535> 't5=0= '& 't6=0= '& '[ '? 'b\ &num_nmHint '8676: 'B ']
+'? '23056@= '[ '23056 '8676: ']
+'r\ 'l\ 't 'b &next
+'8676@23056= 't70= 't45= '|0=& '[ '0 '8676: ']
+&binary
+'QO '? &big_type 'q &big_type '| '[ 'AHGX 'x 'x 'a 'q 'o >big_binary ']
+'?2> 'q2> '| '[ 'AHGX 'x 'x 'g 'a 'q 'o 'h '0 >num_nmOperation ']
+# The operator line remains above the two JIR offsets.
+'q=0= '[ '464: &type ']
+'q2= 'o2> '& '[ '464: &type ']
+'8692@0> 'q1=& '[ 'HGX 'x 'g 'h 'o 'x 'g 'o 'h &num_nmDefault '? '[ 'A,,, 'a) '] ', 'O ']
+'H &source_op
+'1 'o1= 'o2= '| 'o3= '| 'o4= '| 'o60= '| 'o62= '| '[ ',2 ']
+')
+# The start of the left operand stays on the stack for the next infix.
+# A complete literal pair folds, except for runtime division by zero.
+# 141..143 are trapping u32 operations. Preserve the operator line in H.
+# A complete, straight-line masked expression. X and H are JIR offsets.
+# A and B hold an optional scale and translation. Keep G, O and T live.
+:masked_bound
+'HX
+'h 'x15+< 'h 'x-45>| '[ '4294967295) ']
+'1A '0B
+'x4194304+.105= 'h4194299+.42=& '[ 'x4194305+@A 'x5+X 'h5-H ']
+'h 'x25+<0= 'h4194299+.43=& 'h4194294+.105=& '[ 'h4194295+@B 'h10-H ']
+'h 'x15+= 'h 'x25+=|0= '[ '4294967295) ']
+'h4194299+.38=0= 'h4194294+.105=0=| '[ '4294967295) ']
+'x4194304+. '?103= '\114= '|0= '[ '4294967295) ']
+'h 'x25+= '[
+'x4194309+.105=0= '[ '4294967295) ']
+'x4194314+. '? '2220: '141-6< &simple_operator '|0= '[ '4294967295) '] ']
+'h4194295+@X 'x '4294967295 'b-> '[ '4294967295) ']
+'x 'b+X 'a1> '[ 'x '4294967295 'a/> '[ '4294967295) '] '] 'x 'a*)
+:source_op
+'o47= 'o37= '| '[ '1060@ &fallible '[
+'?X 'x5+ 'r= 'x4194304+.105= '& 'x4194305+@0=0= '&0= '[
+', 'o 'u 'd-1+X 'x1+ &view_temp 'x1+ '115 &emit 'x '115 &emit
+'x1+ '103 &emit '0 '105 &emit '1 &simple 'x 'r '90 &simple 'r '76 '105 &emit &return_failure &patch
+'416@98= '[ '69 &simple '] 'X 'x '103 &emit 'x1+ '103 &emit 'O 'o >simple '] '] ']
+'o43= 'o45= '| 'o42= '|0= '[ &scalar_operator >scalar_op ']
+'G '?X 'g5+ 'r= 'g4194304+.105= '& '[
+'g4194305+@B
+'x5+ 'g= 'x4194304+.105= '& '[ 'x4194305+@A &check_integer 'g >scalar_op ']
+'b0= 'b1= 'o42= '& '| '[ 'g >scalar_op ']
+'o43= 'g 'x15+<0=& 'g4194299+.38=& '[
+'x 'g &masked_bound '4294967295 'g4194305+@->0= '[ 'o >simple '] '] ']
+'?5+ 'g= 'o42= 'o45=|& 'g4194299+.105=& '[
+'g 'r &masked_bound 'H 'g4194300+@A
+'o45= 'a 'h<0=& '[ 'o >simple ']
+'o42= '[ 'a2< '[ 'o >simple '] 'h '4294967295 'a/>0= '[ 'o >simple '] '] ']
+'1060@ &fallible '[ >fallible_arithmetic ']
+'o43= '[ '141 >simple '] 'o45= '[ '142 >simple '] '143 >simple
+:fallible_arithmetic
+'8232@ '1196@= '[
+'o43= '[ '144 >simple '] 'o45= '[ '145 >simple '] '146 >simple ']
+'u 'd-1+X 'x1+ &view_temp
+'x1+ '115 &emit 'x '115 &emit 'x '103 &emit
+'o45=0= '[ '4294967295 '105 &emit ']
+'x1+ '103 &emit
+'o43= '[ '45 &simple ']
+'o42= '[ 'x1+ '103 &emit '0 '105 &emit '1 &simple '124 &simple '47 &simple ']
+'o45= '[ '60 &simple '] 'o45=0= '[ '62 &simple ']
+'o 'x 'r '90 &simple 'r '75 '105 &emit &return_failure &patch
+'416@98= '[ '69 &simple ']
+'XO 'x '103 &emit 'x1+ '103 &emit 'o >simple
+:checked_operator
+'o140> 'o144< '& ')
+:word_operator
+'o141= '[ '43O ') '] 'o142= '[ '45O ') '] 'o143= '[ '42O '] ')
+# Complementary shifts of the same slot. Keep the first load only.
+:fold_rotation
+'x15+ 'g=0= 'g15+ 'r=0=| '[ '0) ']
+'x4194304+.103=0= 'g4194304+.103=0=| 'x4194305+@ 'g4194305+@=0=| '[ '0) ']
+'x4194309+.105=0= 'g4194309+.105=0=| '[ '0) ']
+'x4194314+.5= 'g4194314+.6=& 'x4194314+.6= 'g4194314+.5=&|0= '[ '0) ']
+'x4194310+@31& 'g4194310+@31&+32=0= '[ '0) ']
+'x4194310+@31& 'x4194314+.5= '[ ', 'g4194310+@31& ']
+'x5+R '147 &emit '1)
+:scalar_op
+'G '?X 'o124= '[ &fold_rotation '[ ') '] ']
+'g5+ 'r=0= '[ 'o &simple ') ']
+'g4194304+.105=0= '[ 'o &simple ') ']
+'g4194305+@B 'b0= 'o47= 'o37= '|& '[ 'o &simple ') ']
+'x5+ 'g= 'x4194304+.105= '& '[
+'x4194305+@A
+&checked_operator '[ 'o &word_operator &would_overflow '[ 'O 'o >simple '] ', ']
+&constant_op 'x4194305+: 'gR ')
+']
+'b0= 'o43= 'o45= '| 'o124= '| 'o94= '|& '[ 'gR ') ']
+'b1= 'o42= 'o47= '|& '[ 'gR ') ']
+'b4294967295= 'o38= '& '[ 'gR ') ']
+'b31&0= 'o5= 'o6= '|& '[ 'gR ') ']
+'o42= 'o47= '| 'o37= '|0= '[ 'o &simple ') ']
+'b0= 'b 'b1-&0=0= '| '[ 'o &simple ') ']
+'o37= '[ 'b1- 'g4194305+: '38 &simple ') ']
+'0X '{ 'b1~B 'x1+X 'b1> '}
+'x 'g4194305+: 'o42= '[ '5 &simple ') '] '6 &simple ')
+:logic
+'1 '41216;
+&require_bool '23092@1+ '23092:
+'r '90 '416@98= '[ ',81 '] &simple
+'t9= '[
+&next '2 &binary &require_bool
+'r '74 &simple '\ &patch '0 '105 &emit
+&logic_end ')
+']
+'1 '105 &emit 'r '74 &simple '\ &patch
+&next '1 &binary &require_bool
+:logic_end
+'23092@1- '23092:
+&patch '416@98= '[ '69 &simple '] '2)
+:output_value
+'t40=0= '[ &expression ') ']
+&enter '0 'r '? &next &expression '41 &need
+'t59= 't125= '| 't256= '| '[ &output_form ']
+&selected_field &binary_loop ')
+:primary
+'r &atom
+:selected_field
+'?65536< 't46=0= '| '[ '\,) ']
+'? &managed_type '[ &ownership_error ']
+'? &is_object '[
+'Q '? 'q &observe '? &owning '[
+'? &big_type '[ 'QA 'a 'a 'q &big_finish >selected_field ']
+'\ '? '23032@=0= '[ &ownership_error '] '\ &fresh_result ']
+>selected_field ']
+'\ '2204: &next &id &next 'QB '0I '0X '{
+'b8+@ 'i8*+@ 'q= '[ 'i1+X ']
+'i1+I 'i 'b12+@< '}
+'x0= '[ &bad_field ']
+'b8+@ 'x1-8*+4+@
+'492@ '[ 'b12+@ '2208: '2208@129+ 'x- '2216:
+&project_argument '[ ') ']
+'2208@128+ '2216@-1+X '2208@ 'x-N >select_word ']
+'b12+@ 'x-N
+:select_word
+'492@ '416@98=0=& 'x1>& '[ 'x 'n+256* 'x+1- '122 &emit ') ']
+'n '[ '{ '100 &simple 'n1-N 'n '} ']
+'x1-X 'x '[
+'u 'd-1+N 'n128> '[ &tooLarge '] 'n 'm> '[ 'nM ']
+'n '115 &emit '{ '100 &simple 'x1-X 'x '} 'n '103 &emit ']
+')
+# Only unbound source names select the two exact literal constructors.
+:big_name
+'t65536< '[ '0) ']
+'t4+@ '[ '0) ']
+'t@@1231513922= 't@4+@65535&29806=& 't@6+. &word '0=& '[ '23052) ']
+'t@@1768121668= 't@4+@16777215&7102829=& 't@7+. &word '0=& '[ '23056) ']
+'0)
+:big_type
+'?65536< '[ ',0) ']
+'? '23052@= '\ '23056@= '|)
+:big_token
+'t72= '[ ', '8680@1> '[ &numeric_range '] '1) ']
+'t87=0= '8680@1>| '8668@32768<| '[ ',0) ']
+'0= '8668@32768>| '[ '1) ']
+'8640I '{ 'i@ '[ '1) '] 'i4+I 'i8668< '} '0)
+:big_literal
+'JWO
+'t78= 't87= '| 't72= '| 't70= 'o23056=&|0= '[ &type ']
+'23076@ 's=0= '23076@. &digit '0=| '[ &type ']
+'r 'o 'w 'j
+'8392@8388608= '[ '8387584 '8392: ']
+'p '23076@- 'r4194444++ '8392@<0= '[ &tooLarge ']
+'23076@I '0N '0H '{
+'i.C 'c '8392@ 'n-1-; 'h31* 'c+H 'n1+N 'i1+I 'i 'p< '}
+&text_found &text_span ', '[ '41 &need ']
+'105 &emit '?8+@ '\@ >big_result
+:big_promote
+&num_nmShape '?512<0= '[ &type ']
+'?256< '[ '32 '128 '0 '4 &num_nmRuntime ', '0 '23096@ '23052@ &big_result ', ') ']
+'32 '384 '0 '4 &num_nmRuntime ', '0 '23100@ '23052@ &big_result ', ')
+:big_binary
+'OQA 'a 'q 'o
+'a &big_type '0= '[ '0 &frame_slot '? '115 &emit 'a &big_promote '103 &emit >big_ready ']
+'q &big_type '0= '[ 'q &big_promote ']
+:big_ready
+'OQA
+'o5< 'o60= '| 'o62= '| '[
+', '23088@8+@ '99 &emit '1 '105 &emit 'o &simple '2) ']
+'a '23056@= 'q '23056@= '|B
+'o43= 'o45= '| 'o42= '| 'o47= '| 'o37= 'b0=&|0= '[ &type ']
+'o '105 &emit 'b '105 &emit
+'23084@ '23052 'b4*+@ >big_result
+:big_result
+'\ '? &callee '8+@ '99 &emit
+'u 'd-1+ '1060@384= '[
+'? &view_temp '? '115 &emit '? '103 &emit 'r\ '90 &simple &error_return &patch
+'416@98= '[ '69 &simple '] >big_finish ']
+&numeric_status ',
+:big_finish
+'\ '?0> '\ '23032@= '& 't59= 't125= '|& '[ >fresh_result ']
+'23032@0= '23092@| '[ &ownership_error ']
+'0 &frame_slot '? '115 &emit '? '103 &emit
+'23016@\ &pair '1116@ '1176@ &pair '1184@ '1188@ &pair ')
+
+:negative_atom
+'l '8680@ &next
+'8680@23056= '[
+'t70= '[ ',, '23056 '1 '0 >big_literal ']
+'t78= 't87= '| 't72= '| '[ ',, '23052 '1 '0 >big_literal '] ']
+'23052@ '[ '1 &big_token '[ ',, '23052 '1 '0 >big_literal '] ']
+'t70= '[ ',, '8688@ 'p '8680@ '1 '0 &num_nmRealLiteral &next ') ']
+'t87= 't78= '8680@0> '& '| '[ '\, '1 't87= 'v '0 &num_nmReadInt &next ') '] ',
+'r '0 '105 &emit '10 &binary
+'? &big_type '[ 'QXH 'x '1 'q '45 >big_binary ']
+'?65535> '[ 'QXH 'x 'x5+ '1 'q '14 'h 'q &num_nmShape >num_nmOperation ']
+&require_int 'XH 'x 'x5+ '45O &source_op ', '1)
+:atom
+'8676@ '8680: '0 '8676:
+'23052@0= '[ >atom_scalar ']
+'23044@0= '[
+'8680@23056= 't70=& '[ '23056 '0 '0 >big_literal ']
+'0 &big_token '[ '23052 '0 '0 >big_literal ']
+&big_name '? '[ &look '.40= '[ &next '40 &need 't45= '? '[ &next '] '1 >big_literal '] '] ', ']
+:atom_scalar
+'t65535> '[ >atom_name ']
+'t70= '[ '8688@ 'p '8680@ '0 '0 &num_nmRealLiteral &next ') ']
+'t87= 't78= '8680@0> '& '| '[ '8680@ '0 't87= 'v '0 &num_nmReadInt &next ') ']
+'t34= '[ &literal_atom ') ']
+'t78= '[ 'v '105 &emit &next '1)
+']
+'t84= 't66= '| '[ 't84= '105 &emit &next '2)
+']
+'t40= '[ &next &expression '41 &need ')
+']
+'t45= '[ >negative_atom ']
+'t33= '[ &next 'r '10 &binary &require_bool 'r '0 '105 &emit '1O &scalar_op ', '2)
+']
+'t68= '[ &effect_check &next
+'t40= '[ &read_form ']
+'1869901417 &io_name '[ '73 &byte_range '1) ']
+'114 &simple '1)
+']
+:atom_name
+'2048@ '[ 't65535> '[ 't &is_self '[ &next &read_self ') '] '] ']
+'2284@ '[ &starts_before '[ >before_value '] ']
+'23044@ '[ 't65535> '[ 't@@1953722216= 't@4+. &word '0=& '[ >host_call '] '] ']
+&tcp_name '[ &tcp_call ') ']
+&cast_shape '? '[ 'l\ &cast_open 'r &expression '41 &need 'QXGH
+'x 'r 'q '1 '0 'h 'g >num_nmOperation '] ',
+&literal_shape '? '[ &numeric_literal '0 >emit_numeric '] ',
+'t65535> '[ 't4+@0= 't@@1937008994= '& 't@4+. &word '0=& '[ &look '.40= '[ >numeric_bits '] '] ']
+&reference_name '?4+@0= '[ &defer_call ']
+'?4+@11= '[ &call '1) ']
+'?4+@19= '[ &construct_role ') ']
+'?4+@21= '[ '?12+@ '\8+@ >emit_numeric ']
+'?4+@13= '\ '?4+@18= 'Q '\q| '[ &construct_record ') ']
+'8680@ '[ '?4+@16= '[ '?12+@1= '[ '8+@X '8680@ '0 '0 'x '0 &num_nmReadInt &next ') '] '] ']
+'? &is_constant '[ '?8+@ '105 &emit '4+@15- &next ') ']
+'?4+@65535> '[ &record_read ') ']
+'?4+@4095> '[ '?4+@16* '\ &checked_call ') ']
+'?4+@6= '[ &rule_only ']
+'?4+@8= '[ &unready ']
+# Kind 9 returns Bool. A call before the first answer fixes a recursive
+# function to the default integer result, so earlier uses stay well typed.
+'?4+@9= '[ '2\ &checked_call ') ']
+'?4+@10= '[ '? '3\4+: ']
+'?4+@3> '[
+&look '.46= '[
+&next &next 't &size_value &next '1) ']
+&next 't91=0= '[ '? &is_text '[ '12+@ &text_span ') '] '? &view_check ', '8+@4294967040& '500: '5) ']
+&index '\ &view_check ', &read_element ')
+']
+'?4+@3= '[ '1\ &checked_call ')
+']
+'8680@ '[ '?4+@1= '[ '?8+@128< '[ '?8+@4*17408+@X 'x '[ ', '8680@ '0 '0 'x4194305+@ '0 &num_nmReadInt &next ') '] '] '] '] 
+'?8+@ '103 &emit '4+@ &next ')
+
+# Fixed arity. The function name is in scope in its own body.
+:call
+&pure_region '[ '? &pure_function '0= '[ &object_effect '] ']
+'8192@ '[ '? &pure_function '0= '[ &rule_effect '] ']
+'r\ '? &save_args '? &argument_shape &arguments '\ '?4+@11= '[ 't63= &catch_word '| '[ &forward_mark '] &deferred_site &mutate &finish_args ',,) ']
+'?12+@255& 'Q '\q=0= '[ &badArgs ']
+&callee &finish_args &emit_call ')
+
+# Record a reference only when a name is followed by a call. Kind 11 holds
+# a list of calls awaiting their entry address and the first use's line.
+# The low eight bits of +12 hold arity, 255 until the first call closes.
+:defer_call
+&look '.40=0= '[ &unknown ']
+'? '11\4+: '? '0\8+: '? 'l256*255+\12+:
+'1080@1+ '1080: ')
+:deferred_site
+'XQ 'q127> '[ &badArgs ']
+'x12+@255&255= '[ 'x12+@255- 'q+ 'x12+: ']
+'x12+@255& 'q=0= '[ &badArgs ']
+'x8+@ 'r 'x8+: '99 &emit ')
+:unresolved
+'1080@0= '[ ') ']
+'65536I '{ 'i4+@11= '[ 'i12+@8~ 'l< '[ 'i12+@8~L '] ']
+'i16+I 'i327680< '} &unknown
+
+:quoted
+'1 '1268:
+:quote_body
+# t is the opening quote. p already points at the first UTF-8 byte.
+'{
+'p.C
+'c0= 'c10= '| 'c13= '| '[ &bad_string ']
+'p1+P
+'c34=0= '?W '[
+'c92= '[
+&decode_escape 'C 'c255> '[ &bad_string ']
+']
+'1268@ '[ 'c '105 &emit '119 &simple ']
+']
+'w
+'}
+&next ')
+:bad_string
+&line '105# '110# '118# '97# '108# '105# '100# '32# '119# '114# '105# '116# '101# '32# '115# '116# '114# '105# '110# '103# '10# '65!
+
+
+# Track noalloc contracts until all direct calls have been resolved.
+:allocation_contract
+'t65536< '[ ') ']
+'t@@1818324846=0= 't@4+@16777215&6516588=0= '| 't@7+. &word '| '[ ') ']
+'8232@ '1060@ 'l &pair '1156@ '0 &pair '1156: &next ')
+# The parser's rule area becomes a 32K frame map and a work queue.
+# Only X and Q are scratch in allocation_node.
+:allocation_node
+'?Q '5/32767&8*720896+X
+
+:probe_frame
+'x@0= '[ 'x) '] 'x@8+@ 'q= '[ 'x) ']
+'x8+X 'x983040= '[ '720896X '] >probe_frame
+:enqueue_frame
+'\ '?4+@ '[ ',,) ']
+'? '1164@: '1164@4+ '1164: '4+: ')
+:register_frame
+'C 'c8+@ &allocation_node
+'? 'c\: '? '0\4+: 'c12+@2147483647> '[ '1 &enqueue_frame ') '] ',)
+:write_name
+'@
+:write_name_byte
+'?. &word '0= '[ ',) '] '?.# '1+ >write_name_byte
+:write_full_name
+'?384= '[ ', '109# '97# '105# '110# ') ']
+'?4/311296+@ '? '[ '1-14~16*65536+ &write_name '46# &write_name ') ']
+', &write_name ')
+:allocation_error
+'W '0D
+'{ 'n@ 'd4*983040+: 'd1+D 'n4+@N 'n1=0= '}
+'d1-4*983040+@ &effect_slot '@L &line '110# '111# '97# '108# '108# '111# '99# '32# '112# '97# '116# '104# '32#
+'0I '{
+'i6= 'd12> '& '[ '46# '46# '46# '32# '45# '62# '32# ']
+'i6< 'd 'i-7< '| '[ 'd1- 'i-4*983040+@ &write_full_name '32# '45# '62# '32# ']
+'i1+I 'i 'd< '}
+'w0= '[ '109# '97# '110# '97# '103# '101# '100# '32# '115# '116# '111# '114# '97# '103# '101# '32# '109# '97# '121# '32# '97# '108# '108# '111# '99# '97# '116# '101# '10# '65! ']
+'65536I '{
+'i4+@4= 'i8+@8~ 'w31&= '& '[ 'i &write_name
+'w262143> '[ '32# '45# '62# '32# '99# '111# '112# '121# ']
+'w262144< '[ '91# '93# '] '32# '109# '97# '121# '32# '97# '108# '108# '111# '99# '97# '116# '101# '10# '65! ']
+'i16+I 'i327680< '} '70!
+:check_allocation
+'1156@0= '1144@0= '23028@0= '&| '[ ') ']
+'1156@I '{
+'i@Q 'q12+@2147483648| 'q12+: 'i4+@ 'q &effect_slot ':
+'i8+@I 'i '}
+'720896I '{ '0 'i: 'i8+I 'i983040< '}
+'983040 '1164: '384 &register_frame
+'65536I '{
+'i4+@T 't3= 't9= '| 't4095> 't65536< '&| '[ 'i &register_frame ']
+'i16+I 'i327680< '}
+'983040O
+:queued_frame
+'o '1164@= '[ ') ']
+'o@N 'n@ '23028@= '[ '0 &allocation_error '] 'n@8+@5+I
+'i 'r< '[ '{
+'4194304 'i+.T
+'t86= '4194305 'i+@131071> '& '[ '4194305 'i+@ &allocation_error ']
+'t99= '[ '4194305 'i+@ &allocation_node &call_edge ']
+'i5+I 'i 'r< 't70=0= '& '} ']
+'o4+O >queued_frame
+:call_edge
+'?@0= '[ ',) '] 'n &enqueue_frame ')
+
+:start
+# First stream byte selects the output format. '?' requests checking only.
+'$ '?83= '[ ', &std_frame '$ '] '?82= '[ ', '$ '1 '492: '] '416:
+'416@106= '[ '1 '8228: '98 '416: ']
+'1L '1048576Z 'zP
+# Read exactly through EOF. A zero byte is a source error, including
+# the first byte beyond the largest accepted source.
+'4194296Q$?1-255<[{z;z1+Z$?1-255<zq<&}]0Q
+'?0= '[ &badByte '] '256< '[ &tooLarge ']
+'193I '{ '1 'i; '1 'i32+; 'i1+I 'i219< '} '1 '223;
+'176I '{ '2 'i; 'i1+I 'i186< '}
+# Increasing binding strengths. Comparisons are weaker than arithmetic.
+'1 '10; '2 '9; '3 '124; '4 '94; '5 '38; '6 '1; '6 '2;
+'7 '3; '7 '4; '7 '60; '7 '62; '8 '5; '8 '6;
+'9 '11; '9 '12; '10 '13;
+'9 '43; '9 '45; '10 '42; '10 '47; '10 '37;
+'8388608 '8392: '4194299 '8408:
+'99 &simple '120 &simple
+'458752 '8232:
+&std_prepare '8556@ '[ 'r &std_plan '12+: '] &next
+'t256=0= '[ '{ &definition 't256=0= '} ']
+'480@ '[ &close_brace ']
+&unresolved &check_templates 'y0= '[ &missing '] 'y '4194305:
+&print_support &comparison_support &numeric_support &check_allocation
+'416@63= '[ '0! ']
+&operator_table
+'492@ '[ &release '] '492@0= '8556@ '& '[ &std_reachable ']
+&place_texts >native
+
+# Decoded strings descend from 8 MiB. Header: length, link, placement+1.
+# 256 buckets, descriptor and bytes never overlap JIR. Owner 255 denotes
+# immutable byte spans, independent of the 32 mutable owners.
+:is_text
+'?4+@5= '\8+@4294967040=&)
+:literal_binding
+'Q '? '5\4+: '? '4294967040\8+: '? 'q\12+: ')
+:read_text
+'8392@8388608= '[ '8387584 '8392: ']
+'0N '0H
+:text_more
+'r4194444+ 'n+ '8392@> '[ &tooLarge ']
+'p.C 'p1+P
+'c0= 'c10= '| 'c13= '| '[ &bad_string ']
+'c34= '[ >text_found ']
+'c92= '[ &decode_escape 'C 'c255> '[ &bad_string '] ']
+'c '8392@ 'n-1-;
+'h31* 'c+H 'n1+N >text_more
+:text_found
+'8392@ 'n-12-B
+'h255&4*8387584+Q 'q@X
+:text_lookup
+'x0= '[ >text_new ']
+'x@ 'n= '[ '0I >text_equal ']
+:text_different
+'x4+@X >text_lookup
+:text_equal
+'i 'n= '[ >text_match ']
+'x12+ 'i+. 'b12+ 'i+.=0= '[ >text_different ']
+'i1+I >text_equal
+:text_match
+'x &next ')
+:text_new
+'n 'b: 'q@ 'b4+: '0 'b8+: 'b 'q: 'b '8392:
+'b4194309- '8408: 'b &next ')
+:text_span
+'? '106 &emit '107 &emit '2147548928 '500: '5)
+:literal_atom
+&read_text
+'t46= 'p.46=0= '& '[ '@ '105 &emit &next 't &size_name '0= '[ &buffer_size '] &next '1) ']
+'t91=0= '[ &text_span ') ']
+'8424@ '\ '8412\ &literal_binding &index '\, '\ '8424: &read_element ')
+:sequence_source
+'t34= '[ '8428 &read_text &literal_binding ') ']
+&reference_name &next ')
+# Return 0 for an expression, 1 for a few inline bytes, 2 for a span.
+:direct_output
+'pX '0N '416@98=W
+:direct_more
+'x.C 'c0= 'c10= '| 'c13= '| '[ '1) ']
+'c34= '[ 'p 'x1+P &look '.C 'P 'c59= 'c125= '| 'c0= '|0= '[ '0) ']
+'w 'n52< '& 'w0= 'n76< '& '| '[ '1) '] '2) ']
+'x1+X
+'c92= '[ 'p 'xP &decode_escape 'C 'pX 'P 'c255> '[ '1) '] ']
+'w '[ 'n3+ 'c63>+N >direct_more ']
+'n19+N >direct_more
+:quoted_line
+&direct_output '?0= '[ ') '] '1= '[ &quoted '1) ']
+&read_text &text_span ', '32 '79 &emit '1)
+:write_view
+'1073741824 &save_args '0W '0 &pass_view &finish_args '32 '79 &emit ')
+
+# Three words per TCP request, result in one word. The last two words
+# of send/receive are borrowed byte addresses, never unchecked pointers.
+:tcp_name
+'t65536< '[ '0) ']
+'t4+@ 't@@16777215&7365492=0= '| 't@3+. &word '| '[ '0) ']
+&look '?1+.46= '\.46=0= '| '[ '0) ']
+'480@ '[ 't &module_value 't=) '] '1)
+:tcp_operation
+&id '@X
+'x4+. &word '0= '[
+'x@1953656688= '[ '2) '] 'x@1819045744= '[ '5) ']
+'x@1986225522= '[ '6) '] 'x@1684956531= '[ '7) ']
+']
+'x5+. &word '0= '[
+'x@1936682083= 'x4+.101= '& '[ '4) ']
+'x@1869771365= 'x4+.114= '& '[ '8) ']
+'x@1767991137= 'x4+.110= '& '[ '9) ']
+']
+'x6+. &word '0= '[
+'x@1953720684= 'x4+@65535&28261= '& '[ '1) ']
+'x@1701012321= 'x4+@65535&29808= '& '[ '3) ']
+']
+'x8+. &word '0= '[
+'x@1684104562= 'x4+@1701601889= '& '[ '10) ']
+'x@1953067639= 'x4+@1701601889= '& '[ '11) ']
+'x@1886351212= 'x4+@1801675106= '& '[ '12) ']
+']
+&tcp_expected
+:note_host
+'1 '8388: '?7> '[ '?11< '[ '7 '23140@| '23140: ') '] '] '?15>1+ '23140@| '23140: ')
+:host_call
+&effect_check &next '40 &need
+'t78=0= 'v8< '| 'v10> 'v16< '& '| 'v30> '| '[ &type ']
+'v &next '44 &need &expression &require_int
+'?Q 'q8= '[ '44 &need &expression &require_int '0 '105 &emit '41 &need &note_host '110 &emit '1) ']
+'q27= '[ '44 &need '0 '105 &emit &expression &require_int '41 &need &note_host '110 &emit '1) ']
+'q17> 'q23< '& 'q25= '| 'q28= '| 'q11< '| '[ '0 '105 &emit '0 '105 &emit '41 &need &note_host '110 &emit '1) ']
+'44 &need '?16= 'q26= '| 'q30= '|0= '536870912*1073741824+ &save_args
+&edit_argument &expression '5=0= '[ &type '] 'W '0 &pass_view &finish_args
+'41 &need &note_host '110 &emit '1)
+:tcp_call
+&next '46 &need &tcp_operation &next
+'?12= '[ ',2130706433 '105 &emit '1) ']
+'?9> '[ '9- '105 &emit '1) ']
+'?7> '[ '7\- '105 &emit '1) ']
+&effect_check '40 &need &expression &require_int
+'?Q 'q1= 'q5= '| '[ '44 &need &expression &require_int ']
+'?Q 'q1> 'q5< '& '[ '0 '105 &emit ']
+'?5< '[ '0 '105 &emit ']
+'?5= '[ '44 &need &expression &require_int ']
+'?5> '[ '44 &need '?6= '536870912*1073741824+ &save_args
+&edit_argument &expression '5=0= '[ &type '] 'W '0 &pass_view &finish_args ']
+'41 &need &note_host '110 &emit '1)
+
+# Selection for existing value and arithmetic shapes, including direct edits.
+# 2200 is the callee frame, 2204 the first receiver/argument instruction.
+# A value can only be discarded after proving its producer is a plain
+# constant or local read. Division by zero retains the original trap.
+:emit_call
+'?12+@ '? '2240: '1073741824&0> '2056@0> '& '492@|
+'2048@0> '2240@1073741824&0=| '2240@536870912&0> '&|Q
+'8+@ '2200: '2204:
+'q '[ &inline_value '[ ') '] ']
+'492@ '2056@0= '& '2240@1342177280&1073741824=& '[
+'0 '2244: &inline_fields '[ ') '] ']
+&inline_read '[ ') ']
+'2200@ '99 &emit ')
+# A scalar byte or word read from a plain region. Preserve the
+# checked addition and the bounds check even with a constant input.
+:inline_read
+'2200@10< '2200@15+ '1060@8+@<0= '| '[ '0) ']
+'2200@4194304+X 'x.70=0= 'x1+@256=0= '| '[ '0) ']
+'x5+X 'x.78= '[ 'x5+X ']
+'x.103= 'x1+@129=& '[
+'x5+.105=0= '[ 'x5+X >inline_read_load ']
+'x5+Q >inline_read_add ']
+'x.105=0= 'x5+.103=0= '| 'x6+@129=0= '| '[ '0) ']
+'xQ
+:inline_read_add
+'x20+ '1060@8+@4194304+<0= 'x10+.141=0= '| '[ '0) ']
+'x15+X
+:inline_read_load
+'x5+ '1060@8+@4194304+<0= 'x5+.82=0= '| 'x6+@1=0= '| '[ '0) ']
+'x.108=0= 'x.111=0= '& 'x1+@31> '| '[ '0) ']
+'x1+@ &is_list '[ '0) ']
+'x5-.141= '[ 'q1+@ '105 &emit '141 &simple ']
+'x1+@ 'x. &emit '1)
+# Inline nontrapping edits without reloading unmodified fields. The inverse
+# solver and this pass never overlap. Locals use 12288..13823, the value
+# stack uses 13824..15359 and 15360 holds the literal of an A instruction.
+# A 12-byte descriptor is (lhs opcode, operator, rhs opcode, 0, lhs, rhs).
+:field_copy
+'q@ 'x: 'q4+@ 'x4+: 'q8+@ 'x8+: ')
+:field_binary
+'x1+. 'q1+.| '[ '0) ']
+'x.105= 'q.105= '& '[
+'x4+@A 'q4+@B
+&checked_operator '[ &word_operator &would_overflow '[ '0) '] ']
+&constant_op 'x4+: '1) ']
+&checked_operator '[ '0) ']
+'o 'x1+; 'q. 'x2+; 'q4+@ 'x8+: '1)
+# The input ordinals on a surviving expression must be exactly 0, 1
+# in source order. Reusing a read, dropping one or reversing two reads
+# keeps the whole original body.
+:field_reads
+'13824.114=I
+'i '13828@0>& '[ '0) ']
+'13825.0> '13826.114= '& '[ 'i '13832@= 'i1+ '2268@= '& '0 '13832: ') ']
+'i '2268@= ')
+:field_plan
+'0 '2268: '2200@4194309+H 'h.78= '2264@0= '& '[ 'h5+H '] '13824J
+:field_step
+'h '2260@<0= '[ '0) ']
+'h.O 'h1+@C 'h5+H
+'o82= '[ 'j '2248@12*13824+=0= 'c '2248@1-256* '2208@+=0= '| '[ '0) ']
+'2264@0= '[ '1) '] 'h '2260@=0= '[ '0) '] >field_reads ']
+'o114= '2264@0>& '2268@2<& 'j15360<& '[
+'o 'j: '2268@ 'j4+: '2268@1+ '2268: 'j12+J >field_step ']
+'o103= 'o115= '| 'o65= '| '[
+'cE 'o65= '[ 'c255&E ']
+'e128> 'e '2208@128+>0= '&Q
+'q '[ 'e128-E '] 'q0= '[
+'e0= 'e '2264@> '| '[ '0) '] 'e '2208@+E ']
+'e1-12*12288+E 'o115=0= 'e.0=& '[ '0) ']
+'o103= '[ 'j15360= '[ '0) '] 'eQ 'jX &field_copy 'j12+J >field_step ']
+'o115= '[ 'j13824= '[ '0) '] 'j12-J 'jQ 'eX &field_copy >field_step ']
+'43O 'c1048576& '[ '45O '] '105 '15360: 'c8~4095& '15364:
+'eX '15360Q &field_binary '[ >field_step '] '0) ']
+'o105= 'j15360< '& '[ 'o 'j: 'c 'j4+: 'j12+J >field_step ']
+'o '2220: 'j13848< &inline_operator '0=| 'o47=| 'o37=| '[ '0) ']
+'j12-J 'j12-X 'jQ &field_binary '[ >field_step '] '0)
+# 2244 is the destination's first slot, or zero for a preview.
+# Check all reads and prepare every result before emitting any store.
+:changed_field
+'i12*13824+J '2244@E
+'e0= '[ '1) ']
+'e128> '[ 'e 'i-E '] '2244@128>0= '[ 'e 'i+E ']
+'j@103= 'j4+@ 'e= '&0= ')
+:emit_field
+'r 'j4+@ 'j. &emit
+'j1+.0= '[ ',) ']
+'r 'j8+@ 'j2+. &emit 'j1+.O &scalar_op ',)
+# The function is complete and checked, and still the last frame. Prune
+# locals in a single-result body only if its full output fits a descriptor.
+# Walk only straight-line single-result functions. A branch, unresolved
+# call, special local access or unknown opcode leaves the frame intact.
+:compact_locals
+'1060@8+@4194309+B 'r4194299+H
+'b4-@65535> 'b 'h<0=| 'm0= 'h 'b-25<&| '[ ') ']
+'b.78= 'b10+ 'h<& 'h5-.69=& 'h.85=& '[ 'h10-H ']
+'h.82=0= '[ ') ']
+'bI
+:compact_scan
+'i.O
+'o99= '[ 'i1+@X 'x10< 'x4194309+ 'b<0=| '[ ') ']
+'x4194304+.70=0= '[ ') '] ']
+'o103= 'o105=| 'o115=| 'o65=| 'o114=| 'o100=| 'o99=| 'o130=| 'o78= 'i 'b=&|0= '[
+'o '2220: &inline_operator '0= '[ ') '] ']
+'i5+I 'i 'h< '[ >compact_scan ']
+# Future reader counts saturate at two. Drop unread copies of a
+# literal or local, and forward the sole adjacent reader on the stack.
+'m '[ 'mI '{ '0 'i12288+; 'i1-I 'i '} ']
+'hI 'hJ
+:compact_back
+'i 'b= '[ >compact_copied ']
+'i5-I 'i.O 'i1+@C
+'o65= 'o130=| 'c255&129< '& '[ '2 'c255&12288+; ']
+'o130= 'c32768&0>& 'c16~255&129<& '[ '2 'c16~255&12288+; ']
+'c129< '[
+'c12288+X
+'o103= 'x.2< '& '[ 'x.1+ 'x; ']
+'o115= '[
+'x.Q '0 'x;
+'q0= 'i 'b> '& '[ 'i5-.103= 'i5-.105=| '[ 'i5-I >compact_back '] ']
+'q1= 'j.103=& 'j1+@ 'c=& '[ 'j5+J >compact_back '] '] ']
+'j5-J 'o 'j; 'c 'j1+:
+# Combine two literal steps at the top of the stack, keeping their order.
+'o105= 'j20+ 'h>0=& '[ 'j10+.105= '[
+'jX &step_word 'C 'j10+X &step_word 'O
+'o 'c|65536< '[ 'j15+J '97 'j; 'o16` 'c| 'j1+: '] '] ']
+>compact_back
+:compact_copied
+'j 'b= '[ ') ']
+'r4194299+H 'j 'b- 'r\-R '0 'b4-; 'bI
+:compact_move
+'j.O 'j1+@C
+'o130= 'c32768&0>& '[ 'c16~255&X 'x129< 'x 'b4-.>& '[ 'x 'b4-; '] ']
+'o103= 'o115=| 'o65=| 'o130=| '[
+'c255&X 'x129< 'x 'b4-.>& '[ 'x 'b4-; '] ']
+'o 'i; 'c 'i1+: 'i5+I 'j5+J 'j 'h>0= '[ >compact_move '] ')
+:fold_locals
+'1060@8+@ '? '2200: '4194304+X
+'x1+@65535> 'x1+.0=| 'x1+. 'x2+.+127> '| '[ ') ']
+'x2+. '2208: 'x1+. '2264: 'r4194304+ '2260: '1 '2248:
+'12288J '0I
+'2208@ '[ '{ '103 'j: 'i129+ 'j4+: 'j12+J 'i1+I 'i '2208@< '} ']
+'2264@I '{ '0 'j; 'j12+J 'i1-I 'i '}
+&field_plan '0= '[ ') ']
+'2208@256* '2200@4194305+: '2200@5+R
+'13824J &emit_field '2208@ '82 &emit ')
+:inline_fields
+'2200@ '1060@8+@<0= '[ '0) ']
+'2200@4194304+X 'x.70=0= 'x1+.| '[ '0) ']
+'x1+@16~1+ '2248: 'x2+. '2208:
+'2248@2< '2248@ '2208@> '| '2208@127> '| '[ '0) ']
+'2204@ '2208@5*+H
+'2244@0= '[ 'r 'h=0= '[ '0) '] ']
+'2244@ '[ 'r 'h5+=0= 'h4194304+.99=0=| 'h4194305+@ '2200@=0=| '[ '0) '] ']
+'2208@12*12288+J '2204@4194304+X
+:field_input
+'x.O 'o103=0= 'o105=0=& '[ '0) ']
+'j12-J 'o 'j: 'x1+@ 'j4+: 'x5+X 'j12288> '[ >field_input ']
+'0 '2264: '1060@8+@4194304+ '2260: &field_plan '0= '[ '0) ']
+'2244@0= '2248@4> '& '[ '0I
+:field_preview
+'i12*13825+. '[ '0) '] 'i1+I 'i '2248@< '[ >field_preview '] ']
+'2204@R '0 '2252: '0I
+'{ &changed_field '[ 'e '2256: '2252@1+ '2252: &emit_field ']
+'i1+I 'i '2248@< '}
+'2244@0= '[ '1) ']
+'2252@1= '[ '2256@ '9216: '9224 '8208: '2204@ &commit_changes '1) ']
+'{ 'i1-I &changed_field '[ 'e '115 &emit '] 'i '} '1)
+# One infallible edit on a fixed array. Accept either a proven literal
+# index or g, s, g, K with the same saved subscript. Staging and arguments
+# must be exactly those of one straight-line transformation.
+:inline_row
+'492@0= '2064@24+ '8232@=0=| '[ '0) ']
+'2064@8+@0= '[ '0) ']
+'2064@12+@12+@ '? '2248: '2< '[ '0) ']
+'2092@ '2248@5*+25+ 'r> '2092@ '2248@35*+ '8408@> '| '[ '0) ']
+'r '2248@5*-5-H 'h4194304+.99=0= '[ '0) ']
+'h4194305+@ '? '2200: '1060@8+@<0= '[ '0) ']
+'2200@4194304+X 'x.70=0= 'x1+.| '[ '0) ']
+'x2+. '2208: 'x1+@16~1+ '2248@=0= '2208@ '2248@<| '2208@127>| '[ '0) ']
+'2064@@8+@8~255& '2276:
+'0I '2208@12*12288+J '2092@4194304+X 'r4194299+Q
+'2064@8+@E 'e256< '[
+'h '2092@20+ '2208@ '2248@-5*+=0= '[ '0) ']
+'2276@31> '2276@ &is_list '| 'x.103=0=| '[ '0) ']
+'x5+.115=0= 'x6+@ 'e=0=| 'x10+.103=0=| 'x11+@ 'e=0=| '[ '0) ']
+'x15+.75=0= 'x16+@ '2276@=0=| '[ '0) ']
+'103 '2256: 'x1+@ '2280: 'x20+X >row_input ']
+'h '2092@ '2208@ '2248@+5*+=0= '[ '0) ']
+'105 '2256: 'e256- '2280:
+:row_input
+'i256* '2276@+B
+'2256@105= '[
+'x.105=0= 'x1+@ '2280@=0=| 'x5+.111=0=| 'x6+@ 'b=0=| '[ '0) ']
+'x10+X ']
+'q.115=0= 'q1+@ '2064@4+@ 'i+=0=| '[ '0) ']
+'j12-J '111 'j: 'b 'j4+:
+'q5-Q 'i1+I 'i '2248@< '[ >row_input ']
+:row_argument
+'j12288> '[
+'x.O 'o103=0= 'o105=0=& '[ '0) ']
+'j12-J 'o 'j: 'x1+@ 'j4+: 'x5+X >row_argument ']
+'0 '2264: '1060@8+@4194304+ '2260: &field_plan '0= '[ '0) ']
+# Stage all reads before any store. Only the first memory operation
+# needs a dynamic check. An identity must still check the index.
+'2092@R '2280@X '0 '2252: '0I '{
+&row_changed '[
+'x '2256@ &emit
+'j4+@ 'j. &row_term
+'j1+. '[ 'j8+@ 'j2+. &row_term 'j1+. &simple '] ']
+'i1+I 'i '2248@< '}
+'{ 'i1-I &row_changed '[ 'b '2252@| '112 &emit '32768 '2252: '] 'i '}
+'2256@103= '2252@0=& '[ 'x '103 &emit '2276@ '111 &emit '100 &simple '] '1)
+:row_term
+'?111=0= '[ &emit ') ']
+', 'x '2256@ &emit '2252@| '111 &emit '32768 '2252: ')
+:row_changed
+'i12*13824+J 'i256* '2276@+B 'j@111= 'j4+@ 'b= '&0= ')
+:plain_inputs
+'2204@ '2208@5*+ 'r=0= '[ '0) ']
+'2204@X
+:plain_next
+'x 'r= '[ '1) ']
+'x4194304+. '?103= '\105=|0= '[ '0) ']
+'x5+X >plain_next
+:simple_result
+'?.82= '\1+@ '2208@= '& ')
+:one_result
+'? &simple_result '[ ',1) ']
+'Q 'q.115= 'q1+@ '2208@128+=&
+'q5+.103=& 'q6+@ '2208@128+=&
+'q10+ &simple_result '& ')
+:inline_operator
+'2220@140> '2220@144< '& '[ '1) ']
+:simple_operator
+'2220@Q
+'q0> 'q7< '& 'q37= '| 'q38= '| 'q42= '| 'q43= '| 'q45= '|
+'q47= '| 'q60= '| 'q62= '| 'q94= '| 'q124= '| ')
+# Only an earlier, nullary, local-free factory with a full literal
+# return can supply a result without an actual call.
+:literal_projection
+'2204@5+ 'r=0= '2204@4194304+.99=0= '| '[ '0) ']
+'2204@4194305+@X
+'x10< 'x '1060@8+@<0= '| '[ '0) ']
+'x4194304+X 'x.70=0= 'x1+@ '2208@1-65536*=0= '| '[ '0) ']
+'x5+X 'x.78= '[ 'x5+X '] 'xB 'x '2208@5*+Q
+'q '1060@8+@4194304+<0= '[ '0) ']
+'q.82=0= 'q1+@ '2208@1-256*=0= '| '[ '0) ']
+:literal_projection_word
+'x.105=0= '[ '0) ']
+'x5+X 'x 'q< '[ >literal_projection_word ']
+'105 '2204@4194304+;
+'b '2208@128+ '2216@-5*+1+@ '2204@4194305+: '1)
+:project_argument
+'2208@1= '[ '1) ']
+&literal_projection '[ '1) ']
+&plain_inputs '[
+'2208@128+ '2216@-5* '2204@+4194304+X
+'x. '2204@4194304+; 'x1+@ '2204@4194305+:
+'2204@5+R '1) ']
+'r5- '2204@< '[ >select_result ']
+'r4194299+X 'x.111= '[ >project_view '] 'x.75=0= '[ >select_result ']
+'x1+@ &record_width '2208@=0= '[ >select_result ']
+'r4194299+X '111 'x; 'x1+@ '2208@128+ '2216@-256*| 'x1+: '1)
+:inline_literal
+'2204@ '\ 'r '\ '105 &emit '2220@O &scalar_op ', '1)
+# Inline two projected fields in operand order. No calls or mutable reads
+# may be skipped. K with a single local or literal subscript needs one check.
+:binary_fields
+'2212@X 'x5+.103=0= 'x15+ &one_result '0=| '[ '0) ']
+'x10+. '2220: &inline_operator '0= '[ '0) ']
+'2212@6+@Q 'q129< 'q '2208@128+> '| '[ '0) ']
+'2208@128+ '2216@-I '2208@128+ 'q-J
+&plain_inputs '[
+'2204@4194304+X 'i5* 'x+I 'j5* 'x+J
+'j1+@ 'j. 'i1+@ 'i.
+'2204@R &emit &emit
+'2204@ '?5+ '2220@O &scalar_op ', '1) ']
+'2204@4194304+X 'r '2204@10+=0= 'x5+.75=0=| '[ '0) ']
+'x.103=0= 'x.105=0=& '[ '0) ']
+'x6+@31> '[ '0) ']
+'x6+@ &is_list '[ '0) ']
+'2204@4194310+@ &record_width '2208@=0= '[ '0) ']
+'2204@4194304+X 'x6+@B 'r5-R
+'b 'i256*+ '111 &emit 'x1+@ 'x. &emit
+'b 'j256*+32768+ '111 &emit '2220@ &simple '1)
+:inline_value
+'2200@ '1060@8+@<0= '[ '0) ']
+'2200@4194304+X 'x.70=0= '[ '0) ']
+'x1+@4294902015& '[ '0) ']
+'x2+. '2208:
+'x5+X 'x.78= '[ 'x5+X ']
+'x '2212: 'x1+@ '2216:
+'x.105= 'x5+ &simple_result '& '[ &plain_inputs '[
+'2204@R '2216@ '105 &emit '1) '] '0) ']
+'x.65= '2208@1=& '2216@255&129=& '[
+'x5+.103= 'x6+@129=& 'x10+ &simple_result '& '[
+'43 '2216@1048576& '[ ',45 '] '2220:
+'2216@256/4095& >inline_literal '] '0) ']
+'2208@0= '[ >forwarded ']
+'x.103=0= '2216@129< '| '2216@ '2208@128+> '| '[ '0) ']
+'x5+ &simple_result '[ >project_argument ']
+'2208@2> '[ &binary_fields '[ '1) '] ']
+'2216@ '2208@128+=0= '[ '0) ']
+'2208@2> '2208@9< '& '[ &forwarded '[ '1) '] ']
+'2208@3= '[ >three_inputs ']
+'2208@3> '[ '0) ']
+'2212@X 'x '2208@5*+.99= '[ >forwarded ']
+'x10+. '2220: &inline_operator '0= '[ '0) ']
+'2212@15+ &one_result '0= '[ '0) ']
+'2208@1= '2212@5+.105=& '[ '2212@6+@ >inline_literal ']
+'2208@2=0= '2212@5+.103=0= '| '2212@6+@129=0= '| '[ '0) ']
+'r '2204@10+= '2204@4194309+.105=& '[
+'2204@ '?5+ '2220@O &scalar_op ', '1) ']
+'2220@ &simple '1)
+
+# A temporary checked address plus exactly one read per word.
+:project_view
+'2208@10*5+B 'r '2204@ 'b+< '[ >select_result ']
+'r 'b-4194304+X
+'x.115=0= 'x1+@ 'u 'd-1+=0= '| '[ >select_result ']
+'x1+@Q 'x5+X '0I
+:project_view_word
+'x.103=0= 'x1+@ 'q=0= '| '[ >select_result ']
+'x5+.111=0= 'x6+@ 'i256*32+=0= '| '[ >select_result ']
+'x10+X 'i1+I 'i '2208@< '[ >project_view_word ']
+'r 'b-R '2208@128+ '2216@-256*32+ '111 &emit '1)
+:select_result
+'r4194299+.111= '2208@8> '| '416@98=& '[ '0) ']
+'2208@128+ '2216@-1+X '2208@ 'x-N &select_word '1)
+# An exact forwarding wrapper must have no locals and no extra results.
+:forwarded
+'2212@X '0I
+:forward_input
+'i '2208@< '[
+'x.103=0= 'x1+@ '2208@128+ 'i-=0= '| '[ '0) ']
+'x5+X 'i1+I >forward_input ']
+'x.99=0= 'x5+ &simple_result '0=| '[ '0) ']
+'x1+@X 'x10< 'x4194304+ '2212@<0= '| '[ '0) ']
+'x4194304+.70=0= 'x4194305+@256/ '2208@=0= '| '[ '0) ']
+'x '99 &emit '1)
+# Only a literal may move before the first of the two operations.
+:left_inputs
+'r '2204@15+=0= '2204@4194314+.105=0= '| '[ '0) ']
+'x6+@130=0= 'x15+.103=0= '| 'x16+@129=0= '| '[ '0) ']
+'x10+. '2220: &inline_operator '0= '[ '0) ']
+'x20+. '2220: &inline_operator '0= 'x25+ &one_result '0=| '[ '0) ']
+'r4194300+@ 'r5-R
+'2204@ '?5+ 'x10+.O &scalar_op ',
+'2204@ '\ 'r '\ '105 &emit '2220@O &scalar_op ', '1)
+:three_inputs
+'2212@X
+'x5+.103= 'x10+.103=0= '& '[ >left_inputs ']
+'x5+.103=0= 'x10+.103=0= '| '[ '0) ']
+'x6+@130=0= 'x11+@129=0= '| '[
+'x6+@129=0= 'x11+@130=0= '| '[ '0) ']
+'x15+.Q 'q1= 'q2= '| 'q38= '| 'q42= '| 'q43= '| 'q94= '| 'q124= '| 'q141= '| 'q143= '|0= '[ '0) '] ']
+'x15+. '2220: &inline_operator '0= '[ '0) ']
+'x20+. '2220: &inline_operator '0= 'x25+ &simple_result '0=| '[ '0) ']
+'r '2204@15+= '2204@4194314+.105=& '[
+'2204@5+ '?5+ '2212@15+.O &scalar_op ',
+'2204@ '?5+ '2220@O &scalar_op ', '1) ']
+'x15+. &simple 'x20+. &simple '1)

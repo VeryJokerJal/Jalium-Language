@@ -1,0 +1,99 @@
+module UI.Animation {
+    use UI.Drawing;
+    stopped=0;
+    playing=1;
+    paused=2;
+    finished=3;
+    linear=0;
+    easeIn=1;
+    easeOut=2;
+    smooth=3;
+    // Caller-owned track. Milliseconds, one traversal per iteration, 0 repeats forever.
+    // Store direction separately so a long-running animation never wraps a clock.
+    start(edit track:[u32],duration,iterations,alternate:bool,reduced:bool)? noalloc = {
+        track.size<5 or duration==0 or duration>3600000 => fail 65;
+        track[0] -> duration;
+        track[1] -> 0;
+        track[2] -> iterations;
+        dir={ alternate=>1;0; };
+        track[3] -> dir;
+        track[4] -> playing;
+        when reduced {
+            endAt={ iterations==0 or alternate and iterations%2==0=>0;duration; };
+            track[1] -> endAt;
+            track[4] -> finished;
+        }
+        track[4];
+    }
+    _valid(t:[u32]) noalloc = t.size>=5 and t[0]>0 and t[0]<=3600000 and t[1]<=t[0] and t[3]<=3 and t[4]<=finished;
+    pause(edit t:[u32])? noalloc = {
+        !_valid(t) => fail 65;
+        when t[4]==playing {t[4] -> paused;}
+        t[4];
+    }
+    resume(edit t:[u32])? noalloc = {
+        !_valid(t) => fail 65;
+        when t[4]==paused {t[4] -> playing;}
+        t[4];
+    }
+    cancel(edit t:[u32])? noalloc = {
+        !_valid(t) => fail 65;
+        t[4] -> stopped;
+        t[1] -> 0;
+        t[3] -> t[3]&1;
+        stopped;
+    }
+    seek(edit t:[u32],ms)? noalloc = {
+        !_valid(t) or ms>t[0] => fail 65;
+        t[1] -> ms;
+        ms;
+    }
+    advance(edit t:[u32],elapsed,reduced:bool)? noalloc = {
+        !_valid(t) or elapsed>3600000 => fail 65;
+        t[4]!=playing => t[4];
+        total=t[1]+elapsed;
+        turns=total/t[0];
+        last=t[2]!=0 and turns>=t[2];
+        reduced or last => {
+            reverse=(t[3]&1)!=0 and ((t[3]>>1)+t[2]%2)%2==0;
+            endAt={ t[2]==0 or reverse=>0;t[0]; };
+            t[1] -> endAt;
+            t[3] -> t[3]&1;
+            t[4] -> finished;
+            finished;
+        }
+        when t[2]!=0 { t[2] -> t[2]-turns; }
+        when (t[3]&1)!=0 and turns%2!=0 { t[3] -> t[3]^2; }
+        t[1] -> total%t[0];
+        playing;
+    }
+    ease(value,curve)? noalloc = {
+        value>1000 or curve>smooth => fail 65;
+        curve==easeIn => value*value/1000;
+        curve==easeOut => value*(2000-value)/1000;
+        curve==smooth => value*value*(3000-2*value)/1000000;
+        value;
+    }
+    progress(t:[u32],curve)? noalloc = {
+        !_valid(t) => fail 65;
+        p=t[1]*1000/t[0];
+        value={ (t[3]&2)!=0=>1000-p;p; };
+        ease(value,curve)?;
+    }
+    mix(a,b,p)? noalloc = {
+        p>1000 => fail 65;
+        d={a>b=>a-b;b-a;};
+        n=d/1000*p+d%1000*p/1000;
+        a>b=>a-n;
+        a+n;
+    }
+    color(a,b,p)? noalloc = {
+        r=mix(a>>16&255,b>>16&255,p)?;
+        g=mix(a>>8&255,b>>8&255,p)?;
+        z=mix(a&255,b&255,p)?;
+        alpha=mix(a>>24,b>>24,p)?;
+        alpha<<24|r<<16|g<<8|z;
+    }
+    // One-shot request. Re-issue only while a track is active.
+    request(edit dst:[u8])? noalloc = Drawing.command(edit dst,8,0,0,0,0,0,0,0)?;
+}

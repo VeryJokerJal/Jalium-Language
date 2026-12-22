@@ -1,0 +1,198 @@
+module UI.Desktop {
+    use System;
+    use Text;
+    use UI.Window;
+
+    // Optional desktop host. One compiled program owns one window.
+    // Length-prefixed UTF-8 keeps markup, user data and commands separate.
+    _word(n) noalloc = {
+        write n&255;
+        write (n>>8)&255;
+        write (n>>16)&255;
+        write n>>24;
+        0;
+    }
+    _string(s:[u8])? noalloc = {
+        s.size>1048576 or !Text.validateUtf8(s) => fail System.invalid;
+        do _word(s.size);
+        write s;
+        0;
+    }
+    // Follow with one complete tree. The host replaces Content on the UI thread.
+    content(name:[u8])? noalloc = {
+        write 'C';
+        _string(name)?;
+    }
+    // Set the palette before constructing any controls or syntax resources.
+    theme(variant:[u8])? noalloc = {
+        write 'T';
+        _string(variant)?;
+    }
+    open(kind:[u8])? noalloc = {
+        write 'O';
+        _string(kind)?;
+    }
+    property(key:[u8],value:[u8])? noalloc = {
+        write 'P';
+        do _string(key)?;
+        _string(value)?;
+    }
+    end() noalloc = {
+        write 'E';
+        0;
+    }
+    // Complete trusted application markup is an alternative to open/property/end.
+    markup(source:[u8])? noalloc = {
+        write 'M';
+        _string(source)?;
+    }
+    watch(id,name:[u8],eventName:[u8],key:[u8])? noalloc = {
+        id==0 => fail System.invalid;
+        write 'W';
+        do _word(id);
+        do _string(name)?;
+        do _string(eventName)?;
+        _string(key)?;
+    }
+    show() noalloc = {
+        write 'S';
+        0;
+    }
+    set(name:[u8],key:[u8],value:[u8])? noalloc = {
+        write 'U';
+        do _string(name)?;
+        do _string(key)?;
+        _string(value)?;
+    }
+    setData(name:[u8],key:[u8],json:[u8])? noalloc = {
+        write 'J';
+        do _string(name)?;
+        do _string(key)?;
+        _string(json)?;
+    }
+    get(id,name:[u8],key:[u8])? noalloc = {
+        id==0 => fail System.invalid;
+        write 'G';
+        do _word(id);
+        do _string(name)?;
+        _string(key)?;
+    }
+    record Event(id,size);
+    receive(edit data:[u8])? noalloc = {
+        id=Window.word()?;
+        n=Window.word()?;
+        n>1048576 => fail System.invalid;
+        each i<n {
+            c=read;
+            c>255 => fail System.invalid;
+            when i<data.size {data[i] -> c;}
+        }
+        n>data.size => fail System.exhausted;
+        !Text.validateUtf8(data[0..n]) => fail System.invalid;
+        Event(id,n);
+    }
+    dialog(id,kind:[u8],title:[u8],message:[u8])? noalloc = {
+        id==0 => fail System.invalid;
+        write 'A';
+        do _word(id);
+        do _string(kind)?;
+        do _string(title)?;
+        _string(message)?;
+    }
+    describe(id,kind:[u8])? noalloc = {
+        id==0 => fail System.invalid;
+        write 'D';
+        do _word(id);
+        _string(kind)?;
+    }
+    // Request the available element names before emitting a window tree.
+    catalogue(edit dst:[u8])? noalloc = {
+        write 'L';
+        event=receive(edit dst)?;
+        event.size;
+    }
+    // Commands are a closed set of control operations, never method names
+    // resolved via reflection. A zero callback suppresses acknowledgement.
+    command(id,target:[u8],operation:[u8],value:[u8])? noalloc = {
+        write 'X';
+        do _word(id);
+        do _string(target)?;
+        do _string(operation)?;
+        _string(value)?;
+    }
+    // palette rows are Classification=RRGGBB. Map codes are one-based.
+    palette(rows:[u8])? noalloc = command(0,"","palette",rows)?;
+    classify(name:[u8],source:[u8],map:[u8])? noalloc = {
+        map.size!=source.size or source.size>1048576 => fail System.invalid;
+        write 'H';
+        do _string(name)?;
+        do _string(source)?;
+        write map;
+        0;
+    }
+    // Rows: UTF-8 start, exclusive end, severity and message, tab separated.
+    // The host rejects stale text and clears markers on the next edit.
+    diagnostics(name:[u8],source:[u8],rows:[u8])? noalloc = {
+        write '!';
+        do _string(name)?;
+        do _string(source)?;
+        _string(rows)?;
+    }
+    // Hover requests carry "ticket byteOffset manual". Reply with the
+    // UTF-8 token range, RGB heading color, title and optional body.
+    hoverProvider(id,name:[u8])? noalloc = command(id,name,"hoverProvider","")?;
+    hoverAtCaret(name:[u8])? noalloc = command(0,name,"hoverAtCaret","")?;
+    hoverInfo(name:[u8],ticket,lo,hi,rgb,title:[u8],body:[u8])? noalloc = {
+        write 'h';
+        do _string(name)?;
+        do _word(ticket);do _word(lo);do _word(hi);do _word(rgb);
+        do _string(title)?;
+        _string(body)?;
+    }
+    // Request text is "ticket caretByte manual". Rows contain five tab-separated
+    // fields: label, category, detail, insertion, caret backtrack in UTF-16 units.
+    suggestProvider(id,name:[u8],options:[u8])? noalloc = command(id,name,"suggestProvider",options)?;
+    suggestions(name:[u8],ticket,left,right,rows:[u8])? noalloc = {
+        write 'Q';
+        do _string(name)?;
+        do _word(ticket);do _word(left);do _word(right);
+        _string(rows)?;
+    }
+    dock(id,target:[u8],operation:[u8],value:[u8])? noalloc = {
+        write 'K';
+        do _word(id);
+        do _string(target)?;
+        do _string(operation)?;
+        _string(value)?;
+    }
+    focus(name:[u8])? noalloc = command(0,name,"focus","")?;
+    shortcut(id,gesture:[u8])? noalloc = command(id,"","shortcut",gesture)?;
+    image(name:[u8],file:[u8])? noalloc = command(0,name,"image",file)?;
+    // Standard input can be binary. Programs are bundled tools or named
+    // outputs under a private per-window directory. No command shell.
+    process(done,failed,program:[u8],input:[u8],destination:[u8])? noalloc = {
+        done==0 or failed==0 or input.size>9437184 => fail System.invalid;
+        write 'R';
+        do _word(done);
+        do _word(failed);
+        do _string(program)?;
+        do _string(destination)?;
+        do _word(input.size);
+        write input;
+        0;
+    }
+    // Only the latest query can reply. This lane never executes generated
+    // programs or writes a destination, and is independent of process().
+    query(done,failed,program:[u8],input:[u8])? noalloc = {
+        done==0 or failed==0 or input.size>9437184 => fail System.invalid;
+        write 'q';
+        do _word(done);
+        do _word(failed);
+        do _string(program)?;
+        do _string("")?;
+        do _word(input.size);
+        write input;
+        0;
+    }
+    cancelProcess()? noalloc = command(0,"","cancelProcess","")?;
+}

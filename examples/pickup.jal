@@ -1,0 +1,62 @@
+// Pick only what is in stock. Charge for the actual quantity on the
+// proposed ticket. All three objects commit together.
+object Stock(free, held) {
+    edit { keep free + held else fail 41; }
+
+    left() = free;
+    pick(wanted)? -> {
+        n = { wanted < free => wanted; free; };
+        n == 0 => fail 41;
+        keep free -> free - n, held -> ?;
+    }
+}
+
+object Ticket(qty, cost) {
+    units() = qty;
+    due() = cost;
+    quote(n, price)? -> {
+        n == 0 or price > 0xffff_ffff / n => fail 42;
+        qty -> n, cost -> n * price;
+    }
+}
+
+object Wallet(coins) {
+    balance() = coins;
+    pay(n)? -> {
+        n > coins => fail 43;
+        coins -> coins - n;
+    }
+}
+
+object Desk(stock:Stock, ticket:Ticket, wallet:Wallet) {
+    left() = stock.left();
+    units() = ticket.units();
+    funds() = wallet.balance();
+
+    buy(wanted, price)? -> {
+        edit stock.pick(wanted) as picked,
+             ticket.quote(before(picked).left() - picked.left(), price) as bill,
+             wallet.pay(bill.due())?;
+    }
+}
+
+main noalloc = {
+    desk := Desk(Stock(3, 0), Ticket(0, 0), Wallet(12));
+    print desk.buy(5, 4)?.units();
+    print desk.funds();
+
+    refused = {
+        edit desk.buy(5, 5) catch code => code;
+        0;
+    };
+    print refused;
+    print desk.left();
+    print desk.units();
+    print desk.funds();
+
+    edit desk.buy(5, 4)?;
+    print desk.left();
+    print desk.units();
+    print desk.funds();
+    0;
+}

@@ -1,0 +1,294 @@
+// A payload consisting of invariants and arithmetic progressions
+// can be initialized once. Each stack entry is a triple representing
+// slot + step * index + bias modulo 2^32. Slot zero means no slot.
+// Use the existing flow scratch only while examining this loop.
+armPinLineSet(p,slotNo,step,bias) = {
+    mem[p:le32] -> slotNo;
+    mem[p + 4:le32] -> step;
+    mem[p + 8:le32] -> bias;
+    0;
+}
+armPinLineCopy(to,from) = armPinLineSet(to,mem[from:le32],mem[from+4:le32],mem[from+8:le32]);
+armPinLineOp(p,op) = {
+    a = mem[p:le32]; x = mem[p+4:le32]; u = mem[p+8:le32];
+    b = mem[p+12:le32]; y = mem[p+16:le32]; v = mem[p+20:le32];
+    op == 43 and (a == 0 or b == 0) => { do armPinLineSet(p,a+b,x+%y,u+%v); true; }
+    op == 45 and b == 0 => { do armPinLineSet(p,a,x-%y,u-%v); true; }
+    a != 0 or b != 0 => false;
+    op == 42 and (x == 0 or y == 0) => {
+        do armPinLineSet(p,0,x*%v+%y*%u,u*%v); true;
+    }
+    op == 5 and y == 0 => { do armPinLineSet(p,0,x<<v,u<<v); true; }
+    false;
+}
+armPinLines(start,end,cur,slotNo) [pc=start,top=Flow.stack] = {
+    pc == end => (top - Flow.stack) / 12;
+    pc > end or top >= Flow.stack + 240 => 0;
+    op = opcode(pc);
+    arg = operand(pc);
+    op == 105 => { do armPinLineSet(top,0,0,arg); next pc+5,top+12; }
+    op == 103 => {
+        arg == cur => { do armPinLineSet(top,0,1,0); next pc+5,top+12; }
+        arg == slotNo => { do armPinLineCopy(top,Flow.row); next pc+5,top+12; }
+        do armPinLineSet(top,arg,0,0);
+        next pc+5,top+12;
+    }
+    top < Flow.stack + 24 or !armPinLineOp(top-24,op) => 0;
+    next pc+5,top-12;
+}
+// W3 is the first index, or the last executed index for an optional
+// local assignment visible after the loop. W0..W2 are scratch.
+armPinLineInit(p,r) = {
+    slotNo = mem[p:le32]; step = mem[p+4:le32]; bias = mem[p+8:le32];
+    when slotNo != 0 { do armLocal(103,slotNo,r); }
+    when step != 0 {
+        when (step & (step-%1)) == 0 {
+            a = { slotNo == 0 => 31; r; };
+            do word32(0x0b03_0000 + armBitIndex(step)*1024 + a*32 + r);
+        }
+        when (step & (step-%1)) != 0 {
+            do armLiteral(2,step);
+            add = { slotNo == 0 => 31; r; };
+            do word32(0x1b02_0060 + add*1024 + r);
+        }
+    }
+    slotNo == 0 and step == 0 => armLiteral(r,bias);
+    bias == 0 => 0;
+    bias < 4096 => word32(0x1100_0000 + bias*1024 + r*33);
+    0-%bias < 4096 => word32(0x5100_0000 + (0-%bias)*1024 + r*33);
+    do armLiteral(2,bias);
+    word32(0x0b02_0000 + r*33);
+}
+armPinLineReg(i) = {
+    p = Flow.stack + 12*i;
+    (mem[p:le32] | mem[p+4:le32] | mem[p+8:le32]) == 0 => 31;
+    5+i;
+}
+// W3..W4 hold the range, W5..W10 the successive fields. X11 addresses
+// the private length, W12 the new length and X13 the current row.
+// W14 records any excess, W15 counts the rows that actually fit.
+armPinLineWrite(cur,end,owner,step,width,slotNo) = {
+    do armLocal(103,cur,3); do armLocal(103,end,4);
+    do word32(0x6b03_008e);
+    empty = position(); do word32(0);
+    do armAddress(11,bufferBase(owner+65536));
+    do armAddress(13,bufferBase(owner));
+    do word32(0xb940_016c);
+    do armLiteral(15,bufferSize(owner));
+    do word32(0x4b0c_01ef);
+    do word32(0x6b0f_01df);
+    do word32(0x1a8f_91cf);
+    do word32(0x4b0f_01ce);
+    when (step & (step-1)) == 0 {
+        do word32(0x8b0c_01ad + armBitIndex(step)*1024);
+    }
+    when (step & (step-1)) != 0 {
+        do armLiteral(2,step);
+        do word32(0x9b02_358d);
+    }
+    do word32(0x0b0f_018c);
+    full = position(); do word32(0);
+    each i < width {
+        reg = armPinLineReg(i);
+        when reg != 31 { do armPinLineInit(Flow.stack+i*12,reg); }
+    }
+    loop = position();
+    // Store the rest of the row first. The leading store advances X13.
+    each i < (width-1)/2 {
+        a = 2*i+2;
+        when a+1 < width {
+            do word32(0x2900_01a0 + a*32768 + armPinLineReg(a+1)*1024 + armPinLineReg(a));
+        }
+        when a+1 == width { do word32(0xb900_01a0 + a*1024 + armPinLineReg(a)); }
+    }
+    first = armPinLineReg(0);
+    when width == 1 {
+        store = { step == 1 => 0x3800_15a0; 0xb800_45a0; };
+        do word32(store + first);
+    }
+    when width != 1 { do word32(0x2880_01a0 + width*32768 + armPinLineReg(1)*1024 + first); }
+    each i < width {
+        amount = mem[Flow.stack+i*12+4:le32];
+        when amount != 0 {
+            code = { amount < 4096 => 0x1100_0000 + amount*1024; 0x5100_0000 + (0-%amount)*1024; };
+            do word32(code + (5+i)*33);
+        }
+    }
+    do word32(0x7100_05ef);
+    do word32(0x5400_0001 + (((loop -% position()) >> 2) & 0x7ffff)*32);
+    do word32(0xb900_016c);
+    do image32(full,0x3400_000f + (position()-full)*8);
+    // If the range exceeded capacity, all successful rows have
+    // already been committed. Keep the original status 71.
+    do word32(0x7100_01df);
+    do armTrap(71,0x5400_0001,0x5400_0000);
+    when slotNo != 0 {
+        do word32(0x5100_0483);
+        do armPinLineInit(Flow.row,0);
+        do armLocal(115,slotNo,0);
+    }
+    do armLocal(115,cur,4);
+    image32(empty,0x5400_0009 + (position()-empty)*8);
+}
+// Recognize the whole counted loop. Only a terminal trap on a full
+// list is admissible. An else block, checked arithmetic, calls, reads
+// and any external jump into the body keep the original instructions.
+armPinLineLoop(at,cur) = {
+    at + 120 >= here() or opcode(at+5) != 103 or !scanOp(at,2,60,0) or opcode(at+15) != 90 => false;
+    end = operand(at+5);
+    exit = operand(at+15);
+    cur == end or exit <= at+120 or exit > here() or exit > at+500 => false;
+    store = exit-60;
+    owner = operand(store);
+    !isList(owner) or !scanOp(store,11,74,at) or !scanOp(store,10,65,256+cur) => false;
+    step = stride(owner);
+    width = { step == 1 => 1; step / 4; };
+    width == 0 or width > 6 => false;
+    op = opcode(store);
+    op != 68 and (op != 118 or step != 1) and (op != 112 or step != 4) or op == 68 and step < 4 => false;
+    header = 65536 + owner;
+    tag = operand(store+5);
+    opcode(store+5) != 86 or tag != header and tag != header+65536
+    or !scanOp(store,2,86,header) or !scanOp(store,3,111,32)
+    or !scanOp(store,4,105,1) or !scanOp(store,5,43,0) or !scanOp(store,6,112,32)
+    or !scanOp(store,7,74,store+50) or !scanOp(store,8,105,1) or !scanOp(store,9,72,0) => false;
+    check [p=at+20] = {
+        p+35 >= store => 0;
+        opcode(p) == 86 => p;
+        next p+5;
+    };
+    check == 0 or operand(check) != header
+    or !scanOp(check,1,111,32) or !scanOp(check,2,105,bufferSize(owner))
+    or !scanOp(check,3,60,0) or !scanOp(check,4,90,store+40)
+    or !scanOp(check,5,86,header) or !scanOp(check,6,111,32) => false;
+    each i in 1..(exit-at)/5 {
+        p = at+i*5;
+        p != store+40 and p != store+50 and mem[labelBase()+4+p] == 1 => false;
+    }
+    slotNo = { check == at+20 => 0; operand(check-5); };
+    when check != at+20 {
+        opcode(check-5) != 115 or slotNo == cur or slotNo == end or slotNo == 0 => false;
+        armPinLines(at+20,check-5,cur,0) != 1 or mem[Flow.stack:le32] == slotNo => false;
+        do armPinLineCopy(Flow.row,Flow.stack);
+    }
+    armPinLines(check+35,store,cur,slotNo) != width => false;
+    each i < width {
+        slope = mem[Flow.stack + 12*i + 4:le32];
+        slope >= 4096 and 0-%slope >= 4096 => false;
+    }
+    do armPinLineWrite(cur,end,owner,step,width,slotNo);
+    do combine((exit-at)/5-1);
+    true;
+}
+
+// One row can supply several independent indices into the same list.
+// No memory changes during a gather. Cache the live length, prove the
+// whole outer range and check every loaded index before following it.
+armPinGatherAccess(pc,index,header) = {
+    scanOp(pc,0,115,index) and scanOp(pc,1,103,index) and scanOp(pc,2,86,header)
+    and scanOp(pc,3,111,32) and scanOp(pc,4,4,0) and scanOp(pc,5,72,0)
+    and scanOp(pc,6,103,index);
+}
+armPinGatherOp(op) = op == 43 or op == 45 or op == 42 or op == 38 or op == 124
+    or op == 94 or op == 5 or op == 6;
+armPinGatherWrite(cur,end,start,owner,row,first,count) = {
+    header = owner+65536;
+    step = stride(owner);
+    width = step/4;
+    accumulator = operand(first-5);
+    do armLocal(103,cur,3); do armLocal(103,end,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    when start != 0 {
+        do armLocal(103,start,0);
+        do word32(0x0b00_0063);
+    }
+    // The first outer index uses the program's wrapping addition.
+    // A later wrap would first have to traverse an out-of-range row.
+    do armFixed(111,bufferBase(header),6);
+    do word32(0x6b03_00c1);
+    do armTrap(71,0x5400_0003,0x5400_0002);
+    do word32(0x6b01_00bf);
+    do armTrap(71,0x5400_0008,0x5400_0009);
+    do armAddress(7,bufferBase(owner));
+    do armLiteral(9,step);
+    do word32(0x9b09_1c68);
+    do armLocal(103,accumulator,3);
+    // X8 advances one whole record. Keep W11..W16 intact for the
+    // final assignments, including unused and repeated projections.
+    loop = position();
+    each i < (width-1)/2 {
+        a = i*2+2;
+        when a+1 < width { do word32(0x2940_310b + a*33793); }
+        when a+1 == width { do word32(0xb940_010b + a*1025); }
+    }
+    when width == 1 { do word32(0xb840_450b); }
+    when width != 1 { do word32(0x28c0_310b + width*32768); }
+    each i < count {
+        pc = first+50*i;
+        r = 11+operand(pc)-row;
+        col = operand(pc+40) >> 8;
+        do word32(0x6b06_001f + r*32);
+        do armTrap(71,0x5400_0002,0x5400_0003);
+        when width == 1 { do word32(0xb860_78e0 + r*65536); }
+        when width != 1 {
+            when (step & (step-1)) == 0 {
+                do word32(0x8b00_00e0 + r*65536 + armBitIndex(step)*1024);
+            }
+            when (step & (step-1)) != 0 { do word32(0x9b09_1c00 + r*32); }
+            do word32(0xb940_0000 + col*1024);
+        }
+        do word32(armOpBits(opcode(pc+45)) + 99);
+    }
+    do word32(0x7100_04a5);
+    do word32(0x5400_0001 + (((loop-%position()) >> 2) & 0x7ffff)*32);
+    do armLocal(115,cur,4); do armLocal(115,accumulator,3);
+    each i < width { do armLocal(115,row+i,11+i); }
+    do armLocal(115,row+width,11+operand(first+50*(count-1))-row);
+    image32(empty,0x5400_0009 + (position()-empty)*8);
+}
+armPinGather(at,cur) = {
+    at+120 >= here() or opcode(at+5) != 103 or !scanOp(at,2,60,0) or opcode(at+15) != 90
+    or opcode(at+20) != 103 => false;
+    end = operand(at+5);
+    exit = operand(at+15);
+    exit <= at+120 or exit > here() or exit > at+480 or end == cur => false;
+    shifted = opcode(at+25) == 103;
+    when shifted {
+        !scanOp(at,6,43,0) or operand(at+20) != cur and operand(at+25) != cur => false;
+    }
+    !shifted and operand(at+20) != cur => false;
+    start = { !shifted => 0; operand(at+20) == cur => operand(at+25); operand(at+20); };
+    start == cur => false;
+    base = { shifted => at+35; at+25; };
+    owner = operand(base+35);
+    !isList(owner) or opcode(base+35) != 75 => false;
+    step = stride(owner);
+    width = step/4;
+    width == 0 or width > 6 or width*4 != step => false;
+    row = operand(base);
+    header = owner+65536;
+    row == 0 or row+width > 128 or !armPinGatherAccess(base,row,header) => false;
+    each i < width { !scanOp(base,8+i,115,row+width-1-i) => false; }
+    first = base+45+5*width;
+    exit < first+65 or opcode(first-5) != 103 => false;
+    count = (exit-first-15)/50;
+    count > 6 or exit != first+count*50+15 => false;
+    accumulator = operand(first-5);
+    accumulator == cur or accumulator == end or accumulator == start
+    or accumulator-%row <= width or cur-%row <= width or end-%row <= width
+    or start-%row <= width => false;
+    each i < count {
+        pc = first+50*i;
+        key = operand(pc+40);
+        opcode(pc) != 103 or operand(pc)-%row >= width or !armPinGatherAccess(pc+5,row+width,header)
+        or opcode(pc+40) != 111 or (key & 255) != owner or (key >> 8) >= width
+        or !armPinGatherOp(opcode(pc+45)) => false;
+    }
+    !scanOp(exit-15,0,115,accumulator) or !scanOp(exit-15,1,65,256+cur)
+        or !scanOp(exit-15,2,74,at) => false;
+    each i in 1..(exit-at)/5 { mem[labelBase()+4+at+5*i] == 1 => false; }
+    do armPinGatherWrite(cur,end,start,owner,row,first,count);
+    do combine((exit-at)/5-1);
+    true;
+}

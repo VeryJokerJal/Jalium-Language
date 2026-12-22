@@ -1,0 +1,274 @@
+// Inspect a snapshot, including nodes that would disappear on switching views.
+// 80..93 histogram, 96..160 event ring, 168..511 frozen tree metadata.
+captureView(e:Window.Event)? noalloc = {
+    when model[20]==0 {
+        do I.trace(edit model[96..161],e,indexState[7])?;
+    }
+    model[21]!=0 or frame[0:le32]<16 => 0;
+    do I.profile(edit model[80..94],frame)?;
+    n=min(40,C.count(tree)?);
+    model[21] -> n;
+    each i<n {
+        nodeInfo=I.element(tree,i)?;
+        k=168+i*8;
+        model[k] -> nodeInfo.id;model[k+1] -> nodeInfo.parent;
+        model[k+2] -> nodeInfo.role;model[k+3] -> nodeInfo.flags;
+        model[k+4] -> nodeInfo.x;model[k+5] -> nodeInfo.y;
+        model[k+6] -> nodeInfo.width;model[k+7] -> nodeInfo.height;
+        size=I.nameAt(edit recordsData[1024+i*64+1..1024+i*64+64],frame,i)?;
+        recordsData[1024+i*64] -> size;
+    }
+    0;
+}
+metric(id,b:L.Box,s:W.Style,title:[u8],v)? noalloc = {
+    do label(id,L.Box(b.x+6,b.y,b.width-94,b.height),14,s.secondary,title)?;
+    num(id+1,L.Box(b.x+b.width-86,b.y,82,b.height),15,s.text,v)?;
+}
+inspectorAction(id)? noalloc = {
+    n=model[21];
+    when id==340 {model[30] -> model[30]^1;}
+    when id==200 or id==201 {
+        idx=V.move(n,model[22],id==200,true);
+        model[22] -> idx;
+    }
+    when id==202 {model[21] -> 0;model[22] -> 0;}
+    when id==203 {model[20] -> model[20]^1;}
+    when id==204 {
+        i=model[22];
+        parent=model[169+i*8];
+        each j<n {when model[168+j*8]==parent {model[22] -> j;}}
+    }
+    when id>=210 and id<=212 {
+        model[23] -> id-210;
+        when isType("DevToolsToolsView") {
+            each i<indexState[0] {
+                labelName=names[offsets[i]..offsets[i]+lengths[i]];
+                when id==210 and labelName=="DevToolsInspector" or id==211 and labelName=="DevToolsLayoutProfiler" or id==212 and labelName=="DevToolsEventsView" {indexState[4] -> i;}
+            }
+        }
+    }
+    when id==215 {
+        model[24] -> 1;
+        each j<n {
+            len=X.cellText(edit digits,recordsData,64,16+j)?;
+            when model[24]!=0 and len>0 and match(digits[0..len],value[0..indexState[10]]) {
+                model[24] -> 0;model[22] -> j;
+            }
+        }
+    }
+    0;
+}
+histogram(b:L.Box,s:W.Style)? noalloc = {
+    peak:=1;
+    each i<32 {
+        n=history[(i+indexState[11])%32];
+        when n>peak {peak -> n;}
+        scratch[i] -> n;
+    }
+    when isType("DevToolsPerformanceView") {
+        do metric(310,L.Box(b.x,b.y,b.width,32),s,"峰值 · 字节",peak)?;
+    }
+    g={isType("DevToolsPerformanceView")=>L.Box(b.x,b.y+38,b.width,b.height-38);b;};
+    do P.grid(edit frame,g,3,4,s.track)?;
+    P.series(edit frame,g,pick(isType("DevToolsFrameGraph"),P.line,P.bars),scratch[0..32],peak,31,s.accent,s.border)?;
+}
+inspect(b:L.Box,s:W.Style)? noalloc = {
+    model[21]==0=>caption(300,b,14,s.secondary,"等待首帧")?;
+    i=model[22]%model[21];k=168+i*8;
+    id=model[k];parent=model[k+1];role=model[k+2];bits=model[k+3];
+    w=model[k+6];h=model[k+7];
+    strip=L.Box(b.x,b.y,b.width,34);
+    do W.button(edit tree,edit frame,200,1,0,L.Box(b.x,b.y,38,34),s,false,"‹","上一节点")?;
+    do W.button(edit tree,edit frame,201,1,0,L.Box(b.x+b.width-38,b.y,38,34),s,false,"›","下一节点")?;
+    n=X.cellText(edit digits,recordsData,64,16+i)?;
+    tag=L.Box(b.x+40,b.y,b.width-80,34);
+    when n>0 and parent!=0 {do item(204,tag,s,true,digits[0..n])?;}
+    when n>0 and parent==0 {do caption(204,tag,15,s.text,digits[0..n])?;}
+    when n==0 {do num(306,tag,14,s.text,id)?;}
+    body=L.Box(b.x,b.y+42,b.width,b.height-42);
+    a=L.column(body,3,0,2)?;c=L.column(body,3,1,2)?;d=L.column(body,3,2,2)?;
+    isType("DevToolsAutomationPeerRow")=> {
+        do metric(310,a,s,"无障碍节点",id)?;
+        do metric(312,c,s,"父级节点",parent)?;
+        metric(314,d,s,"语义角色",role)?;
+    }
+    isType("DevToolsBarSegmentPresenter")=> {
+        width=max(10,body.width*model[86]/max(1,model[80]));
+        do pill(L.Box(c.x,c.y,width,c.height),6,s.accent)?;
+        metric(310,a,s,"节点命令",model[86])?;
+    }
+    isType("DevToolsProportionalPanel")=> {
+        scratch[0] -> max(1,model[81]);scratch[1] -> max(1,model[86]);scratch[2] -> max(1,model[82]);
+        each j<3 {
+            cell=Z.track(body,scratch[0..3],j,4,false)?;
+            do pill(cell,6,colorData[j])?;
+            do num(311+j,cell,13,s.text,scratch[j])?;
+        }
+        0;
+    }
+    isType("DevToolsBindingsView")=> {
+        do metric(310,a,s,"焦点源",indexState[7])?;
+        do metric(312,c,s,"选中目标",id)?;
+        metric(314,d,s,"选中状态",(bits>>1)&1)?;
+    }
+    isType("DevToolsMeasurementView")=> {
+        do metric(310,a,s,"左边距",model[k+4])?;
+        do metric(312,c,s,"上边距",model[k+5])?;
+        metric(314,d,s,"宽度",w)?;
+    }
+    isType("DevToolsLayoutProfiler")=> {
+        do metric(310,a,s,"布局节点数",model[86])?;
+        do metric(312,c,s,"裁剪层数",model[93])?;
+        metric(314,d,s,"截取节点数",model[21])?;
+    }
+    isType("DevToolsSurface")=> {
+        do pill(body,6,s.base)?;
+        each j<model[21] {
+            m=168+j*8;
+            x=body.x+model[m+4]*body.width/max(1,model[174]);
+            y=body.y+model[m+5]*body.height/max(1,model[175]);
+            width=max(1,model[m+6]*body.width/max(1,model[174]));
+            height=max(1,model[m+7]*body.height/max(1,model[175]));
+            do rect(x,y,width,height,pick(j==i,s.accent,0x418999a3))?;
+        }
+        0;
+    }
+    isType("DevToolsTreeItem")=> {
+        do V.treeItem(edit tree,edit frame,340,1,a,s,0,true,model[30]==0,"语义树")?;
+        when model[30]==0 {do metric(311,c,s,"父级",parent)?;do metric(313,d,s,"当前节点",id)?;}
+        0;
+    }
+    isType("DevToolsResourceRow")=>metric(310,center(body,360,38),s,"文字资源字节",model[92])?;
+    isType("DevToolsSegmentItem")=>item(211,center(body,160,38),s,model[23]==1,"绘图命令")?;
+    isType("DevToolsToolsView")=> {
+        do U.menu(edit tree,edit frame,210,1,body,s,"元素检查\n布局分析\n事件记录")?;
+        0;
+    }
+    isType("DevToolsWorkspace")=> {
+        rail=L.Box(body.x,body.y,80,body.height);
+        do U.items(edit tree,edit frame,210,1,rail,s,"元素\n布局\n事件",A.tab,model[23],0,3,false)?;
+        info=L.Box(body.x+84,body.y,body.width-84,body.height);
+        v={model[23]==0=>id;model[23]==1=>w*h;options[27];};
+        num(311,info,24,s.accent,v)?;
+    }
+    isType("DevToolsTag")=> {
+        tagBox=center(body,152,36);
+        do pill(tagBox,16,s.track)?;
+        metric(310,tagBox,s,"标记",bits)?;
+    }
+    isType("DevToolsDetailRow")=>metric(310,c,s,"父节点",parent)?;
+    isType("DevToolsDetailSection") or isType("DevToolsPropertyGroup")=> {
+        info=isType("DevToolsDetailSection");
+        when info {do V.treeItem(edit tree,edit frame,340,1,a,s,0,false,model[30]==0,"节点详情")?;}
+        when !info {do V.treeItem(edit tree,edit frame,340,1,a,s,0,false,model[30]==0,"尺寸属性")?;}
+        when model[30]==0 and info {do metric(311,c,s,"父级",parent)?;do metric(313,d,s,"角色",role)?;}
+        when model[30]==0 and !info {do metric(311,c,s,"宽",w)?;do metric(313,d,s,"高",h)?;}
+        0;
+    }
+    isType("DevToolsHeading")=> {
+        do node(310,A.heading,A.bold,a,18,s.text,"节点层级","")?;
+        metric(311,c,s,"节点总数",model[86])?;
+    }
+    isType("DevToolsDetailsList")=> {
+        each j<min(5,model[21]) {
+            line=L.column(body,min(5,model[21]),j,1)?;
+            do metric(310+2*j,line,s,"节点",model[168+8*j])?;
+        }
+        0;
+    }
+    isType("DevToolsPropertyRow")=>metric(310,c,s,"状态属性",bits)?;
+    isType("DevToolsReadout")=> {
+        do num(310,c,24,s.accent,w*h)?;
+        caption(311,d,13,s.secondary,"面积 · 逻辑像素²")?;
+    }
+    isType("DevToolsFrameGraph") or isType("DevToolsPerformanceView") => histogram(body,s)?;
+    isType("DevToolsEventsView") or isType("DevToolsEventNode") => {
+        rows=pick(isType("DevToolsEventNode"),1,min(6,body.height/26));
+        each j<rows {
+            row=L.column(body,rows,j,1)?;
+            pos=97+(model[96]+60-4*j)%64;
+            when j%2==0 {do pill(row,5,s.base)?;}
+            do label(310+j,L.row(row,3,0,2)?,13,s.secondary,"事件 / 焦点")?;
+            do num(320+j,L.row(row,3,1,2)?,14,s.text,model[pos])?;
+            do num(330+j,L.row(row,3,2,2)?,14,s.accent,model[pos+1])?;
+        }
+        0;
+    }
+    isType("DevToolsReplView") => {
+        do field(209,L.Box(body.x,body.y,body.width-68,34),s,"按名称查询节点")?;
+        do button(215,L.Box(body.x+body.width-62,body.y,62,34),s,true,"查找")?;
+        model[24]!=0=>caption(321,d,14,s.secondary,"未找到节点")?;
+        metric(321,d,s,"控件 ID",id)?;
+    }
+    isType("DevToolsBreadcrumb") or isType("DevToolsTreeItem") or isType("DevToolsBindingFlow") or isType("DevToolsBindingsView") => {
+        flow=isType("DevToolsBindingFlow") or isType("DevToolsBindingsView");
+        when flow {do caption(311,a,13,s.secondary,"焦点 ID → 选中节点")?;}
+        y=c.y+c.height/2;
+        do stroke(c.x+28,y,c.x+c.width-28,y,2,s.border)?;
+        do pill(L.Box(c.x,y-15,54,30),8,s.base)?;
+        do pill(L.Box(c.x+c.width-54,y-15,54,30),8,s.track)?;
+        do num(312,L.Box(c.x,y-15,54,30),14,s.text,pick(flow,options[26],parent))?;
+        do num(313,L.Box(c.x+c.width-54,y-15,54,30),14,s.text,id)?;
+        flow => metric(314,d,s,"焦点匹配",pick(options[26]==id,1,0))?;
+        caption(314,d,13,s.secondary,"点击节点名称返回父级")?;
+    }
+    isType("DevToolsSegmentItem") or isType("DevToolsSegmentedSelector") or isType("DevToolsToolsView") or isType("DevToolsWorkspace") => {
+        do U.tabs(edit tree,edit frame,210,1,a,s,"属性\n指令\n事件",model[23])?;
+        model[23]==0=>metric(312,c,s,"节点 ID",id)?;
+        model[23]==1=>metric(312,c,s,"绘制命令",model[80])?;
+        metric(312,c,s,"当前事件",options[27])?;
+    }
+    isType("DevToolsDrawApiRow") or isType("DevToolsCaptureGrid") or isType("DevToolsResourcesView") or isType("DevToolsResourceRow") => {
+        do metric(310,a,s,"绘制命令",model[80])?;
+        do metric(312,c,s,"矩形",model[81])?;
+        isType("DevToolsDrawApiRow")=>metric(314,d,s,"裁剪",model[82])?;
+        metric(314,d,s,"文本资源字节",model[92])?;
+    }
+    isType("DevToolsProportionalPanel") or isType("DevToolsStackedBar") or isType("DevToolsBarSegmentPresenter") => {
+        v=model[81]*100/max(1,model[80]);
+        do metric(310,a,s,"矩形占比 (%)",v)?;
+        bar=center(c,c.width,18);
+        do pill(bar,5,s.border)?;
+        when v>0 {do pill(L.Box(bar.x,bar.y,max(1,bar.width*v/100),18),4,s.accent)?;}
+        metric(312,d,s,"语义节点",model[86])?;
+    }
+    isType("DevToolsMeter") or isType("DevToolsMeterRow") or isType("DevToolsPerformanceBar") => {
+        bytes=model[90];
+        do metric(310,a,s,"帧容量 · 字节",bytes)?;
+        bar=center(c,c.width,14);
+        do pill(bar,7,s.track)?;
+        do pill(L.Box(bar.x,bar.y,max(1,bar.width*bytes/262144),14),7,s.accent)?;
+        metric(312,d,s,"已使用 (%)",bytes*100/262144)?;
+    }
+    isType("DevToolsBoxModel") or isType("DevToolsMeasurementView") or isType("DevToolsSurface") or isType("DevToolsLayoutProfiler") => {
+        do metric(310,a,s,"宽度",w)?;
+        do metric(312,d,s,"高度",h)?;
+        screenW=max(1,model[174]);screenH=max(1,model[175]);
+        do pill(c,4,s.base)?;
+        box=L.Box(c.x+model[k+4]*c.width/screenW,c.y+model[k+5]*c.height/screenH,max(2,w*c.width/screenW),max(2,h*c.height/screenH));
+        do pill(box,3,s.accent)?;
+        0;
+    }
+    isType("DevToolsAutomationPeerRow") or isType("DevToolsAutomationView") => {
+        do metric(310,a,s,"语义角色",role)?;
+        do metric(312,c,s,"可聚焦节点",model[91])?;
+        metric(314,d,s,"禁用",bits&1)?;
+    }
+    isType("DevToolsXamlView") => {
+        do caption(310,a,14,s.secondary,"JUI1 语义节点 · 只读")?;
+        do metric(311,c,s,"父级 ID",parent)?;
+        metric(313,d,s,"角色",role)?;
+    }
+    isType("DevToolsIcon") or isType("DevToolsStatusIndicator") or isType("DevToolsTag") => {
+        active=(bits&1)==0;
+        when isType("DevToolsIcon") {do mark(familyTable,b.x+b.width/2,a.y+a.height/2,s.accent,s.control)?;}
+        when !isType("DevToolsIcon") {do dot(b.x+b.width/2,a.y+a.height/2,8,pick(active,s.accent,s.border))?;}
+        when active {do caption(311,c,16,s.text,"已启用")?;}
+        when !active {do caption(311,c,16,s.secondary,"已禁用")?;}
+        metric(312,d,s,"状态位",bits)?;
+    }
+    do metric(310,a,s,"控件 ID",id)?;
+    do metric(312,c,s,"语义角色",role)?;
+    isType("DevToolsReadout") or isType("DevToolsElementSummary")=>metric(314,d,s,"面积",w*h)?;
+    metric(314,d,s,"状态位",bits)?;
+}

@@ -1,0 +1,661 @@
+armPinEqualPlan(frame) = {
+    !scanOp(frame,0,70,770) or !scanEnd(frame,25) => false;
+    count = operand(frame + 5);
+    a = operand(frame + 45);
+    b = operand(frame + 65);
+    first = operand(frame + 60);
+    second = operand(frame + 80);
+    miss = operand(frame + 95);
+    same = operand(frame + 115);
+    count -% 129 >= 3 or a -% 129 >= 3 or b -% 129 >= 3
+        or first >= 32 or second >= 32 or stride(first) != 1 or stride(second) != 1
+        or isList(first) or isList(second) or bufferSize(first) != bufferSize(second)
+        or miss > 65535 or same > 65535 => false;
+    plus = opcode(frame + 55);
+    other = opcode(frame + 75);
+    plus != 43 and plus != 141 or other != 43 and other != 141 => false;
+    !scanOp(frame,1,103,count) or !scanOp(frame,2,115,1)
+        or !scanOp(frame,3,105,0) or !scanOp(frame,4,115,2)
+        or !scanOp(frame,5,103,2) or !scanOp(frame,6,103,1)
+        or !scanOp(frame,7,60,0) or !scanOp(frame,8,90,frame + 115)
+        or !scanOp(frame,9,103,a) or !scanOp(frame,10,103,2)
+        or !scanOp(frame,11,plus,0) or !scanOp(frame,12,108,first)
+        or !scanOp(frame,13,103,b) or !scanOp(frame,14,103,2)
+        or !scanOp(frame,15,other,0) or !scanOp(frame,16,108,second)
+        or !scanOp(frame,17,2,0) or !scanOp(frame,18,90,frame + 105)
+        or !scanOp(frame,19,105,miss) or !scanOp(frame,20,82,3)
+        or !scanOp(frame,21,65,258) or !scanOp(frame,22,74,frame + 25)
+        or !scanOp(frame,23,105,same) or !scanOp(frame,24,82,3) => false;
+    true;
+}
+// Fuse a complete byte fold, masked linear probe and substring
+// comparison. The table stores one-based offsets, possibly with a
+// reserved interval for displaced entries. Verify every edge, the
+// optional list-length guard and the callee before removing calls.
+armPinFindPlan(frame) = {
+    frame+260 > here() or opcode(frame+5) != 105 or !scanOp(frame,2,115,1)
+        or !scanOp(frame,3,103,130) or !scanOp(frame,4,115,2) or !scanOp(frame,5,105,0)
+        or !scanOp(frame,6,115,3) or !scanOp(frame,7,103,3) or !scanOp(frame,8,103,2)
+        or !scanOp(frame,9,60,0) or !scanOp(frame,10,90,frame+110)
+        or !scanOp(frame,11,103,1) or !scanOp(frame,12,103,131) or !scanOp(frame,13,103,3)
+        or !scanOp(frame,14,43,0) and !scanOp(frame,14,141,0) or opcode(frame+75) != 108
+        or !regOperation(opcode(frame+80)) or operand(frame+80) != 0 or opcode(frame+85) != 105
+        or !scanOp(frame,18,42,0) or !scanOp(frame,19,115,1)
+        or !scanOp(frame,20,65,259) or !scanOp(frame,21,74,frame+35)
+        or !scanOp(frame,22,103,1) or !scanOp(frame,23,103,129)
+        or !scanOp(frame,24,38,0) or !scanOp(frame,25,115,3) or !scanOp(frame,26,103,3) => 0;
+    bytes = operand(frame+75);
+    bytes >= 32 or isList(bytes) or stride(bytes) != 1 => 0;
+    dynamic = opcode(frame+135) == 115;
+    access = { dynamic => frame+170; frame+135; };
+    access+125 > here() or opcode(access) != 111 or !scanOp(access,1,115,4) => 0;
+    field = operand(access);
+    table = field & 255;
+    table >= 32 or field >= 65536 or dynamic and !isList(table) or !dynamic and isList(table)
+        or stride(table) != 4 and stride(table) != 8 and stride(table) != 16 and stride(table) != 32
+        or (field>>8)*4 >= stride(table) => 0;
+    when dynamic {
+        !scanOp(frame,27,115,4) or !scanOp(frame,28,103,4) or !scanOp(frame,29,86,65536+table)
+            or !scanOp(frame,30,111,32) or !scanOp(frame,31,4,0) or !scanOp(frame,32,72,0)
+            or !scanOp(frame,33,103,4) => 0;
+    }
+    p = access+10;
+    !scanOp(p,0,103,4) or !scanOp(p,1,105,0) or !scanOp(p,2,2,0) => 0;
+    flag = scanOp(p,3,90,p+40);
+    when flag {
+        p+145 > here() or !scanOp(p,4,103,4) or opcode(p+25) != 105
+            or !scanOp(p,6,4,0) or !scanOp(p,7,90,p+50)
+            or !scanOp(p,8,105,1) or !scanOp(p,9,74,p+80) => 0;
+    }
+    !flag and !scanOp(p,3,90,p+55) => 0;
+    c = { flag => p+50; p+20; };
+    !scanEnd(c,19) or !scanOp(c,0,103,4) or !scanOp(c,1,105,1)
+        or !scanOp(c,2,45,0) and !scanOp(c,2,142,0) or !scanOp(c,3,103,131)
+        or !scanOp(c,4,103,130) or opcode(c+25) != 99 or !scanOp(c,6,90,c+50)
+        or !scanOp(c,7,103,3) or !scanOp(c,8,115,2) or !scanOp(c,9,74,c+85)
+        or !scanOp(c,10,103,3) or !scanOp(c,11,105,1)
+        or !scanOp(c,12,43,0) and !scanOp(c,12,141,0)
+        or !scanOp(c,13,103,129) or !scanOp(c,14,38,0) or !scanOp(c,15,115,3)
+        or !scanOp(c,16,74,frame+130) or !scanOp(c,17,103,2) or !scanOp(c,18,82,3) => 0;
+    test = operand(c+25);
+    !armPinEqualPlan(test) or operand(test+5) != 129
+        or operand(test+45) != 131 or operand(test+65) != 130
+        or operand(test+60) != bytes or operand(test+80) != bytes
+        or operand(test+95) != 0 or operand(test+115) == 0 => 0;
+    c;
+}
+armPinFindFold(frame) = {
+    do word32(0x5280_0009);
+    do word32(0x3869_690a);
+    do word32(0x1100_0529);
+    do word32(armOpBits(opcode(frame+80))+0x000a_0000);
+    do word32(0x1b0b_7c00);
+    do word32(0x6b04_013f); do word32(0x54ff_ff63);
+    0;
+}
+// Parameters arrive in W3 (offset), W4 (length), W5 (mask).
+// W0 is first the hash then the slot number. The lookup is read-only.
+// A zero length does not inspect either byte offset. On a collision
+// compare only the valid prefix. A mismatch before its end suppresses
+// a later bounds failure, exactly as in the original loop.
+armPinFindBody(frame,c,transfer) = {
+    bytes = operand(frame+75);
+    fieldAt = { opcode(frame+135) == 115 => frame+170; frame+135; };
+    field = operand(fieldAt);
+    table = field & 255;
+    flag = c == fieldAt+60;
+    // A transfer receives (width,mask,key,value) in W3..W6.
+    // W14 carries the value across every collision and comparison.
+    when transfer != 0 {
+        do word32(0x2a06_03ee); do word32(0x2a05_03e0);
+        do word32(0x2a04_03e5); do word32(0x2a03_03e4);
+    }
+    do armLiteral(6,bufferSize(bytes));
+    do armAddress(7,bufferBase(bytes));
+    when isList(table) { do armFixed(111,bufferBase(65536+table),12); }
+    when !isList(table) { do armLiteral(12,bufferSize(table)); }
+    do armAddress(13,bufferBase(field));
+    do armLiteral(11,operand(frame+85));
+    again = position();
+    when transfer != 0 {
+        do word32(0x7100_0403);
+        when opcode(transfer+15) == 142 { do armTrap(71,0x5400_0003,0x5400_0002); }
+    }
+    do armLiteral(0,operand(frame+5));
+    do word32(0x8b03_00e8);
+    noBytes = position(); do word32(0);
+    do word32(0x6b03_00c9); do armTrap(71,0x5400_0003,0x5400_0002);
+    do word32(0x6b09_009f); do armTrap(71,0x5400_0008,0x5400_0009);
+    do armPinFindFold(frame);
+    do image32(noBytes,0x3400_0004+(position()-noBytes)*8);
+    shortFlag = flag and operand(c-25) == 0x8000_0000;
+    when flag and !shortFlag and transfer == 0 { do armLiteral(14,operand(c-25)); }
+    at = position();
+    do word32(0x0a05_0000);
+    do word32(0x6b0c_001f); do armTrap(71,0x5400_0002,0x5400_0003);
+    shift = { stride(table) == 4 => 2; stride(table) == 8 => 3; stride(table) == 16 => 4; 5; };
+    do word32(0x8b00_01aa+shift*1024); do word32(0xb940_014a);
+    vacant = position(); do word32(0);
+    when flag and !shortFlag {
+        when transfer != 0 { do armLiteral(9,operand(c-25)); do word32(0x6b09_015f); }
+        when transfer == 0 { do word32(0x6b0e_015f); }
+    }
+    marked = position();
+    when flag { do word32(0); }
+    empty = position(); do word32(0);
+    do word32(0x5100_054a);
+    do word32(0x6b0a_00cf); do armTrap(71,0x5400_0003,0x5400_0002);
+    do word32(0x6b0f_009f); do word32(0x1a8f_9089);
+    do word32(0x8b0a_00f0); do word32(0xaa08_03f1);
+    do word32(0x7100_113f); do word32(0x5400_00e3);
+    do word32(0xb840_4601); do word32(0xb840_4622); do word32(0x6b02_003f);
+    diff = position(); do word32(0);
+    do word32(0x5100_1129); do word32(0x17ff_fff9);
+    do word32(0x3608_00a9);
+    do word32(0x7840_2601); do word32(0x7840_2622); do word32(0x6b02_003f);
+    half = position(); do word32(0);
+    do word32(0x3600_00a9);
+    do word32(0x3940_0201); do word32(0x3940_0222); do word32(0x6b02_003f);
+    last = position(); do word32(0);
+    do word32(0x6b0f_009f); do armTrap(71,0x5400_0008,0x5400_0009);
+    do image32(vacant,0x3400_000a+(position()-vacant)*8);
+    when flag {
+        jump = { shortFlag => 0x37f8_000a; 0x5400_0002; };
+        do image32(marked,jump+(position()-marked)*8);
+    }
+    do image32(empty,0x3400_0004+(position()-empty)*8);
+    when transfer != 0 {
+        // Recover key from offset. Load both old words before storing
+        // the replacement, including if the row was not marked.
+        do word32(0x8b00_0da9); do word32(0x1100_0463);
+        do word32(0x2940_0921); do word32(0x2900_3923);
+        do word32(0x2a01_03e0);
+        done = position(); do word32(0);
+        do word32(0x2a02_03ee);
+        do armLiteral(9,operand(transfer+190)); do word32(0x0a09_0000);
+        do word32(0x1800_0000-(position()-again)/4);
+        do image32(done,0x3400_0000+(position()-done)*8);
+    }
+    do word32(0xd65f_03c0);
+    do image32(diff,0x5400_0001+(position()-diff)*8);
+    do image32(half,0x5400_0001+(position()-half)*8);
+    do image32(last,0x5400_0001+(position()-last)*8);
+    do word32(0x1100_0400);
+    do word32(0x1800_0000-(position()-at)/4);
+    when transfer == 0 { do combine((c+90-frame)/5); }
+    when transfer != 0 { do combine(44); }
+    true;
+}
+armPinFind(frame) = {
+    c = armPinFindPlan(frame);
+    c == 0 => false;
+    armPinFindBody(frame,c,0);
+}
+// Recognize consecutive windows that are probed and inserted in
+// order. A guarded resize may contain arbitrary effects. Only run
+// the fast path for iterations that provably bypass its entire body.
+armPinFindCheck(p,slotNo,temp,header) = {
+    scanOp(p,0,103,slotNo) and scanOp(p,1,115,temp) and scanOp(p,2,103,temp)
+        and scanOp(p,3,86,header) and scanOp(p,4,111,32) and scanOp(p,5,4,0)
+        and scanOp(p,6,72,0) and scanOp(p,7,103,temp);
+}
+armPinFindGrow(at,cur,exit,table) = {
+    exit < at+325 or exit > at+1500 or opcode(at+130) != 103 => false;
+    pos = cur+1;
+    j = pos+1;
+    tmp = j+1;
+    used = operand(at+130);
+    header = table+65536;
+    used == 0 or used>=cur or used == operand(at+5) or used == operand(at+25) => false;
+    !scanOp(at,6,86,header) or !scanOp(at,7,111,32) or !scanOp(at,8,105,1)
+        or !scanOp(at,9,145,0) or !scanOp(at,11,115,pos) or !scanOp(at,12,103,pos)
+        or !scanOp(at,13,115,j) or !armPinFindCheck(at+70,pos,tmp,header)
+        or !scanOp(at,22,111,table) or !scanOp(at,23,105,0) or !scanOp(at,24,1,0)
+        or !scanOp(at,25,90,exit-125) or !scanOp(at,27,86,header) or !scanOp(at,28,111,32)
+        or !scanOp(at,29,86,header) or !scanOp(at,30,111,32)
+        or opcode(at+155) != 105 or operand(at+155) >= 32 or !scanOp(at,32,6,0)
+        or !scanOp(at,33,145,0) or !scanOp(at,34,4,0) or !scanOp(at,35,90,exit-145) => false;
+    p = exit-145;
+    scanOp(p,0,103,used) and scanOp(p,1,105,1) and scanOp(p,2,144,0) and scanOp(p,3,115,used)
+        and armPinFindCheck(p+20,j,tmp,header) and scanOp(p,12,103,cur)
+        and scanOp(p,13,105,1) and scanOp(p,14,144,0) and armPinFindCheck(p+75,j,tmp,header)
+        and scanOp(p,23,111,256+table) and scanOp(p,24,105,1) and scanOp(p,25,144,0)
+        and scanOp(p,26,68,table);
+}
+armPinFindFixed(at,cur,exit,table) = {
+    exit != at+100 or opcode(at+30) != 103 => false;
+    mask = operand(at+30);
+    mask >= cur and mask <= cur+1 => false;
+    slotNo = cur+1;
+    scanOp(at,8,115,slotNo) and scanOp(at,9,103,slotNo) and scanOp(at,10,103,cur)
+        and scanOp(at,11,105,1) and (scanOp(at,12,43,0) or scanOp(at,12,141,0))
+        and scanOp(at,13,103,slotNo) and scanOp(at,14,111,table+256)
+        and scanOp(at,15,105,1) and (scanOp(at,16,43,0) or scanOp(at,16,141,0))
+        and scanOp(at,17,68,table);
+}
+// Process two groups of 32 overlapping windows one byte at a time.
+// Each vector lane carries exactly one scalar fold in its original
+// order. The input is read-only and cannot alias the destination.
+armPinFindHashes(root) = {
+    op = armPinRowMath(opcode(root+80));
+    do word32(0x5280_000b);
+    blocksAt = position();
+    do word32(0x8b0b_0109); do word32(0x2a04_03e1);
+    each i < 8 { do word32(0x4eaa_1d40+i); }
+    loopAt = position();
+    do word32(0xad40_4530);
+    do word32(0x9100_0529);
+    each i < 4 {
+        high = (i & 1)*0x4000_0000;
+        do word32(0x2f08_a400+high+(16+(i>>1))*32+18+i);
+    }
+    each i < 8 {
+        high = (i & 1)*0x4000_0000;
+        do word32(0x2f10_a400+high+(18+(i>>1))*32+22+i);
+        do word32(op+(22+i)*65536+i*33);
+        do word32(0x4ea8_9c00+i*33);
+    }
+    do word32(0x7100_0421);
+    do word32(0x5500_0001-(position()-loopAt)*8);
+    each i < 8 { do word32(0x4e29_1c00+i*33); }
+    do word32(0x9100_03e2); do word32(0x8b0b_0842);
+    each i < 4 { do word32(0xad00_0040+i*65536+(i*2+1)*1024+i*2); }
+    do word32(0x1100_816b); do word32(0x7101_017f);
+    do word32(0x5500_0003-(position()-blocksAt)*8);
+    // This is only a cache hint. All actual loads and stores remain
+    // ordered, so equal keys and collision chains see earlier updates.
+    do word32(0x9100_03e9); do word32(0x5280_020b);
+    do word32(0x28c1_0520); do word32(0x28c1_2922);
+    do word32(0xf8a0_59a0); do word32(0xf8a1_59a0);
+    do word32(0xf8a2_59a0); do word32(0xf8aa_59a0);
+    do word32(0x7100_056b); do word32(0x54ff_ff21);
+    0;
+}
+// Leave at least one ordinary iteration, preserving all temporary
+// slots at the exit. Only the induction variable and (for a list)
+// the independent used count are live at an iteration boundary.
+armPinFindLoop(at,cur,exit,root,access,table,dynamic:bool) = {
+    bytes = operand(root+75);
+    flag = scanOp(access,5,90,access+50);
+    checked = dynamic or opcode(at+80) == 141;
+    do armLocal(103,cur,3); do armLocal(103,operand(at+5),14);
+    do word32(0x6b03_01c0);
+    empty = position(); do word32(0);
+    do word32(0x7101_001f);
+    short = position(); do word32(0);
+    do armLocal(103,operand(at+25),4);
+    noBytes = position(); do word32(0);
+    do armLiteral(6,bufferSize(bytes));
+    do word32(0x6b04_00c6);
+    tooWide = position(); do word32(0);
+    do word32(0x5100_05c0); do word32(0x6b06_001f);
+    beyond = position(); do word32(0);
+    when dynamic {
+        do armLocal(103,operand(at+130),15);
+        do armFixed(111,bufferBase(65536+table),12);
+        do word32(0x5100_0585);
+    }
+    when !dynamic {
+        do armLocal(103,operand(at+30),5);
+        do armLiteral(12,bufferSize(table));
+    }
+    do word32(0x6b0c_00bf);
+    invalid = position(); do word32(0);
+    do armAddress(13,bufferBase(table));
+    do armAddress(7,bufferBase(bytes)); do word32(0x8b03_00e8);
+    do armLiteral(1,operand(root+85)); do word32(0x4e04_0c28);
+    do word32(0x4e04_0ca9);
+    do armLiteral(1,operand(root+5)); do word32(0x4e04_0c2a);
+    do word32(0xd104_03ff);
+    group = position();
+    do armPinFindHashes(root);
+    nextItem = position();
+    do word32(0xb86b_5be0);
+    probe = position();
+    do word32(0x8b00_0db0); do word32(0xb940_020a);
+    vacant = position(); do word32(0);
+    when flag {
+        do armLiteral(9,operand(access+35));
+        do word32(0x6b09_015f); do word32(0);
+    }
+    occupied = position();
+    do word32(0x5100_054a); do word32(0x6b06_015f);
+    malformed = position(); do word32(0);
+    do word32(0x8b0a_00f1); do word32(0x5280_0009);
+    // Compare only bytes of the requested window.
+    do word32(0x7100_1082);
+    tiny = position(); do word32(0);
+    words = position();
+    do word32(0xb869_6a21); do word32(0xb869_690a); do word32(0x6b0a_003f);
+    diff = position(); do word32(0);
+    do word32(0x1100_1129); do word32(0x6b02_013f);
+    do word32(0x5500_0009-(position()-words)*8);
+    do image32(tiny,0x5400_0003+(position()-tiny)*8);
+    do word32(0x3608_00c4);
+    do word32(0x7869_6a21); do word32(0x7869_690a); do word32(0x6b0a_003f);
+    half = position(); do word32(0);
+    do word32(0x1100_0929);
+    do word32(0x3600_00a4);
+    do word32(0x3869_6a21); do word32(0x3869_690a); do word32(0x6b0a_003f);
+    last = position(); do word32(0);
+    match = position();
+    when flag { do image32(occupied-4,0x5400_0002+(match+4-occupied)*8); }
+    do word32(0xb940_0601);
+    do word32(0x3100_0421);
+    overflow = position();
+    when checked { do word32(0); }
+    do word32(0x1100_0463); do word32(0x2900_0603);
+    do word32(0x9100_0508); do word32(0x1100_056b);
+    do word32(0x7101_017f);
+    do word32(0x5500_0003-(position()-nextItem)*8);
+    do word32(0x4b03_01c0); do word32(0x7101_001f);
+    do word32(0x5500_0008-(position()-group)*8);
+    done = position(); do word32(0);
+    do image32(diff,0x5400_0001+(position()-diff)*8);
+    do image32(half,0x5400_0001+(position()-half)*8);
+    do image32(last,0x5400_0001+(position()-last)*8);
+    do word32(0x1100_0400); do word32(0x0a05_0000);
+    do word32(0x1800_0000-(position()-probe)/4);
+    when !dynamic { do image32(vacant,0x3400_000a+(match-vacant)*8); }
+    when dynamic {
+        do image32(vacant,0x3400_000a+(position()-vacant)*8);
+        // Never expose a tentative used-count increment on fallback.
+        do word32(0xb940_0601); do word32(0x3100_043f); do word32(0x5400_00c2);
+        do word32(0x4b4c_0189+operand(at+155)*1024);
+        do word32(0x6b09_01ff); do word32(0x5400_0062);
+        do word32(0x1100_05ef);
+        do word32(0x1800_0000-(position()-match)/4);
+    }
+    do image32(done,0x1400_0000+(position()-done)/4);
+    do image32(malformed,0x5400_0008+(position()-malformed)*8);
+    when checked { do image32(overflow,0x5400_0002+(position()-overflow)*8); }
+    do word32(0x9104_03ff);
+    do armLocal(115,cur,3);
+    when dynamic { do armLocal(115,operand(at+130),15); }
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(short,0x5400_0009+(position()-short)*8);
+    do image32(noBytes,0x3400_0004+(position()-noBytes)*8);
+    do image32(tooWide,0x5400_0003+(position()-tooWide)*8);
+    do image32(beyond,0x5400_0008+(position()-beyond)*8);
+    do image32(invalid,0x5400_0002+(position()-invalid)*8);
+    do word32(0x6b0e_007f); do armBranch(at,exit,0x5400_0002);
+    do combine(3);
+    true;
+}
+armPinFindBatch(at,cur) = {
+    mem[8484:le32] != 0 or mem[8705] != 0 or at+100 >= here()
+        or cur == 0 or cur>124 or opcode(at+5) != 103 or !scanOp(at,2,60,0)
+        or opcode(at+15) != 90 or !scanOp(at,4,103,cur) or opcode(at+25) != 103 => false;
+    dynamic = opcode(at+30) == 86;
+    call = { dynamic => at+50; at+35; };
+    exit = operand(at+15);
+    exit <= at+50 or exit >= here() or opcode(call) != 99
+        or !scanOp(exit-10,0,65,256+cur) or !scanOp(exit-5,0,74,at) => false;
+    root = operand(call);
+    !scanOp(root,0,70,772) or armPinFindPlan(root) == 0 or armPinRowMath(opcode(root+80)) == 0 => false;
+    each i in 1..4 { mem[labelBase()+4+at+5*i] == 1 => false; }
+    bound = operand(at+5);
+    width = operand(at+25);
+    last = { dynamic => cur+3; cur+1; };
+    bound>=cur and bound<=last or width>=cur and width<=last => false;
+    access = { dynamic => root+170; root+135; };
+    table = operand(access);
+    table >= 32 or stride(table) != 8
+        or operand(root+75) == table or (opcode(root+135) == 115) != dynamic => false;
+    when dynamic { !armPinFindGrow(at,cur,exit,table) => false; }
+    when !dynamic { !armPinFindFixed(at,cur,exit,table) => false; }
+    armPinFindLoop(at,cur,exit,root,access,table,dynamic);
+}
+// A displaced two-word row can be carried into the next probe.
+// Both row accesses must use the same result and the body must
+// contain no other observable effects. Only the tail key is masked.
+armPinDisplacePlan(frame) = {
+    !scanOp(frame,0,70,1028) or !scanEnd(frame,45)
+        or !scanOp(frame,1,103,130) or !scanOp(frame,2,105,1)
+        or !scanOp(frame,3,45,0) and !scanOp(frame,3,142,0)
+        or !scanOp(frame,4,103,132) or !scanOp(frame,5,103,131)
+        or opcode(frame+30) != 99 or !scanOp(frame,7,115,1) => 0;
+    root = operand(frame+30);
+    !scanOp(root,0,70,772) or opcode(root+135) != 115 or armPinFindPlan(root) == 0 => 0;
+    table = operand(root+170);
+    table >= 32 or stride(table) != 8
+        or !armPinFindCheck(frame+40,1,2,65536+table) or !scanOp(frame,16,75,table)
+        or !scanOp(frame,17,115,3) or !scanOp(frame,18,115,2)
+        or !armPinFindCheck(frame+95,1,4,65536+table)
+        or !scanOp(frame,27,103,130) or !scanOp(frame,28,103,129) or !scanOp(frame,29,68,table)
+        or !scanOp(frame,30,103,2) or !scanOp(frame,31,105,0) or !scanOp(frame,32,1,0)
+        or !scanOp(frame,33,90,frame+180) or !scanOp(frame,34,105,0) or !scanOp(frame,35,82,4)
+        or !scanOp(frame,36,103,131) or !scanOp(frame,37,103,2) or opcode(frame+190) != 105
+        or !scanOp(frame,39,38,0) or !scanOp(frame,40,103,3)
+        or !scanOp(frame,41,115,129) or !scanOp(frame,42,115,130) or !scanOp(frame,43,115,131)
+        or !scanOp(frame,44,74,frame+5) => 0;
+    root;
+}
+armPinDisplace(frame) = {
+    root = armPinDisplacePlan(frame);
+    root == 0 => false;
+    armPinFindBody(root,armPinFindPlan(root),frame);
+}
+// Apply a conditional arithmetic or logic operation to one field of
+// independent two-word records. The other field is never touched by
+// the operation. LD2 and ST2 keep its bits intact, including for
+// unaligned lists. Stop before the final group so every scalar exit
+// and every first invalid index still runs through the original body.
+armPinMapPairs(at,cur) = {
+    at+100 >= here() or cur == 0 or cur >= 125 or mem[8705] != 0
+        or opcode(at+5) != 103 or !scanOp(at,2,60,0) or opcode(at+15) != 90
+        or !scanOp(at,4,103,cur) => false;
+    exit = operand(at+15);
+    listed = exit == at+170;
+    exit >= here() or !listed and exit != at+100 => false;
+    bound = operand(at+5);
+    bound >= cur and bound <= cur+3 => false;
+    p = { listed => at+60; at+25; };
+    owner = operand(p);
+    owner >= 32 or stride(owner) != 8 or listed and !isList(owner) or !listed and isList(owner)
+        or opcode(p) != 75 or !scanOp(p,1,115,cur+2) or !scanOp(p,2,115,cur+1)
+        or opcode(p+15) != 103 or opcode(p+20) != 105 or !scanOp(p,6,90,exit-10)
+        or !scanOp(p,7,103,cur) or !scanOp(exit-15,0,68,owner)
+        or !scanOp(exit-10,0,65,256+cur) or !scanOp(exit-5,0,74,at) => false;
+    when listed {
+        !armPinFindCheck(at+20,cur,cur+1,owner+65536)
+            or !armPinFindCheck(p+35,cur,cur+3,owner+65536) => false;
+    }
+    check = operand(p+15) -% (cur+1);
+    cmp = opcode(p+25);
+    check > 1 or armPinRowCompare(cmp) == 0 or operand(p+25) != 0 => false;
+    second = opcode(exit-30) == 103;
+    arg = { second => exit-30; exit-35; };
+    untouched = { second => exit-35; exit-20; };
+    field = { second => 1; 0; };
+    op = opcode(arg+10);
+    !scanOp(arg,0,103,cur+1+field) or opcode(arg+5) != 105 or armPinRowMath(op) == 0
+        or operand(arg+10) != 0 or !scanOp(untouched,0,103,cur+2-field) => false;
+    each i in 1..4 { mem[labelBase()+4+at+i*5] == 1 => false; }
+    do armLocal(103,cur,3); do armLocal(103,bound,4);
+    do word32(0x6b04_007f); do armBranch(at,exit,0x5400_0002);
+    when listed { do armFixed(111,bufferBase(65536+owner),5); }
+    when !listed { do armLiteral(5,bufferSize(owner)); }
+    do word32(0x6b05_009f); do word32(0x1a85_3085); do word32(0x6b03_00a5);
+    invalid = position(); do word32(0);
+    do word32(0x7100_10bf);
+    small = position(); do word32(0);
+    do armAddress(9,bufferBase(owner)); do word32(0x8b03_0d29);
+    do armLiteral(6,operand(p+20)); do word32(0x4e04_0cc2);
+    do armLiteral(6,operand(arg+5)); do word32(0x4e04_0cc3);
+    start = position();
+    do word32(0x4c40_8920);
+    regs = { cmp == 3 or cmp == 60 => check*65536+64; 2*65536+check*32; };
+    do word32(armPinRowCompare(cmp)+regs+4);
+    do word32(armPinRowMath(op)+3*65536+field*32+5);
+    select = { cmp == 2 => 0x6ee4_1ca0; 0x6ea4_1ca0; };
+    do word32(select+field);
+    do word32(0x4c9f_8920);
+    do word32(0x1100_1063);
+    do word32(0x5100_10a5); do word32(0x7100_10bf);
+    do word32(0x5500_0008-(position()-start)*8);
+    do armLocal(115,cur,3);
+    do image32(small,0x5400_0009+(position()-small)*8);
+    do image32(invalid,0x5400_0009+(position()-invalid)*8);
+    do combine(3);
+    true;
+}
+armPinRekeyHashes(root) = {
+    // Sanitize speculative offsets before forming any byte address.
+    // Real offsets are checked again in their original program order.
+    // Two groups of four, four independent accumulators in W0..W3.
+    // Skip groups without tags. No new tags can appear during transfer.
+    do word32(0x5280_0010);
+    sequence = position();
+    do word32(0x8b0f_0db1); do word32(0x8b10_0e31);
+    do word32(0xb940_0228); do word32(0xb940_0a29);
+    do word32(0xb940_122a); do word32(0xb940_1a2e);
+    do word32(0x2a09_0100); do word32(0x2a0e_0141); do word32(0x2a01_0000);
+    inactive = position(); do word32(0);
+    each i < 4 {
+        dst = { i == 3 => 14; 8+i; };
+        do word32(0x1200_7800+dst*33);
+        do word32(0x5100_0400+dst*33);
+        do word32(0x6b06_001f+dst*32);
+        do word32(0x1a9f_9000+dst*33);
+        do word32(0x8b00_00e0+dst*65537);
+        do armLiteral(i,operand(root+5));
+    }
+    do word32(0x2a04_03ec);
+    block = position();
+    each i < 4 {
+        src = { i == 3 => 14; 8+i; };
+        do word32(0x3840_1411+src*32);
+        do word32(armOpBits(opcode(root+80))+0x0011_0000+i*33);
+        do word32(0x1b0b_7c00+i*33);
+    }
+    do word32(0x7100_058c);
+    do word32(0x5500_0001-(position()-block)*8);
+    each i < 4 {
+        do word32(0x0a05_0000+i*33);
+        do word32(0xf8a0_59a0+i*65536);
+    }
+    do word32(0x9100_03f1); do word32(0x8b10_0a31);
+    do word32(0x2900_0620); do word32(0x2901_0e22);
+    do image32(inactive,0x36f8_0000+(position()-inactive)*8);
+    do word32(0x1100_1210); do word32(0x7100_021f+8*1024);
+    do word32(0x5500_0003-(position()-sequence)*8);
+    do word32(0x1100_01ec+8*1024);
+    0;
+}
+// A pass that removes tagged rows and reinserts each chain. Check the
+// entire loop, its transfer function and both lookup helpers. A store
+// always clears the tag. Within a group, any row still tagged retains
+// its original key, so independent hashes can be computed together.
+armPinRekey(at,cur) = {
+    mem[8484:le32] != 0 or mem[8705] != 0 or at+215 >= here()
+        or cur == 0 or cur > 124 or opcode(at+5) != 103 or !scanOp(at,2,60,0)
+        or !scanOp(at,3,90,at+215) or opcode(at+150) != 103 or opcode(at+195) != 99 => false;
+    bound = operand(at+5);
+    width = operand(at+150);
+    bound >= cur and bound <= cur+3 or width >= cur and width <= cur+3 => false;
+    transfer = operand(at+195);
+    root = armPinDisplacePlan(transfer);
+    root == 0 or !scanOp(root,39,90,root+220) or operand(root+205) != 0x8000_0000
+        or operand(transfer+190) != 0x7fff_ffff => false;
+    table = operand(root+170);
+    head = table+65536;
+    !armPinFindCheck(at+20,cur,cur+1,head) or !scanOp(at,12,75,table)
+        or !scanOp(at,13,115,cur+2) or !scanOp(at,14,115,cur+1)
+        or !scanOp(at,15,103,cur+1) or !scanOp(at,16,105,0x8000_0000)
+        or !scanOp(at,17,4,0) or !scanOp(at,18,90,at+205)
+        or !armPinFindCheck(at+95,cur,cur+3,head)
+        or !scanOp(at,27,105,0) or !scanOp(at,28,105,0) or !scanOp(at,29,68,table)
+        or !scanOp(at,31,86,head) or !scanOp(at,32,111,32)
+        or !scanOp(at,33,105,1) or !scanOp(at,34,145,0)
+        or !scanOp(at,35,103,cur+1) or !scanOp(at,36,105,0x7fff_ffff)
+        or !scanOp(at,37,38,0) or !scanOp(at,38,103,cur+2)
+        or !scanOp(at,40,100,0) or !scanOp(at,41,65,256+cur)
+        or !scanOp(at,42,74,at) => false;
+    each i in 1..4 { mem[labelBase()+4+at+i*5] == 1 => false; }
+    bytes = operand(root+75);
+    do armLocal(103,cur,15);
+    do armLocal(103,bound,16);
+    do word32(0x6b10_01ff); do armBranch(at,at+215,0x5400_0002);
+    do word32(0x4b0f_0200); do word32(0x7100_001f+8*1024);
+    short = position(); do word32(0);
+    do armLocal(103,width,4);
+    empty = position(); do word32(0);
+    do armLiteral(6,bufferSize(bytes));
+    do word32(0x6b04_00c6);
+    wide = position(); do word32(0);
+    do armFixed(111,bufferBase(head),5);
+    do word32(0x6b05_021f);
+    beyond = position(); do word32(0);
+    do word32(0x5100_04a5);
+    do armAddress(7,bufferBase(bytes));
+    do armAddress(13,bufferBase(table));
+    do armLiteral(11,operand(root+85));
+    // W15 is the original cursor and W12 the end of this group.
+    // Hashes use 32 bytes and no persistent cache. At least the last
+    // iteration is scalar, so the original loop retains its exit path.
+    do word32(0xd100_83ff);
+    group = position();
+    do armPinRekeyHashes(root);
+    do armLocal(103,bound,16);
+    nextRow = position();
+    do word32(0x8b0f_0db1);
+    do word32(0x2940_3a23);
+    skip = position(); do word32(0);
+    do word32(0x2900_7e3f);
+    do word32(0x4b0c_01e9); do word32(0x1100_0129+8*1024);
+    do word32(0xb869_5be0);
+    do word32(0x1200_7863);
+    do word32(0x5100_0469);
+    do word32(0x6b06_013f); do armTrap(71,0x5400_0008,0x5400_0009);
+    do word32(0x8b09_00e8);
+    probe = position();
+    do word32(0x8b00_0db1);
+    do word32(0x2940_0a21);
+    // Signed <= 0 covers both vacant and tagged rows.
+    do word32(0x7100_003f);
+    tagged = position(); do word32(0);
+    // A short older window can mismatch before the first missing byte.
+    // Keep the scalar comparison in that case, including its trap point.
+    do word32(0x5100_0421); do word32(0x0b04_00ca);
+    do word32(0x6b01_014a); do armTrap(71,0x5400_0003,0x5400_0002);
+    do word32(0x8b01_00e1);
+    do word32(0x5280_0009);
+    atByte = position();
+    do word32(0x6b0a_013f); do armTrap(71,0x5400_0002,0x5400_0003);
+    do word32(0x3869_6822); do word32(0x3869_6911);
+    do word32(0x6b11_005f);
+    diff = position(); do word32(0);
+    do word32(0x1100_0529); do word32(0x6b04_013f);
+    do word32(0x5500_0003-(position()-atByte)*8);
+    do word32(0x8b00_0db1); do word32(0x2940_0a21);
+    do image32(tagged,0x5400_000d+(position()-tagged)*8);
+    do word32(0x2900_3a23);
+    done = position(); do word32(0);
+    // Continue with the displaced row immediately and recompute its hash.
+    do word32(0x2a02_03ee); do word32(0x1200_7823);
+    do word32(0x5100_0469);
+    do word32(0x6b06_013f); do armTrap(71,0x5400_0008,0x5400_0009);
+    do word32(0x8b09_00e8);
+    do armLiteral(0,operand(root+5));
+    do armPinFindFold(root);
+    do word32(0x0a05_0000);
+    do word32(0x1800_0000-(position()-probe)/4);
+    do image32(diff,0x5400_0001+(position()-diff)*8);
+    do word32(0x1100_0400); do word32(0x0a05_0000);
+    do word32(0x1800_0000-(position()-probe)/4);
+    do image32(skip,0x36f8_0003+(position()-skip)*8);
+    do image32(done,0x3400_0001+(position()-done)*8);
+    do word32(0x1100_05ef); do word32(0x6b0c_01ff);
+    do word32(0x5500_0003-(position()-nextRow)*8);
+    do word32(0x4b0f_0200); do word32(0x7100_001f+8*1024);
+    do word32(0x5500_0008-(position()-group)*8);
+    do word32(0x9100_83ff);
+    do armLocal(115,cur,15);
+    do image32(short,0x5400_0009+(position()-short)*8);
+    do image32(empty,0x3400_0004+(position()-empty)*8);
+    do image32(wide,0x5400_0003+(position()-wide)*8);
+    do image32(beyond,0x5400_0008+(position()-beyond)*8);
+    do combine(3);
+    true;
+}

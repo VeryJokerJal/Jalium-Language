@@ -1,0 +1,233 @@
+dateTitle(b:L.Box,s:W.Style)? noalloc = {
+    n=Convert.formatInto(edit digits,options[4])?;
+    digits[n] -> '-';
+    m=Convert.formatInto(edit digits[n+1..64],options[5])?;
+    digits[n+1+m] -> '-';
+    k=Convert.formatInto(edit digits[n+m+2..64],options[6])?;
+    caption(110,b,16,s.text,digits[0..n+m+k+2])?;
+}
+dateEntry() noalloc = isType("DatePicker") or isType("DatePickerTextBox");
+applyDate()? noalloc = {
+    n=indexState[10];
+    n<5 or n>10 => 0;
+    parts:=0;v:=0;len:=0;
+    each i<n+1 {
+        when i==n or value[i]=='-' {
+            v==0 or parts>2 or parts>0 and len>2 or len>4 => 0;
+            scratch[parts] -> v;parts -> parts+1;v -> 0;len -> 0;
+        }
+        when i<n and value[i]!='-' {
+            value[i]<48 or value[i]>57 or len>=4 => 0;
+            v -> v*10+value[i]-48;
+            len -> len+1;
+        }
+    }
+    parts!=3 or scratch[1]>12 => 0;
+    maxDay=F.days(scratch[0],scratch[1])?;
+    scratch[2]>maxDay => 0;
+    each i<3 {options[4+i] -> scratch[i];}
+    1;
+}
+dates(b:L.Box,s:W.Style)? noalloc = {
+    dateEntry() and options[12]==0 => {
+        area=center(b,320,138);
+        do field(120,L.Box(area.x,area.y,area.width,38),s,"年-月-日")?;
+        line=L.Box(area.x,area.y+48,area.width,40);
+        do button(121,L.row(line,2,0,6)?,s,true,"应用")?;
+        when !isType("DatePickerTextBox") {do button(122,L.row(line,2,1,6)?,s,false,"打开日历")?;}
+        info=L.Box(area.x,area.y+96,area.width,34);
+        options[16]!=0 => caption(110,info,14,s.text,"无效日期，请使用年-月-日")?;
+        dateTitle(info,s)?;
+    }
+    isType("TimePicker") => {
+        box=center(b,300,146);
+        each i<2 {
+            cell=L.row(box,2,i,22)?;
+            do button(120+i*2,L.Box(cell.x,cell.y,cell.width,36),s,false,"+")?;
+            do num(130+i,cell,32,s.text,options[17+i])?;
+            do button(121+i*2,L.Box(cell.x,cell.y+cell.height-36,cell.width,36),s,false,"−")?;
+        }
+        caption(112,center(box,20,32),23,s.text,":")?;
+    }
+    h=min(36,b.height-122);
+    do button(118,L.Box(b.x,b.y,40,h),s,false,"‹")?;
+    do dateTitle(L.Box(b.x+44,b.y,b.width-88,h),s)?;
+    do button(119,L.Box(b.x+b.width-40,b.y,40,h),s,false,"›")?;
+    week=pick(b.height>=194,28,0);
+    when week!=0 {
+        strip=L.Box(b.x,b.y+h+2,b.width,week);
+        do caption(101,L.row(strip,7,0,0)?,13,s.secondary,"一")?;
+        do caption(102,L.row(strip,7,1,0)?,13,s.secondary,"二")?;
+        do caption(103,L.row(strip,7,2,0)?,13,s.secondary,"三")?;
+        do caption(104,L.row(strip,7,3,0)?,13,s.secondary,"四")?;
+        do caption(105,L.row(strip,7,4,0)?,13,s.secondary,"五")?;
+        do caption(106,L.row(strip,7,5,0)?,13,s.accent,"六")?;
+        do caption(107,L.row(strip,7,6,0)?,13,s.accent,"日")?;
+    }
+    daysBox=L.Box(b.x,b.y+h+2+week,b.width,b.height-h-2-week);
+    do F.calendar(edit tree,edit frame,edit digits,130,1,daysBox,s,options[4],options[5],options[6])?;
+    0;
+}
+svBox(b:L.Box) noalloc = L.Box(b.x,b.y,b.width,b.height-78);
+colors(b:L.Box,s:W.Style)? noalloc = {
+    p=svBox(b);
+    preview=isType("ColorPreview") or isType("DevToolsColorSampleView");
+    ramp=isType("ColorRamp");
+    when preview {do pill(p,10,G.hsv(options[7],options[8],options[9])?)?;}
+    when ramp {do G.ramp(edit frame,p)?;}
+    when !preview and !ramp {do G.spectrum(edit frame,p,options[7])?;}
+    x=p.x+p.width*options[8]/1000;
+    y=p.y+p.height*(1000-options[9])/1000;
+    when !preview and !ramp {
+        do dot(x,y,7,0xff252525)?;
+        do dot(x,y,5,0xffffffff)?;
+    }
+    color=G.hsv(options[7],options[8],options[9])?;
+    when !preview and !ramp {do dot(x,y,3,color)?;}
+    isType("ColorSpectrum")=> {
+        do num(117,L.Box(b.x,b.y+b.height-68,b.width/2,36),16,s.text,options[8])?;
+        num(118,L.Box(b.x+b.width/2,b.y+b.height-68,b.width/2,36),16,s.text,options[9])?;
+    }
+    isType("DevToolsColorSampleView")=> {
+        each i<3 {do num(134+i,L.row(L.Box(b.x,b.y+b.height-62,b.width,42),3,i,2)?,17,s.text,(color>>(16-8*i))&255)?;}
+        0;
+    }
+    do G.ramp(edit frame,L.Box(b.x,b.y+b.height-66,b.width,18))?;
+    do dot(b.x+b.width*options[7]/360,b.y+b.height-57,8,s.text)?;
+    do dot(b.x+b.width*options[7]/360,b.y+b.height-57,6,s.control)?;
+    do pill(L.Box(b.x,b.y+b.height-34,b.width/2,34),8,color)?;
+    digits[0] -> '#';
+    each i<6 {
+        v=(color>>(20-4*i))&15;
+        c={v<10=>48+v;55+v;};
+        digits[1+i] -> c;
+    }
+    caption(110,L.Box(b.x+b.width/2,b.y+b.height-34,b.width/2,34),16,s.text,digits[0..7])?;
+}
+rangeBox(b:L.Box) noalloc = center(b,min(460,b.width),40);
+ranges(b:L.Box,s:W.Style)? noalloc = {
+    box=rangeBox(b);
+    v=options[2];
+    do num(110,L.Box(box.x,box.y-54,box.width,42),28,s.accent,v)?;
+    isType("RangeSlider") => {
+        do F.rangeSlider(edit frame,box,s,v,options[3],100)?;
+        num(111,L.Box(box.x,box.y+46,box.width,30),20,s.text,options[3])?;
+    }
+    isType("ProgressBar") => {
+        n=Convert.formatInto(edit digits,v)?;
+        W.progressBar(edit tree,edit frame,112,1,0,center(box,box.width,10),s,v,100,"进度",digits[0..n])?;
+    }
+    isType("NumberBox") => {
+        do button(121,L.row(box,3,0,8)?,s,false,"−")?;
+        do num(111,L.row(box,3,1,8)?,18,s.text,v)?;
+        button(122,L.row(box,3,2,8)?,s,false,"+")?;
+    }
+    isType("Thumb")=> {
+        grab=B.thumb(center(box,box.width,16),125,25,v,false)?;
+        do pill(grab,6,s.accent)?;
+        do rect(grab.x+grab.width/2-2,grab.y+3,1,10,s.onAccent)?;
+        rect(grab.x+grab.width/2+2,grab.y+3,1,10,s.onAccent)?;
+    }
+    isType("Track")=> {
+        do rect(box.x,box.y+16,box.width,8,s.track)?;
+        when v>0 {do rect(box.x,box.y+16,box.width*v/100,8,s.accent)?;}
+        B.ticks(edit frame,L.Box(box.x,box.y+28,box.width,12),20,5,s.border)?;
+    }
+    isType("ScrollBar") => B.scrollBar(edit frame,center(box,box.width,16),s,125,25,v,false)?;
+    when isType("TickBar") {
+        each i<3 {
+            do num(230+i,L.Box(box.x+43+i*(box.width-116)/2,box.y+53,30,20),12,s.secondary,i*50)?;
+        }
+    }
+    when isType("SegmentedTrackBar") or isType("TickBar") {
+        do B.ticks(edit frame,L.Box(box.x+58,box.y+40,box.width-115,12),10,5,s.border)?;
+    }
+    W.slider(edit tree,edit frame,120,1,0,box,s,v,100,"数值","减小","增大")?;
+}
+commands(b:L.Box,s:W.Style)? noalloc = {
+    box=center(b,294,142);
+    when category()==familyCheck {
+        radio=isType("RadioButton");
+        kind={radio=>F.radioButton;isType("ToggleSwitch")=>F.toggleSwitch;F.checkBox;};
+        each i<3 {
+            on={radio=>options[1]==i;(options[0]&(1<<i))!=0;};
+            cell=L.column(box,3,i,6)?;
+            when i==0 {do F.choice(edit tree,edit frame,120+i,1,0,cell,s,kind,on,"自动保存")?;}
+            when i==1 {do F.choice(edit tree,edit frame,120+i,1,0,cell,s,kind,on,"同步设置")?;}
+            when i==2 {do F.choice(edit tree,edit frame,120+i,1,pick(radio,0,A.disabled),cell,s,kind,on,"本地备份")?;}
+        }
+    }
+    category()==familyCheck => 0;
+    split=isType("SplitButton") or isType("RibbonSplitButton") or isType("RibbonApplicationSplitMenuItem") or isType("RibbonSplitMenuItem");
+    on=options[0]%2==1;
+    when isType("ToggleButton") or isType("AppBarToggleButton") or isType("RibbonToggleButton") {
+        do F.choice(edit tree,edit frame,120,1,0,center(box,178,44),s,F.toggleButton,on,"收藏")?;
+    }
+    when split {
+        line=L.Box(box.x,box.y,box.width,40);
+        part=L.split(line,line.width-54,6,false)?;
+        when options[10]==0 {do button(120,part,s,true,"保存")?;}
+        when options[10]!=0 and options[22]==120 {do button(120,part,s,true,"已保存")?;}
+        when options[22]==122 {do button(120,part,s,true,"已另存")?;}
+        when options[22]==123 {do button(120,part,s,true,"已导出")?;}
+        do button(121,L.split(line,line.width-54,6,true)?,s,false,"⌄")?;
+        when options[12]==1 {
+            do button(122,L.Box(box.x,box.y+48,box.width,40),s,false,"另存为")?;
+            do button(123,L.Box(box.x,box.y+96,box.width,40),s,false,"导出")?;
+        }
+    }
+    split or isType("ToggleButton") or isType("AppBarToggleButton") or isType("RibbonToggleButton") => 0;
+    link=isType("HyperlinkButton") or isType("Hyperlink");
+    when isType("Hyperlink") {do label(245,L.Box(box.x,box.y,box.width,24),14,s.secondary,"相关文档")?;}
+    when link {
+        do node(120,A.button,A.centered,center(box,160,42),16,s.accent,"查看详情","")?;
+        do rect(box.x+box.width/2-32,box.y+box.height/2+12,64,1,s.accent)?;
+    }
+    link and options[0]==1 => caption(124,L.Box(box.x,box.y+box.height-36,box.width,32),14,s.secondary,"Jalium · 标准库")?;
+    when isType("RepeatButton") {
+        bar=center(box,178,42);
+        do pill(bar,10,pick(hold[0]==1,s.border,s.accent))?;
+        do caption(119,bar,16,s.onAccent,"按住连续执行")?;
+        when hold[0]==1 {do Anim.request(edit frame)?;}
+    }
+    when !link and !isType("RepeatButton") {do button(120,center(box,178,42),s,true,"执行操作")?;}
+    do caption(124,L.Box(box.x,box.y+box.height-28,box.width-48,24),14,s.secondary,"已触发次数")?;
+    num(125,L.Box(box.x+box.width-58,box.y+box.height-28,52,24),16,s.text,options[10])?;
+}
+inputs(b:L.Box,s:W.Style)? noalloc = {
+    box=center(b,410,152);
+    isType("StickyNoteControl") => {
+        do pill(box,10,0xffffedac)?;
+        inside=L.inset(box,10)?;
+        do field(120,L.Box(inside.x,inside.y,inside.width,38),s,"便签内容")?;
+        do label(121,L.Box(inside.x,inside.y+48,inside.width,24),14,0xff735012,"便签")?;
+        indexState[10]==0=>0;
+        node(122,A.label,A.bold,L.Box(inside.x,inside.y+74,inside.width,36),19,0xff392a0e,value[0..indexState[10]],"")?;
+    }
+    combo=isType("ComboBox") or isType("ComboBoxItem") or isType("RibbonComboBox");
+    rich=isType("RichTextBox") or isType("RichTextBoxView");
+    code=isType("EditControl") or isType("EditControlView") or isType("EditorSyntaxPreviewView");
+    suggest=combo or isType("AutoCompleteBox") or isType("EditorCompletionList");
+    do field(120,L.Box(box.x,box.y,box.width-pick(combo,50,0),38),s,"输入内容")?;
+    when combo {do button(121,L.Box(box.x+box.width-44,box.y,44,38),s,false,"⌄")?;}
+    when suggest and (!combo or options[12]!=0) {
+        rowH=(box.height-42)/3;
+        each i<3 {
+            p=L.Box(box.x,box.y+42+rowH*i,box.width,rowH);
+            when i==0 and (combo or match("Jalium",value[0..indexState[10]])) {do item(122,p,s,options[1]==0,"Jalium")?;}
+            when i==1 and (combo or match("Java",value[0..indexState[10]])) {do item(123,p,s,options[1]==1,"Java")?;}
+            when i==2 and (combo or match("Julia",value[0..indexState[10]])) {do item(124,p,s,options[1]==2,"Julia")?;}
+        }
+    }
+    suggest => 0;
+    when rich {
+        choices=L.Box(box.x,box.y+50,box.width,36);
+        do button(125,L.row(choices,2,0,8)?,s,(options[0]&1)!=0,"粗体")?;
+        do button(126,L.row(choices,2,1,8)?,s,(options[0]&2)!=0,"居中")?;
+    }
+    when code {do label(128,L.Box(box.x,box.y+56,box.width,26),15,s.accent,"01    main = {")?;}
+    flags=pick((options[0]&1)!=0,A.bold,0)|pick((options[0]&2)!=0,A.centered,0);
+    when indexState[10]>0 {do node(130,A.label,flags,L.Box(box.x,box.y+92,box.width,34),18,s.text,value[0..indexState[10]],"")?;}
+    when code {do label(129,L.Box(box.x,box.y+126,box.width,24),15,s.accent,"03    }")?;}
+    0;
+}

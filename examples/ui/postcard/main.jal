@@ -1,0 +1,188 @@
+use Std.UI.Window;
+use Std.UI.Drawing as D;
+use Std.UI.Layout as L;
+use Std.UI.Controls as C;
+use Std.UI.Accessibility as A;
+use Std.Memory;
+use Std.UI.Documents;
+buffer frame[262144];
+buffer tree[241]:u32;
+buffer caption[4096];
+buffer size[1]:u32;
+ink=0xff1d1d1f;
+muted=0xff45596a;
+accent=0xff145b60;
+white=0xffffffff;
+min(a,b) noalloc = { a<b=>a;b; }
+tone(mode,a,b,c) noalloc = { mode==0=>a;mode==1=>b;c; }
+swell(x,period) noalloc = {
+    n=x%period*2000/period;
+    t={n<1000=>n;2000-n;};
+    t*t*(3000-2*t)/1000000;
+}
+ridge(b:L.Box,layer,base,height,color)? noalloc = {
+    step=(b.width+639)/640;
+    each i<(b.width+step-1)/step {
+        x=i*step;
+        u=x*1000/b.width;
+        k=u+layer*217;
+        peak=swell(k,561)*5+swell(k,223)*2+swell(k,97)+swell(k,33)/2+swell(k,15)/4;
+        fall={ layer==0=>1000;layer==2=>min(1000,u*15/10);min(1000,(1000-u)*14/10); };
+        rise=height*(peak/10+100)*fall/1000000;
+        edge=700+swell(k,247)/5+swell(k,78)/12+swell(k,23)/26;
+        depth=layer*fall*edge/1000*b.height/36000;
+        do D.rect(edit frame,b.x+x,base-rise,step,rise+depth,color)?;
+    }
+    0;
+}
+bird(x,y,n,color)? noalloc = {
+    do D.line(edit frame,x,y,x+n/2,y+1,2,color)?;
+    do D.line(edit frame,x+n/2,y+1,x+n,y+n/3,2,color)?;
+    do D.line(edit frame,x+n,y+n/3,x+n+n/3,y,2,color)?;
+    do D.line(edit frame,x+n+n/3,y,x+n*2,y-2,2,color)?;
+    0;
+}
+landscape(b:L.Box,mode,birds:bool)? noalloc = {
+    w=b.width;
+    h=b.height;
+    x=b.x;
+    y=b.y;
+    horizon=y+h*57/100;
+    water=y+h-horizon;
+    do D.clip(edit frame,x,y,w,h)?;
+    do D.gradient(edit frame,x,y,w,horizon-y,tone(mode,0xff75bac2,0xff796c9b,0xff132954),tone(mode,0xffffefce,0xffffb37d,0xff879ad4))?;
+    r=min(w,h)/9;
+    cx=x+w*68/100;
+    cy=y+h*31/100;
+    do D.rounded(edit frame,cx-r-10,cy-r-10,2*r+20,2*r+20,r+10,0x20fff3ba)?;
+    do D.rounded(edit frame,cx-r,cy-r,2*r,2*r,r,tone(mode,0xfffff9db,0xffffe3a3,0xfff7f4f0))?;
+    when mode==2 {
+        each i<44 {
+            do D.rect(edit frame,x+(i*157+43)%w,y+(i*73+19)%(h/3),2,2,0x99ffffff)?;
+        }
+    }
+    do D.gradient(edit frame,x,horizon,w,water,tone(mode,0xffa4d2c8,0xffdf9582,0xff5871a9),tone(mode,0xff093645,0xff261f41,0xff0d173b))?;
+    do ridge(b,0,horizon,h*23/100,tone(mode,0xff80afae,0xffb97579,0xff516497))?;
+    do ridge(b,1,horizon,h*29/100,tone(mode,0xff458789,0xff875573,0xff34497a))?;
+    do ridge(b,2,horizon,h*27/100,tone(mode,0xff256773,0xff573c64,0xff1d3059))?;
+    each i<26 {
+        span=2+(i*29+7)%(r+3);
+        dx=(i*17+3)%(r+2);
+        do D.rect(edit frame,cx+dx-r/2-span/2,horizon+water*(i+4)/38,span,1+i%2,0x73fff0c6)?;
+    }
+    do ridge(b,3,horizon,h*36/100,tone(mode,0xff164656,0xff362b50,0xff111f41))?;
+    // A small junk in the channel. Sails and hull are drawn a row at a time.
+    sx=x+w*47/100;
+    sy=horizon+water/2;
+    sail=min(w,h)/13;
+    each i<sail {
+        span=1+i*5/8;
+        do D.rect(edit frame,sx-span,sy-sail+i,span,1,0xffffedd2)?;
+        when i>sail/4 { do D.rect(edit frame,sx+2,sy-sail+i,1+i/3,1,0xfff6b476)?; }
+    }
+    hull=sail*4/5;
+    each i<sail/6+1 {
+        do D.rect(edit frame,sx-hull+i,sy+2+i,hull*2-i*2,1,0xff152d41)?;
+    }
+    each i<4 { do D.rect(edit frame,sx-sail/2+i*2,sy+5+sail/6+i*3,sail-i*2,1,0x70ffe7cd)?; }
+    when birds {
+        c=tone(mode,0xff173d4c,0xff3e2c51,0xffe0eafa);
+        do bird(x+w/4,y+h/4,11,c)?;
+        do bird(x+w/4+31,y+h/4-16,7,c)?;
+        do bird(x+w/4+47,y+h/4+7,6,c)?;
+    }
+    do D.gradient(edit frame,x,horizon+water/3,w,water-water/3,0x000b2035,0x95081529)?;
+    D.restore(edit frame)?;
+}
+node(id,parent,role,flags,b:L.Box,pt,color,name:[u8],value:[u8])? noalloc = {
+    do C.add(edit tree,id,parent,role,flags,b)?;
+    C.emit(tree,edit frame,id,pt,color,name,value)?;
+}
+choice(box:L.Box,index,mode,title:[u8])? noalloc = {
+    b=L.row(box,3,index,6)?;
+    on=index==mode;
+    bg={on=>accent;0xffe5edf0;};
+    fg={on=>white;ink;};
+    flags={on=>A.selected|A.bold;0;};
+    do D.rounded(edit frame,b.x,b.y,b.width,b.height,12,bg)?;
+    node(10+index,4,A.button,flags|A.centered|A.selectable,b,15,fg,title,"")?;
+}
+reset()? noalloc = {
+    n=Memory.copy(edit caption,"山海之间")?;
+    size[0] -> n;
+    0;
+}
+update(e:Window.Event)? noalloc = {
+    when (e.state&8)==0 {do reset()?;}
+    when e.kind==Window.opened {
+        n=Documents.readInto(e,edit caption)?;
+        size[0] -> n;
+    }
+    when e.kind==Window.changed {
+        n=Window.readText(e,edit caption)?;
+        size[0] -> n;
+    }
+    e.kind==Window.action and e.x==14 => { do reset()?;12; }
+    e.kind==Window.action and e.x==13 => e.state^4;
+    e.kind==Window.action and e.x>=10 and e.x<=12 => (e.state&12)+e.x-10;
+    (e.state&8)==0 => 12;
+    e.state;
+}
+paint(e:Window.Event)? noalloc = {
+    state=update(e)?;
+    mode=state&3;
+    birds=(state&4)!=0;
+    wide=e.width>=710 or e.height<480;
+    w=min(e.width,1120);
+    h=min(e.height,760);
+    margin={wide=>28;16;};
+    panel={wide=>min(310,w/2);w;};
+    left=(e.width-w)/2;
+    top=(e.height-h)/2;
+    pw=panel-margin*2;
+    x=left+w-panel+margin;
+    height={wide=>h;min(h,338);};
+    y=top+h-height+(height-306)/2;
+    art={wide=>L.Box(left,top,w-panel,h);L.Box(left,top,w,h-height);};
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,state,0xffe2ebef)?;
+    do D.rect(edit frame,left,top,w,h,0xfff7f9fa)?;
+    do landscape(art,mode,birds)?;
+    do node(1,0,A.group,0,L.Box(left,top,w,h),16,ink,"Jalium 光景","")?;
+    do node(2,1,A.image,0,art,16,white,"山海明信片",caption[0..size[0]])?;
+    title={wide=>38;28;};
+    when size[0]!=0 {
+        do node(3,1,A.label,A.bold,L.Box(left+margin,top+art.height-title-44,art.width-margin*2,title+16),title,white,caption[0..size[0]],"")?;
+    }
+    do node(4,1,A.group,0,L.Box(x,y,pw,306),16,ink,"编辑明信片","")?;
+    do node(5,4,A.heading,A.bold,L.Box(x,y,pw,32),23,ink,"山海明信片","")?;
+    do node(6,4,A.label,0,L.Box(x,y+48,pw,20),14,muted,"题字","")?;
+    do D.rounded(edit frame,x,y+74,pw,44,11,0xff9aabb4)?;
+    do D.rounded(edit frame,x+1,y+75,pw-2,42,10,white)?;
+    do node(7,4,A.field,0,L.Box(x,y+74,pw,44),17,ink,"题字",caption[0..size[0]])?;
+    do node(8,4,A.label,0,L.Box(x,y+135,pw,20),14,muted,"光线","")?;
+    choices=L.Box(x,y+161,pw,44);
+    do choice(choices,0,mode,"晨雾")?;
+    do choice(choices,1,mode,"落日")?;
+    do choice(choices,2,mode,"蓝夜")?;
+    flag={birds=>A.selected;0;};
+    do node(13,4,A.toggle,flag,L.Box(x,y+211,pw,44),16,ink,"显示飞鸟","")?;
+    do D.rect(edit frame,x,y+257,pw,1,0xffcad6dc)?;
+    docs=Documents.supported(e.flags);
+    when docs {
+        actions=L.Box(x,y+262,pw,44);
+        do Documents.open(edit frame,15,4,L.row(actions,3,0,0)?,accent,"导入题字")?;
+        do Documents.save(edit frame,16,4,L.row(actions,3,1,0)?,accent,"导出题字",caption[0..size[0]])?;
+    }
+    resetX={docs=>pw*2/3;0;};
+    do node(14,4,A.button,A.centered,L.Box(x+resetX,y+262,pw-resetX,44),15,accent,"恢复默认","")?;
+    Window.present(frame)?;
+}
+main noalloc [running=0] = {
+    e=Window.receive()?;
+    e.kind==0 and running==0 => 69;
+    e.kind==0 or e.kind==Window.closing => 0;
+    e.width<280 or e.height<306 or e.width<520 and e.height<480 => 65;
+    do paint(e)?;
+    next 1;
+}

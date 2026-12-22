@@ -1,0 +1,94 @@
+<div align="center">
+
+<img src="docs/assets/jalium.svg" width="112" height="112" alt="Jalium" />
+
+# Jalium Language
+
+**规则写一次，每次编辑都能选择求解哪个字段。**
+
+[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+
+</div>
+
+Jalium 是一门面向原生程序和 WebAssembly 的实验性通用语言。编译器用 Jalium 编写，从一小段机器码开始就能重建自身。
+
+## 一段视频，三种剪辑操作
+
+一段视频从第 100 个刻度开始，共 15 帧，每帧 4 个刻度。剪辑后终点必须保持在 **160**。手写修改方法时，每个操作通常都要单独推导逆运算。在 Jalium 里，`keep` 写出不变的关系，`?` 标出要计算的字段。
+
+```jalium
+object Clip(start, frames, ticks) {
+    edit {
+        keep start + frames * ticks else fail 41;
+        frames == 0 => fail 42;
+    }
+
+    first() = start;
+    count() = frames;
+    step() = ticks;
+
+    cut(at)? -> { keep start -> at, frames -> ?; }
+    resize(n)? -> { keep frames -> n, start -> ?; }
+    retime(n)? -> { keep frames -> n, ticks -> ?; }
+}
+```
+
+裁到 112 后还剩 12 帧。此时调用 `resize(8)` 会把起点移到 128，调用 `retime(8)` 则保留起点，把每帧改为 6 个刻度。若裁到 113，剩余时长不足以组成整数帧，操作返回错误码 41，原对象保持不变。
+
+## 从源码运行
+
+在仓库根目录首次运行时先自举，再执行示例。
+
+**macOS · Linux**
+
+```sh
+./bootstrap/self
+./jal run examples/basics.jal
+./jal run examples/clip.jal --release
+```
+
+**Windows · PowerShell**
+
+```powershell
+.\bootstrap\self.ps1
+.\jal.ps1 run examples/basics.jal
+.\jal.ps1 run examples/clip.jal -Release
+```
+
+[basics.jal](examples/basics.jal) → `21`, `231`<br>
+[clip.jal](examples/clip.jal) → `12 15 128 6 41 112 8 6` (每行一个值)
+
+## 平台支持
+
+| 平台 | 目标 | 界面与验证范围 |
+| --- | --- | --- |
+| macOS | ARM64 · x64 | Mach-O · Metal |
+| Windows | ARM64 · x64 | PE · DirectX 12 |
+| Linux | ARM64 · x64 | ELF · Vulkan · GTK 4¹ |
+| Web | WebAssembly | 浏览器内编译，软件光栅化后通过 Canvas 2D 显示 |
+| iOS · iPadOS | 示例 | 仅模拟器验证 |
+| Android | 示例 | ARM64 模拟器，x64 仅检查打包和签名 |
+
+¹ Linux 控件示例需要 GTK 4。桌面平台列出的是编译器可生成的目标，部分测试通过指令模拟完成。移动端尚未通过真机及应用商店验收。
+
+## 同一任务下的 Jalium 与 C++
+
+两组各含 100,022 行 Jalium 源码的合成工程分别处理联动更新（`proposals`）和视频剪辑（`reels`）。图表取自 Apple M6、macOS ARM64 上每批 65,536 条请求的历史测试。C++20 使用 Apple Clang 21 和 `-O3 -mcpu=native`，每项取四种实现中的最优值。两图均为越低越好。
+
+### 构建耗时 · ms
+
+![Jalium / C++ · proposals 18.456 / 33.217 ms · reels 27.972 / 33.288 ms](docs/assets/build_ms.svg)
+
+Jalium 构建耗时分别少 **44% 和 16%**。Jalium 的计时包含生成结果表，C++ 的表在计时前另行生成。
+
+### 单次请求往返 · µs
+
+![Jalium / C++ · proposals 4.083 / 4.041 µs · reels 4.250 / 4.000 µs](docs/assets/single_us.svg)
+
+计入管道读写后，C++ 在两项测试中的往返耗时中位数都更低。较小的差异会受系统调度影响，结论仅适用于这两类任务。
+
+[测试方法](docs/cpp.md) · [原始数据](docs/performance.json) · [平台验收记录](docs/stdlib-m17.md)
+
+## 继续阅读
+
+[中文完整指南](GUIDE.zh-CN.md) · [语法手册](docs/language.md) · [标准库](docs/stdlib.md) · [应用示例](examples/phase2/README.md) · [编译器源码](compiler/self/)

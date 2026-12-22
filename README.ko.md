@@ -1,0 +1,94 @@
+<div align="center">
+
+<img src="docs/assets/jalium.svg" width="112" height="112" alt="Jalium" />
+
+# Jalium Language
+
+**규칙은 한 번만 쓰고, 편집할 때마다 구할 값을 선택하세요.**
+
+[English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+
+</div>
+
+Jalium은 네이티브 프로그램과 WebAssembly를 위한 실험적 범용 언어입니다. Jalium으로 작성한 컴파일러는 작은 기계어 시드에서 출발해 자기 자신을 다시 빌드합니다.
+
+## 클립 하나를 편집하는 세 가지 방법
+
+100틱에서 시작하는 15프레임짜리 영상에서 한 프레임은 4틱입니다. 편집 후에도 끝점은 **160**이어야 합니다. 변경 메서드를 직접 작성하면 연산마다 역산식을 따로 만들어야 합니다. Jalium에서는 `keep`으로 유지할 관계를 선언하고 계산할 필드에 `?`를 붙입니다.
+
+```jalium
+object Clip(start, frames, ticks) {
+    edit {
+        keep start + frames * ticks else fail 41;
+        frames == 0 => fail 42;
+    }
+
+    first() = start;
+    count() = frames;
+    step() = ticks;
+
+    cut(at)? -> { keep start -> at, frames -> ?; }
+    resize(n)? -> { keep frames -> n, start -> ?; }
+    retime(n)? -> { keep frames -> n, ticks -> ?; }
+}
+```
+
+112까지 자르면 12프레임이 남습니다. 여기서 `resize(8)`은 시작점을 128로 옮기고, `retime(8)`은 시작점을 유지한 채 프레임당 길이를 6틱으로 바꿉니다. 113에서 자르면 프레임 수가 정수로 나누어떨어지지 않아 오류 41을 반환하고 원래 값을 유지합니다.
+
+## 소스에서 실행하기
+
+저장소 루트에서 처음 한 번 부트스트랩한 뒤 예제를 실행하세요.
+
+**macOS · Linux**
+
+```sh
+./bootstrap/self
+./jal run examples/basics.jal
+./jal run examples/clip.jal --release
+```
+
+**Windows · PowerShell**
+
+```powershell
+.\bootstrap\self.ps1
+.\jal.ps1 run examples/basics.jal
+.\jal.ps1 run examples/clip.jal -Release
+```
+
+[basics.jal](examples/basics.jal) → `21`, `231`<br>
+[clip.jal](examples/clip.jal) → `12 15 128 6 41 112 8 6` (한 줄에 값 하나씩 출력)
+
+## 플랫폼 지원
+
+| 플랫폼 | 대상 | UI 및 검증 범위 |
+| --- | --- | --- |
+| macOS | ARM64 · x64 | Mach-O · Metal |
+| Windows | ARM64 · x64 | PE · DirectX 12 |
+| Linux | ARM64 · x64 | ELF · Vulkan · GTK 4¹ |
+| Web | WebAssembly | 브라우저 내 컴파일, 소프트웨어 렌더링 후 Canvas 2D로 표시 |
+| iOS · iPadOS | 예제 | 시뮬레이터에서만 검증 |
+| Android | 예제 | ARM64 에뮬레이터, x64는 패키징과 서명만 확인 |
+
+¹ Linux 위젯 예제에는 GTK 4가 필요합니다. 데스크톱 항목은 컴파일 대상이며 일부 테스트에는 명령어 에뮬레이션을 사용했습니다. 모바일 실기기 검증과 스토어 심사는 남아 있습니다.
+
+## 같은 작업으로 비교한 Jalium과 C++
+
+각각 Jalium 코드 100,022줄로 구성된 합성 프로젝트에서 연동 업데이트(`proposals`)와 영상 편집(`reels`)을 비교했습니다. Apple M6, macOS ARM64에서 배치당 요청 65,536건을 처리한 기존 측정값입니다. C++20은 Apple Clang 21의 `-O3 -mcpu=native`로 빌드한 네 가지 구현 중 지표별 최솟값을 사용했습니다. 두 그래프 모두 낮을수록 빠릅니다.
+
+### 빌드 시간 · ms
+
+![Jalium / C++ · proposals 18.456 / 33.217 ms · reels 27.972 / 33.288 ms](docs/assets/build_ms.svg)
+
+Jalium의 빌드 시간은 각각 **44%, 16% 짧았습니다**. Jalium은 테이블 생성 시간을 포함했고 C++은 측정 전에 테이블을 생성했습니다.
+
+### 단일 요청 왕복 시간 · µs
+
+![Jalium / C++ · proposals 4.083 / 4.041 µs · reels 4.250 / 4.000 µs](docs/assets/single_us.svg)
+
+파이프 입출력을 포함한 왕복 시간 중앙값은 두 작업 모두 C++이 더 낮았습니다. 작은 차이는 시스템 스케줄링에 따라 달라질 수 있습니다. 이 결과는 두 작업에만 해당합니다.
+
+[측정 방법](docs/cpp.md) · [원본 데이터](docs/performance.json) · [플랫폼별 검증](docs/stdlib-m17.md)
+
+## 더 알아보기
+
+[상세 가이드(중국어)](GUIDE.zh-CN.md) · [문법](docs/language.md) · [표준 라이브러리](docs/stdlib.md) · [앱 예제](examples/phase2/README.md) · [컴파일러 소스](compiler/self/)

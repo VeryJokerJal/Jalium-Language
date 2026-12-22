@@ -71,6 +71,38 @@ object Clip(start, frames, ticks) {
 
 ¹ Linux 控件示例需要 GTK 4。桌面平台列出的是编译器可生成的目标，部分测试通过指令模拟完成。移动端尚未通过真机及应用商店验收。
 
+## 大型项目构建性能
+
+以下历史测试在 Apple M6、16 GiB 内存、macOS 27.4 ARM64 上完成。四类合成工程分别模拟标量更新（`project`）、对象更新（`objects`）、联动更新（`proposals`）和视频剪辑（`reels`）。
+
+### 100,022 行 · 命令行完整构建耗时
+
+每根柱表示 100 次构建的中位数。工程清单包含 22 个文件，从启动 `jal build` 计时到写出可执行文件并退出，未清空系统文件缓存。
+
+![Dev / Release · ms · project 24.473 / 24.341 · objects 26.773 / 26.458 · proposals 27.260 / 26.948 · reels 37.044 / 37.150](docs/assets/cli-100k.svg)
+
+加上按目录构建的 124 次，**924 次构建中最慢为 49.540 ms**。每次产物均与直接调用编译器的结果逐字节一致。
+
+### 100 万行 · 全量编译
+
+每根柱取对应输出目标下开发版编译 **7 次中最慢的一次**。这组测试使用另一版编译器，源码预载入内存，计时包含启动和接收完整产物，不含磁盘读写，不能与上图直接计算倍数。
+
+![macOS ARM64 / Wasm · ms · project 135.959 / 127.883 · objects 174.058 / 176.677 · proposals 219.585 / 157.526 · reels 408.601 / 420.558](docs/assets/full-1m.svg)
+
+### 100 万行 · 增量编译
+
+每类工程分别取两种输出目标中最慢的局部修改和公共记录修改。常驻编译器完成了 112 次修改，每次都返回完整产物。局部修改最慢 **7.585 ms**，跨模块修改最慢 **44.207 ms**。
+
+![Local / Shared record · ms · project 6.704 / 10.081 · objects 5.688 / 11.754 · proposals 3.969 / 11.317 · reels 7.585 / 44.207](docs/assets/edits-1m.svg)
+
+### 100 万行 · 编译器峰值内存
+
+仅统计编译器进程的峰值常驻内存（RSS），最高 **38.66 MiB**，超过十万行测试设定的 32 MiB 预算。
+
+![macOS ARM64 / Wasm · MiB · project 34.05 / 33.95 · objects 34.11 / 33.95 · proposals 32.50 / 32.34 · reels 38.48 / 38.66](docs/assets/rss-1m.svg)
+
+[命令行测量记录](docs/cpp.md#完整命令行) · [构建原始数据](docs/performance.json) · [百万行数据与复测命令](docs/validation.md#当前百万行压力测试)
+
 ## 同一任务下的 Jalium 与 C++
 
 两组各含 100,022 行 Jalium 源码的合成工程分别处理联动更新（`proposals`）和视频剪辑（`reels`）。图表取自 Apple M6、macOS ARM64 上每批 65,536 条请求的历史测试。C++20 使用 Apple Clang 21 和 `-O3 -mcpu=native`，每项取四种实现中的最优值。两图均为越低越好。

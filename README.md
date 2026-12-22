@@ -71,6 +71,38 @@ From the repository root, bootstrap once and run the examples.
 
 ¹ Linux widget samples require GTK 4. Desktop rows list compiler outputs. Some tests use emulation. Mobile samples still need physical device testing and store review.
 
+## Building large projects
+
+These archived tests used an Apple M6 with 16 GiB of RAM on macOS 27.4 ARM64. Four synthetic workloads cover scalar updates (`project`), object updates (`objects`), linked edits (`proposals`) and video edits (`reels`).
+
+### 100,022 lines · End-to-end build time
+
+Median of 100 builds per bar, from launching `jal build` to writing the executable and exiting. Each manifest lists 22 files. The OS file cache was not cleared.
+
+![Dev / Release · ms · project 24.473 / 24.341 · objects 26.773 / 26.458 · proposals 27.260 / 26.948 · reels 37.044 / 37.150](docs/assets/cli-100k.svg)
+
+Including 124 directory builds, **the slowest of 924 builds took 49.540 ms**. Each output matched the direct compiler output byte for byte.
+
+### 1 million lines · Full compilation
+
+Each bar shows the **slowest of seven** development builds per output target. This separate compiler revision reads source from memory. Timing includes startup and collecting the output, excluding disk reads and writes. The CLI timings above include disk I/O.
+
+![macOS ARM64 / Wasm · ms · project 135.959 / 127.883 · objects 174.058 / 176.677 · proposals 219.585 / 157.526 · reels 408.601 / 420.558](docs/assets/full-1m.svg)
+
+### 1 million lines · Incremental compilation
+
+For each workload, the bars show the slowest local edit and shared record change across both targets. The resident compiler returned the complete output for all 112 edits. Local edits peaked at **7.585 ms** and shared edits at **44.207 ms**.
+
+![Local / Shared record · ms · project 6.704 / 10.081 · objects 5.688 / 11.754 · proposals 3.969 / 11.317 · reels 7.585 / 44.207](docs/assets/edits-1m.svg)
+
+### 1 million lines · Peak compiler memory
+
+Peak resident memory (RSS) of the compiler process alone reached **38.66 MiB**. This exceeds the 32 MiB budget set for the smaller 100,000-line test.
+
+![macOS ARM64 / Wasm · MiB · project 34.05 / 33.95 · objects 34.11 / 33.95 · proposals 32.50 / 32.34 · reels 38.48 / 38.66](docs/assets/rss-1m.svg)
+
+[CLI measurements](docs/cpp.md#完整命令行) · [Build samples](docs/performance.json) · [Million-line results and reproduction steps](docs/validation.md#当前百万行压力测试)
+
 ## Jalium and C++ on the same workloads
 
 Two synthetic projects of 100,022 Jalium lines process linked edits (`proposals`) and clip edits (`reels`). The charts use the archived 65,536-request runs on Apple M6, macOS ARM64. Each metric uses the best of four C++20 implementations built with Apple Clang 21, `-O3 -mcpu=native`. Lower is better.

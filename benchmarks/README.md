@@ -14,7 +14,9 @@
 
 ## 本地测量记录
 
-本轮[动态工程](#每条-23688-字节的动态工程)、整库导入和 benchLANG 整体测试使用原生编译器 `41233faa9ed7`（macOS ARM64）和 `91816de982f7`（Linux ARM64）。[45 项验收](#本轮仍未达标的-12-项)通过 33 项。比较 C++ 时取相同任务下实测最快的候选。百倍提速另与保存的旧程序或关闭相关优化的同源程序比较。
+最新版编译器的 17 关、256 组动态输入和工程规模对照见[社区复测](community/README.md)。下方 45 项验收保留了另一组独立的 C++ 对照数据，不能把两个测试集的胜负合并计分。
+
+归档的[动态工程](#每条-23688-字节的动态工程)、整库导入和 benchLANG 整体测试使用原生编译器 `41233faa9ed7`（macOS ARM64）和 `91816de982f7`（Linux ARM64）。[45 项验收](#本轮仍未达标的-12-项)通过 33 项。比较 C++ 时取相同任务下实测最快的候选。百倍提速另与保存的旧程序或关闭相关优化的同源程序比较。
 
 下方的 256 字节测试和独立的 benchLANG 分项计时是先前采样。它们不参与这 45 项评分。需要一次传入 256 条完整动态记录的读者可直接查看[整批时间](#一次处理-256-条完整记录)。
 
@@ -298,8 +300,9 @@ python3 -c 'import sys; sys.stdout.buffer.write(bytes(range(256)))' | ./jal run 
 ```sh
 python3 -IB benchmarks/imports.py --target all --rounds 6 --require-limits
 python3 -IB benchmarks/imports.py --target all --edits 51 --require-limits
-python3 -IB benchmarks/verify.py --current --rebuild-imports
 ```
+
+上述命令测试本地编译器。若要对照归档逐字节重建，可在编译器和标准库摘要与记录相符的环境中执行 `python3 -IB benchmarks/verify.py --current --rebuild-imports`。
 
 完整的开发版全量和增量测试见[十万行编译与编辑记录](../docs/validation.md#十万行工程的编译和编辑)。
 
@@ -368,10 +371,10 @@ python3 -IB benchmarks/wire/resident.py --batch 192 --workers 1 2 3 4 6 8 12 --r
 [采样记录](results.json)保留实际输入种子、测量参数、构建摘要和计时。首节的 256 字节测量保存在各自的 JSONL 文件中，使用首节的命令复核。
 
 ```sh
-python3 -IB benchmarks/verify.py --current --replay
-python3 -IB benchmarks/verify.py --current --goals
+python3 -IB benchmarks/verify.py --replay
+python3 -IB benchmarks/verify.py --goals
 ```
 
-第一条命令检查本机编译器和库包的摘要，重新计算测试输入和参考结果。第二条还会逐项检查性能目标。本轮原生编译器摘要以 `41233faa9ed7` 开头，33 / 45 项通过，返回码为 1。输出中的 `failed` 列出没有达到的目标。基于已保存数据的核算不重新计时。
+第一条命令重新计算归档的测试输入和参考结果。第二条检查各项性能目标，归档中 33 / 45 项通过，返回码为 1。输出中的 `failed` 列出未达到的目标。两条命令均不重新计时。可加 `--current` 要求本机编译器和库包的摘要与归档一致。社区复测使用了更新的编译器，若用它核对这份旧记录，摘要检查会失败。
 
 体积按交付的单个程序文件计算。将文件缩小 100% 会得到零字节，不能承载可执行程序。因此分别核算原文件与当前文件的大小、缩小比例和是否满足 10,000 字节上限。运行时、资产、签名和安装包的完整交付体积仍须按平台核实。

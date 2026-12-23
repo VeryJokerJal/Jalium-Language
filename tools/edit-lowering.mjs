@@ -48,7 +48,7 @@ for(let pc=10;pc<code.length;pc+=5) {
 // These helpers share word arithmetic, but the seed uses a different
 // scratch layout and clobbers named J0 registers. The seed shares frame
 // storage between non-overlapping helpers in the newer planners.
-const select=/^fixedEndRange$|^joinRecordReads$|^walk(Sum|Accumulate|Loop|Series|Plan)$|^residue(Prefix|Operand|Count|Guard|Series)$|^armDiv(Words|Test|Const)$|^scan(DigitWindow|Op|End|Nine|Pairs|Final|Parse|Width|Widths|Bias|Format|Leaf|CountVectors|Count|Loop|PairSlots|RangeVectors|Ranges|Equal|Return|Fold|Clear)$|^pairAdd|^roleArm|^roleRegister$|^roleWord$|^treeSum|^fp[A-Z]|^wideInt[A-Z]|^adjacent[A-Z]|^(eachOutput|eachOutputSimple|selectStatus|fixedArgs|armProductArg|armProductSum|checkedLeaf|extentClosed|extentLimit|inputHead|seriesTriangle|polynomialSeries|fixedSeries|checkedSeries|affineLoop|affineSeries|affineFixed|affineArm|affineX|affineInputs)$|^(chain|armChain|flow|armFlow|xFlow|armPin|xPin|armSum)|^(foldedCall|fullyFolded|editPrimitive|editPrimitiveEnd|armDeadReceiver|following|armOpBits|integerOverflow|armLawPlan|armLawReg|regOperation|inlineOperator|checkedOperator|wordOperator|simpleOperator|nativeGuard|developmentGuards|fix|nativeUpdate|nativeModify|comparison|armLogic)$/
+const select=/^fixedEndRange$|^joinRecordReads$|^walk(Sum|Accumulate|Loop|Series|Plan)$|^residue(Prefix|Operand|Count|Guard|Series)$|^armDiv(Words|Test|Const)$|^scan(DigitWindow|Op|End|Nine|Pairs|Final|Parse|Width|Widths|Bias|Format|Leaf|CountVectors|Count|Loop|PairSlots|RangeVectors|Ranges|Equal|Return|Fold|Clear)$|^pairAdd|^roleArm|^roleRegister$|^roleWord$|^treeSum|^fp[A-Z]|^wideInt[A-Z]|^finite[A-Z]|^adjacent[A-Z]|^(eachOutput|eachOutputSimple|selectStatus|fixedArgs|armProductArg|armProductSum|checkedLeaf|extentClosed|extentLimit|inputHead|seriesTriangle|polynomialSeries|fixedSeries|checkedSeries|affineLoop|affineSeries|affineFixed|affineArm|affineX|affineInputs)$|^(chain|armChain|flow|armFlow|xFlow|armPin|xPin|armSum)|^(foldedCall|fullyFolded|editPrimitive|editPrimitiveEnd|armDeadReceiver|following|armOpBits|integerOverflow|armLawPlan|armLawReg|regOperation|inlineOperator|checkedOperator|wordOperator|simpleOperator|nativeGuard|developmentGuards|fix|nativeUpdate|nativeModify|comparison|armLogic)$/
 const adapters={
   // The front end uses relative JIR offsets. Both emitters return the
   // instruction address preceding the append. R is the J0 instruction cursor.
@@ -131,7 +131,7 @@ helpers.sort(([a],[b])=>order(a)-order(b))
 // Include those edges to avoid overwriting a caller's live scratch.
 // Compute the transitive size through older helpers as well.
 const shared=new Set(additions.slice(additions.indexOf("fpPackCalls")))
-for(const [name] of helpers)if(/^(wideInt|adjacent)/.test(name))shared.add(name)
+for(const [name] of helpers)if(/^(wideInt|finite|adjacent)/.test(name))shared.add(name)
 const sizes=new Map(),visiting=new Set()
 for(const [name,{body}] of helpers){
   const direct=new Set()

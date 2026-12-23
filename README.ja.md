@@ -167,4 +167,4 @@ Jalium のビルド時間はそれぞれ **44% と 16% 短く**なりました�
 
 ## 関連資料
 
-[詳細ガイド（中国語）](GUIDE.zh-CN.md) · [文法](docs/language.md) · [標準ライブラリ](docs/stdlib.md) · [アプリ例](examples/phase2/README.md) · [コンパイラのソース](compiler/self/)
+[詳細ガイド（中国語）](GUIDE.zh-CN.md) · [文法](docs/language.md) · [標準ライブラリ](docs/stdlib.md) · [アプリ例](examples/phase2/README.md) · [コンパイラのソース](compiler/self/) · [コミュニティの全 17 問と Kaula・C11 の比較（中国語）](benchmarks/community/README.md)

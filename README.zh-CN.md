@@ -169,4 +169,4 @@ Jalium 构建耗时分别少 **44% 和 16%**。Jalium 的计时包含生成结�
 
 ## 继续阅读
 
-[中文完整指南](GUIDE.zh-CN.md) · [语法手册](docs/language.md) · [标准库](docs/stdlib.md) · [应用示例](examples/phase2/README.md) · [编译器源码](compiler/self/)
+[中文完整指南](GUIDE.zh-CN.md) · [语法手册](docs/language.md) · [标准库](docs/stdlib.md) · [应用示例](examples/phase2/README.md) · [编译器源码](compiler/self/) · [社区 17 关与 Kaula、C11 实测](benchmarks/community/README.md)

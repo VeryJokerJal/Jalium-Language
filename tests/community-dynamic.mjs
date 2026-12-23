@@ -5,6 +5,7 @@ import {strict as assert} from "node:assert"
 import {readFileSync} from "node:fs"
 import {machine} from "./isa/host.mjs"
 import {targets} from "../web/compiler.mjs"
+import {checkFiniteRows} from "./community-rows.mjs"
 import {verifyCommunityIO} from "./community-io.mjs"
 
 const source=id=>readFileSync(new URL("../benchmarks/community/"+id+".jal",import.meta.url),"utf8")
@@ -219,6 +220,7 @@ function checkTailRanges(directCompile,seedCompile,runWasm) {
 }
 
 export function verifyCommunityFrames(directCompile,seedCompile,runWasm) {
+  checkFiniteRows(directCompile,seedCompile,runWasm)
   checkShortRows(directCompile,seedCompile)
   checkBatchedRows(directCompile,seedCompile)
   checkTailRanges(directCompile,seedCompile,runWasm)
@@ -241,6 +243,9 @@ export function verifyCommunityFrames(directCompile,seedCompile,runWasm) {
         const execute=input=>{
           if(!native)return runWasm(image,input)
           const run=native(input,{chunk:137,profile:true})
+          if(id==="R08"&&release&&run.status===0){
+            assert(run.steps<6000,label+" bounded recursion with runtime inputs")
+          }
           if(id==="R15"&&release&&run.status===0) {
             let divides=256
             if(signed&&target.endsWith("-x64"))for(let i=8;i<input.length;i+=16)

@@ -169,4 +169,4 @@ C++ had lower median latency in both cases, including pipe I/O. Scheduling can a
 
 ## Explore the project
 
-[Full guide (Chinese)](GUIDE.zh-CN.md) · [Syntax](docs/language.md) · [Standard library](docs/stdlib.md) · [Applications](examples/phase2/README.md) · [Compiler source](compiler/self/)
+[Full guide (Chinese)](GUIDE.zh-CN.md) · [Syntax](docs/language.md) · [Standard library](docs/stdlib.md) · [Applications](examples/phase2/README.md) · [Compiler source](compiler/self/) · [17 community tests with Kaula and C11 (Chinese)](benchmarks/community/README.md)

@@ -1,0 +1,236 @@
+// A byte read followed by a mask, remainder or shift has a small
+// finite range. For each possible key, interpret a closed scalar
+// expression and its calls, including recursion. Reject unknown effects,
+// uninitialized slots, errors and exhaustion before emitting any code.
+// Only the native release planner owns this part of Flow.nodes.
+module Finite {
+    table = Flow.nodes;
+    first = table+256*8;
+    frame = 128;
+    limit = first+24*frame;
+    values = 48;
+}
+// A frame contains the resume PC, caller stack pointer, initialized
+// local mask, unary argument, eight locals and a private operand stack.
+// Bound both call depth and the total work for the entire proposed map.
+finiteValue(begin,end,slotNo,key,dest) = {
+    run [p=begin,base=Finite.first,sp=Finite.first+Finite.values,left=mem[Flow.fuel:le32]] = {
+        base == Finite.first and p == end => {
+            sp != base+Finite.values+4 => false;
+            mem[dest:le32] -> mem[sp-4:le32];
+            mem[Flow.fuel:le32] -> left;
+            true;
+        }
+        p+5 > here() or sp >= base+Finite.frame or left == 0 => false;
+        tag = opcode(p);
+        a = operand(p);
+        stepAt = p+5;
+        fuel = left-1;
+        tag == 105 => {
+            mem[sp:le32] -> a;
+            next stepAt,base,sp+4,fuel;
+        }
+        tag == 103 => {
+            when base == Finite.first {
+                a != slotNo => false;
+                mem[sp:le32] -> key;
+            }
+            when base != Finite.first {
+                when a == 129 { mem[sp:le32] -> mem[base+12:le32]; }
+                when a != 129 {
+                    a == 0 or a > 8 or (mem[base+8:le32] & (1 << a)) == 0 => false;
+                    mem[sp:le32] -> mem[base+12+4*a:le32];
+                }
+            }
+            next stepAt,base,sp+4,fuel;
+        }
+        when base != Finite.first {
+            tag == 74 => next a & 0x7fff_ffff,base,sp,fuel;
+            tag == 65 => {
+                n = a & 255;
+                n == 0 or n > 8 or a >= 0x20_0000 or (mem[base+8:le32] & (1 << n)) == 0 => false;
+                local = base+12+4*n;
+                diff = (a >> 8) & 4095;
+                delta = { a >= 0x10_0000 => 0-%diff; diff; };
+                mem[local:le32] -> mem[local:le32]+%delta;
+                next stepAt,base,sp,fuel;
+            }
+        }
+        sp == base+Finite.values => false;
+        below = sp-4;
+        rhs = mem[below:le32];
+        tag == 99 => {
+            child = base+Finite.frame;
+            child >= Finite.limit or a+5 > here() or opcode(a) != 70
+                or operand(a) -% 256 > 8 => false;
+            mem[child:le32] -> stepAt;
+            mem[child+4:le32] -> below;
+            mem[child+8:le32] -> 0;
+            mem[child+12:le32] -> rhs;
+            next a+5,child,child+Finite.values,fuel;
+        }
+        when base != Finite.first {
+            tag == 82 => {
+                a != 1 or below != base+Finite.values => false;
+                top = mem[base+4:le32];
+                mem[top:le32] -> rhs;
+                next mem[base:le32],base-Finite.frame,top+4,fuel;
+            }
+            tag == 90 => {
+                targetAt = { rhs == 0 => a & 0x7fff_ffff; stepAt; };
+                next targetAt,base,below,fuel;
+            }
+            tag == 115 => {
+                a == 0 or a > 8 => false;
+                mem[base+8:le32] -> mem[base+8:le32] | (1 << a);
+                mem[base+12+4*a:le32] -> rhs;
+                next stepAt,base,below,fuel;
+            }
+        }
+        below == base+Finite.values or !inlineOperator(tag) => false;
+        op = wordOperator(tag);
+        lhs = mem[below-4:le32];
+        checkedOperator(tag) and integerOverflow(op,lhs,rhs)
+            or (op == 37 or op == 47) and rhs == 0 => false;
+        result = {
+            op == 37 => lhs % rhs;
+            op == 47 => lhs / rhs;
+            constantOp(op,lhs,rhs);
+        };
+        mem[below-4:le32] -> result;
+        next stepAt,base,below,fuel;
+    };
+    run;
+}
+// Materialize packed result words immediately after the loop. A direct
+// branch skips the immutable bytes. All addresses are image-relative.
+finiteArm(src,dst,count,strideSize,mode,keyArg,bytes) = {
+    do armAddress(9,src);
+    do armAddress(11,dst);
+    do armLiteral(10,count);
+    when mode == 37 or mode == 38 { do armLiteral(12,keyArg); }
+    address = position();
+    do word32(0);
+    loopAt = position();
+    do word32(0x3840_1523); // LDRB W3, [X9], #1
+    when mode == 37 {
+        // UDIV followed by MSUB leaves the exact remainder in W3.
+        do word32(0x1acc_0864); do word32(0x1b0c_8c83);
+    }
+    when mode == 38 { do word32(0x0a0c_0063); }
+    when mode == 6 { do word32(0x5300_7c63+keyArg*65536); }
+    when strideSize == 4 { do word32(0xb863_7a03); do word32(0xb800_4563); }
+    when strideSize == 8 { do word32(0xf863_7a03); do word32(0xf800_8563); }
+    do word32(0x7100_054a);
+    do word32(0x5500_0001-(position()-loopAt)*8);
+    do word32(0x1400_0001+bytes/4);
+    image32(address,0x1000_0010+(position()-address)*8);
+}
+finiteX(src,dst,count,strideSize,mode,keyArg,bytes) = {
+    do word16(0x8d49); do byte8(0xb7); do word32(src);
+    do word16(0x8d49); do byte8(0xbf); do word32(dst);
+    do byte8(0xb9); do word32(count);
+    when mode == 37 { do word16(0xb941); do word32(keyArg); }
+    do word16(0x8d4c); do byte8(5);
+    address = position();
+    do word32(0);
+    loopAt = position();
+    do word16(0xb60f); do byte8(6);
+    do word16(0xff48); do byte8(0xc6);
+    when mode == 37 { do word16(0xd231); do word16(0xf741); do byte8(0xf1); }
+    when mode == 38 { do byte8(0x25); do word32(keyArg); }
+    when mode == 6 { do word16(0xe8c1); do byte8(keyArg); }
+    // DIV leaves the index in EDX. All other cases use EAX.
+    indexBits = { mode == 37 => 16; 0; };
+    when strideSize == 4 {
+        do word32(0x8004_8b41 + (indexBits << 24)); do word16(0x0789);
+    }
+    when strideSize == 8 {
+        do word32(0xc004_8b49 + (indexBits << 24)); do word16(0x8948); do byte8(7);
+    }
+    do word32(0x00c7_8348+(strideSize << 24));
+    do word16(0xc9ff);
+    do word16(0x75+(254+loopAt-position())*256);
+    do byte8(0xe9); do word32(bytes);
+    image32(address,position()-address-4);
+}
+// Accept one or two consecutive little-endian results of the
+// same private byte key. Calls may branch or recurse but cannot inspect
+// any other data. Defer marking calls as folded until the entire row,
+// all keys, and every address in the loop have been proved safe.
+finiteField(begin,end,slotNo,keys,step,part) = {
+    storeAt [p=begin] = {
+        p >= end => 0;
+        op = opcode(p);
+        op == 112 => p;
+        op == 103 or op == 105 or op == 99 or inlineOperator(op) => next p+5;
+        0;
+    };
+    storeAt == 0 => 0;
+    each k < keys {
+        !finiteValue(begin,storeAt,slotNo,k,Finite.table+k*step+part) => 0;
+    }
+    storeAt;
+}
+finiteRows(head,cur,arm:bool) = {
+    cur < 2 or cur > 127 or head+75 > here() or head < mem[8472:le32]+25
+        or !scanOp(head-15,0,115,cur-1) or !scanOp(head,1,103,cur-1)
+        or !scanOp(head,2,60,0) or !scanOp(head,4,103,cur) or opcode(head+25) != 108 => false;
+    count = operand(head-20);
+    src = operand(head+25);
+    exit = operand(head+15) & 0x7fff_ffff;
+    count < 16 or src >= 32 or isList(src) or stride(src) != 1 or count > bufferSize(src)
+        or exit < head+75 or exit > head+400 or exit > here()
+        or !scanOp(exit-10,0,65,256+cur) or !adjacentJump(exit-5,74,head) => false;
+    masked = opcode(head+30) == 105;
+    mode = { masked => opcode(head+35); 0; };
+    k = { masked => operand(head+30); 0; };
+    // For a non-contiguous mask this is a conservative superset.
+    // Unreachable keys can prevent folding but never change an answer.
+    keys = {
+        mode == 37 and k <= 256 => k;
+        mode == 38 and k <= 255 => k+1;
+        mode == 6 and k < 8 => 256 >> k;
+        !masked => 256;
+        0;
+    };
+    start = { masked => head+45; head+35; };
+    keys == 0 or keys > count or !scanOp(start-5,0,115,cur+1) => false;
+    step = operand(start+5);
+    step != 4 and step != 8 or count > 0x7fff_ffff/step => false;
+    last = exit-10;
+    owner = operand(last-5);
+    owner >= 32 or owner == src or isList(owner) or stride(owner) != 1
+        or count*step > bufferSize(owner) => false;
+    mem[Flow.visits:le32] -> 1024;
+    !flowClosed(head-15,exit-5) or !flowPrivate(head-20,exit,cur-1,3) => false;
+    calls := 0;
+    each j < (last-start)/5 {
+        when opcode(start+5*j) == 99 { calls -> calls+1; }
+    }
+    calls == 0 => false;
+    mem[Flow.fuel:le32] -> 16384;
+    p := start;
+    each col < step/4 {
+        p+20 > last or !scanOp(p,0,103,cur) or !scanOp(p,1,105,step)
+            or !scanOp(p,2,143,0) => false;
+        p -> p+15;
+        when col != 0 {
+            p+10 > last or !scanOp(p,0,105,4*col) or !scanOp(p,1,141,0) => false;
+            p -> p+10;
+        }
+        stopAt = finiteField(p,last,cur+1,keys,step,col*4);
+        stopAt == 0 or operand(stopAt) != owner => false;
+        p -> stopAt+5;
+    }
+    p != last => false;
+    each j < (last-start)/5 {
+        at = start+5*j;
+        when opcode(at) == 99 { do foldedCall(operand(at)); }
+    }
+    bytes = keys*step;
+    when arm { do finiteArm(bufferBase(src),bufferBase(owner),count,step,mode,k,bytes); }
+    when !arm { do finiteX(bufferBase(src),bufferBase(owner),count,step,mode,k,bytes); }
+    each j < bytes/4 { do word32(mem[Finite.table+4*j:le32]); }
+    true;
+}

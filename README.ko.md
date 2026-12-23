@@ -167,4 +167,4 @@ Jalium의 빌드 시간은 각각 **44%, 16% 짧았습니다**. Jalium은 테이
 
 ## 더 알아보기
 
-[상세 가이드(중국어)](GUIDE.zh-CN.md) · [문법](docs/language.md) · [표준 라이브러리](docs/stdlib.md) · [앱 예제](examples/phase2/README.md) · [컴파일러 소스](compiler/self/)
+[상세 가이드(중국어)](GUIDE.zh-CN.md) · [문법](docs/language.md) · [표준 라이브러리](docs/stdlib.md) · [앱 예제](examples/phase2/README.md) · [컴파일러 소스](compiler/self/) · [커뮤니티 테스트 17종과 Kaula·C11 비교(중국어)](benchmarks/community/README.md)

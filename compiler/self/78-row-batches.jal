@@ -257,6 +257,12 @@ batchGatherWide(sets) = {
         }
         each i < 16 {
             r = mem[BatchScratch.map+k+(i & 7)];
+            // Each pointer walks an independent row. Give the cache a
+            // two-line lead on long rows. Even at the last column the
+            // next row covers the hint. Never look beyond lane 15.
+            when i < 15 and mem[BatchCode.span:le32] >= 256 {
+                do word32(0xf980_8000 + i*32); // PRFM PLDL1KEEP, [Xi,#256]
+            }
             code = { i < 8 => 0x0cc0_7000; 0x4dc0_8400; };
             do word32(code+step*65536+i*32+r);
         }

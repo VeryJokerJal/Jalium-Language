@@ -467,6 +467,12 @@ export function verifyByteBatches({source,directCompile}) {
         pattern.writeUInt32LE(0xd10003ff+1024*stack)
         pattern.writeUInt32LE(0xa90057f4,4)
         assert(image.includes(pattern),target+" "+label+" stack "+stack)
+        // Each wide gather has one hint per interior row. The last
+        // row has no successor guaranteeing a valid address.
+        const hints=Array.from({length:image.length>>>2},(_,i)=>image.readUInt32LE(4*i))
+          .filter(w=>(w&0xfffffc1f)>>>0===0xf9808000).map(w=>w>>>5&31)
+        const count=width%8===0&&t.length>=256 ? 15*sets : 0
+        assert.deepEqual(hints,Array.from({length:count},(_,i)=>i%15),target+" "+label)
         plans++
       }
       const run=machine(target,image)

@@ -112,9 +112,48 @@ stdStopTable() = {
     };
     names;
 }
+// recordName keeps its marks in the first directory only. The same
+// 16 KiB in the second directory holds 2048 pairs (start, lines:length).
+// Each hit still calls the lexer on the next meaningful token. No token,
+// binding, package order, dependency or absolute line number is cached.
+stdSpanBase() = {
+    mem[204] == 0 or sourceEnd() < Layout.source + 256*1024 or !stdIndexed() => 0;
+    directoryStart() + Layout.MiB + stdOrder - 16384;
+}
+stdSpanReset(changedEnd) = {
+    base = stdSpanBase();
+    base == 0 => 0;
+    // A new source, changed package, relocated window or unequal edit
+    // length invalidates every position. An equal-length replacement
+    // affects one byte of look-behind and up to 32 bytes of look-ahead
+    // (the bound on short numeric runs in stdBodyAdvance).
+    mem[232:le32] == 0 or mem[240:le32] != 0 => {
+        each i < 2048 { mem[base + i*8:le32] -> 0; }
+        0;
+    }
+    begin = mem[244:le32];
+    each i < 2048 {
+        at = base + i*8;
+        p = mem[at:le32];
+        when p != 0 and p <= changedEnd and p + (mem[at+4:le32] & 65535) + 32 >= begin {
+            mem[at:le32] -> 0;
+        }
+    }
+    0;
+}
 stdBodyAdvance() = {
     stops = stdStops;
-    end [p=cursor(),line=lineNumber()] = {
+    start = cursor();
+    firstLine = lineNumber();
+    base = stdSpanBase();
+    slotAt = base + ((start >> 11) & 2047)*8;
+    base != 0 and mem[slotAt:le32] == start => {
+        saved = mem[slotAt+4:le32];
+        mem[128:le32] -> start + (saved & 65535);
+        mem[136:le32] -> firstLine + (saved >> 16);
+        advance();
+    }
+    end [p=start,line=firstLine] = {
         c = mem[p];
         c-%32 >= 95 => {
             c == 10 => next p+%1,line+%1;
@@ -144,6 +183,10 @@ stdBodyAdvance() = {
         mem[136:le32] -> line;
         p;
     };
+    when base != 0 and end-start >= 512 and end-start <= 65535 {
+        mem[slotAt:le32] -> start;
+        mem[slotAt+4:le32] -> ((lineNumber()-firstLine) << 16) | (end-start);
+    }
     mem[128:le32] -> end;
     advance();
 }

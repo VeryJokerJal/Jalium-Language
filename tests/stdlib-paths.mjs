@@ -20,7 +20,7 @@ function source(path, ...lines) {
 // Swapping two implementations of equal size must invalidate the image
 // even when the edit itself only changes an unrelated literal.
 function changePackage(raw,compile,execute) {
-  const body="use Std;main=One.f()+0;"
+  const body="use Std;main={"+" ".repeat(1024)+"One.f()+0;}//"+".".repeat(256*1024)
   const enc=n=>{const b=Buffer.alloc(4);b.writeUInt32LE(n);return b}
   const make=n=>frame(record("One","f()="+n+";"))
   const full=Buffer.concat([Buffer.from("b"),enc(body.length),Buffer.from(body)])
@@ -221,6 +221,37 @@ export async function verifyPaths({compile, check, invalid, execute, stdlib, cod
       assert.deepEqual(Buffer.from((await session.restart()).bytes),Buffer.from(changed.bytes))
       await assert.rejects(session.compile("use Std.IO.Unknown;main=0;"),/library/)
       assert.deepEqual(Buffer.from((await session.compile(text)).bytes),Buffer.from(first.bytes))
+    } finally { await session.close() }
+  }
+  // A whole-module scan may skip the ordinary body between the opening
+  // brace and a qualifier. Insert the first qualifier in a cached span,
+  // change its line count, remove it, then grow and shrink the source.
+  const spans={stdlib:frame(record("One","inc()=1;")+record("Two","inc()=2;"))}
+  const head=all+padding+"//"+" ".repeat(256*1024)+"\n"+
+    "score(x)={v:=x;\n"+"v->v+%1;\n".repeat(80)+"v+%"
+  const tail=" ".repeat(680)+";}\ntotal(x)={x+3;}\nmain=total(score(7));"
+  for (const open of [...sessions,worker]) {
+    const session=await open(spans)
+    try {
+      let value="0".padEnd(12)
+      const source=()=>head+value+tail
+      const verify=(result,answer)=>{
+        assert.deepEqual(Buffer.from(result.bytes),Buffer.from(compile(source(),"wasm32",spans)))
+        assert.deepEqual(execute(result.bytes),[answer,""])
+      }
+      verify(await session.compile(source()),90)
+      for(const [expr,answer] of [["One.inc()",91],["Two.inc()",92],["0\n",90],
+                                  ["0",90],["Two.inc()+One.inc()",93],["1",91]]) {
+        const replacement=expr.padEnd(12)
+        const changed=await session.edit(head.length,value.length,replacement)
+        value=replacement
+        verify(changed,answer)
+        verify(await session.repeat(),answer)
+      }
+      const last=source().indexOf("x+3")
+      const line=source().slice(0,last).split("\n").length
+      await assert.rejects(session.edit(last,3,"'zz"),new RegExp("line "+line+"\\b"))
+      verify(await session.repeat(),91)
     } finally { await session.close() }
   }
   // A compressed function may change only a call correction. Its old

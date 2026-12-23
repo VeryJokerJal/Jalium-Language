@@ -58,10 +58,14 @@ def source(n, cpp=False):
     return bytes(data)
 
 
-def cpp_flags():
-    flags=["-std=c++23","-O3","-mcpu=native" if target().endswith("arm64") else "-march=native",
-           "-flto","-funroll-loops","-ffp-contract=off","-D_GLIBCXX_ASSERTIONS"]
-    return flags+ (["-Wl,-dead_strip","-Wl,-x"] if sys.platform=="darwin" else ["-s"])
+def cpp_flags(host=None, *, checked=False):
+    host = host or target()
+    flags = ["-std=c++23", "-O3", "-mcpu=native" if host.endswith("arm64") else "-march=native",
+             "-flto", "-funroll-loops", "-ffp-contract=off"]
+    # Extra libstdc++ bounds checks are for independent validation runs.
+    if checked:
+        flags.append("-D_GLIBCXX_ASSERTIONS")
+    return flags + (["-Wl,-dead_strip", "-Wl,-x"] if host.startswith("macos-") else ["-s"])
 
 
 def measure(lines, key, rounds, cxx):

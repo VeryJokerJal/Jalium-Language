@@ -57,6 +57,43 @@ export function verifyTransfers({all,compile,seedCompile,execute}) {
     for(const fault of ["read","write"])packet(blocks,73,[],{fault})
     if(t.startsWith("linux")||t.startsWith("macos"))
       packet(blocks,0,reversed,{chunk:3,interruptAt:[2,4,6,10,19,21]})
+    // Requests with an exact header and payload may share a transfer
+    // only when *both* truncated reads have the same observable result.
+    const joined="buffer head[12];buffer body[256];main [got=read into head[0..12]]={"+
+      "got==0=>0;got!=12=>65;read into body[0..256]!=256=>65;"+
+      "write got;write head[11];write body[0];write body[255];next read into head[0..12];}"
+    const records=Buffer.from(Array.from({length:536},(_,i)=>i*109+233))
+    const expect=Buffer.from([0,268].flatMap(i=>[12,records[i+11],records[i+12],records[i+267]]))
+    const record=prepare(joined)
+    const long=record(records,0,expect,{chunk:1024})
+    // Four scalar writes and one or two reads per record, plus EOF.
+    if (long) assert.equal(long.transfers,release?11:13,label+" record reads")
+    for (const chunk of [1,3,11,12,13,256,267,268])
+      record(records,0,expect,{chunk})
+    for (const n of [1,11,12,13,255,256,267]) {
+      record(records.subarray(0,n),65)
+      record(records.subarray(0,268+n),65,expect.subarray(0,4))
+    }
+    record([],0)
+    record(records,73,[],{fault:"read"})
+    record(records,73,[],{fault:"write"})
+    if(t.startsWith("linux")||t.startsWith("macos")) {
+      record(records,0,expect,{chunk:37,interruptAt:[1,2,4,8]})
+      // The third single-byte write reports a transfer failure.
+      record(records,73,expect.subarray(0,2),{chunk:37,interruptAt:[1,2,4,8,15]})
+    }
+    const split=prepare(joined.replace("!=256=>65","!=256=>66"))
+    split(records.subarray(0,11),65)
+    split(records.subarray(0,12),66)
+    const separate=split(records,0,expect,{chunk:1024})
+    if (separate) assert.equal(separate.transfers,13)
+    // Do not fill a gap, consume bytes on the wrong side of an effect,
+    // or change the handling of a partial body with a different guard.
+    const gap=prepare(joined.replace("head[12]","head[16]"))
+    const disjoint=gap(records,0,expect,{chunk:1024})
+    if (disjoint) assert.equal(disjoint.transfers,13)
+    prepare(joined.replace("read into body","write 99;read into body"))(records.subarray(0,15),65,[99])
+    prepare(joined.replace("!=256=>65","!=251=>65"))(records,65)
     const shift=prepare("buffer buf[4];main [n=read into buf[0..2]]={"+
       "n==0=>0;write from buf[0..4];next read into buf[2..4];}")
     shift([1,2,3,4,5],0,[1,2,0,0,1,2,3,4,1,2,5,4])

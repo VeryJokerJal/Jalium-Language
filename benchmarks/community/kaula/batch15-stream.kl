@@ -1,0 +1,37 @@
+fn main() {
+    i64 data[1024]
+    *u8 bytes = as<*u8>(&data[0])
+    i64 used = 0
+    while (true) {
+        i64 n = read(0, &bytes[used], as<u64>(8192 - used))
+        if (n == 0) {
+            if (used != 0) { _exit(65) }
+            return
+        }
+        if (n < 0) {
+            if (*__errno_location() != 4) { _exit(73) }
+            continue
+        }
+        used = used + n
+        if (used < 4096) { continue }
+        i64 frames = used / 4096
+        for f in range(frames) {
+            i64 base = f * 512
+            for i in range(256) {
+                i64 p = base + 2 * i
+                i64 a = data[p]
+                i64 b = data[p + 1]
+                if (b == 0 || (a == -9223372036854775807 - 1 && b == -1)) {
+                    send_all(as<*u8>(&data[0]), f * 4096)
+                    _exit(71)
+                }
+                data[p] = a / b
+                data[p + 1] = a % b
+            }
+        }
+        i64 processed = frames * 4096
+        send_all(as<*u8>(&data[0]), processed)
+        used = used - processed
+        for i in range(used) { bytes[i] = bytes[processed + i] }
+    }
+}

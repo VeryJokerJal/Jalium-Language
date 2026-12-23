@@ -824,10 +824,8 @@ armPinMatches(at,cur) = {
     true;
 }
 
-// Follow a read-only table using volatile registers only. Keep any
-// existing homes for the state, limit, index and sum. W5 is the trip
-// count, X7 the table, W8 the live length, W9/W10 the saved node and
-// sum, W0 the span, W1 the previous count and W2 the next boundary.
+// Follow a read-only table. Preserve the existing homes for state,
+// limit, index and sum. W5 is the trip count and X7 the table.
 armPinWalkAdd(op,dst,src) = {
     op == 0 => 0;
     op < 141 => word32(armOpBits(op)+src*65536+dst*33);
@@ -856,39 +854,78 @@ armPinWalkRepeat(op,dst) = {
     do armPinProduct(0x0002_014a,status);
     armPinWalkAdd(op,dst,10);
 }
-armPinWalk(at,index) = {
-    mem[8705] != 0 or index < 2 or index > 127 or at+45 > here()
-        or !scanOp(at,1,103,index-1) or !scanOp(at,2,60,0) or opcode(at+15) != 90 => false;
-    exit = operand(at+15);
-    exit < at+45 or exit > here() or exit > at+100
-        or !scanOp(exit-10,0,65,index+256) or !scanOp(exit-5,0,74,at) => false;
-    plan = walkPlan(at+20,exit-10,index);
-    plan == 0 => false;
-    // A short literal bound cannot amortize the extra branches.
-    at >= 20 and opcode(at-20) == 105 and operand(at-20) < 512
-        and scanOp(at-20,1,115,index-1) and scanOp(at-20,3,115,index) => false;
-    each j in 1..(exit-at)/5 { mem[labelBase()+4+at+j*5] == 1 => false; }
-    state = plan & 255;
-    sum = (plan>>8) & 255;
-    op = (plan>>16) & 255;
-    owner = (plan>>24) & 31;
-    before = (plan>>29) != 0;
-    bound = armPinSource(index-1,4);
-    cur = armPinSource(index,5);
-    do word32(0x6b00_0005+bound*32+cur*65536);
-    empty = position(); do word32(0);
-    node = armPinSource(state,3);
-    acc = { sum != 0 => armPinSource(sum,6); 6; };
-    do armAddress(7,bufferBase(owner));
-    when isList(owner) { do armFixed(111,bufferBase(owner+65536),8); }
-    when !isList(owner) { do armLiteral(8,bufferSize(owner)); }
-    // For a complete byte domain only the first subscript can fail.
-    // An earlier checked reduction must retain its original priority.
-    first = !isList(owner) and stride(owner) == 1 and bufferSize(owner) >= 256
-        and (!before or op < 141);
-    when first {
-        do word32(0x6b08_001f+node*32); do armTrap(71,0x5400_0002,0x5400_0003);
+// A fixed byte table closes over 256 states. For non-failing folds,
+// remember each node's first index, the node at each index, and, only
+// when needed, the low halfword of the accumulator just before it.
+// The index map starts at 255. At step i a hit requires index < i.
+// After 256 distinct visits, every node exists, including index 255.
+armPinWalkHistory(node,acc,op,before:bool) = {
+    traced = op == 43 or op == 45 or op == 94;
+    bytes = { traced => 1024; 512; };
+    do word32(0xd100_03ff+bytes*1024);
+    do word32(0x4f07_e7e0); // MOVI V0.16B, #255
+    each i < 8 { do word32(0xad00_03e0+i*65536); }
+    do word32(0x9104_03e9);
+    when traced { do word32(0x9108_03ea); }
+    do word32(0x5280_0008);
+    again = position();
+    do word32(0x3860_4be0+node*65536);
+    do word32(0x6b08_001f);
+    hit = position(); do word32(0);
+    do word32(0x3820_4be8+node*65536);
+    do word32(0x3828_4920+node);
+    when traced { do word32(0x7828_5940+acc); }
+    when before { do armPinWalkAdd(op,acc,node); }
+    do word32(0x3860_48e0+node*65537);
+    when !before { do armPinWalkAdd(op,acc,node); }
+    do word32(0x1100_0508);
+    do word32(0x7100_04a5);
+    do word32(0x5500_0001-(position()-again)*8);
+    done = position(); do word32(0);
+    do image32(hit,0x5400_0003+(position()-hit)*8);
+    // W0=m, W8=i, P=i-m. W2=q complete additional periods,
+    // W5=j=m+remaining%P. The first full period has already run.
+    do word32(0x4b00_0101);
+    do word32(0x1ac1_08a2); do word32(0x1b02_9425);
+    do word32(0x0b00_00a5);
+    do word32(0x3865_4920+node);
+    when traced {
+        do word32(0x7860_5948); do word32(0x7865_5941);
+        // For XOR a pair of identical periods cancels. No node
+        // affects the upper halfword. AND and OR are already final.
+        when op == 94 {
+            do word32(0x3600_0042);
+            do word32(0x5300_3c08+acc*32);
+            do word32(0x4a08_0021);
+            do word32(0x4a01_0000+acc*33);
+        }
+        // A period and its prefix each contain at most 256 bytes.
+        // Their unsigned magnitudes fit in a halfword, even when
+        // the starting accumulator wrapped during the first period.
+        when op != 94 {
+            sub = op == 45;
+            when sub {
+                do word32(0x4b00_010a+acc*65536);
+                do word32(0x4b01_0101);
+            }
+            when !sub {
+                do word32(0x4b08_000a+acc*32);
+                do word32(0x4b08_0021);
+            }
+            do word32(0x5300_3d4a);
+            mad = { sub => 0x1b02_8140; 0x1b02_0140; };
+            tail = { sub => 0x4b21_2000; 0x0b21_2000; };
+            do word32(mad+acc*1025);
+            do word32(tail+acc*33);
+        }
     }
+    do image32(done,0x1400_0000+(position()-done)/4);
+    word32(0x9100_03ff+bytes*1024);
+}
+// One checkpoint in registers. W8 is the live length, W9/W10
+// the saved node and sum, W0 the span, W1 the previous count
+// and W2 the next boundary.
+armPinWalkSpan(node,acc,op,before:bool,owner,first:bool) = {
     do word32(0x5280_0020);
     reset = position();
     do word32(0x2a00_03e9+node*65536); do word32(0x2a05_03e1);
@@ -915,7 +952,48 @@ armPinWalk(at,index) = {
     do image32(hit,0x5400_0000+(position()-hit)*8);
     do armPinWalkRepeat(op,acc);
     do word32(0x3600_0005-(position()-reset)*8);
-    do image32(done,0x5400_0000+(position()-done)*8);
+    image32(done,0x5400_0000+(position()-done)*8);
+}
+armPinWalk(at,index) = {
+    mem[8705] != 0 or index < 2 or index > 127 or at+45 > here()
+        or !scanOp(at,1,103,index-1) or !scanOp(at,2,60,0) or opcode(at+15) != 90 => false;
+    exit = operand(at+15);
+    exit < at+45 or exit > here() or exit > at+100
+        or !scanOp(exit-10,0,65,index+256) or !scanOp(exit-5,0,74,at) => false;
+    plan = walkPlan(at+20,exit-10,index);
+    plan == 0 => false;
+    // A short literal bound cannot amortize the extra branches.
+    at >= 20 and opcode(at-20) == 105 and operand(at-20) < 512
+        and scanOp(at-20,1,115,index-1) and scanOp(at-20,3,115,index) => false;
+    each j in 1..(exit-at)/5 { mem[labelBase()+4+at+j*5] == 1 => false; }
+    state = plan & 255;
+    sum = (plan>>8) & 255;
+    op = (plan>>16) & 255;
+    owner = (plan>>24) & 31;
+    before = (plan>>29) != 0;
+    bound = armPinSource(index-1,4);
+    cur = armPinSource(index,5);
+    do word32(0x6b00_0005+bound*32+cur*65536);
+    empty = position(); do word32(0);
+    node = armPinSource(state,3);
+    acc = { sum != 0 => armPinSource(sum,6); 6; };
+    do armAddress(7,bufferBase(owner));
+    // For a complete byte domain only the first subscript can fail.
+    // An earlier checked reduction must retain its original priority.
+    first = !isList(owner) and stride(owner) == 1 and bufferSize(owner) >= 256
+        and (!before or op < 141);
+    // With just one guard, compare against the literal directly.
+    // A list or a partially covered domain still needs W8 in the loop.
+    direct = first and bufferSize(owner) <= 4095;
+    when isList(owner) { do armFixed(111,bufferBase(owner+65536),8); }
+    when !isList(owner) and !direct { do armLiteral(8,bufferSize(owner)); }
+    when first {
+        cmp = { direct => 0x7100_001f+bufferSize(owner)*1024; 0x6b08_001f; };
+        do word32(cmp+node*32); do armTrap(71,0x5400_0002,0x5400_0003);
+    }
+    history = first and bufferSize(owner) == 256 and op < 141;
+    when history { do armPinWalkHistory(node,acc,op,before); }
+    when !history { do armPinWalkSpan(node,acc,op,before,owner,first); }
     when node == 3 { do armLocal(115,state,3); }
     when sum != 0 and acc == 6 { do armLocal(115,sum,6); }
     do armLocal(115,index,bound);

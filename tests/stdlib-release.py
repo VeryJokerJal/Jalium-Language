@@ -1,4 +1,5 @@
 """Exercise the exact distribution, not the toolchain's working example."""
+import argparse
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -34,9 +35,15 @@ def extract(src, dest):
 
 
 def main():
-    dist = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--measurements", type=Path, default=ROOT / "docs/stdlib-m13-measurements.json")
+    args = parser.parse_args()
+    dist = args.directory.resolve()
+    measurements = args.measurements.resolve()
     # Only execute products identical to a fresh build with this checkout.
-    subprocess.run([sys.executable, "-IB", "tools/release-stdlib.py", "--check", dist],
+    subprocess.run([sys.executable, "-IB", "tools/release-stdlib.py", "--check", dist,
+                    "--measurements", measurements],
                    cwd=ROOT, check=True)
     check(dist)
     with TemporaryDirectory(prefix="Jalium release ") as tmp:
@@ -44,6 +51,7 @@ def main():
         lib = root / "source"
         apps = root / "apps"
         extract(dist / "Jalium-Std2-M13.zip", lib)
+        assert (lib / "docs/stdlib-m13-measurements.json").read_bytes() == measurements.read_bytes()
         extract(dist / "Jalium-Orders-M13.zip", apps)
         service = root / "service"
         extract(dist / "Jalium-HTTP-M13.zip", service)

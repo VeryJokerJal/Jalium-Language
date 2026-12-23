@@ -22,13 +22,21 @@ xExit() = {
 xExitSize() = { isWindows() => 21; 14; }
 xIOError() = { do word32(0x000049b8); do byte8(0x00); xExit(); }
 xWindowsIO(op) = {
+    when op == 114 { do word16(0x006a); }
+    xWindowsBuffer(op,1);
+}
+xWindowsBuffer(op,count) = {
     // Preserve the slot address in RSI, align RSP and supply shadow space.
-    when op == 114 { do word32(0xf6b9006a); do word16(0xffff); do byte8(0xff); }
+    when op == 114 { do word32(0xfffff6b9); do byte8(0xff); }
     when op == 119 { do word32(0xfffff5b9); do byte8(0xff); }
     do word32(0x48e68948); do word32(0x48f0e483); do word32(0x4830ec83);
     do word32(0x202444c7); do word32(0x00000000);
     do xImport(96);
-    do word32(0x48c18948); do word32(0xb841f289); do word32(0x00000001);
+    // Scalar I/O uses its stack slot. A grouped read uses the
+    // reserved input at R15, above the overlapping output area.
+    when count == 1 { do word32(0x48c18948); do word32(0xb841f289); }
+    when count != 1 { do word32(0x4cc18948); do word32(0xb841fa89); }
+    do word32(count);
     do word32(0x244c8d4c); do byte8(0x28);
     when op == 114 {
         do xImport(104);
@@ -112,19 +120,19 @@ xLocal(op, field, index) = {
     do byte8(0x85 + field * 8);
     word32(disp);
 }
-xOverflowReturn(shape) = {
+xFailureReturn(shape, status) = {
     count = shape >> 8;
-    count == 0 => { do byte8(0xb8); do word32(75); xReturn(shape); }
+    count == 0 => { do byte8(0xb8); do word32(status); xReturn(shape); }
     count <= 5 => {
         each i < count {
             reg = xResultReg(i + 1);
             do xRegPair(0x33, reg, reg);
         }
-        do byte8(0xba); do word32(75);
+        do byte8(0xba); do word32(status);
         xReturn(shape & 255);
     }
     each i < count { do word16(0x006a); }
-    do word16(0x4b6a);
+    do word16(0x6a + status*256);
     xReturnWords(shape);
 }
 xTrap(status, condition) = {
@@ -143,7 +151,7 @@ xTrap(status, condition) = {
         when !short { do word16(0x830f); do word32(0); }
         start = position();
         mem[field:le32] -> start;
-        do xOverflowReturn(shape);
+        do xFailureReturn(shape, 75);
         when short { mem[Layout.image + start - 1] -> position() - start; }
         when !short { do image32(start - 4, position() - start); }
         0;
@@ -896,6 +904,7 @@ xLower(at, op, arg) = {
         mem[296] -> 1;
         xPinResidue(arg);
     }
+    op == 151 => { do xSpill(); mem[296] -> 1; wideIntX(arg); }
     op == 149 => {
         do xSpill();
         mem[296] -> 1;
@@ -1139,7 +1148,7 @@ xInstruction(op, arg) = {
     op == 75 or op == 68 => xRecord(op, arg);
     op == 72 => { do byte8(0x58); do word16(0xc085); xTrap(71, 5); }
     op == 67 => xCopy(arg);
-    op == 73 or op == 79 => xRange(op, arg);
+    op == 73 or op == 79 or op == 152 => xRange(op, arg);
     op == 65 => {
         slotNo = arg & 255;
         amount = (arg >> 8) & 4095;
@@ -1190,8 +1199,33 @@ xInterval(op, region) = {
     when offset != 0 { do word16(0x8141); do byte8(0xc0); do word32(offset); }
     xTransfer(op);
 }
+// R8D and R9D retain the offset and count across EINTR. A read
+// already returns the exact result in EAX, including EOF.
+xPinOnce(darwin:bool) = {
+    again = position();
+    do word16(0xc031); do word16(0x8545); do byte8(0xc9);
+    do word16(0x74);
+    empty = position()-1;
+    do word16(0x8944); do byte8(0xc6);
+    do word16(0x014c); do byte8(0xfe);
+    do word16(0x8944); do byte8(0xca);
+    do word16(0xff31);
+    when darwin {
+        do byte8(0xb8); do word32(0x0200_0003);
+        do word16(0x050f); do word16(0x1273); do word32(0x04f8_8348);
+    }
+    when !darwin {
+        do word16(0x050f);
+        do word16(0x8548); do byte8(0xc0);
+        do word16(0x1279); do word32(0xfcf8_8348);
+    }
+    do xPinBack(0x74,again);
+    do byte8(0xbf); do word32(73); do xExitTail();
+    xPinJump(empty);
+}
 xTransfer(op) = {
-    when op == 114 or op == 73 { mem[296] -> 1; }
+    when op == 114 or op == 73 or op == 152 { mem[296] -> 1; }
+    op == 152 => { isWindows() => xTransferBody(op); xPinOnce(isDarwin()); }
     !sharedIO(op) => xTransferBody(op);
     do byte8(0xe8);
     cell = ioSlot(op);
@@ -1321,7 +1355,7 @@ xTransferBody(op) = {
     // RSI cursor, R12D remaining, R13D original read length.
     when isWindows() {
         do word16(0x8945); do byte8(0xcc);
-        when op == 73 { do word16(0x8945); do byte8(0xcd); }
+        when op != 79 { do word16(0x8945); do byte8(0xcd); }
         do word16(0x8944); do word32(0xfe014cc6);
     }
     when !isWindows() {
@@ -1348,7 +1382,7 @@ xFormat() = {
 }
 xReady(op) = {
     do xTransferLoop(op);
-    when isWindows() and op == 73 { do word32(0x44e88944); do word16(0xe029); }
+    when isWindows() and op != 79 { do word32(0x44e88944); do word16(0xe029); }
     0;
 }
 xTransferLoop(op) = {
@@ -1357,31 +1391,34 @@ xTransferLoop(op) = {
         // Restore the immutable table base on both normal exits.
         when nativeTables() { do word16(0x5641); }
         do word16(0x8545); do byte8(0xe4);
-        when op == 73 { do word16(0x7774); }
+        // One transfer omits ADD RSI,RAX and the two-byte JNE.
+        shorter = { op == 152 => 5*256; 0; };
+        when op != 79 { do word16(0x7774 - shorter); }
         when op == 79 { do word16(0x6774); }
         do word32(0x48e78948); do word32(0x48f0e483); do word16(0xec83);
         do byte8(0x40);
-        when op == 73 { do word32(0xfffff6b9); }
+        when op != 79 { do word32(0xfffff6b9); }
         when op == 79 { do word32(0xfffff5b9); }
         do byte8(0xff); do xImport(96); do word16(0x8949);
         do byte8(0xc6); do word32(0x48f1894c); do word32(0x8945f289);
         do word32(0x4c8d4ce0); do word32(0xc7483024); do word32(0x00202444);
         do word16(0x0000); do byte8(0x00);
-        when op == 73 { do xImport(104); }
+        when op != 79 { do xImport(104); }
         when op == 79 { do xImport(112); }
         do word16(0xc085);
-        when op == 73 {
+        when op != 79 {
             do word16(0x2575); do xImport(128); do word16(0xf883);
-            do byte8(0x6d); do word16(0x2f74); do word16(0xf883);
-            do byte8(0x26); do word16(0x2a74);
+            do byte8(0x6d); do word16(0x2f74 - shorter); do word16(0xf883);
+            do byte8(0x26); do word16(0x2a74 - shorter);
         }
         when op == 79 { do word16(0x1575); }
         do word32(0x000049b8); do byte8(0x00); do xExit();
         do word32(0x3024448b); do word16(0x3944); do byte8(0xe0);
         do word16(0xe277); do word16(0xc085);
-        when op == 73 { do word16(0x0874); }
+        when op != 79 { do word16(0x0874 - shorter); }
         when op == 79 { do word16(0xde74); }
-        do word32(0x41c60148); do word16(0xc429);
+        when op != 152 { do word16(0x0148); do byte8(0xc6); }
+        do byte8(0x41); do word16(0xc429);
         when op == 73 { do word16(0xa575); }
         when op == 79 { do word16(0xb575); }
         do word16(0x8948); do byte8(0xfc);
@@ -1641,6 +1678,8 @@ xRotate(op, index, other, guarded:bool) = {
 }
 
 xBoundsTrap() = xTrap(71, 3);
+xZeroTrap() = xTrap(71, 4);
+xNegTrap() = xTrap(71, 0);
 // SSE2 PSADBW against zero sums two independent groups of eight bytes.
 // Keep the unaligned loads and every tail access inside the checked span.
 // RAX holds the incoming accumulator. Keep both lane sums and the

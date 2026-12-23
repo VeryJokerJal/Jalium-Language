@@ -1,0 +1,208 @@
+// A record of little-endian words can be traversed directly if all of
+// its addresses are affine in one bounded loop index. Recognize two
+// adjacent word accesses, in order, for an arbitrary field and owner.
+// Return the normalized origin of the first access, skipping an optional
+// displacement. The second address must be exactly four bytes higher.
+wideIntField(p,end,pos,maximum,store:bool,add) = {
+    p+40 > end or !scanOp(p,0,103,pos) => 0;
+    displaced = opcode(p+5) == 105;
+    q = { displaced => p+10; p; };
+    q+40 > end or displaced and !scanOp(p,2,add,0) => 0;
+    offset = { displaced => operand(p+5); 0; };
+    j = { store => q+10; q+5; };
+    owner = operand(j);
+    owner >= 32 or isList(owner) or stride(owner) != 1 or bufferSize(owner) < 8
+        or offset > bufferSize(owner)-8 or maximum > bufferSize(owner)-8-offset
+        or !scanOp(j,1,103,pos) or !scanOp(j,2,105,offset+4) or !scanOp(j,3,add,0) => 0;
+    when store {
+        opcode(q+5) != 103 or opcode(j) != 112 or opcode(q+30) != 103
+            or operand(q+30) != operand(q+5)+1 or !scanOp(j,5,112,owner) => 0;
+    }
+    when !store {
+        opcode(j) != 111 or !scanOp(j,4,111,owner) or opcode(q+30) != 115
+            or opcode(q+35) != 115 or operand(q+30) != operand(q+35)+1 => 0;
+    }
+    q;
+}
+wideIntFieldAt(q) = bufferBase(operand(q)) + operand(q+10)-4;
+// Pair instructions encode a signed, scaled seven-bit displacement.
+// Single transfers also cover fields farther from the record base.
+wideIntTransfer(a,b,x,y,store:bool) = {
+    pair = { store => 0xa900_0120; 0xa940_0120; };
+    single = { store => 0xf900_0120; 0xf940_0120; };
+    y != 0 and b == a+8 and a < 512 => word32(pair + a*4096 + y*1024 + x);
+    y != 0 and a == b+8 and b < 512 => word32(pair + b*4096 + x*1024 + y);
+    do word32(single + a*128 + x);
+    when y != 0 { do word32(single + b*128 + y); }
+    0;
+}
+// The second word is read or written at displacement+4. A dynamic
+// origin is safe when this complete field fits in the owning buffer.
+wideIntRoom(q) = bufferSize(operand(q))-4-operand(q+10);
+wideIntStreamArm(a,b,c,d,rem:bool,both:bool,arg,step,n,base,room) = {
+    ab = { a < b => a; b; };
+    cd = { c < d => c; d; };
+    origin = { ab < cd => ab; cd; };
+    fields = (a-origin) | (b-origin) | (c-origin) | (d-origin);
+    fields > 32760 or (fields & 7) != 0 => false;
+    do armAddress(9,origin);
+    do armLiteral(10,n);
+    when base != 0 {
+        // Keep the number of complete records minus one in W12. On
+        // a short tail, do all observable stores before reporting 71.
+        src = armPinSource(base,3);
+        do armLiteral(12,room);
+        do word32(0x6b00_018c + src*65536);
+        do armTrap(71,0x5400_0003,0x5400_0002);
+        do word32(0x8b20_4129 + src*65536);
+        when step > 1 and (step & (step-1)) == 0 {
+            do armShiftBits(12*33,6,armBitIndex(step));
+        }
+        when (step & (step-1)) != 0 {
+            do armLiteral(11,step);
+            do word32(0x1acb_098c);
+        }
+        do word32(0x6b0a_019f);
+        do word32(0x1a8c_254a);
+    }
+    loopAt = position();
+    do wideIntTransfer(a-origin,b-origin,3,5,false);
+    do wideIntArmGuard(arg);
+    when (arg & 256) != 0 { do word32(0x9ac5_0c67); }
+    when (arg & 256) == 0 { do word32(0x9ac5_0867); }
+    when both or rem { do word32(0x9b05_8ce8); }
+    x = { rem => 8; 7; };
+    y = { both => 15-x; 0; };
+    // A post-indexed STP can advance the record pointer on writeback.
+    post = both and (step & 7) == 0 and c == origin and d == origin+8;
+    when post { do word32(0xa880_0120 + step*4096 + y*1024 + x); }
+    when !post {
+        do wideIntTransfer(c-origin,d-origin,x,y,true);
+        do word32(0x9100_0129 + step*1024);
+    }
+    do word32(0x7100_054a);
+    do word32(0x5500_0001 - (position()-loopAt)*8);
+    when base != 0 {
+        do armCompareLimit(12,n-1);
+        do armTrap(71,0x5400_0003,0x5400_0002);
+    }
+    true;
+}
+wideIntMemoryX(offset,reg,store:bool) = {
+    when store { do word16(0x8949); }
+    when !store { do word16(0x8b49); }
+    offset == 0 => word16(0x3704 + reg*8);
+    offset < 128 => { do word16(0x3744+reg*8); byte8(offset); }
+    do word16(0x3784 + reg*8);
+    word32(offset);
+}
+wideIntStreamX(a,b,c,d,rem:bool,both:bool,arg,step,n,base,room) = {
+    // The two operands are loaded before either result is written.
+    // This permits overlapping input and output buffers and retains
+    // the visible prefix on division by zero partway through the run.
+    when base == 0 { do word16(0xf631); }
+    when base != 0 { do xLocal(0x8b,6,base); }
+    do byte8(0xbf); do word32(n*step);
+    when base != 0 { do word16(0xf701); }
+    loopAt = position();
+    when base != 0 { do xRegImm(6,7,room+1); do xBoundsTrap(); }
+    do wideIntMemoryX(a,0,false); do wideIntMemoryX(b,1,false);
+    do wideIntXDivide(arg);
+    x = { rem => 2; 0; };
+    do wideIntMemoryX(c,x,true);
+    when both { do wideIntMemoryX(d,2-x,true); }
+    do word16(0xc683); do byte8(step);
+    do word16(0xfe39); do word16(0x820f);
+    word32(loopAt -% position() -% 4);
+}
+wideIntRun(at,cur,arm:bool) = {
+    at < mem[8472:le32]+25 or at+205 >= here() or cur < 2 or cur > 119
+        or opcode(at-20) != 105 or !scanOp(at-15,0,115,cur-1)
+        or !scanOp(at-10,0,105,0) or !scanOp(at-5,0,115,cur)
+        or !scanOp(at,1,103,cur-1) or !scanOp(at,2,60,0) or opcode(at+15) != 90
+        or opcode(at+20) != 103 => false;
+    // Accept i*step, origin+i*step and i*step+origin. A reused local
+    // from inside the candidate loop is never a stable origin.
+    prefix = opcode(at+25) == 103;
+    suffix = !prefix and opcode(at+35) == 103;
+    shifted = prefix or suffix;
+    indexAt = { prefix => at+25; at+20; };
+    fieldsAt = { shifted => at+50; at+40; };
+    base = { prefix => operand(at+20); suffix => operand(at+35); 0; };
+    add = { opcode(indexAt+10) == 146 => 144; 141; };
+    shifted and (base == 0 or base >= cur-1 and base <= 128 or !scanOp(at,8,add,0))
+        or !scanOp(indexAt,0,103,cur) or opcode(indexAt+5) != 105
+        or !scanOp(indexAt,2,add+2,0) or !scanOp(fieldsAt-5,0,115,cur+1) => false;
+    n = operand(at-20);
+    step = operand(indexAt+5);
+    exit = operand(at+15) & 0x7fff_ffff;
+    n == 0 or step == 0 or step > 127 or n > 0x7fff_ffff/step
+        or exit < at+205 or exit > at+320 or exit > here()
+        or !scanOp(exit-10,0,65,256+cur) or opcode(exit-5) != 74
+        or (operand(exit-5) & 0x7fff_ffff) != at => false;
+    pos = cur+1;
+    end = exit-10;
+    maximum = (n-1)*step;
+    lhs = wideIntField(fieldsAt,end,pos,maximum,false,add);
+    // For a fallible function a nonzero initial displacement could
+    // overflow before the first bounds check. Once the undisplaced
+    // first load succeeds the rest of the record fits u32 arithmetic.
+    lhs == 0 or operand(lhs+35) != pos+1 or add == 144 and shifted and lhs != fieldsAt => false;
+    rhs = wideIntField(lhs+40,end,pos,maximum,false,add);
+    rhs == 0 or operand(rhs+35) != pos+3 => false;
+    p = rhs+40;
+    p+35 > end or opcode(p+20) != 151 or !scanOp(p,5,115,pos+6)
+        or !scanOp(p,6,115,pos+5) => false;
+    arg = operand(p+20);
+    op = arg & 255;
+    op != 47 and op != 37 => false;
+    reverse = operand(p) == pos+3;
+    left = { reverse => pos+3; pos+1; };
+    right = { reverse => pos+1; pos+3; };
+    !scanOp(p,0,103,left) or !scanOp(p,1,103,left+1) or !scanOp(p,2,103,right)
+        or !scanOp(p,3,103,right+1) => false;
+    both = p+70 <= end and wideIntMate(p,arg);
+    both and (!scanOp(p,12,115,pos+8) or !scanOp(p,13,115,pos+7)) => false;
+    after = { both => p+70; p+35; };
+    out = wideIntField(after,end,pos,maximum,true,add);
+    out == 0 => false;
+    swapped = both and operand(out+5) == pos+7;
+    !swapped and operand(out+5) != pos+5 => false;
+    last = { both => wideIntField(out+40,end,pos,maximum,true,add); out; };
+    dst = { swapped => pos+5; pos+7; };
+    last == 0 or last+40 != end or both and operand(last+5) != dst => false;
+    // No jump into the optimized range and no uses of its temporaries
+    // outside it. Keep the normal lowering on an inconclusive scan.
+    mem[Flow.visits:le32] -> 1024;
+    width = { both => 10; 8; };
+    !flowClosed(at-15,exit-5) or !flowPrivate(at-20,exit,cur-1,width+1) => false;
+    first = wideIntFieldAt(lhs+5);
+    second = wideIntFieldAt(rhs+5);
+    a = { reverse => second; first; };
+    b = { reverse => first; second; };
+    c = wideIntFieldAt(out+10);
+    d = wideIntFieldAt(last+10);
+    rem = (op == 37) != swapped;
+    // Both loads precede every store. A store fault could otherwise
+    // expose a partially updated record, so keep that path scalar.
+    leftRoom = wideIntRoom(lhs+5);
+    rightRoom = wideIntRoom(rhs+5);
+    room = { leftRoom < rightRoom => leftRoom; rightRoom; };
+    shifted and (wideIntRoom(out+10) < room or wideIntRoom(last+10) < room) => false;
+    arm and !wideIntStreamArm(a,b,c,d,rem,both,arg,step,n,base,room) => false;
+    when !arm { do wideIntStreamX(a,b,c,d,rem,both,arg,step,n,base,room); }
+    true;
+}
+
+// Start before the two counted-loop initializers. All slots of a
+// successful plan, including its bound, are private to the consumed span.
+wideIntStart(start,arm:bool) = {
+    start+210 > here() or opcode(start+5) != 115 or !scanOp(start,2,105,0)
+        or opcode(start+15) != 115 or opcode(start+20) != 103 or opcode(start+35) != 90 => false;
+    cur = operand(start+15);
+    head = start+20;
+    cur != operand(head) or !(wideIntRun(head,cur,arm)
+        or adjacentVector(head,cur,arm) or arm and adjacentNest(head,cur)) => false;
+    do combine(((operand(head+15) & 0x7fff_ffff)-start)/5-1);
+    true;
+}

@@ -1,6 +1,7 @@
 // No filesystem, Node APIs or page controls. Reuse this module with a
 // locally supplied jalc.wasm in a browser and in the Node worker tests.
 import { openCompiler, targets } from "../web/compiler.mjs"
+import { openByteProgram } from "../web/bytes.mjs"
 import { wasmRunner } from "../web/wasm-transport.mjs"
 import { openWorkerSession } from "../web/session.mjs"
 
@@ -75,7 +76,47 @@ async function verifyObjectPrograms(session,target,compile,encoder,examples) {
 function verifyByteStream(compile) {
   const copy = compile("buffer buf[511];main[n=read into buf[0..511]]={"+
     "write from buf[0..n];n<511=>0;next read into buf[0..511];}")
-  const engine = wasmRunner(new WebAssembly.Module(copy))
+  const module = new WebAssembly.Module(copy)
+  const engine = wasmRunner(module)
+  const fallback = openByteProgram(module)
+  ensure(!fallback.batched, "range read must retain its own length")
+  const step = "x->(x+1000001)^73;"
+  const src = "main [b=read]={b==256=>0;x:=b;"+step.repeat(128)+"print x;next read;}"
+  const image = compile(src,"wasm32",{release:true})
+  const batch = openByteProgram(new WebAssembly.Module(image))
+  ensure(batch.batched,"independent decimal rows")
+  const answers = Array.from({length:256},(_,x)=>{
+    for(let i=0;i<128;i++)x=(x+1000001)^73
+    return x+"\n"
+  })
+  // Equal-sized batches change every byte. Neither a later run nor the
+  // caller mutating its own result may affect another response.
+  const first = batch.run(new Uint8Array(256))
+  const second = batch.run(new Uint8Array(256).fill(255))
+  ensure(!first.status && !second.status && same(second.bytes,
+    new TextEncoder().encode(answers[255].repeat(256))), "fresh batch of equal length")
+  second.bytes.fill(0)
+  ensure(same(first.bytes,new TextEncoder().encode(answers[0].repeat(256))), "batch output ownership")
+  if (typeof SharedArrayBuffer === "function" && typeof structuredClone === "function") {
+    const shared = new SharedArrayBuffer(4097*10)
+    const input = new Uint8Array(shared,0,4097).fill(42)
+    const output = new Uint8Array(structuredClone(shared))
+    ensure(input.buffer !== output.buffer,"shared memory wrappers")
+    const result = batch.run(input,output)
+    ensure(!result.status && same(result.bytes,new TextEncoder().encode(answers[42].repeat(4097))),
+      "overlap after cloning shared storage")
+  }
+  for (const n of [0,1,3,4,5,255,256,257,4095,4096,4097,8195]) {
+    const input = Uint8Array.from({length:n},(_,i)=>(i*173+(i>>8))&255)
+    const expected = new TextEncoder().encode(Array.from(input,b=>answers[b]).join(""))
+    const destination = new Uint8Array(expected.length+8).fill(255)
+    destination.set(input)
+    const out = batch.run(destination.subarray(0,n),destination.subarray(1))
+    ensure(!out.status && same(out.bytes,expected) && destination[expected.length+1]===255,
+      "batch expansion, alias and tail "+n)
+    const copied = fallback.run(input)
+    ensure(!copied.status && same(copied.bytes,input),"batch fallback "+n)
+  }
   for (const n of [0, 1, 32767, 32768, 32769, 65535, 65536, 65537, 98112, 1]) {
     const source = Uint8Array.from({length:n}, (_, i) => (i * 13 + (i >>> 8)) & 255)
     const parts = [source.subarray(0,1),source.subarray(1,32767),

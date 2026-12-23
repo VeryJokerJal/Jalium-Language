@@ -2,6 +2,15 @@
 nmUncache() = { mem[1160] -> 1; 0; }
 nmRewind(start) = { mem[152:le32] -> start; 0; }
 nmLocation(line) = { mem[136:le32] -> line; 0; }
+// Keep explicit failure edges for Wasm and for calls that need to
+// unwind defers. Other native frames can guard the divide in registers.
+nmGuardMode() = {
+    isWasm() => 0;
+    !fallible(functionName()) => 1;
+    ruleEnd() == cleanupBase() => 2;
+    0;
+}
+
 nmStatus(tmp) = {
     !fallible(functionName()) => simple(72);
     do remember(tmp);

@@ -30,6 +30,7 @@ module Window {
     stack = 24768;
     entries = 25088;
     fault = 0xffff_ffff;
+    equalFault = 0xffff_fffe;
 }
 // Each entry records kind, register, dirty and live-in bits, a slot or
 // immediate, and an inclusive upper bound known at the current point.
@@ -87,18 +88,22 @@ armPinWinGet(i) = {
     do fpPut(0x5300_0000 + (32-amount)*65536 + (31-amount)*1024 + (arg & 31)*32 + i);
     i;
 }
-armPinWinImm(i,op,value) = {
+armPinWinImm(i,raw,value) = {
+    p = Window.stack + i * 8;
+    maximumIn = mem[p+4:le32];
+    raw == 141 and maximumIn > 0xffff_ffff-value => false;
+    raw == 143 and (value == 0 or maximumIn > 0xffff_ffff/value) => false;
+    op = { raw == 141 => 43; raw == 143 => 42; raw; };
     value == 0 and (op == 43 or op == 45 or op == 94 or op == 124) => true;
     value == 0xffff_ffff and op == 38 => true;
     // Keep a constant shift on its operand. Bit 13 selects LSR.
     // Consume the delay in a shifted register or bit-field extraction.
-    p = Window.stack + i * 8;
     op == 5 or op == 6 or op == 42 and value != 0 and (value & (value-1)) == 0 => {
         amount = { op == 42 => armBitIndex(value); value & 31; };
         amount == 0 => true;
         x = armPinWinGet(i);
         mode = { op == 6 => 8192; 0; };
-        ceiling = { op == 6 => mem[p+4:le32] >> amount; 0xffff_ffff; };
+        ceiling = { op == 6 => maximumIn >> amount; raw == 143 => maximumIn * value; 0xffff_ffff; };
         do armPinWinStack(i,x + amount*256 + mode,ceiling);
         true;
     }
@@ -164,10 +169,12 @@ armPinWinStore(slotNo) = {
 armPinWinMemory(op,owner,i) = {
     wide = op == 111 or op == 112;
     width = { wide => 4; 1; };
-    owner >= 32 or isList(owner) or stride(owner) != width => false;
+    owner >= 32 or isList(owner) => false;
+    unscaled = wide and stride(owner) == 1;
+    !unscaled and stride(owner) != width or unscaled and bufferSize(owner) < 4 => false;
     base = armPinWinSlot(1,bufferBase(owner));
     base == 0 => false;
-    bound = bufferSize(owner);
+    bound = { unscaled => bufferSize(owner)-3; bufferSize(owner); };
     index = armPinWinGet(i);
     when mem[Window.stack+8*i+4:le32] >= bound {
         offset = armOffset(bound);
@@ -190,12 +197,12 @@ armPinWinMemory(op,owner,i) = {
     }
     bits = index*65536 + mem[base+1]*32;
     when op == 112 or op == 118 {
-        code = { wide => 0xb820_5800; 0x3820_4800; };
+        code = { unscaled => 0xb820_4800; wide => 0xb820_5800; 0x3820_4800; };
         do fpPut(code + bits + armPinWinGet(i+1));
         mem[Window.writes] -> 1;
     }
     when op == 111 or op == 108 {
-        code = { wide => 0xb860_5800; 0x3860_4800; };
+        code = { unscaled => 0xb860_4800; wide => 0xb860_5800; 0x3860_4800; };
         do fpPut(code + bits + i);
         maximum = { wide => 0xffff_ffff; 255; };
         do armPinWinStack(i,i,maximum);
@@ -521,6 +528,52 @@ armPinWinTest(op,x,y) = {
     }
     fpPut(0x6b00_001f + x*32 + y*65536);
 }
+// A non-fallible native division has at most two exception edges.
+// Keep both words in this loop's register cache. W0..W4 are scratch,
+// so the cached input words remain valid for later consumers.
+armPinWinResult(p,reg,index,limit) = {
+    high = armPinWinDest(operand(p+5),index,limit);
+    low = armPinWinDest(operand(p+10),index,limit);
+    high == 0 or low == 0 or high == low => false;
+    do fpPut(0xd360_fc00 + reg*32 + high);
+    do fpPut(0x2a00_03e0 + reg*65536 + low);
+    true;
+}
+armPinWinDivide(begin,p,end,index,limit) = {
+    arg = operand(p);
+    // This window only has a fatal trap, never a recoverable return.
+    (arg & 2048) != 0 => 0;
+    rem = (arg & 255) == 37;
+    !rem and (arg & 255) != 47 or p+15 > end or opcode(p+5) != 115 or opcode(p+10) != 115 => 0;
+    both = p >= begin+20 and p+50 <= end and opcode(p-20) == 103 and opcode(p-15) == 103
+        and opcode(p-10) == 103 and opcode(p-5) == 103 and wideIntMate(p-20,arg);
+    each i < 2 {
+        reg = 2*i;
+        a = armPinWinGet(reg);
+        b = armPinWinGet(reg+1);
+        when reg != a { do fpPut(0x2a00_03e0 + a*65536 + reg); }
+        do fpPut(0xb360_7c00 + b*32 + reg);
+    }
+    when (arg & 512) != 0 {
+        do fpPut(0xeb1f_005f);
+        do fpPut(Window.equalFault);
+    }
+    when (arg & 1024) != 0 {
+        do fpPut(0x9280_0004);
+        do fpPut(0xeb04_005f); do fpPut(0x5400_0081);
+        do fpPut(0xd2f0_0004);
+        do fpPut(0xeb04_001f); do fpPut(Window.equalFault);
+    }
+    when arg >= 512 { mem[Window.traps] -> 1; }
+    when (arg & 256) != 0 { do fpPut(0x9ac2_0c01); }
+    when (arg & 256) == 0 { do fpPut(0x9ac2_0801); }
+    when both or rem { do fpPut(0x9b02_8023); }
+    first = { rem => 3; 1; };
+    !armPinWinResult(p,first,index,limit) => 0;
+    !both => p+15;
+    !armPinWinResult(p+35,4-first,index,limit) => 0;
+    p+50;
+}
 armPinWinPlan(begin,end,index,limit) [p=begin,top=0] = {
     // Reserve room for one fully expanded role before staging more.
     mem[DoubleFrame.code:le32] > DoubleFrame.first+3072 => false;
@@ -593,6 +646,11 @@ armPinWinPlan(begin,end,index,limit) [p=begin,top=0] = {
         }
         do armPinWinStack(top-1,top-1,0xffff_ffff);
         next p+5,top;
+    }
+    op == 151 and top == 4 => {
+        resumeAt = armPinWinDivide(begin,p,end,index,limit);
+        resumeAt == 0 => false;
+        next resumeAt,0;
     }
     op == 130 or op == 97 => {
         !armPinWinPair(top,op,arg) => false;
@@ -804,7 +862,9 @@ armPinCycleFlush() = {
     do word32(0x0b00_0000+hi*33);
     word32(0x2a00_03e0+lo*65537);
 }
-// Keep 32 checkpoints with an accumulator, or 64 without one.
+// Use 32 checkpoints with a reduction or 64 without one. A long
+// loop with a deferred wide sum benefits from keeping more prefixes
+// for the final partial period. Its 128 cells occupy 2 KiB.
 // The timestamp is strictly positive. A collision can evict a candidate,
 // but a jump requires equality of the complete word and the index phase.
 // No state or user data survives a new invocation of the loop.
@@ -817,9 +877,10 @@ armPinCycleHead(index,bound,wide) = {
     compact = lo == 0;
     parity = mem[Window.reduction] == 94;
     // W0..W5 are volatile at the back edge. Role frames start at W6.
-    // One 512-byte allocation, restored before the normal exit.
-    // A failed access terminates the process at the usual bounds trap.
-    do word32(0x5280_0400);
+    // Clear in 16-byte pairs. Only the checkpointed path owns this
+    // stack space. A failed access takes the usual terminating trap.
+    pairs = { wide != 0 => 128; 32; };
+    do armLiteral(0,pairs);
     do word32(0xa9bf_7fff);
     do word32(0x7100_0400);
     do word32(0x54ff_ffc1);
@@ -831,16 +892,20 @@ armPinCycleHead(index,bound,wide) = {
     do armLiteral(1,0x9e37_79b1);
     do word32(0x1b01_7c00);
     when compact { do word32(0x531a_7c00); do word32(0x8b20_0fe4); }
-    when !compact { do word32(0x531b_7c00); do word32(0x8b20_13e4); }
+    when !compact {
+        shift = { wide != 0 => 25; 27; };
+        do word32(0x5300_7c00+shift*65536);
+        do word32(0x8b20_13e4);
+    }
     do word32(0x2940_0480);
     emptyAt = position(); do word32(0);
     do word32(0x6b00_003f + state*65536);
     equalAt = position(); do word32(0);
     // Thin the sample as the traversal grows. For index 2^k..2^(k+1)
-    // replace at multiples of 2^(k-4) or 2^(k-6) for the larger
-    // table. Never replace at a different phase.
+    // sample at multiples of 2^(k-b) for b = 4, 6 or 7 depending
+    // on capacity. Never replace at a different phase.
     do word32(0x5ac0_1001 + index*32);
-    mask = { compact => 0x01ff_ffff; 0x07ff_ffff; };
+    mask = { wide != 0 => 0x00ff_ffff; compact => 0x01ff_ffff; 0x07ff_ffff; };
     do armLiteral(0,mask);
     do word32(0x1ac1_2400);
     do word32(0x6a00_001f + index*65536);
@@ -870,7 +935,7 @@ armPinCycleHead(index,bound,wide) = {
     // m <= t. Resume at t+K*P with sum(t)+K*(sum(index)-sum(m)).
     do word32(0x5280_0000+state);
     do word32(0x9100_03e1);
-    cells = { compact => 64; 32; };
+    cells = { compact => 64; pairs; };
     do armLiteral(5,cells);
     search = position();
     do word32(0xb940_0020);
@@ -971,7 +1036,8 @@ armPinWinWrite(index,bound,at,exit) = {
     each i in start/4..(last-wide)/4 {
         w = mem[4*i:le32];
         when w == Window.fault { do word32(0x5400_0002 + ((trapAt -% position()) & 0x1f_fffc)*8); }
-        when w != Window.fault { do word32(w); }
+        when w == Window.equalFault { do word32(0x5400_0000 + ((trapAt -% position()) & 0x1f_fffc)*8); }
+        when w != Window.fault and w != Window.equalFault { do word32(w); }
     }
     when side != 0 { do word32(0); }
     do word32(0x1100_0400 + index*33);
@@ -982,7 +1048,8 @@ armPinWinWrite(index,bound,at,exit) = {
         do word32(0x7200_001f + (bits-1)*1024 + index*32);
         do word32(0x5500_0001 - (position()-loopAt)*8);
         do word32(0x1800_0000 - (position()-anchor)/4);
-        do word32(0x9108_03ff);
+        restore = { wide != 0 => 0x9120_03ff; 0x9108_03ff; };
+        do word32(restore);
         when wide != 0 { do armPinCycleFlush(); }
     }
     when clipped {

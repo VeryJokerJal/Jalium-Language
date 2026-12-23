@@ -80,10 +80,17 @@ if ($Action -ne 'asm' -and ([Text.Encoding]::ASCII.GetString($source) -cmatch 'S
         $tag = "S$($package.Length)`n"
     } finally { $request.Dispose() }
 }
-if ($Action -ne 'asm' -and [IO.File]::Exists($DirectCompiler)) {
-    $result = Invoke-JaliumCompiler $source $tag
-} else {
-    $result = Invoke-JaliumMachine ([IO.File]::ReadAllBytes($Compiler)) $source $tag
+try {
+    if ($Action -ne 'asm' -and [IO.File]::Exists($DirectCompiler)) {
+        $result = Invoke-JaliumCompiler $source $tag
+    } else {
+        $result = Invoke-JaliumMachine ([IO.File]::ReadAllBytes($Compiler)) $source $tag
+    }
+} catch {
+    $detail = $_.Exception.Data
+    if (!$detail.Contains('JaliumExitCode')) { throw }
+    [Console]::Error.Write([string]$detail['JaliumDiagnostic'])
+    exit ([int]$detail['JaliumExitCode'])
 }
 if ($Action -ne 'check') {
     if (!$OutputPath) { throw 'Specify -o PATH for a new file.' }

@@ -205,7 +205,9 @@ chainItem(at, arg, row, first, width) = {
         mem[row + 12 + 4 * i:le32] -> step;
     }
     // Only the first literal of the entire group may have an incoming edge.
-    each i < (last - at) / 5 + 1 { mem[labelBase() + 4 + at + 5 * i] == 1 => 0; }
+    when labelBase() != 0 {
+        each i < (last - at) / 5 + 1 { mem[labelBase() + 4 + at + 5 * i] == 1 => 0; }
+    }
     mem[Chain.used:le32] -> used;
     mem[Chain.slot:le32] -> slotNo;
     mem[row:le32] -> op;
@@ -744,6 +746,11 @@ resEditRun(at, frame, base, arg, fuel) = {
     do chainInitial(start, width);
     mem[Chain.used:le32] -> 0;
     mem[Chain.rows:le32] -> 0;
+    // Walk the actual path with known receiver cells. There is no
+    // backend label map during this proof. In particular the storage
+    // returned by sessionLabels can still hold an older build.
+    savedLabels = labelBase();
+    mem[504:le32] -> 0;
     end [p = at, row = Chain.start] = {
         row == Chain.limit => p;
         q = chainItem(p, arg, row, first, width);
@@ -752,7 +759,9 @@ resEditRun(at, frame, base, arg, fuel) = {
         next q, row + Chain.rowSize;
     };
     rows = mem[Chain.rows:le32];
-    rows < 4 or (end - at) / 5 > fuel or !armDeadReceiver(end - 5, first, width) => 0;
+    ok = rows >= 4 and (end - at) / 5 <= fuel and armDeadReceiver(end - 5, first, width);
+    mem[504:le32] -> savedLabels;
+    !ok => 0;
     !chainPrepareTable(rows, first) => 0;
     isWasm() and mem[Chain.status:le32] > (operand(frame) & 255) => 0;
     data = resLocal(base, mem[Chain.slot:le32]);

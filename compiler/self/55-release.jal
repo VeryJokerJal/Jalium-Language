@@ -373,12 +373,78 @@ linkShared() = {
     0;
 }
 
+// An independent byte stream can replace parsing and formatting calls
+// together. A 256-row native table is worthwhile at a smaller code size.
+scalarCandidate(start,size) = {
+    size >= 4096 or size >= 2048 and scanOp(start,1,114,0);
+}
 releaseImage() = {
     releaseByteImage() != 0 => 0;
-    reduced = directory() != 0 and resShared();
+    scalar = scalarCandidate(entry(),here()) and releaseSteps() != 0;
+    // A scalar fold rewrites one region of the entry. Surviving
+    // helpers are now ordinary, fully expanded frames, so they can
+    // still be proved independently, even next to an effectful call.
+    when scalar and here() >= 2560 {
+        tables = mem[8706];
+        do reducePeriodic();
+        mem[8706] -> tables;
+    }
+    reduced = scalar or directory() != 0 and resShared();
     when !reduced and (directory() == 0 or expandLive()) { do reducePeriodic(); }
     linkRelease();
 }
+// Fuse adjacent, exact reads with one EOF guard and one common
+// truncated-record result. Only the beginning of a native top-level
+// entry can qualify. Check every possible edge into the two reads.
+joinRecordReads() = {
+    at = entry()+5;
+    at+120 >= here() or opcode(at) != 105 or opcode(at+5) != 105 or opcode(at+10) != 73
+        or opcode(at+15) != 115 or opcode(at+80) != 105 or opcode(at+85) != 105 or opcode(at+90) != 73 => 0;
+    a = operand(at+10);
+    b = operand(at+90);
+    a >= bufferCount() or b >= bufferCount() or stride(a) != 1 or stride(b) != 1
+        or isList(a) or isList(b) or automatic(a) or automatic(b) => 0;
+    start = operand(at);
+    end = operand(at+5);
+    start2 = operand(at+80);
+    end2 = operand(at+85);
+    start >= end or start2 >= end2 or end > bufferSize(a) or end2 > bufferSize(b)
+        or bufferBase(a)+end != bufferBase(b)+start2 => 0;
+    save = operand(at+15);
+    save == 0 or save > 128 or !scanOp(at,4,103,save) or !scanOp(at,5,105,0)
+        or !scanOp(at,6,1,0) or !scanOp(at,7,90,at+50)
+        or opcode(at+40) != 105 or opcode(at+45) != 82
+        or !scanOp(at,10,103,save) or !scanOp(at,11,105,end-start)
+        or !scanOp(at,12,2,0) or !scanOp(at,13,90,at+80)
+        or opcode(at+70) != 105 or opcode(at+75) != 82
+        or !scanOp(at,19,105,end2-start2) or !scanOp(at,20,2,0)
+        or !scanOp(at,21,90,at+120) or !scanOp(at,22,105,operand(at+70))
+        or !scanOp(at,23,82,operand(at+75)) => 0;
+    // A back edge to the first read is harmless. Entering either
+    // check part way through could bypass the length proof.
+    each k in (at+120)/5..frameEnd(entry())/5 {
+        p = 5*k;
+        when opcode(p) == 74 or opcode(p) == 90 {
+            dest = operand(p);
+            dest > at and dest < at+120 => 0;
+        }
+    }
+    // Buffer placement has finished. A checked byte range through
+    // owner 32 covers the two adjacent destinations exactly. Leave
+    // the EOF test and the first short-record exit in place.
+    do fix(at,bufferBase(a)+start);
+    do fix(at+5,bufferBase(b)+end2);
+    do fix(at+10,32);
+    do fix(at+55,end-start+end2-start2);
+    // A later expression can still refer to the first read's count.
+    do fix(at+80,end-start);
+    mem[Layout.instructions+at+85] -> 115;
+    do fix(at+85,save);
+    each k in 18..24 { mem[Layout.instructions+at+5*k] -> 0; }
+    mem[8448:le32] -> mem[8448:le32]-1;
+    0;
+}
+
 linkRelease() = {
     each i < 5 { mem[8448 + 4 * i:le32] -> 0; }
     mem[8388:le32] -> 0;
@@ -407,7 +473,7 @@ linkRelease() = {
                 when (pair >> 8) < 32 { mem[1292 + 16 * (pair >> 8):le32] -> 1; }
                 when (pair & 255) != 32 { mem[1292 + 16 * (pair & 31):le32] -> 1; }
             }
-            when op == 86 or op == 88 or op == 123 or op == 75 or op == 68 or op == 73 or op == 79 or op == 108 or op == 118 or op == 111 or op == 112 {
+            when op == 86 or op == 88 or op == 123 or op == 75 or op == 68 or op == 73 or op == 152 or op == 79 or op == 108 or op == 118 or op == 111 or op == 112 {
                 index = operand(at) & 255;
                 when index < 32 { mem[1292 + 16 * index:le32] -> 1; }
             }
@@ -428,5 +494,6 @@ linkRelease() = {
     do compactBuffers();
     pos != size => stop 70;
     mem[152:le32] -> size;
+    when !isWasm() and mem[8448:le32] > 1 { do joinRecordReads(); }
     0;
 }

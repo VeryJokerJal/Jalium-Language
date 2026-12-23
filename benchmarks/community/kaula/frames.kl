@@ -1,0 +1,32 @@
+// Linux AArch64 / x86-64. Concatenated with one batch program before
+// timing. Handle EINTR (4), truncated frames and partial transfers.
+extern fn read(fd: i32, buf: *u8, n: u64) -> i64
+extern fn write(fd: i32, buf: *u8, n: u64) -> i64
+extern fn _exit(status: i32) void
+extern fn __errno_location() -> *i32
+
+fn receive(data: *u8, size: i64) bool {
+    i64 at = 0
+    while (at < size) {
+        i64 n = read(0, &data[at], as<u64>(size - at))
+        if (n == 0) {
+            if (at == 0) { return false }
+            _exit(65)
+        }
+        if (n < 0) {
+            if (*__errno_location() != 4) { _exit(73) }
+        } else { at = at + n }
+    }
+    return true
+}
+
+fn send_all(data: *u8, size: i64) {
+    i64 at = 0
+    while (at < size) {
+        i64 n = write(1, &data[at], as<u64>(size - at))
+        if (n == 0) { _exit(73) }
+        if (n < 0) {
+            if (*__errno_location() != 4) { _exit(73) }
+        } else { at = at + n }
+    }
+}

@@ -61,13 +61,20 @@ armWindowsIO(op) = {
         do word32(0x54000061); do word32(0x910043ff); do word32(0x14000004);
         armIOError();
     }
+    do armReadFile();
+    do word32(0x7100041f); do word32(0x384107e0);
+    do word32(0x52802001); word32(0x1a810003);
+}
+
+// ReadFile shares its EOF and broken-pipe handling between a
+// single byte and a bounded read. SP+8 receives the byte count.
+armReadFile() = {
     do armImport(104);
     do word32(0x35000180); do armImport(128);
     do word32(0x7101b41f); do word32(0x540000c0); do word32(0x7100981f);
     do word32(0x54000080); do armIOError();
     do word32(0x52800000); do word32(0x14000002);
-    do word32(0xb9400be0); do word32(0x7100041f); do word32(0x384107e0);
-    do word32(0x52802001); word32(0x1a810003);
+    word32(0xb9400be0);
 }
 
 armRead() = {
@@ -546,7 +553,7 @@ armInstruction(op, arg) = {
     op == 75 or op == 68 => armRecord(op, arg);
     op == 72 => { do armPop(); armTrap(71, 0x35000000, 0x34000000); }
     op == 67 => armCopy(arg);
-    op == 73 or op == 79 => armRange(op, arg);
+    op == 73 or op == 79 or op == 152 => armRange(op, arg);
     op == 113 => { do armPop(); armIO(113); }
     op == 65 => {
         inRegisterFrame() => {
@@ -623,9 +630,35 @@ armInterval(op, region) = {
     }
     armIO(op);
 }
+// Both inline reads and shared readers return one u32 in W3.
+armReadResult() = { mem[296:le32] -> 1; 0; }
+// read once uses at most one successful host transfer. Preserve both
+// offsets while restarting an interrupted syscall. An empty span reads
+// nothing, even if stdin is closed.
+armPinOnce(darwin:bool,offset) = {
+    again = position();
+    do word32(0x5280_0000);
+    empty = position();
+    do word32(0);
+    do word32(0x8b20_4261 + offset*65536);
+    do word32(0x2a0a_03e2);
+    when darwin {
+        do word32(0xd280_0070); do word32(0xd400_1001);
+        do word32(0x5400_00c3); do word32(0xf100_101f);
+    }
+    when !darwin {
+        do word32(0xd280_07e8); do word32(0xd400_0001);
+        do word32(0xf100_001f); do word32(0x5400_00ca);
+        do word32(0xb100_101f);
+    }
+    do word32(0x5500_0000 - (position()-again)*8);
+    do word32(0x5280_0920); do armExit();
+    do image32(empty,0x3400_000a + (position()-empty)*8);
+    word32(0x2a00_03e3);
+}
 armIO(op) = {
-    // Both inline reads and shared readers return one u32 in W3.
-    when op == 73 or op == 114 { mem[296:le32] -> 1; }
+    when op == 73 or op == 114 or op == 152 { do armReadResult(); }
+    op == 152 => { isWindows() => armIOBody(op); armPinOnce(isDarwin(),9); }
     !sharedIO(op) => armIOBody(op);
     cell = ioSlot(op);
     site = { mem[283] == 1 => pendingSite(cell + 220); mem[cell:le32]; };
@@ -637,7 +670,7 @@ armIOBody(op) = {
     // X22 cursor, W20 remaining. Reads also retain the original length.
     when isWindows() {
         do word32(0x2a0a03f4);
-        when op == 73 { do word32(0x2a1403f5); }
+        when op != 79 { do word32(0x2a1403f5); }
         do word32(0x8b090276);
     }
     when !isWindows() { do word32(0x8b090269); }
@@ -739,31 +772,34 @@ armPinWin(op, base, index, limit) = {
 }
 armReady(op) = {
     do armTransferLoop(op);
-    when isWindows() and op == 73 { do word32(0x4b1402a3); }
+    when isWindows() and op != 79 { do word32(0x4b1402a3); }
     0;
 }
 armTransferLoop(op) = {
     when isWindows() {
-        when op == 73 { do word32(0x340003f4); }
+        // A single read omits the cursor advance and the back edge.
+        shorter = { op == 152 => 64; 0; };
+        when op != 79 { do word32(0x340003f4 - shorter); }
         when op == 79 { do word32(0x34000334); }
         do word32(0xd10043ff);
-        when op == 73 { do word32(0x12800120); }
+        when op != 79 { do word32(0x12800120); }
         when op == 79 { do word32(0x12800140); }
         do armImport(96); do word32(0xaa0003f7); do word32(0xaa1703e0);
         do word32(0xaa1603e1); do word32(0x2a1403e2); do word32(0x910023e3);
         do word32(0xd2800004);
-        when op == 73 {
+        when op != 79 {
             do armImport(104); do word32(0x35000140); do armImport(128);
-            do word32(0x7101b41f); do word32(0x540001a0); do word32(0x7100981f);
-            do word32(0x54000160);
+            do word32(0x7101b41f); do word32(0x540001a0 - shorter); do word32(0x7100981f);
+            do word32(0x54000160 - shorter);
         }
         when op == 79 {
             do armImport(112); do word32(0x35000080);
         }
         do word32(0x52800920); do armExit(); do word32(0xb9400be0);
-        when op == 73 { do word32(0x340000c0); }
+        when op != 79 { do word32(0x340000c0 - shorter); }
         when op == 79 { do word32(0x34ffff80); }
-        do word32(0x6b14001f); do word32(0x54ffff48); do word32(0x8b0002d6);
+        do word32(0x6b14001f); do word32(0x54ffff48);
+        when op != 152 { do word32(0x8b0002d6); }
         do word32(0x4b000294);
         when op == 73 { do word32(0x35fffd34); }
         when op == 79 { do word32(0x35fffdf4); }
@@ -810,17 +846,17 @@ armBranch(at, targetIR, code) = {
 // a new island so a far bounds check never truncates its displacement.
 // A fallible operation can share one failure return per frame, even
 // when different expressions have different numbers of live operands.
-armOverflowReturn() = {
+armFailureReturn(status) = {
     shape = operand(mem[8472:le32]) >> 8;
     count = shape >> 8;
-    count == 0 => { do armLiteral(0, 75); armReturn(shape); }
+    count == 0 => { do armLiteral(0, status); armReturn(shape); }
     count <= 5 => {
         each i < count { do armLiteral(3 + i, 0); }
-        do armLiteral(3 + count, 75);
+        do armLiteral(3 + count, status);
         armEndSmall(shape);
     }
     each i < count { do word32(0xb81f0fff); }
-    do armLiteral(0, 75);
+    do armLiteral(0, status);
     do armPush();
     armReturnWords(shape);
 }
@@ -834,7 +870,7 @@ armTrap(status, bad, good) = {
     status == 75 => {
         do word32(0);
         mem[slotNo:le32] -> position();
-        do armOverflowReturn();
+        do armFailureReturn(75);
         image32(at, good + (position() - at) * 8);
     }
     do word32(good + 128);
@@ -2375,6 +2411,7 @@ armPinLeafExpr(at,index,depth) = {
 
 armLower(at, op, arg) = {
     op == 150 => { do armPinResidue(arg); mem[296:le32] -> 1; 0; }
+    op == 151 => { depthOut = wideIntArm(arg); mem[296:le32] -> depthOut; 0; }
     op == 149 => {
         depthOut = fpArm(arg);
         mem[296:le32] -> depthOut;
@@ -2528,7 +2565,7 @@ armLower(at, op, arg) = {
         }
     }
     op == 99 => armCall(at, arg);
-    depth == 2 and (op == 73 or op == 79) => {
+    depth == 2 and (op == 73 or op == 79 or op == 152) => {
         mem[296:le32] -> 0;
         armInterval(op, arg);
     }

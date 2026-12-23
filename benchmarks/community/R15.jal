@@ -1,0 +1,22 @@
+buffer data[4096];
+
+main [at = 0] = {
+    n = read into data[at..data.size];
+    n == 0 and at == 0 => 0;
+    n == 0 => 65;
+    end = at + n;
+    end < data.size => next end;
+    each i < 256 {
+        pos = i * 16;
+        a = i64.fromBits(data[pos:le32], data[pos + 4:le32]);
+        b = i64.fromBits(data[pos + 8:le32], data[pos + 12:le32]);
+        q = a / b;
+        r = a % b;
+        data[pos:le32] -> bits(q);
+        data[pos + 4:le32] -> bits(q, 1);
+        data[pos + 8:le32] -> bits(r);
+        data[pos + 12:le32] -> bits(r, 1);
+    }
+    write from data[0..data.size];
+    next 0;
+}

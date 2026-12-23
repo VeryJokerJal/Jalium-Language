@@ -1,0 +1,539 @@
+// Compose a run of scalar calls on one live word. For M a power of
+// two, write x = H + i, H a multiple of M. A checked add with a
+// nonnegative literal can only raise the M-band. XOR by less than M
+// cannot leave it. Hence the final checked H + result[i] has exactly
+// the first trap of the original run, even if result[i] < i.
+//
+// A wrapping-only run obeys the same decomposition modulo 2^32.
+// Never mix a wrapping update with a potentially trapping add.
+//
+// Only straight-line leaf frames with a single nonfallible result
+// qualify. Match complete instructions, never function or input names.
+// This workspace is dead before frame compaction and code emission.
+module Bands {
+    upper = Residue.scratch;
+    bits = upper + 4;
+    count = upper + 8;
+    carryTerm = upper + 12;
+    work = upper + 16;
+    arithmetic = upper + 20;
+    data = Residue.first;
+    terms = data + 4096;
+    limit = 65536;
+}
+
+// A call either stores directly into the same local or copies one
+// temporary back. Record both destinations. A surrounding condition
+// may disappear only when the constant true has exactly this extent.
+updateSite(at,end) = {
+    at+15 > end => 0;
+    guarded = scanOp(at,0,105,1) and opcode(at+5) == 90;
+    p = { guarded => at+10; at; };
+    p+15 > end or opcode(p) != 103 or opcode(p+5) != 99 or opcode(p+10) != 115 => 0;
+    s = operand(p);
+    t = operand(p+10);
+    s == 0 or s > 128 or t == 0 or t > 128 => 0;
+    nextAt = { s == t => p+15; p+25; };
+    nextAt > end or s != t and (!scanOp(p,3,103,t) or !scanOp(p,4,115,s)) => 0;
+    !guarded => nextAt;
+    operand(at+5) != nextAt => 0;
+    !isWasm() => nextAt;
+    nextAt >= end or opcode(nextAt) != 69 => 0;
+    nextAt+5;
+}
+updateBody(at) = { opcode(at) == 105 => at+10; at; }
+updateSlots(at) = {
+    p = updateBody(at);
+    (operand(p) << 8) | operand(p+10);
+}
+
+// Save pairs of addend and mask. Bound the maximum for H=0
+// independently of the actual input. No checked prefix may overflow
+// in the table. Wrapping addition and subtraction can always compose.
+// Cap work even for repeated calls to a long leaf.
+bandTerm(tag,n) = {
+    mem[Bands.work:le32] >= 262144 => false;
+    mem[Bands.work:le32] -> mem[Bands.work:le32]+1;
+    collected = mem[Bands.carryTerm:le32];
+    mode = mem[Bands.arithmetic:le32];
+    tag == 43 or tag == 45 => {
+        n == 0 => true;
+        mode == 141 => false;
+        mem[Bands.arithmetic:le32] -> 43;
+        amount = { tag == 43 => n; 0-%n; };
+        mem[Bands.carryTerm:le32] -> collected+%amount;
+        true;
+    }
+    total = mem[Bands.upper:le32];
+    n > 0xffff_ffff - total => false;
+    mem[Bands.upper:le32] -> total+n;
+    tag == 141 => {
+        n == 0 => true;
+        mode == 43 => false;
+        mem[Bands.arithmetic:le32] -> 141;
+        mem[Bands.carryTerm:le32] -> collected+n;
+        true;
+    }
+    tag != 94 or n > 1023 => false;
+    used = mem[Bands.count:le32];
+    used == Bands.limit => false;
+    at = Bands.terms + 8*used;
+    mem[at:le32] -> collected;
+    mem[at+4:le32] -> n;
+    mem[Bands.carryTerm:le32] -> 0;
+    mem[Bands.bits:le32] -> mem[Bands.bits:le32] | n;
+    mem[Bands.count:le32] -> used+1;
+    true;
+}
+
+// A leaf that contains just one operation can have disappeared in
+// the front end. Its remaining checks, source and destination must
+// still be exactly those of a complete update to this same word.
+// The high half of an odd-length packed pair is an add of zero.
+bandStep(step,apply:bool) = {
+    step == 0 => true;
+    step < 8192 => !apply or bandTerm(43,step);
+    step < 16384 => !apply or bandTerm(45,step-8192);
+    (step & 0xfc00) == 0xa000 and (!apply or bandTerm(94,step & 1023));
+}
+bandPacked(at,end,src,apply:bool) = {
+    at+15 > end or !scanOp(at,0,71,src) or opcode(at+5) != 80 => 0;
+    after [p=at+5] = {
+        p >= end => 0;
+        scanOp(p,0,83,src) => p+5;
+        opcode(p) != 80 => 0;
+        pair = operand(p);
+        !bandStep(pair & 65535,apply) or !bandStep(pair >> 16,apply) => 0;
+        next p+5;
+    };
+    after;
+}
+bandOperator(op) = op == 141 or op == 94 or op == 43 or op == 45;
+bandSource(at) = { opcode(at) == 65 => operand(at) & 255; operand(at); }
+bandWord(at,end,src,apply:bool) = {
+    at >= end => 0;
+    opcode(at) == 65 => {
+        delta = operand(at);
+        (delta & 255) != src or delta >= 0x20_0000 => 0;
+        op = { delta >= 0x10_0000 => 45; 43; };
+        apply and !bandTerm(op,(delta >> 8) & 4095) => 0;
+        at+5;
+    }
+    opcode(at) == 71 => bandPacked(at,end,src,apply);
+    at+10 > end or !scanOp(at,0,103,src) => 0;
+    // XOR by zero may already have collapsed to a self-copy.
+    scanOp(at,1,115,src) => {
+        apply and !bandTerm(141,0) => 0;
+        at+10;
+    }
+    // One assignment can contain several ordered operations. Do not
+    // accept a partial expression, another operand or a different store.
+    finish [p=at+5] = {
+        p+15 > end or opcode(p) != 105 => 0;
+        op = opcode(p+5);
+        !bandOperator(op) or apply and !bandTerm(op,operand(p)) => 0;
+        scanOp(p,2,115,src) => p+15;
+        next p+10;
+    };
+    finish;
+}
+bandBegin(start,first,src) = {
+    begin [p=first] = {
+        p >= start+20 and scanOp(p-5,0,83,src) => {
+            before [q=p-10] = {
+                q > start+5 and opcode(q) == 80 => next q-5;
+                q;
+            };
+            bandPacked(before,p,src,false) != p => p;
+            next before;
+        }
+        p >= start+10 and opcode(p-5) == 65 and bandWord(p-5,p,src,false) == p => next p-5;
+        p < start+15 or !scanOp(p-5,0,115,src) => p;
+        // Walk back over the literal/operator pairs to the initial load.
+        load [q=p-10] = {
+            scanOp(q,0,103,src) => q;
+            q < start+15 or opcode(q-5) != 105 => 0;
+            op = opcode(q);
+            !bandOperator(op) => 0;
+            next q-10;
+        };
+        load == 0 => p;
+        next load;
+    };
+    begin;
+}
+
+// A final inline update doesn't write the temporary of the preceding
+// call. If present, that slot may only be overwritten or unused in
+// the rest of this frame, including the path back into a loop. Check
+// both sides and decline unknown operators with implicit slot reads.
+bandUnused(start,begin,after,end,temp) = {
+    each i in 1..(end-start)/5 {
+        p = start+i*5;
+        when p < begin or p >= after {
+            op = opcode(p);
+            op == 103 and operand(p) == temp => false;
+            op != 99 and op != 100 and op != 103 and op != 115 and op != 105 and op != 114 and op != 119
+                and op != 113 and op != 82 and op != 74 and op != 90
+                and op != 1 and op != 4 and op != 62 and op != 66
+                and op != 78 and op != 69 and op != 85 => false;
+        }
+    }
+    true;
+}
+
+// The longest run can be a few large callees or a sequence of
+// inlined updates. Count the actual operations after opening leaves.
+// last is a bare slot for inline writes, or a source/destination pair
+// once a call has been seen. An expression can consume a call result directly.
+bandStart(start,end) = {
+    best := 0;
+    width := 0;
+    found [at=start+5,begin=0,last=0] = {
+        at+15 > end => best;
+        op = opcode(at);
+        op == 131 => 0;
+        after = updateSite(at,end);
+        when after == 0 and (op == 71 or op == 103 or op == 65) {
+            src = bandSource(at);
+            when src != 0 and src <= 128 {
+                word = bandWord(at,end,src,false);
+                word != 0 => {
+                    last >> 8 == src => next word,begin,last;
+                    first = { last == src => begin; at; };
+                    when word-first > width {
+                        best -> first;
+                        width -> word-first;
+                    }
+                    next word,first,src;
+                }
+                when width == 0 and op == 103 and opcode(at+5) == 99 {
+                    best -> at;
+                    width -> 10;
+                }
+            }
+        }
+        after == 0 => next at+5,0,0;
+        slots = updateSlots(at);
+        first = { slots == last => begin; at; };
+        when after-first > width {
+            best -> first;
+            width -> after-first;
+        }
+        next after,first,slots;
+    };
+    found;
+}
+
+bandLeaf(frame) = {
+    shape = operand(frame);
+    shape != 257 and shape != 256 => false;
+    start = resOpen(frame);
+    end = here();
+    start+15 > end => false;
+    first = { isWasm() and opcode(start+5) == 78 => start+10; start+5; };
+    !scanOp(first,0,103,129) => false;
+    shape == 256 => {
+        result [p=first+5] = {
+            p >= end => false;
+            opcode(p) == 82 => operand(p) == 1;
+            p+10 > end or opcode(p) != 105 or !bandTerm(opcode(p+5),operand(p)) => false;
+            next p+10;
+        };
+        result;
+    }
+    first+10 > end or !scanOp(first,1,115,1) => false;
+    valid [at=first+10] = {
+        at+10 > end => false;
+        scanOp(at,0,103,1) and scanOp(at,1,82,1) => true;
+        after = bandWord(at,end,1,true);
+        after == 0 => false;
+        next after;
+    };
+    valid;
+}
+bandRead(start,begin,end,slots) = {
+    src = slots >> 8;
+    temp = slots & 255;
+    mem[Bands.upper:le32] -> 1023;
+    mem[Bands.arithmetic:le32] -> 0;
+    mem[Bands.carryTerm:le32] -> 0;
+    mem[Bands.count:le32] -> 0;
+    mem[Bands.work:le32] -> 0;
+    mem[Bands.bits:le32] -> 0;
+    mem[Residue.active:le32] -> 0;
+    mem[Residue.baseFrame:le32] -> 0;
+    finish [at=begin,word=false] = {
+        temp == 0 => {
+            frame = operand(at+5);
+            frame >= entry() or opcode(frame) != 70 or !bandLeaf(frame) => 0;
+            at+10;
+        }
+        when at < end and (opcode(at) == 71 or opcode(at) == 103 or opcode(at) == 65) {
+            wordEnd = bandWord(at,end,src,false);
+            wordEnd != 0 => {
+                bandWord(at,end,src,true) == 0 => 0;
+                next wordEnd,true;
+            }
+        }
+        after = updateSite(at,end);
+        after == 0 or updateSlots(at) != slots => {
+            word and temp != src and !bandUnused(start,begin,at,end,temp) => 0;
+            at;
+        }
+        frame = operand(updateBody(at)+5);
+        frame >= entry() or opcode(frame) != 70 or !bandLeaf(frame) => 0;
+        next after,false;
+    };
+    do resOpen(0);
+    finish;
+}
+
+// Process four independent input residues per pass over the constants.
+bandScan(size,count,extra,resume:bool) = {
+    each i < size/4 {
+        j = i*4;
+        a := j;
+        b := j+1;
+        c := j+2;
+        d := j+3;
+        out = Bands.data + 4*j;
+        when resume {
+            a -> mem[out:le32];
+            b -> mem[out+4:le32];
+            c -> mem[out+8:le32];
+            d -> mem[out+12:le32];
+        }
+        each k < count {
+            p = Bands.terms +% 8*%k;
+            amount = mem[p:le32];
+            flip = mem[p+%4:le32];
+            a -> (a +% amount) ^ flip;
+            b -> (b +% amount) ^ flip;
+            c -> (c +% amount) ^ flip;
+            d -> (d +% amount) ^ flip;
+        }
+        mem[out:le32] -> a+%extra;
+        mem[out+4:le32] -> b+%extra;
+        mem[out+8:le32] -> c+%extra;
+        mem[out+12:le32] -> d+%extra;
+    }
+    0;
+}
+
+// A full cycle costs M rows even when the initial input has a tighter
+// bound. Only look for a period when that work can at least halve the
+// number of pair evaluations. Try one candidate and verify every pair,
+// including any incomplete final cycle. An early collision is a miss.
+bandPeriod(count,rows,m) = {
+    count < 128 or count*rows < 65536 => 0;
+    last = count*rows/(2*m);
+    last < 32 => 0;
+    base = Bands.terms;
+    length [n=32] = {
+        n > last => 0;
+        p = base+%8*%n;
+        mem[p:le32] == mem[base:le32] and mem[p+%4:le32] == mem[base+4:le32] => n;
+        next n+%1;
+    };
+    length == 0 => 0;
+    each i in length+1..count {
+        p = base+%8*%i;
+        q = p-%8*%length;
+        mem[p:le32] != mem[q:le32] or mem[p+%4:le32] != mem[q+%4:le32] => 0;
+    }
+    length;
+}
+
+bandEvaluate(rows,m) = {
+    count = mem[Bands.count:le32];
+    extra = mem[Bands.carryTerm:le32];
+    period = bandPeriod(count,rows,m);
+    period == 0 => bandScan(rows,count,extra,false);
+    // Each prefix preserves H. Compute the complete cycle on every
+    // low residue once. The original global bound also covers every
+    // partial cycle. Store one extra table after the last operand.
+    do bandScan(m,period,0,false);
+    table = Bands.terms+8*count;
+    copy mem[Bands.data..Bands.data+4*m] into mem[table];
+    mask = m-1;
+    high = 0-%m;
+    loops = count/period;
+    each i < rows {
+        x := i;
+        each k < loops {
+            x -> (x & high) +% mem[table+%4*%(x & mask):le32];
+        }
+        mem[Bands.data+4*i:le32] -> x;
+    }
+    bandScan(rows,count%period,extra,true);
+}
+
+// A direct producer, or an early return guarding a copy, can narrow
+// the table. Keep all producers, I/O and control flow. Any edge that
+// bypasses the proof restores the full word-domain transformation.
+bandBound(start,end,begin,slotNo) = {
+    wide = 0xffff_ffff;
+    begin < start+15 => wide;
+    copied = scanOp(begin-5,0,115,slotNo);
+    direct = { copied => resProducerLimit(begin-5); wide; };
+    from := begin-10;
+    bound := direct;
+    skip := 0;
+    repeatInput := 0;
+    when direct < 1024 {
+        op = opcode(from);
+        when op != 114 and op != 108 and op != 105 { from -> from-5; }
+    }
+    when direct >= 1024 {
+        // If v is outside the accepted interval, control must return.
+        // The comparison must use the very same v used by the copy.
+        guardEnd = { copied => begin-10; begin; };
+        guardEnd < start+40 or copied and opcode(guardEnd) != 103 => wide;
+        src = { copied => operand(guardEnd); slotNo; };
+        src == 0 or src > 128 => wide;
+        delta = { isWasm() => 35; 30; };
+        cmp = guardEnd-delta;
+        !scanOp(cmp,0,103,src) or opcode(cmp+5) != 105 or opcode(cmp+15) != 90
+            or opcode(cmp+20) != 105 or opcode(cmp+25) != 82 => wide;
+        operand(cmp+15) != cmp+30 or isWasm() and opcode(cmp+30) != 69 => wide;
+        skip -> cmp+15;
+        from -> cmp;
+        kindOp = opcode(cmp+10);
+        cut = operand(cmp+5);
+        ceiling = {
+            kindOp == 62 => cut;
+            kindOp == 4 and cut > 0 => cut-1;
+            // read returns a byte or the EOF sentinel. The initial
+            // read and every Wasm loop re-entry must supply this slot.
+            kindOp == 1 and cut == 256 and cmp >= start+15 => {
+                looped = isWasm() and opcode(cmp-5) == 78;
+                head = { looped => cmp-15; cmp-10; };
+                head <= start or opcode(head) != 114 or !scanOp(head,1,115,src) => wide;
+                when looped { repeatInput -> src; }
+                from -> head;
+                255;
+            }
+            wide;
+        };
+        ceiling >= 1024 => wide;
+        bound -> ceiling;
+    }
+    each j in 1..(end-start)/5 {
+        p = start+5*j;
+        op = opcode(p);
+        when (op == 74 or op == 90) and p != skip {
+            dest = operand(p);
+            dest > from and dest <= begin => wide;
+        }
+        when repeatInput != 0 and op == 66 {
+            p < start+15 or opcode(p-10) != 114 or !scanOp(p-5,0,115,repeatInput) => wide;
+        }
+    }
+    bound;
+}
+
+bandLoad(slots, size, m, bounded:bool) = {
+    do bandEvaluate(size,m);
+    smallest := 0xffff_ffff;
+    largest := 0;
+    each i < size {
+        value = mem[Bands.data + 4*i:le32];
+        when value < smallest { smallest -> value; }
+        when value > largest { largest -> value; }
+    }
+    half = largest-smallest <= 65535;
+    n = { half => size*2+4; size*4; };
+    base = { half => smallest; 0; };
+    node = textCursor()-n-12;
+    mem[node:le32] -> n;
+    mem[node+8:le32] -> 0;
+    each i < size {
+        v = mem[Bands.data + 4*i:le32] - base;
+        when half {
+            pos = node+11+n-2*i;
+            mem[pos] -> v;
+            mem[pos-1] -> v >> 8;
+        }
+        when !half { do resWord(node,4*i,v); }
+    }
+    when half { do resWord(node,2*size,0); }
+    mem[8392:le32] -> node;
+    mem[8408:le32] -> node-Layout.instructions-5;
+    source = slots >> 8;
+    temp = slots & 255;
+    scale = { half => 1; 2; };
+    do emit(103,source);
+    when !bounded { do emit(105,size-1); do simple(38); }
+    do emit(105,scale); do simple(5); do emit(106,node); do simple(43);
+    do emit(111,0x8020);
+    when half { do emit(105,65535); do simple(38); }
+    when base != 0 { do emit(105,base); do simple(43); }
+    when !bounded {
+        do emit(103,source); do emit(105,0-%size); do simple(38);
+        op = { mem[Bands.arithmetic:le32] == 43 => 43; 141; };
+        do simple(op);
+    }
+    temp == 0 => 0;
+    when temp != source { do emit(115,temp); do emit(103,temp); }
+    emit(115,source);
+}
+
+// Stage a compact entry alongside the untouched original. All branches
+// in the surviving code must map to the prefix, the first update or
+// the suffix. No alternate control flow may enter a removed update.
+// Return zero on failure, one for a combined run or the address
+// of a single replaced callee. All frame addresses start at ten.
+// A private lookup should not leave another live copy of that callee.
+bandEntry(start,end) = {
+    first = bandStart(start,end);
+    first == 0 => 0;
+    // A zero destination leaves its result on the evaluation stack.
+    // A call with an explicit destination may have a preceding run
+    // of inlined updates. An expression may not absorb those writes.
+    slots = {
+        updateSite(first,end) != 0 => updateSlots(first);
+        opcode(first) == 103 and opcode(first+5) == 99 => operand(first) << 8;
+        bandSource(first)*257;
+    };
+    begin = { (slots & 255) == 0 => first; bandBegin(start,first,slots >> 8); };
+    when mem[204] != 0 and mem[328:le32] > Residue.scratch - Layout.image {
+        mem[332:le32] -> 0;
+    }
+    after = bandRead(start,begin,end,slots);
+    after == 0 or after-begin <= 480 and mem[Bands.work:le32] < 128 => 0;
+    bits = mem[Bands.bits:le32];
+    bits == 0 => 0;
+    bound = bandBound(start,end,begin,slots >> 8);
+    // A byte loop can be emitted in one piece even for masks smaller
+    // than 128. Preserve the high part in the row itself in this case.
+    byteLoop = bound == 255 and bits < 128 and mem[Bands.count:le32] >= 64
+        and scanOp(start,1,114,0) and end-after <= 50;
+    size [n=4] = { byteLoop => 256; n > bits => n; next n*2; };
+    rows = { bound < size => (bound+4) & 0xffff_fffc; size; };
+    mem[Bands.count:le32] < rows/4 or end-start-(after-begin) > 64000 => 0;
+    compactAt = here();
+    lo = compactAt+begin-start;
+    mem[152:le32] -> lo;
+    when mem[204] != 0 { mem[332:le32] -> 0; }
+    do bandLoad(slots,rows,size,bound<size);
+    hi = here();
+    base = Layout.instructions;
+    copy mem[base+start..base+begin] into mem[base+compactAt];
+    copy mem[base+after..base+end] into mem[base+hi];
+    mem[152:le32] -> hi+end-after;
+    each j in 1..(here()-compactAt)/5 {
+        p = compactAt+5*j;
+        op = opcode(p);
+        op == 131 => 0;
+        when op == 74 or op == 90 {
+            dest = operand(p);
+            dest < start or dest >= end or dest > begin and dest < after => 0;
+            mapped = { dest <= begin => compactAt+dest-start; hi+dest-after; };
+            do fix(p,mapped);
+        }
+    }
+    (slots & 255) == 0 => operand(first+5);
+    first == begin and updateSite(first,end) == after => operand(updateBody(first)+5);
+    1;
+}

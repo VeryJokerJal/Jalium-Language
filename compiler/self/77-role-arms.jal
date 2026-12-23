@@ -157,6 +157,33 @@ roleArmValue(call,inputs,count,dst,method) [p = method + 5,h = 0] = {
     mem[stackAt - 2] -> 12 + h;
     next p + 5,h - 1;
 }
+// A direct multiply of two arguments is independent of every other
+// arm. Start it before the shorter expressions. Do not move a multiply
+// that reads an expression temporary or change the order inside an arm.
+roleArmSchedule(first,start,i) = {
+    i == 0 or i >= 6 or mem[DoubleFrame.code:le32] != start+4 => 0;
+    op = mem[start:le32];
+    (op & 0xffe0_fc1f) != 0x1b00_7c00 + roleRegister(i) => 0;
+    each j < (start-first)/4 {
+        dst = start-4*j;
+        mem[dst:le32] -> mem[dst-4:le32];
+    }
+    mem[first:le32] -> op;
+    0;
+}
+// In an inlined dispatch immediately after a packed list load, bit
+// 32 of the still-live payload register is bit 0 of the tag. Test it
+// directly, in parallel with extraction of the full tag for comparisons.
+roleArmParity(first,tag) = {
+    plain = 0x7200_001f + tag*32;
+    mem[DoubleFrame.stack+39] == 0 or first < DoubleFrame.first+8 => plain;
+    load = mem[first-8:le32];
+    r = load & 31;
+    r < 6 or r >= 9 and r <= 11 or r >= 14 and r <= 17 or r >= 31 or r == tag
+        or (load & 0xffe0_fc00) != 0xf860_7800 or ((load>>16)&31) != r
+        or mem[first-4:le32] != 0xd360_fc00 + r*32 + tag => plain;
+    0xf260_001f + r*32;
+}
 // Pair adjacent results, then pairs of pairs. The final arm is also
 // the default for a tag beyond the last variant.
 roleArmChoose(n,tag) [strideSize = 1] = {
@@ -182,7 +209,7 @@ roleArmChoose(n,tag) [strideSize = 1] = {
             // any tag at or above n.
             shared = strideSize == 1 and i + 2 < n and n > 4;
             when shared and i == 0 {
-                do fpPut(0x7200_001f + tag*32);
+                do fpPut(roleArmParity(mem[DoubleFrame.begin:le32],tag));
             }
             when !shared { do fpPut(0x7100_001f + tag*32 + (i+strideSize)*1024); }
             select = { shared => 0x1a80_0000; 0x1a80_3000; };
@@ -198,6 +225,7 @@ roleArmPlan(frame,shape) = {
     count = shape >> 8;
     tag = operand(frame + 5);
     tag < 129 or tag > 128 + count => false;
+    first = mem[DoubleFrame.code:le32];
     end [at = frame + 5,i = 0] = {
         i >= 8 or at + 10 >= here() => 0;
         branch = at + 20 < here() and opcode(at) == 103 and operand(at) == tag
@@ -213,8 +241,10 @@ roleArmPlan(frame,shape) = {
         call == 0 => 0;
         method = operand(call);
         inputs = (call - start) / 5;
+        codeAt = mem[DoubleFrame.code:le32];
         method >= frame or opcode(method) != 70 or operand(method) != inputs * 256
             or !roleArmValue(call,inputs,count,roleRegister(i),method) => 0;
+        do roleArmSchedule(first,codeAt,i);
         branch and operand(at + 15) != call + 10 => 0;
         branch => next call + 10,i + 1;
         i == 0 or (call + 10 < here() and opcode(call + 10) != 70) => 0;
@@ -222,6 +252,9 @@ roleArmPlan(frame,shape) = {
         call + 10;
     };
     end == 0 => false;
+    // During selection, begin points at the first staged arm. The
+    // caller needs the resume address only after the plan succeeds.
+    mem[DoubleFrame.begin:le32] -> first;
     do roleArmChoose(mem[DoubleFrame.count:le32],roleArmInput(128 + count - tag));
     mem[DoubleFrame.begin:le32] -> end;
     true;

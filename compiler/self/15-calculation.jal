@@ -103,6 +103,106 @@ nmRuntime(x,y,dst,op,words) = {
     each i in words..4 { do simple(100); }
     0;
 }
+// A sub-word integer is stored zero-extended, even when signed. Moving
+// its sign bit to the opposite half of the interval gives the ordinary
+// unsigned ordering. Only spill the right operand if it isn't a literal.
+nmWordCompare(rhs,s,op) = {
+    s < 256 or op == 1 or op == 2 => simple(op);
+    sign = 1 << ((s & 255) - 1);
+    nmLiteral(rhs,here(),s) => {
+        v = operand(rhs);
+        do nmRewind(rhs);
+        v == 0 and op == 60 => { do emit(105,sign); simple(4); }
+        v == 0 and op == 4 => { do emit(105,sign); simple(60); }
+        do emit(105,sign); do simple(94);
+        do emit(105,v ^ sign);
+        simple(op);
+    }
+    tmp = localCount() + 1;
+    do remember(tmp);
+    do emit(115,tmp);
+    do emit(105,sign); do simple(94);
+    do emit(103,tmp);
+    do emit(105,sign); do simple(94);
+    simple(op);
+}
+nmWordMask(width) = {
+    width == 32 => 0;
+    do emit(105,(1 << width) - 1);
+    simple(38);
+}
+// The synthetic zero of -x (or explicit zero of 0-x) is already on
+// the stack. Check MIN before the raw subtraction, including in ? bodies.
+nmWordNeg(width) = {
+    tmp = localCount() + 1;
+    do remember(tmp);
+    do emit(115,tmp);
+    do emit(103,tmp); do emit(105,1 << (width-1)); do simple(1);
+    do emit(105,75); do simple(42); do nmStatus(tmp+1);
+    do emit(103,tmp); do simple(45);
+    nmWordMask(width);
+}
+nmWord(start,rhs,x,y,op) = {
+    width = y & 255;
+    width > 32 or y >= 512 or op == 0 => false;
+    op == 14 and y >= 256 => { do nmWordNeg(width); true; }
+    x != y => false;
+    nComparison(op) => { do nmWordCompare(rhs,y,op); true; }
+    op == 45 and y >= 256 and nmLiteral(start,rhs,x) and operand(start) == 0
+        => { do nmWordNeg(width); true; }
+    op == 38 or op == 94 or op == 124 => { do simple(op); true; }
+    op < 11 or op > 13 => false;
+    action = { op == 11 => 43; op == 12 => 45; 42; };
+    do simple(action);
+    do nmWordMask(width);
+    true;
+}
+// Check before entering the hardware instruction. All native targets and
+// Wasm then agree for /0, MIN/-1 and MIN%-1. Loading both inputs once is
+// important for calls with side effects and for short-circuit expressions.
+nmDivision(rhs,s,op) = {
+    known = nmLiteral(rhs,here(),s);
+    divisor = { known => nmLoad(rhs,s); nSmall(0); };
+    zero = !known or (divisor.a | divisor.b) == 0;
+    overflow = s == 320 and (!known or (divisor.a & divisor.b) == 0xffff_ffff);
+    when zero or overflow {
+        mode = nmGuardMode();
+        mode != 0 => {
+            checks = nFlag(zero)*512 + nFlag(overflow)*1024 + (mode-1)*2048;
+            do emit(151,checks | (s & 256) | op);
+            true;
+        }
+        first = localCount()+1;
+        first > 123 => false;
+        do remember(first+3);
+        each i < 4 { do emit(115,first+3-i); }
+        when zero {
+            do emit(103,first+2); do emit(103,first+3); do simple(124);
+            do emit(105,0); do simple(1);
+            do emit(105,76); do simple(42); do nmStatus(first+4);
+        }
+        when overflow {
+            do emit(103,first); do emit(103,first+1);
+            do emit(105,0x8000_0000); do simple(94); do simple(124);
+            when !known {
+                do emit(103,first+2); do emit(103,first+3); do simple(38);
+                do emit(105,0xffff_ffff); do simple(94); do simple(124);
+            }
+            do emit(105,0); do simple(1);
+            do emit(105,75); do simple(42); do nmStatus(first+4);
+        }
+        each i < 4 { do emit(103,first+i); }
+    }
+    do emit(151,(s & 256) | op);
+    true;
+}
+nmDoubleWord(rhs,s,op) = {
+    s != 64 and s != 320 or op == 0 => false;
+    op == 47 or op == 37 => nmDivision(rhs,s,op);
+    !nComparison(op) => false;
+    do emit(151,(s & 256) | op);
+    true;
+}
 nmOperation(start,rhs,lt,rt,op,line,cast) = {
     x = nmShape(lt);
     y = nmShape(rt);
@@ -119,6 +219,8 @@ nmOperation(start,rhs,lt,rt,op,line,cast) = {
         do nmPush(nValue(r),out);
         t;
     }
+    nmWord(start,rhs,x,y,op) => t;
+    x == y and nmDoubleWord(rhs,x,op) => t;
     // An ordinary binary float has no integer failure result. Preserve
     // the public low-word-first representation across the operation.
     when dst == 544 or dst == 576 {
@@ -176,6 +278,7 @@ nmCoerce(start,expected,actual,line) = {
     expected == actual => actual;
     dst = nmShape(expected);
     src = nmShape(actual);
+    dst == 32 and src > 32 and src < 512 => failWordConversion();
     nmJoin(src,dst,43) != dst => failType();
     nmOperation(start,here(),actual,1,0,line,dst);
 }

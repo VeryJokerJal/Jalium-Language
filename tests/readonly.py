@@ -7,6 +7,7 @@ run a benchmark under the same denial. This does not trace filesystem events.
 """
 from hashlib import sha256
 from pathlib import Path
+import json
 import os
 import platform
 import struct
@@ -31,7 +32,7 @@ def match(actual, expected, path):
         raise ValueError("output mismatch for " + str(path))
 
 
-def compare_sessions(example, old, new, source=None):
+def compare_sessions(example, old, new, source=None, header=b""):
     if source is None:
         source = (ROOT / "examples" / (example + ".jal")).read_bytes()
     at = source.index(old)
@@ -39,11 +40,12 @@ def compare_sessions(example, old, new, source=None):
     update = b"+" + struct.pack("<III", at, len(old), len(new)) + new
     checked = 0
     for tag in (b"m", b"d", b"a", b"l", b"w", b"v", b"b", b"j"):
-        original = run("./bin/jalc", data=tag + source)
-        edited = run("./bin/jalc", data=tag + revised)
+        original = run("./bin/jalc", data=header + tag + source)
+        edited = run("./bin/jalc", data=header + tag + revised)
         if not original or not edited or original == edited:
             raise ValueError("missing or stale object code for " + repr(tag))
-        transcript = b"@" + tag + struct.pack("<I", len(source)) + source + update + b"=Q"
+        transcript = (b"@" + header + tag + struct.pack("<I", len(source)) + source
+                      + header + update + b"=Q")
         out = run("./bin/jalc", data=transcript)
         for number, expected in enumerate((original, edited, edited)):
             marker, size, _, _, mode = struct.unpack_from("<cIIIB", out)
@@ -55,6 +57,59 @@ def compare_sessions(example, old, new, source=None):
         if out:
             raise ValueError("unexpected bytes after session")
     print("ok  initial, edited and repeated", example, "images", checked)
+
+
+def compare_community():
+    # No compiler output path is granted. Even the final images travel
+    # through stdout and the overflow check must fail with exit 65.
+    folder = ROOT / "tests" / "community"
+    specs = json.loads((folder / "expected.json").read_text())
+    tasks = [(folder / (key + ".jal"), "diagnostic" in test) for key, test in specs.items()]
+    for name in ("R07", "R08", "R15", "R15-stream", "decimal"):
+        tasks.append((ROOT / "benchmarks" / "community" / (name + ".jal"), False))
+    count = 0
+    for path, error in tasks:
+        source = path.read_bytes()
+        for tag in (b"m", b"d", b"a", b"l", b"w", b"v", b"b", b"j"):
+            for mode in (b"", b"R"):
+                image = run("./bin/jalc", data=mode + tag + source, status=65 if error else 0)
+                if error:
+                    match(image, b"Jalium line 2: integer overflow\n", path)
+                elif not image:
+                    raise ValueError("missing image for " + str(path))
+                count += 1
+    print("ok ", count, "read-only community compilations, including expected rejections", flush=True)
+
+
+def compare_scale():
+    # Keep source generation outside the compiler process. A group
+    # import must preserve the full program, also after an actual edit.
+    sys.path.insert(0, str(ROOT / "benchmarks"))
+    from native_scale import generate, oracle
+    package = (ROOT / "stdlib/Std.jalpkg").read_bytes()
+    header = b"S%d\n" % len(package) + package
+    for n in (100000, 1000000):
+        source = generate("Jalium", n)
+        grouped = b"use Std;\n" + source
+        compare_sessions(f"{n} lines with Std", b"x -> x + 941;", b"x -> x + 942;",
+                         grouped, header)
+        for tag in b"mdalwvbj":
+            goal = b"R" + bytes([tag])
+            plain = run("./bin/jalc", data=goal + source)
+            imported = run("./bin/jalc", data=header + goal + grouped)
+            if not plain:
+                raise ValueError("missing scalar release image")
+            match(imported, plain, f"release {n} {goal!r}")
+            if tag == ord("j"):
+                # Exercise the real system bridge while the source and
+                # script travel only in memory. Include repeated inputs.
+                first, body = plain.split(b"\n", 1)
+                match(first, b"#!/usr/bin/osascript -l JavaScript", "system script")
+                for data in (bytes(range(256)), os.urandom(256)):
+                    actual = run("/usr/bin/osascript", "-l", "JavaScript", "-e",
+                                 body.decode("utf-8"), data=data)
+                    match(actual, oracle(n, data), f"system output {n}")
+        print("ok  read-only release with and without Std", n, "lines, 8 targets, 2 system runs")
 
 
 def main():
@@ -102,6 +157,8 @@ def main():
         match(run("./jal", "run", orders, *options, data=b"+,1,4\r\n+,2,x\n-,1\n?"),
               b"201,6,4\n400,6,4\n204,10,0\n200,10,0\n", "Std orders")
     run("./jal", "check", "examples/conflict.invalid.jal", status=65)
+    compare_scale()
+    compare_community()
     # A changed import must be re-bound even when the target signatures
     # are identical. The candidate library only exists in the input pipe.
     compare_sessions("use", b"use Prices.net", b"use Prices.tax",

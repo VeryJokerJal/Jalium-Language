@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FILES = ("examples/orders/standard.jalproj", "examples/orders/00-stock.jal", "examples/orders/10-orders.jal",
          "examples/orders/standard/entry.jal", "examples/orders/standard/storage.jal",
          "web/console.mjs", "web/tcp.mjs", "web/system.mjs", "examples/standard/system/main.jal", "examples/standard/data/main.jal", "examples/standard/compat/console.jal",
-         "web/session.mjs", "web/wasm-transport.mjs", "web/compiler.mjs",
+         "web/session.mjs", "web/wasm-transport.mjs", "web/compiler.mjs", "web/bytes.mjs",
          "web/session-worker.mjs", "tests/web-worker.mjs", "bin/jalc.wasm", "stdlib/Std.jalpkg",
          "examples/checkout.jal", "examples/settlement.jal", "examples/budget.jal", "examples/clip.jal", "examples/pipeline.jal", "examples/pickup.jal", "examples/capacity.jal", "examples/reel.jal")
 PAGE = """<!doctype html><meta charset=utf-8>

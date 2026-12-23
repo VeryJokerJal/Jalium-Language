@@ -339,6 +339,14 @@ storeElement(key, actual) = {
     emit(68, region);
 }
 
+globalRead(id) = {
+    region = bufferOwner(id);
+    do reads(1 << region);
+    do advance();
+    do emit(105,0);
+    readElement(elementKey(region));
+}
+
 rangeLimits() = {
     do need('[');
     do requireInt(expression());
@@ -357,7 +365,7 @@ byteRange(op) = {
     elementType(bufferOwner(id)) != 0 => failByteRangeOnly();
     do rangeLimits();
     when needsRange(id) { do checkedRange(id); }
-    when op == 73 {
+    when op == 73 or op == 152 {
         kind(id) != 4 and !editable(id) => failReadonly();
         do mutateOwner(bufferOwner(id));
     }
@@ -582,6 +590,7 @@ hintedExpression(hint) = {
 numericBits() = {
     do advance();
     do need('(');
+    start = here();
     type = hintedExpression(1);
     type != 1 and (type < 65536 or slot(type) != 8608) => failType();
     index = {
@@ -594,6 +603,7 @@ numericBits() = {
     };
     index >= wordCount(type) => failBadArgs();
     do need(')');
+    nmProject(start,wordCount(type),index) => 1;
     do selectWord(wordCount(type), index);
     1;
 }
@@ -630,6 +640,7 @@ atom() = {
         2;
     }
     t == 40 => {
+        mem[8676:le32] -> hint;
         do advance();
         type = expression();
         do need(')');
@@ -650,6 +661,7 @@ atom() = {
             do advance();
             type;
         }
+        when token() == '(' or token() == '-' { mem[8676:le32] -> hint; }
         start = emit(105, 0);
         type = binary(10);
         bigType(type) => bigBinary(start,1,type,'-');
@@ -657,6 +669,13 @@ atom() = {
         do requireInt(type);
         do sourceOp(start, start + 5, 45, line);
         1;
+    }
+    t == '~' => {
+        targetHint = { hint == 0 => 1; hint; };
+        mem[8676:le32] -> targetHint;
+        do advance();
+        start = here();
+        nmNot(start,binary(10));
     }
     t == 33 => {
         do advance();
@@ -670,6 +689,12 @@ atom() = {
         do effectCheck();
         do advance();
         token() == '(' => failReadForm();
+        word4(token(), le"once") and kind(token()) == 0 => {
+            do advance();
+            !word4(token(), le"into") or kind(token()) != 0 => failReadOnce();
+            do byteRange(152);
+            1;
+        }
         word4(token(), le"into") and kind(token()) == 0 => { do byteRange(73); 1; }
         do simple(114);
         1;
@@ -688,6 +713,15 @@ atom() = {
         nmOperation(start,here(),type,1,0,line,cast);
     }
     shape = literalShape(t);
+    shape >= 1024 => {
+        valueType = openParts(shape);
+        each i < flags(valueType) {
+            when i != 0 { do need(','); }
+            do requireInt(expression());
+        }
+        do need(')');
+        valueType;
+    }
     shape != 0 => emitNumeric(numericLiteral(shape), 0);
     word4(t, le"bits") and kind(t) == 0 and mem[gap(cursor(), false)] == '(' => numericBits();
     id = referenceName();
@@ -696,6 +730,8 @@ atom() = {
     type == 13 or type == 18 => constructRecord(id);
     type == 19 => constructRole(id);
     type == 21 => emitNumeric(flags(id), slot(id));
+    type == 22 => globalRead(id);
+    type == 23 => failLabel();
     type == 16 and hint != 0 and flags(id) == 1 => {
         result = nmReadInt(hint,false,false,slot(id),false);
         do advance(); result;

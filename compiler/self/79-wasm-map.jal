@@ -1,0 +1,169 @@
+// Optional in-memory entry for a total byte stream. The ordinary
+// env.read, env.write and main entry points retain their scalar ABI.
+// A number is emitted by the recursive decimal helper followed by LF.
+// Verify that entire helper, including its back edge and return value.
+wasmMapDigits() = {
+    p = 10;
+    entry() == 105 and scanOp(p,0,70,256) and scanOp(p,1,103,129)
+        and scanOp(p,2,105,10) and scanOp(p,3,4,0) and scanOp(p,4,90,p+50)
+        and scanOp(p,5,103,129) and scanOp(p,6,105,10) and scanOp(p,7,47,0)
+        and scanOp(p,8,99,p) and scanOp(p,9,100,0) and scanOp(p,10,69,0)
+        and scanOp(p,11,103,129) and scanOp(p,12,105,10) and scanOp(p,13,37,0)
+        and scanOp(p,14,105,48) and scanOp(p,15,43,0) and scanOp(p,16,119,0)
+        and scanOp(p,17,105,0) and scanOp(p,18,82,1);
+}
+// Return the first lookup instruction. No buffer, other reachable
+// frame, secondary read, stateful action, or alternate exit is allowed.
+wasmMapPlan() = {
+    target() != 98 or !isRelease() or directory() != 0 or codeOrigin() != 0
+        or systemUsed() != 0 or tcpUsed() != 0 or mem[1144:le32] != 0
+        or textBase() != 0 or capacity() != textBytes()
+        or textBytes() != 516 and textBytes() != 1024
+        or textHead() != textCursor() or textHead() == Layout.image
+        or mem[textHead():le32] != textBytes() => 0;
+    p = entry();
+    p != 10 and !wasmMapDigits() or here() < p+115 or here() > p+190 => 0;
+    locals = operand(p);
+    locals == 0 or locals > 3 or opcode(p) != 70
+        or !scanOp(p,1,114,0) or !scanOp(p,2,115,1) or !scanOp(p,3,78,0)
+        or !scanOp(p,4,103,1) or !scanOp(p,7,90,p+50)
+        or !scanOp(p,8,105,0) or !scanOp(p,9,82,0) or !scanOp(p,10,69,0) => 0;
+    eof = scanOp(p,5,105,256) and (scanOp(p,6,1,0) or scanOp(p,6,4,0))
+        or scanOp(p,5,105,255) and scanOp(p,6,62,0);
+    !eof or locals > 1 and (!scanOp(p,11,103,1) or !scanOp(p,12,115,2)) => 0;
+    slotNo = { locals == 1 => 1; 2; };
+    lookup = { locals == 1 => p+55; p+65; };
+    out = lineTableEnd(lookup,slotNo,locals);
+    out == 0 => 0;
+    tail = {
+        p == 10 and scanOp(out,0,119,0) => out+5;
+        p == 105 and scanOp(out,0,99,10) and scanOp(out,1,100,0)
+            and scanOp(out,2,105,10) and scanOp(out,3,119,0) => out+20;
+        0;
+    };
+    tail+25 != here() or !scanOp(tail,0,114,0) or !scanOp(tail,1,115,1)
+        or !scanOp(tail,2,66,0) or !scanOp(tail,3,69,0) or !scanOp(tail,4,85,0) => 0;
+    lookup;
+}
+wasmMapInt(n) = { do byte8(65); sleb(n); }
+wasmMapAccess(op,offset) = {
+    do byte8(op); do byte8(0); uleb(offset);
+}
+wasmMapValue(bias,raw:bool) = {
+    half = textBytes() == 516;
+    scale = { half => 1; 2; };
+    do wasmMapInt(scale); do byte8(116);
+    op = { raw => 45; half => 47; 40; };
+    do wasmMapAccess(op,0);
+    when bias != 0 { do wasmMapInt(bias); do byte8(106); }
+    0;
+}
+// Reuse the page that already holds the immutable numeric table.
+// Layout in bytes, all endpoints exclusive
+//   [0,1024) constants, [1024,5120) rows, 5120 ready flag
+//   [8192,12288) input, [16384,61440) output plus store padding
+// Build decimal rows only on the first nonempty batch. The ordinary
+// stream pays no initialization cost. Locals are i, out, value, ptr, len.
+wasmMapPrepare(bias,width) = {
+    variable = width > 256;
+    last = { variable => 14; width-1; };
+    do wasmMapInt(0); do wasmMapAccess(45,5120);
+    do byte8(69); do word16(0x4004);
+    do word16(0x4003);
+    do word16(0x0120); do wasmMapValue(bias,false); do word16(0x0321);
+    // ptr = i * 16 + last. Write LF, then the digits right to left.
+    do word16(0x0120); do wasmMapInt(4); do byte8(116);
+    do wasmMapInt(last); do byte8(106); do word16(0x0422);
+    do wasmMapInt(10); do wasmMapAccess(58,1024);
+    do word16(0x4003);
+    do word16(0x0420); do wasmMapInt(1); do byte8(107); do word16(0x0422);
+    do word16(0x0320); do wasmMapInt(10); do byte8(112);
+    do wasmMapInt(48); do byte8(106); do wasmMapAccess(58,1024);
+    do word16(0x0320); do wasmMapInt(10); do byte8(110); do word16(0x0322);
+    do word16(0x000d); do byte8(11);
+    when variable {
+        do word16(0x0120); do wasmMapInt(4); do byte8(116);
+        do wasmMapInt(15); do byte8(106); do word16(0x0522);
+        do word16(0x0520); do word16(0x0420); do byte8(107); do wasmMapAccess(58,1024);
+    }
+    do word16(0x0120); do wasmMapInt(1); do byte8(106); do word16(0x0122);
+    do wasmMapInt(256); do byte8(73); do word16(0x000d); do byte8(11);
+    do wasmMapInt(0); do wasmMapInt(1); do wasmMapAccess(58,5120);
+    do wasmMapInt(0); do word16(0x0121); byte8(11);
+}
+// The next store overwrites any padding. Only the live count escapes.
+// Keep short fixed rows scalar. Rows with 8 to 10 digits and a newline
+// use a single aligned v128.load and an unaligned v128.store.
+wasmMapRow(width,offset) = {
+    width <= 4 => { do wasmMapAccess(40,1024); wasmMapAccess(54,16384+offset); }
+    width <= 8 => { do wasmMapAccess(41,1024); wasmMapAccess(55,16384+offset); }
+    do byte8(253); do byte8(0); do byte8(4); do uleb(1024);
+    do byte8(253); wasmMapAccess(11,16384+offset);
+}
+// The variable row length sits at byte 15. The first live byte is at
+// 15-len, so even the last row can safely load 12 bytes inside the page.
+wasmMapCopy(width) = {
+    variable = width > 256;
+    do wasmMapInt(4); do byte8(116);
+    when variable {
+        do wasmMapInt(15); do byte8(106); do word16(0x0422);
+        do word16(0x0420); do wasmMapAccess(45,1024); do word16(0x0522);
+        do byte8(107);
+    }
+    do word16(0x0421);
+    do word16(0x0220); do word16(0x0420);
+    when !variable { do wasmMapRow(width,0); }
+    when variable {
+        do wasmMapAccess(41,1024); do wasmMapAccess(55,16384);
+        do word16(0x0220); do word16(0x0420);
+        do wasmMapAccess(40,1032); do wasmMapAccess(54,16392);
+    }
+    do word16(0x0220);
+    when variable { do word16(0x0520); }
+    when !variable { do wasmMapInt(width); }
+    do byte8(106); word16(0x0221);
+}
+// Several complete rows fit in one unrolled group. All source and
+// destination displacements are immediate. Advance each cursor once.
+wasmMapFixed(width,lanes) = {
+    do word16(0x4003);
+    each lane < lanes {
+        do word16(0x0220);
+        do word16(0x0120); do wasmMapAccess(45,8192+lane);
+        do wasmMapInt(4); do byte8(116);
+        do wasmMapRow(width,lane*width);
+    }
+    do word16(0x0220); do wasmMapInt(lanes*width); do byte8(106); do word16(0x0221);
+    do word16(0x0020); do word16(0x0120); do wasmMapInt(lanes); do byte8(106); do word16(0x0122);
+    do byte8(107); do wasmMapInt(lanes); do byte8(79); do word16(0x000d); byte8(11);
+}
+wasmMapBody(lookup) = {
+    raw = entry() == 10;
+    bias = { textBytes() == 516 and opcode(lookup+40) == 105 => operand(lookup+40); 0; };
+    width = { raw => 1; lineRows(bias,false); };
+    body = reserveLength();
+    do byte8(1); do byte8(5); do byte8(127);
+    // jalBatch(n) returns -1 for invalid input lengths, including
+    // negative i32 values. Never accept an address from the host.
+    do word16(0x0020); do wasmMapInt(4096); do byte8(75); do word16(0x4004);
+    do wasmMapInt(0xffff_ffff); do byte8(15); do byte8(11);
+    do word16(0x0020); do byte8(69); do word16(0x4004);
+    do wasmMapInt(0); do byte8(15); do byte8(11);
+    when !raw { do wasmMapPrepare(bias,width); }
+    when !raw and width < 256 {
+        do word16(0x0020); do wasmMapInt(4); do byte8(79); do word16(0x4004);
+        do wasmMapFixed(width,4);
+        do word16(0x0120); do word16(0x0020); do byte8(70); do word16(0x4004);
+        do word16(0x0220); do byte8(15); do byte8(11); do byte8(11);
+    }
+    do word16(0x4003);
+    when raw { do word16(0x0120); }
+    do word16(0x0120); do wasmMapAccess(45,8192);
+    when raw { do wasmMapValue(bias,true); do wasmMapAccess(58,16384); }
+    when !raw { do wasmMapCopy(width); }
+    do word16(0x0120); do wasmMapInt(1); do byte8(106); do word16(0x0122);
+    do word16(0x0020); do byte8(73); do word16(0x000d); do byte8(11);
+    when raw { do word16(0x0120); }
+    when !raw { do word16(0x0220); }
+    do byte8(11); finishLength(body);
+}

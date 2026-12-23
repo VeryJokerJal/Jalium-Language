@@ -55,10 +55,17 @@ node tests/net.mjs
 node tests/stdlib.mjs
 node tests/loopback.mjs --release
 python3 -IB tests/webkit.py
-python3 -IB tests/stdlib-release.py bin/releases/Std2-M13
 ```
 
 - 两个编译器在八个目标上生成开发和发布程序。六个原生目标的指令测试注入短写、暂不可写和截断，并检查句柄清理。macOS ARM64、macOS 系统脚本和 Node Wasm 实际运行本地 DNS、首次响应截断后重试、慢客户端与有序停服。
 - Linux ARM64 与 x64 在本机容器内运行回环程序，并通过 Docker 内部网络双向访问 HTTP。x64 使用模拟执行。有两个本地镜像时可用 `python3 -IB tests/net-containers.py ARM64_IMAGE X64_IMAGE` 复测。未在两台物理设备、Windows 真机或 Intel Mac 上实测。
 - 本机普通 WebKit 页面支持 JSPI，未提供 TCPSocket 或 TCPServerSocket。测试验证了无监听能力时返回 `System.unsupported`。具备网络能力的 Node 宿主实测了入站和出站。尚未在授权 Direct Sockets 的浏览器内验证。普通网页不会自动获得本机网络权限。
-- [测量记录](stdlib-m13-measurements.json)包含库包与应用摘要、各目标程序大小及本机编译测量。用 `python3 -IB tools/release-stdlib.py 新目录` 生成离线包。各归档附 SHA256SUMS。
+[历史记录](stdlib-m13-measurements.json)固定了原 M13 库包和应用摘要。当前源码使用整组导入，先保留本次测量，再用同一份记录生成和验证离线包。分发目录须为新目录。未传 `--measurements` 时仍检查历史记录。
+
+```sh
+python3 -IB tools/measure-stdlib.py > Std2-report.json
+python3 -IB tools/release-stdlib.py Std2-dist --measurements Std2-report.json
+python3 -IB tests/stdlib-release.py Std2-dist --measurements Std2-report.json
+```
+
+离线包附带完整测量记录和 SHA256SUMS。复验时核对库包与 24 份程序的摘要，解压后再从示例源码独立构建，逐一比较完整文件。

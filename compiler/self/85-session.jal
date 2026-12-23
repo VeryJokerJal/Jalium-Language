@@ -175,6 +175,22 @@ bodyFits(n,bytes) = {
     };
     matched;
 }
+// A literal that used to match the reference can grow the packed
+// difference stream by one word. Leave one zero XOR in a new session
+// frame. Consume it on growth or put it back on shrinkage. Keep the
+// twofold compression bound. No payload record becomes machine code.
+deltaRoom(index,limit) = {
+    index < mem[232:le32] => {
+        end = bodyEnd(oldEntry(index));
+        when here() < end and end <= here()+10 and end <= limit {
+            do emit(0,0);
+            when here() < end { do emit(0,0); }
+        }
+        0;
+    }
+    when here()+5 <= limit { do emit(0,0); }
+    0;
+}
 shareBody(frame, index) = {
     here() - frame < 640 => 0;
     !stackShape(operand(frame)) and registerKind(frame) != 0 => 0;
@@ -196,6 +212,7 @@ shareBody(frame, index) = {
                     mem[152:le32] -> frame + 5;
                     header = simple(131);
                     do saveChanges(n);
+                    when mem[204] != 0 { do deltaRoom(index,frame+(bodyEnd(base)-start)/2); }
                     do fix(header, (((here() - header - 5) / 5) << 16) + ref);
                     3;
                 }
@@ -632,7 +649,8 @@ sessionEdit() = {
         edit == 0xffff_fffe and (!plainFields(at, n) or fieldSeparators(at, n) != commas) => 0xffff_ffff;
         edit;
     };
-    resetSession(target(), size - removed + n, selected, at, n -% removed);
+    do resetSession(target(), size - removed + n, selected, at, n -% removed);
+    at + n;
 }
 sessionSource(cmd) = {
     cmd == '+' => sessionEdit();
@@ -876,17 +894,29 @@ tryImage() = {
     item = oldEntry(editIndex());
     patchBody(mem[item + 12:le32], mem[item + 16:le32], directory() + Layout.patchStart);
 }
-// A session retains the original source, directories and JIR. The
-// compact program and its labels temporarily occupy two 68 KiB spans
-// (64 KiB plus at most eight 165-byte bodies and one cycle helper).
-// Preserve both spans and the original entry below the new literals.
+// Keep the entire source and the pre-link instructions available for
+// later edits. The end of the instruction window has 256 KiB free.
+// Up to eight 165-byte stubs can still be appended before compaction.
+// Keep the compact labels here too, outside the original instructions.
 module Preview {
-    prefix = 2 * 68 * 1024;
     backup = Layout.image - 256 * 1024;
-    savedEntry = backup + prefix;
+    savedSize = backup + 2048;
+    savedCode = savedSize + 4;
+    labels = savedCode + 68 * 1024;
+    savedEntry = labels + 68 * 1024;
 }
-devKeep(start, end) = {
-    copy mem[Layout.instructions..Layout.instructions + Preview.prefix] into mem[Preview.backup];
+devLabels() = { mem[504:le32] -> Preview.labels; 0; }
+devKeep(start, end, count) = {
+    // resCollectFrames permits at most 64 KiB including the header.
+    // The selected stubs are in this list too. The only later growth
+    // is a cycle helper (under 512 bytes). Ordinary linking shrinks it.
+    n := 10 + 512;
+    each i < count {
+        item = Residue.frames + i*8;
+        n -> n + mem[item+4:le32] - mem[item:le32];
+    }
+    mem[Preview.savedSize:le32] -> n;
+    copy mem[Layout.instructions..Layout.instructions + n] into mem[Preview.savedCode];
     copy mem[Layout.instructions + start..Layout.instructions + end] into mem[Preview.savedEntry];
     0;
 }
@@ -936,32 +966,27 @@ devLinear(start,end,limit) = {
         at > end or here()-limit > 65000 => 0;
         op = opcode(at);
         guarded = op == 105 and operand(at) == 1 and at+25 <= end and opcode(at+5) == 90;
-        body = { guarded => at+10; at; };
-        when body+15 <= end and opcode(body) == 103 and opcode(body+5) == 99 and opcode(body+10) == 115 {
-            slotNo = operand(body);
-            temp = operand(body+10);
-            relay = temp != slotNo;
-            after = { relay => body+25; body+15; };
-            when slotNo > 0 and slotNo <= 128 and temp > 0 and temp <= 128 and after <= end
-                and (!relay or scanOp(body,3,103,temp) and scanOp(body,4,115,slotNo))
-                and (!guarded or operand(at+5) == after and (!isWasm() or after < end and opcode(after) == 69)) {
-                step = devStep(operand(body+5),limit);
-                step != 0 => {
-                    nextAt = { guarded and isWasm() => after+5; after; };
-                    kindOp = opcode(step+5);
-                    amount = operand(step);
-                    tag = kindOp*65536+slotNo*256+temp;
-                    previous == tag and devJoin(kindOp,operand(last),amount) => {
-                        do fix(last,devAmount(kindOp,operand(last),amount));
-                        next nextAt,tag,last,joins+1;
-                    }
-                    do emit(103,slotNo);
-                    arg = emit(105,amount);
-                    do simple(kindOp);
-                    when relay { do emit(115,temp); do emit(103,temp); }
-                    do emit(115,slotNo);
-                    next nextAt,tag,arg,joins;
+        nextAt = updateSite(at,end);
+        when nextAt != 0 {
+            body = updateBody(at);
+            step = devStep(operand(body+5),limit);
+            step != 0 => {
+                slots = updateSlots(at);
+                slotNo = slots >> 8;
+                temp = slots & 255;
+                kindOp = opcode(step+5);
+                amount = operand(step);
+                tag = kindOp*65536+slots;
+                previous == tag and devJoin(kindOp,operand(last),amount) => {
+                    do fix(last,devAmount(kindOp,operand(last),amount));
+                    next nextAt,tag,last,joins+1;
                 }
+                do emit(103,slotNo);
+                arg = emit(105,amount);
+                do simple(kindOp);
+                when slotNo != temp { do emit(115,temp); do emit(103,temp); }
+                do emit(115,slotNo);
+                next nextAt,tag,arg,joins;
             }
         }
         guarded or op == 90 or op == 74 or op == 131 => 0;
@@ -970,16 +995,48 @@ devLinear(start,end,limit) = {
     };
     result;
 }
-devSteps(start,end) = {
+// Declarations in unused package functions must not reserve host
+// services or prevent the new lookup table from using its own register.
+// Return 2 to decline, 1 for ordinary text, 0 for tables only.
+// The staged graph includes every reachable helper. Let the ordinary
+// proof share a single body if a second caller still needs this frame.
+scalarResources(count,replaced) = {
+    table = textCursor();
+    kindOfText := 0;
+    each i < count {
+        item = Residue.frames + i*8;
+        mem[item:le32] == replaced => 2;
+        each k in mem[item:le32]/5+1..mem[item+4:le32]/5 {
+            at = k*5;
+            op = opcode(at);
+            op == 110 => 2;
+            when op == 107 or op == 109 or op == 106 and operand(at) != table { kindOfText -> 1; }
+        }
+    }
+    kindOfText;
+}
+scalarSteps(start,end) = {
     original = here();
-    // This summary is for large scalar projects only. Leave the
-    // ownership and relocation of buffers to the regular linker.
-    end-start < 640 or bufferCount() != 0 or mem[1144:le32] != 0 or mem[208:le32] != 0
+    // Fixed buffers may belong to unused library functions. The
+    // linker computes their live extents before output matching.
+    end-start < 640 and !scalarCandidate(start,original)
+        or textCursor() < Layout.image - 32*1024 or mem[1144:le32] != 0 or mem[208:le32] != 0
         or original+65536 > mem[8408:le32] or Layout.instructions+original+65536 > Preview.backup => false;
     // Do not stage in a previous session's patchable label window.
     mem[204] != 0 and labelBase() >= Layout.instructions
         and Layout.instructions+original+65536 > labelBase()+codeOrigin() => false;
-    joined = devLinear(start,end,original);
+    cursorBefore = textCursor();
+    limitBefore = mem[8408:le32];
+    replaced = bandEntry(start,end);
+    bands = replaced != 0;
+    joined = {
+        bands => 1;
+        mem[152:le32] -> original;
+        mem[8392:le32] -> cursorBefore;
+        mem[8408:le32] -> limitBefore;
+        isRelease() or end-start < 640 or bufferCount() != 0 or tcpUsed() != 0 => 0;
+        devLinear(start,end,original);
+    };
     joined == 0 => { mem[152:le32] -> original; false; }
     // Frame collection borrows the image tail even on failure.
     // Rebuild a previous output that extended into that scratch.
@@ -988,25 +1045,29 @@ devSteps(start,end) = {
     }
     mem[168:le32] -> original;
     count = resCollectFrames(0);
-    count == 0 => {
+    usage = scalarResources(count,replaced);
+    count == 0 or usage == 2 => {
         mem[152:le32] -> original;
         mem[168:le32] -> start;
+        mem[8392:le32] -> cursorBefore;
+        mem[8408:le32] -> limitBefore;
         false;
     }
     mem[Pieces.usable] -> 0;
     mem[8706] -> 0;
-    when mem[204] != 0 { do devKeep(start,start); }
+    when mem[204] != 0 { do devKeep(start,start,count); }
     mem[Layout.instructions] -> 99;
     mem[Layout.instructions+5] -> 120;
     do fix(5,0);
-    // resCollectFrames caps the compact graph at 64 KiB. Its
-    // labels share the same protected two spans as resShared.
+    // Use the same separate label workspace as resShared.
     mem[504:le32] -> Layout.image + 10*Layout.MiB;
     mem[252:le32] -> 0;
     do resCompactFrames(count);
-    mem[504:le32] -> Layout.instructions + 68*1024;
+    when bands and usage == 0 and !isWasm() { mem[8706] -> 1; }
+    do devLabels();
     true;
 }
+releaseSteps() = { scalarSteps(entry(),frameEnd(entry())) => 1; 0; }
 // A delta can redirect a call without changing the number of JIR
 // instructions. Patching just that caller is unsafe when the surviving
 // package frames differ. Append their exact offsets and a zero sentinel
@@ -1060,18 +1121,18 @@ devStandard() = {
     0;
 }
 devCompact() = {
-    // Keep the saved prefix (136 KiB), entry (at most 64 KiB),
-    // eight tables (at most 2316 bytes apiece) and an optional
-    // 3084-byte cycle table below the original literal pool.
+    // Leave room above the saved entry for 8 tables (at most 2316
+    // bytes each), a 3084-byte cycle table and up to 32 KiB of literals.
     directory() == 0 or sourceEnd() <= Layout.source + Layout.MiB
         or Layout.instructions + here() > Preview.backup
-        or tcpUsed() != 0 or textCursor() < Layout.image - 32*1024 => false;
+        or textCursor() < Layout.image - 32*1024 => false;
     start = entry();
     end = frameEnd(start);
     saved = directory();
     old = here();
     session = mem[204];
-    linear = devSteps(start,end);
+    linear = scalarSteps(start,end);
+    !linear and tcpUsed() != 0 => false;
     !linear and !resShared() => {
         // Keep the original frame stream and names for subsequent
         // edits. Recheck every group before a new compact image. Mark
@@ -1101,7 +1162,8 @@ devCompact() = {
     }
     do makeImage();
     when session != 0 {
-        copy mem[Preview.backup..Preview.backup + Preview.prefix] into mem[Layout.instructions];
+        n = mem[Preview.savedSize:le32];
+        copy mem[Preview.savedCode..Preview.savedCode + n] into mem[Layout.instructions];
         when !linear { copy mem[Preview.savedEntry..Preview.savedEntry + end - start] into mem[Layout.instructions + start]; }
         mem[152:le32] -> old;
         mem[168:le32] -> start;
@@ -1152,7 +1214,7 @@ sessionReply(reused, mode) = {
     write from mem[1792..1806];
     flushImage();
 }
-// The last 48 KiB of each directory follow the 16 KiB spelling marks.
+// The last 48 KiB follow the 16 KiB spelling marks (A) or import spans (B).
 // Package bodies precede every application function in the instruction
 // stream. A different selection can have exactly the same frame sizes.
 // Compare their ordered byte offsets and canonical owners, not just sizes.
@@ -1216,11 +1278,12 @@ sessionLoop() [prior = mem[1808:le32]] = {
         sameStandard(packageSize);
     };
     action = { cmd == 'S' => read; cmd; };
-    do sessionSource(action);
+    changedEnd = sessionSource(action);
     when !same { do invalidateTail(); }
     when cmd == 'S' {
         mem[8552:le32] -> packageSize;
         mem[8556] -> 1;
+        do stdSpanReset(changedEnd);
     }
     do parseSource();
     when target() != 63 { mem[504:le32] -> sessionLabels(); }

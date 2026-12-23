@@ -159,6 +159,20 @@ repeatAnswer(ctx, depth) = {
     endStatement();
 }
 
+// A label is visible only in its own action suite. Its slot marks the
+// first defer in the block. Branches leave all inner scopes together.
+jumpWord(id) = word4(id,le"jump") and kind(id) == 0 and isLetter(mem[gap(cursor(),false)]);
+jumpTo(ctx,depth) = {
+    do advance();
+    id = identifier();
+    kind(id) != 23 or mem[readSlot(id):le32] != mem[ctx:le32] => failLabel();
+    do advance();
+    do emitCleanups(slot(id));
+    when isWasm() { do emit(66,depth - flags(id)); }
+    when !isWasm() { mem[id + 12:le32] -> emit(74,flags(id)); }
+    endStatement();
+}
+
 parseTail(ctx, depth) = {
     when target()=='Q' {
         prior=mem[ctx+20:le32];
@@ -173,6 +187,7 @@ parseTail(ctx, depth) = {
     word4(token(), le"next") and kind(token()) == 0 => repeatAnswer(ctx, depth);
     word4(token(), le"stop") and kind(token()) == 0 => stopAnswer(ctx);
     word4(token(), le"fail") and kind(token()) == 0 => failureAnswer(ctx);
+    jumpWord(token()) => jumpTo(ctx,depth);
     yieldValue(ctx, depth, rootExpression());
 }
 closeArm(branch) = {
@@ -1556,10 +1571,14 @@ outputLine(newline) = {
         form == 2 => { do textSpan(readText()); emit(79, 32); }
         newline == 0 and word4(token(), le"from") and kind(token()) == 0 => byteRange(79);
         when target()=='Q' { do qContext(3); }
+        when newline == 1 and token() == '-' { mem[8676:le32] -> 1; }
+        start = here();
         type = outputValue();
         type == 5 => writeView();
-        do requireInt(type);
-        newline == 0 => simple(119);
+        newline == 0 => { do requireInt(type); simple(119); }
+        isRelease() and !isWasm() and nmConstantLine(start,type)
+            => { formatted -> true; 0; }
+        type != 1 and !nmPrint(start,type,isWasm()) => { when !isWasm() { formatted -> true; } 0; }
         !isWasm() => {
             // Native decimal output writes the digits and LF as one
             // span. Remember every development site so sessions retain
@@ -1651,6 +1670,39 @@ printSupport() = {
     emit(82, 1);
 }
 
+namedBlock(ctx,depth) = {
+    do advance();
+    name = identifier();
+    kind(name) != 0 => failDuplicate();
+    mem[name + 4:le32] -> 23;
+    mem[name + 8:le32] -> ruleEnd();
+    mem[readSlot(name):le32] -> mem[ctx:le32];
+    do advance();
+    when isWasm() {
+        mem[name + 12:le32] -> depth + 1;
+        do emit(105,1);
+        branch = simple(90);
+        do suite(ctx,depth + 1,1);
+        do closeArm(branch);
+    }
+    when !isWasm() {
+        mem[name + 12:le32] -> 0;
+        do suite(ctx,depth + 1,1);
+        do patchList(flags(name));
+    }
+    mem[name + 4:le32] -> 0;
+    0;
+}
+globalWrite() = {
+    region = bufferOwner(takeName());
+    do need(7);
+    do emit(105,0);
+    do storeElement(elementKey(region),numericDestination(elementType(region)));
+    do mutateOwner(region);
+    do endStatement();
+    0;
+}
+
 statement(ctx, depth) = {
     when target()=='Q' { do qContext(0); }
     qHole() => qComplete(0);
@@ -1674,6 +1726,7 @@ statement(ctx, depth) = {
     c == '.' and (kind(id) == 4 or kind(id) == 5) => sizeLine(ctx, depth);
     c == '-' and suffix == '>' => {
         kind(id) == 4 => replaceLine(ctx, depth);
+        kind(id) == 22 => globalWrite();
         do changeValues();
         0;
     }
@@ -1688,6 +1741,23 @@ statement(ctx, depth) = {
         word4(id, le"stop") => { do stopAnswer(ctx); 1; }
         word4(id, le"fail") => { do failureAnswer(ctx); 1; }
         name = mem[id:le32];
+        mem[name:le32] == le"labe" and mem[name + 4] == 'l' and !isWord(mem[name + 5])
+            and isLetter(c) => namedBlock(ctx,depth);
+        jumpWord(id) => { do jumpTo(ctx,depth); 0; }
+        mem[name:le32] == le"asse" and mem[name + 4] == 'r' and mem[name + 5] == 't'
+            and !isWord(mem[name + 6]) => {
+            do advance();
+            when target()=='Q' { do qContext(2); }
+            do requireBool(expression());
+            do emit(105,0);
+            do simple(1);
+            skip = simple(90);
+            do emit(105,57);
+            do simple(120);
+            do closeArm(skip);
+            do endStatement();
+            0;
+        }
         mem[name:le32] == le"prin" and mem[name + 4] == 't' and !isWord(mem[name + 5]) => outputLine(1);
         word4(id, le"copy") and c != '(' => { do copyLine(); 0; }
         word4(id, le"when") => whenAction(ctx, depth);
@@ -1949,8 +2019,24 @@ treeSum(frame,wasm:bool) = {
     0;
 }
 
+initializeGlobals() = {
+    do nmUncache();
+    each i < bufferCount() {
+        when (globalMask() & (1 << i)) != 0 {
+            t = elementType(i);
+            v = mem[23156 + 4*i:le32];
+            do emit(105,0);
+            when t < 65536 { do emit(105,v); }
+            when t >= 65536 { do nmPush(nmConst(v,nmShape(t)),nmShape(t)); }
+            do storeElement(elementKey(i),t);
+        }
+    }
+    0;
+}
+
 parseFunction(id) = {
     mem[41216] -> 0;
+    mem[23340:le32] -> 0;
     do storageMember(id);
     do resetCallState();
     mem[206] -> 0;
@@ -1989,6 +2075,7 @@ parseFunction(id) = {
     mem[1196:le32] -> ruleEnd();
     mem[164:le32] -> 0;
     frame = simple(70);
+    when id == 384 and globalMask() != 0 { do initializeGlobals(); }
     ctx = 2048;
     do initResult(ctx, 0, count - hidden);
     mem[ctx + 4:le32] -> hidden;
@@ -2003,6 +2090,7 @@ parseFunction(id) = {
         do functionValue(ctx, result);
         terminator();
     };
+    when mem[23340:le32] > 1 { do nmFinishLine(); }
     when pureFunction(id) { do pureBody(frame); }
     (mem[500:le32] & mem[352:le32]) != 0 => conflict();
     mem[effectSlot(id):le32] -> mem[352:le32];
@@ -2067,6 +2155,7 @@ declarations() [seen = 0] = {
         roleStart(token()) => { do defineRole(); next 1; }
         objectStart(token()) => { do defineObject(); next 1; }
         recordStart(token()) => { do defineRecord(); next 1; }
+        mem[gap(cursor(), false)] == ':' => { do defineGlobal(); next 1; }
         mem[gap(cursor(), false)] == '=' => { do defineConstant(declarationName(token())); next 1; }
     }
     token() == 'M' and currentModule() != 0 => failModuleMain();
@@ -2097,6 +2186,10 @@ parseSource() = {
     do simple(99);
     do simple(120);
     mem[8232:le32] -> 458752;
+    mem[23344:le32] -> 0;
+    mem[23144:le32] -> 0;
+    mem[23148:le32] -> 0;
+    mem[23152:le32] -> 0;
     do ownershipReset();
     do prepareStandard();
     do advance();
@@ -2107,6 +2200,7 @@ parseSource() = {
     entry() == 0 and mem[Layout.cExport] == 0 => failMissing();
     when entry() != 0 { do fix(codeOrigin(), entry()); }
     do printSupport();
+    do nmPrintSupport(isWasm());
     do comparisonSupport();
     do nmSupport();
     checkAllocation();

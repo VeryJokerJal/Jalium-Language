@@ -5,6 +5,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -21,25 +22,33 @@ RUN = r"""
 import {readFileSync} from "node:fs"
 import {machine} from "./tests/isa/host.mjs"
 import {strict as assert} from "node:assert"
-const [target,bytes,expected]=process.argv.slice(1)
-let image=readFileSync(0)
-const input=Buffer.from(bytes,"hex")
-if(target==="macos-system"){
-  const payload=/initWithBase64EncodedStringOptions\("([A-Za-z0-9+/]+=*)",0\)/.exec(image.toString())
-  assert(payload)
-  image=Buffer.from(payload[1],"base64")
-}
-if(target==="wasm32"||target==="macos-system"){
-  const out=[]
-  let index=0
-  const env={read:()=>input[index++]??256, write:n=>out.push(n&255)}
-  const instance=new WebAssembly.Instance(new WebAssembly.Module(image),{env})
-  assert.equal(instance.exports.main(),0)
-  assert.equal(Buffer.from(out).toString(),expected)
-}else{
-  const result=machine(target,image)(input,{chunk:1,maxSteps:30000000})
-  assert.equal(result.status,0)
-  assert.equal(result.stdout.toString(),expected)
+const [target,bytes]=process.argv.slice(1)
+const input=Buffer.from(bytes,"hex"), packet=readFileSync(0)
+assert(packet.length>0)
+for (let pos=0;pos<packet.length;) {
+  const size=packet.readUInt32LE(pos), length=packet.readUInt32LE(pos+4)
+  pos+=8
+  assert(size>0 && pos+size+length<=packet.length)
+  let image=packet.subarray(pos,pos+size)
+  const expected=packet.toString("utf8",pos+size,pos+size+length)
+  pos+=size+length
+  if(target==="macos-system"){
+    const payload=/initWithBase64EncodedStringOptions\("([A-Za-z0-9+/]+=*)",0\)/.exec(image.toString())
+    assert(payload)
+    image=Buffer.from(payload[1],"base64")
+  }
+  if(target==="wasm32"||target==="macos-system"){
+    const out=[]
+    let index=0
+    const env={read:()=>input[index++]??256, write:n=>out.push(n&255)}
+    const instance=new WebAssembly.Instance(new WebAssembly.Module(image),{env})
+    assert.equal(instance.exports.main(),0)
+    assert.equal(Buffer.from(out).toString(),expected)
+  }else{
+    const result=machine(target,image)(input,{chunk:1,maxSteps:30000000})
+    assert.equal(result.status,0)
+    assert.equal(result.stdout.toString(),expected)
+  }
 }
 """
 
@@ -101,7 +110,7 @@ def test(compiler, header, case, target, release, rounds):
             elif image != reference:
                 raise RuntimeError(f"{target} {release=} {key} image differs from explicit imports")
         keys = keys[1:] + keys[:1]
-    execute(target, reference, data, expected)
+    execute(target, data, [(reference, expected)])
     return dict(target=target, release=release, lines=src.count(b"\n"), expected=expected,
                 source_sha256={k: sha256(v).hexdigest() for k, v in units.items()},
                 input_sha256=sha256(data).hexdigest(), image_bytes=len(reference), image_sha256=sha256(reference).hexdigest(),
@@ -109,9 +118,15 @@ def test(compiler, header, case, target, release, rounds):
                 samples=samples)
 
 
-def execute(target, image, data, expected):
-    subprocess.run(["node", "--input-type=module", "-e", RUN, target, data.hex(), expected],
-                   cwd=ROOT, input=image, check=True, timeout=120)
+def execute(target, data, images):
+    packet = bytearray()
+    for image, answer in images:
+        expected = answer.encode()
+        packet.extend(struct.pack("<II", len(image), len(expected)))
+        packet.extend(image)
+        packet.extend(expected)
+    subprocess.run(["node", "--input-type=module", "-e", RUN, target, data.hex()],
+                   cwd=ROOT, input=packet, check=True, timeout=120)
 
 
 def sessions(header, case, target, count):
@@ -120,11 +135,25 @@ def sessions(header, case, target, count):
     _, _, baseline = matrix.build(header + measure.TAGS[target], unit)
     for kind, edit in (("local", measure.local_edits), ("public", measure.project_edits)):
         changes = list(edit(unit, count))
-        session, final, image = matrix.edit_session(
-            target, unit, baseline, ((offset, value) for offset, value, _ in changes), package=header)
-        expected = str(max(5, (int(answer) + changes[-1][2]) & 0xffffffff))
-        execute(target, image, data, expected)
-        yield dict(target=target, kind=kind, lines=unit.count(b"\n"), expected=expected,
+        answers = [str(max(5, (int(answer) + delta) & 0xffffffff)) for _, _, delta in changes]
+        batch = []
+
+        def collect(index, image):
+            # Verify each image outside the timed edit, including intermediate
+            # permutations. Bound the harness memory for long sessions.
+            batch.append((image, answers[index]))
+            if len(batch) == 64:
+                execute(target, data, batch)
+                batch.clear()
+
+        session, final, _ = matrix.edit_session(
+            target, unit, baseline, ((offset, value) for offset, value, _ in changes),
+            package=header, on_edit=collect)
+        if batch:
+            execute(target, data, batch)
+        for event, expected in zip(session["edits"], answers):
+            event["expected"] = expected
+        yield dict(target=target, kind=kind, lines=unit.count(b"\n"), expected=answers[-1],
                    source_sha256=sha256(unit).hexdigest(), final_sha256=sha256(final).hexdigest(),
                    input_sha256=sha256(data).hexdigest(), image_sha256=sha256(baseline).hexdigest(),
                    session=session)

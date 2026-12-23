@@ -205,7 +205,7 @@ wasmScan(root) = {
             do setLabel(at, count);
             count -> count + 1;
         }
-        when op == 149 and operand(at) >= 256 {
+        when op == 151 or op == 149 and operand(at) >= 256 {
             mark = labelBase() + 9 + prior;
             mem[mark] -> mem[mark] | 16;
         }
@@ -224,7 +224,8 @@ wasmScan(root) = {
         // Use the spare byte beside each index so a session may replay
         // this frame without scanning unrelated functions again.
         needed = {
-            op == 73 or op == 67 and (operand(at) & 64) == 0 => 4;
+            op == 73 or op == 152 or op == 67 and (operand(at) & 64) == 0 => 4;
+            op == 151 => 3;
             op == 149 => { operand(at) >= 256 => 3; 1; }
             op == 68 => recordWidth(operand(at)) + 1;
             op == 79 or op == 118 or op == 112 or op >= 141 and op <= 146 => 2;
@@ -239,7 +240,7 @@ wasmScan(root) = {
             scratchAt = labelBase() + 4 + prior;
             when needed > mem[scratchAt] { mem[scratchAt] -> needed; }
         }
-        when op == 114 or op == 73 { mem[260] -> 1; }
+        when op == 114 or op == 73 or op == 152 { mem[260] -> 1; }
         when op == 119 or op == 79 { mem[261] -> 1; }
         when op == 120 { mem[262] -> 1; }
     }
@@ -276,9 +277,11 @@ indexTypes(head) = {
     };
     count;
 }
-wasmTypes(head) = {
+wasmTypes(head,rawBatch:bool) = {
     start = section(1);
-    do uleb(indexTypes(head));
+    total = indexTypes(head);
+    when rawBatch { do uleb(total+1); }
+    when !rawBatch { do uleb(total); }
     do byte8(96); do byte8(0); do byte8(1); do byte8(127);
     when outputImport() != 0 {
         do byte8(96); do byte8(1); do byte8(127); do byte8(0);
@@ -301,6 +304,8 @@ wasmTypes(head) = {
         each j < results { do byte8(127); }
         next tail, index + 1;
     };
+    // Decimal programs already have an (i32) -> i32 formatter.
+    when rawBatch { do word32(0x017f_0160); do byte8(127); }
     finishLength(start);
 }
 wasmImports() = {
@@ -326,15 +331,16 @@ wasmImports() = {
     }
     finishLength(start);
 }
-wasmDeclarations(count,head) = {
+wasmDeclarations(count,head,batch) = {
     functions = section(3);
-    do uleb(count + poolExtra());
+    do uleb(count + poolExtra() + batch);
     each i < poolExtra() { do uleb(i + 1 + outputImport() + tcpUsed()); }
     done [at = head] = {
         at == 0 => 0;
         do uleb(typeIndex(operand(at)));
         next label(at + 5);
     };
+    when batch != 0 { do byte8(2); }
     do finishLength(functions);
     when capacity() != 0 {
         memory = section(5);
@@ -346,15 +352,19 @@ wasmDeclarations(count,head) = {
     }
     do wasmGlobals();
     exports = section(7);
-    expose = tcpUsed() != 0 and capacity() != 0;
+    expose = tcpUsed() != 0 and capacity() != 0 or batch != 0;
     when !expose { do byte8(1); }
-    when expose { do byte8(2); }
+    when expose { do byte8(2+batch); }
     do byte8(4);
     do byte8(109); do byte8(97); do byte8(105); do byte8(110);
     do byte8(0);
     do functionIndex(entry());
     when expose {
         do byte8(6); do word32(le"memo"); do word32(0x00027972);
+    }
+    when batch != 0 {
+        do byte8(8); do word32(le"jalB"); do word32(le"atch");
+        do byte8(0); do uleb(count+wasmImportCount());
     }
     finishLength(exports);
 }
@@ -438,7 +448,7 @@ wasmAccess(at, op, key) = {
 wasmRange(op, region) = {
     temp = mem[272:le32];
     do byte8(33); do uleb(temp + 1);
-    when op == 73 { do byte8(34); do uleb(temp + 2); }
+    when op == 73 or op == 152 { do byte8(34); do uleb(temp + 2); }
     do byte8(33); do uleb(temp);
     do byte8(32); do uleb(temp + 1); do byte8(65); do sleb(bufferSize(region));
     do byte8(75); do byte8(32); do uleb(temp); do byte8(32);
@@ -450,7 +460,7 @@ wasmRangeLoop(op, region, temp) = {
     do byte8(2); do byte8(64); do byte8(3); do byte8(64);
     do byte8(32); do uleb(temp); do byte8(32); do uleb(temp + 1);
     do byte8(70); do byte8(13); do byte8(1);
-    when op == 73 {
+    when op == 73 or op == 152 {
         do byte8(16); do byte8(0); do byte8(34); do uleb(temp + 3);
         do byte8(65); do byte8(128); do byte8(2); do byte8(70);
         do byte8(13); do byte8(1); do byte8(32); do uleb(temp);
@@ -464,8 +474,11 @@ wasmRangeLoop(op, region, temp) = {
     }
     do byte8(32); do uleb(temp); do byte8(65); do byte8(1);
     do byte8(106); do byte8(33); do uleb(temp); do byte8(12);
-    do byte8(0); do byte8(11); do byte8(11);
-    when op == 73 {
+    // The Wasm host exposes a one-byte read. A single transfer exits
+    // the enclosing block after that byte instead of looping.
+    level = { op == 152 => 1; 0; };
+    do byte8(level); do byte8(11); do byte8(11);
+    when op == 73 or op == 152 {
         do byte8(32); do uleb(temp); do byte8(32); do uleb(temp + 2);
         do byte8(107);
     }
@@ -654,6 +667,7 @@ wasmEquation(arg) = {
     byte8(77);
 }
 wasmInstruction(at, op, arg) = {
+    op == 151 => wideIntWasm(arg,mem[272:le32],mem[8692:le32]);
     op == 149 => fpWasm(arg,mem[272:le32],mem[8692:le32]);
     op == 139 => wasmEquation(arg);
     op == 147 => { do byte8(65); do byte8(arg); byte8(120); }
@@ -692,7 +706,7 @@ wasmInstruction(at, op, arg) = {
     op == 75 or op == 68 => wasmRecord(at, op, arg);
     op == 72 => { do byte8(4); do byte8(64); do byte8(0); byte8(11); }
     op == 67 => wasmCopy(arg);
-    op == 73 or op == 79 => wasmRange(op, arg);
+    op == 73 or op == 79 or op == 152 => wasmRange(op, arg);
     op == 70 => wasmFrame(at, arg);
     op == 65 => {
         do wasmLocal(32, arg & 255);
@@ -898,11 +912,13 @@ wasmImage() = {
         do setLabel(root,0); do setLabel(root + 5,entry());
     }
     do preparePool();
-    do wasmTypes(head);
+    lookup = { root == 0 => wasmMapPlan(); 0; };
+    batch = { lookup == 0 => 0; 1; };
+    do wasmTypes(head,lookup != 0 and entry() == 10);
     do wasmImports();
-    do wasmDeclarations(count,head);
+    do wasmDeclarations(count,head,batch);
     code = section(10);
-    do uleb(count + poolExtra());
+    do uleb(count + poolExtra()+batch);
     do poolBodies();
     when root == 0 { do wasmBody(head, here()); }
     when root != 0 {
@@ -910,6 +926,7 @@ wasmImage() = {
         do wasmBody(entry(),here());
     }
     do wasmEndFrame();
+    when batch != 0 { do wasmMapBody(lookup); }
     // Body prefixes have already been accounted for in subsequent labels.
     // Only growth of the enclosing section moves all functions together.
     prior = position();

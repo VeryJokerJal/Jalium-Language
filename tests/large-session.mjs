@@ -161,7 +161,77 @@ async function packedChanges(host) {
   console.log("ok ",host,"dense checked expressions, reference and dependent edits")
 }
 
+// Alternate large and small live entries over the same symbolic object
+// updates. Code, labels, literals and the saved entry use adjacent ranges.
+async function previewSizes(open,t,compile) {
+  const options={stdlib:read("stdlib/Std.jalpkg")}
+  const session=await open(t,options)
+  try {
+    const types=read("examples/reel.jal","utf8").split("main noalloc")[0]
+    let prior=null,small=0,large=0
+    for(const [count,term,extra=0] of [[12,149],[6200,149],[6200,405],[6800,405],
+                                      [12,405],[12,405,1],[12,405],[12,149]]) {
+      let source="use Std;"+types
+      const values=[0,7]
+      for (let i=0;i<39;i++) {
+        const start=i?"step"+(i-1)+"(x)?":"x"
+        source+="step"+i+"(x)?={v:="+start+";r:=Reel(100,15,4,3,15);"
+        for(let j=0;j<24;j++) {
+          const add=i===12&&j===14?term:149
+          source+="edit r.resize(((v+13)&15)+1)?;v->(v^r.count())+"+add+
+                  ";v->v^r.first();v->v^r.available();"
+          for(const k of [0,1]) {
+            const n=((values[k]+13)&15)+1
+            values[k]=((values[k]^n)+add)^(160-4*n)^(60-3*n)
+          }
+        }
+        source+="v;}"
+      }
+      // Include the 1024-byte index and the 12-byte literal header.
+      const message="y".repeat(32*1024-1024-12+extra)
+      source+='main={n=read;when n==0 {write "'+message+'";'+"write 10;".repeat(count)+
+              '}print Math.max(1,step38(n)?);0;}//'+" ".repeat(MiB)
+      let current
+      if(prior===null)current=await session.compile(source)
+      else {
+        let i=0,k=0
+        const common=Math.min(prior.length,source.length)
+        while(i<common && prior[i]===source[i])++i
+        while(i+k<common && prior[prior.length-1-k]===source[source.length-1-k])++k
+        current=await session.edit(i,prior.length-k-i,source.slice(i,source.length-k))
+      }
+      prior=source
+      const data=Buffer.from(current.bytes)
+      assert(data.equals(Buffer.from(compile(source,t,options))),t+" preview workspace")
+      if(!small)small=data.length
+      if(count===6200)large=data.length
+      if(count===6800)assert(data.length>large+10000,t+" expected large-frame fallback")
+      if(extra)assert(data.length>small+10000,t+" expected literal fallback")
+      if(count===12&&!extra)assert(data.length<small+1024,t+" compact entry was lost")
+      const wasm=t==="wasm32"?new WebAssembly.Module(data):null
+      const run=wasm?null:machine(t,data)
+      for(const k of [0,1]){
+        const input=k?7:0
+        const expected=(input?"":message+"\n".repeat(count))+values[k]+"\n"
+        if(wasm){
+          const out=[]
+          const app=new WebAssembly.Instance(wasm,{env:{read:()=>input,write:b=>out.push(b&255)}})
+          assert.equal(app.exports.main(),0)
+          assert(Buffer.from(out).equals(Buffer.from(expected)),t+" preview output")
+        }else{
+          const result=run(Buffer.of(input),{maxSteps:3000000})
+          assert.equal(result.status,0)
+          assert(result.stdout.equals(Buffer.from(expected)),t+" preview output")
+        }
+      }
+    }
+  } finally {await session.close()}
+}
+
 for (const [host,create] of factories) {
+  const open=host==="native"?openNativeSession:(t,options)=>openSession(compiler,t,options)
+  for (const target of ["wasm32","macos-arm64"]) await previewSizes(open,target,compile)
+  console.log("ok ",host,"whole imports, compact labels, live entry and literal limits")
   await packedChanges(host)
   // The package travels in a separate prefix and must not shrink the user's
   // source window. A rejected edit must restore both the source and imports.
@@ -239,6 +309,25 @@ for (const [host,create] of factories) {
       check(await session.edit(normal,0,Buffer.alloc(extra,32)),normalRef,42,"full")
       check(await session.repeat(),normalRef,42,"repeat")
       check(await session.edit(normal,extra,""),normalRef,42,"full")
+    }
+    // A matching literal starts with no correction. A single word of
+    // growth or shrinkage must keep the following functions reusable.
+    {
+      const body=name=>name+"(x)={v:=x;"+"v -> (v ^ 121) + 149;".repeat(64)+"v;}\n"
+      let src=["one","two","three","four","five","six"].map(body).join("")+
+        "main=one(7)+two(5)+six(3);"
+      const at=src.indexOf("149",body("one").length)
+      const expected=(x,first=149)=>{
+        for(let i=0;i<64;i++) x=(x^121)+(i ? 149 : first)
+        return x
+      }
+      await session.compile(src)
+      for (const value of [405,149,405]) {
+        src=src.slice(0,at)+value+src.slice(at+3)
+        const changed=await session.edit(at,3,String(value))
+        assert.equal(changed.reused,changed.functions-1)
+        check(changed,image(src),expected(7)+expected(5,value)+expected(3),"patch")
+      }
     }
     // Exercise more corrections than can fit into a reference's one-byte
     // count. Editing the reference itself must leave all other frames alone.

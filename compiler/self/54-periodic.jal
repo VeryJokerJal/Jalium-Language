@@ -17,6 +17,8 @@ module Residue {
     memo = calls - 68 * 4096;
     limit = memo - 256 * cell;
     budget = 6_000_000;
+    // After the 16 row pointers at scratch+608, before the chain.
+    memoReady = scratch + 672;
     chain = scratch + 768;
     identity = scratch + 1024;
     roots = scratch + 2112;
@@ -742,7 +744,8 @@ resBlendChecked(at, base, slotNo) = {
 }
 // A pure call can recur with the same arguments in a different lane.
 // Index by the callee and every argument word. The hash is only a hint,
-// every hit compares the complete key. The cache lives in consumed input.
+// every hit compares the complete key. The table shares the area used
+// to list call edges. Only the first eligible lookup clears its owners.
 resMemo(frame, shape, top, results) = {
     inputs = (shape >> 8) & 255;
     outputs = 1 + (shape >> 16);
@@ -755,6 +758,10 @@ resMemo(frame, shape, top, results) = {
         span -> span | mask;
     }
     span == 0 => false;
+    when mem[Residue.memoReady] == 0 {
+        each i < 4096 { mem[Residue.memo + 68 * i:le32] -> 0; }
+        mem[Residue.memoReady] -> 1;
+    }
     keys = Residue.scratch + 32;
     each i < 16 { mem[keys + 36 * i:le32] -> frame; }
     each j < inputs {
@@ -1191,7 +1198,7 @@ resEvaluate(root) = {
     maxArg = { mem[Residue.guard] != 0 => 255; mem[Residue.bound:le32]; };
     mem[Residue.upper:le32] -> maxArg;
     mem[Residue.pendingPeak:le32] -> 0;
-    each i < 4096 { mem[Residue.memo + 68 * i:le32] -> 0; }
+    mem[Residue.memoReady] -> 0;
     initial = Residue.first;
     mem[initial:le32] -> 511;
     each i < 256 { mem[initial + 4 + i * 4:le32] -> i; }
@@ -1838,7 +1845,7 @@ resShared() = {
         false;
     }
     when priorText == Layout.image and !isWasm() and tcpUsed() == 0 { mem[8706] -> 1; }
-    when mem[204] != 0 { do devKeep(start, end); }
+    when mem[204] != 0 { do devKeep(start, end, liveCount + count); }
     // Commit all calls at once. Preserve helpers such as the Wasm
     // integer printer. The usual compactor remaps calls and branches.
     each i in 1..(end - start) / 5 {
@@ -1857,7 +1864,7 @@ resShared() = {
     mem[504:le32] -> labels;
     mem[252:le32] -> 0;
     do resCompactFrames(liveCount + count);
-    when mem[204] != 0 { mem[504:le32] -> Layout.instructions + 68 * 1024; }
+    when mem[204] != 0 { do devLabels(); }
     // Only the last proof owns the live lane array. Revisit its loop
     // after removing compressed frames, when every edge is explicit.
     when count == 1 and mem[Residue.repetition] != 0 { do resRepeat(here() - 165); }

@@ -1,0 +1,249 @@
+// Shared front-end lowering. Integers stay low word first. None of the
+// helpers require the optional standard library or signed host arithmetic.
+nmIntegral(type) = {
+    s = nmShape(type);
+    s >= 512 => failType();
+    s;
+}
+// A constant decimal line needs no runtime formatter. Use a 16-byte
+// little-endian magnitude followed by at most 39 digits and one sign.
+// The text pool stores bytes backwards, so no reversal pass is needed.
+nmDecimalDigits(mag:NumQuad) = {
+    (mag.b | mag.c | mag.d) == 0 => {
+        size [x=mag.a,n=0] = {
+            mem[23300+n] -> 48 + (x % 10);
+            x < 10 => n+1;
+            next x/10,n+1;
+        };
+        size;
+    }
+    mem[23284:le32] -> mag.a; mem[23288:le32] -> mag.b;
+    mem[23292:le32] -> mag.c; mem[23296:le32] -> mag.d;
+    digits [k=0] = {
+        carry := 0;
+        more := 0;
+        each j < 16 {
+            at = 23299-j;
+            x = (carry << 8) | mem[at];
+            mem[at] -> x / 10;
+            more -> more | (x / 10);
+            carry -> x % 10;
+        }
+        mem[23300+k] -> 48 + carry;
+        more == 0 => k+1;
+        next k+1;
+    };
+    digits;
+}
+nmConstantLine(start,type) = {
+    s = nmIntegral(type);
+    !nmLiteral(start,here(),s) => {
+        when nmWords(s) == 1 { mem[23340:le32] -> 1; }
+        false;
+    }
+    x = nExtend(nmLoad(start,s),s);
+    negative = s >= 256 and nMinus(x);
+    // A shared decimal formatter costs less than a separate span per
+    // small number. Reserve the first site until all lines are known.
+    !negative and (x.b | x.c | x.d) == 0 => {
+        mem[23340:le32] != 0 => { mem[23340:le32] -> 1; false; }
+        mem[23340:le32] -> start;
+        do nmRewind(start);
+        do emit(105,x.a); do simple(113); do simple(0);
+        true;
+    }
+    n = nmDecimalDigits(nAbs(x,negative));
+    when negative { mem[23300+n] -> 45; }
+    do nmRewind(start);
+    node = nmLineText(n+nFlag(negative));
+    do emit(106,node); do emit(109,node); do emit(79,32);
+    true;
+}
+
+// Discard unused words of a local or literal at the producer. The
+// complete expression must be side-effect free. Calls and buffer reads
+// (including a discarded out-of-bounds word) still run in full.
+nmProject(start,count,index) = {
+    count <= 1 or here() != start+count*5 => false;
+    each i < count {
+        op = opcode(start+i*5);
+        op != 103 and op != 105 => false;
+    }
+    source = start+index*5;
+    load = opcode(source);
+    value = operand(source);
+    do nmRewind(start);
+    do emit(load,value);
+    true;
+}
+nmFinishLine() = {
+    at = mem[23340:le32];
+    at <= 1 => 0;
+    end = here();
+    at+15 > end or opcode(at) != 105 or opcode(at+5) != 113 or opcode(at+10) != 0 => 0;
+    node = nmLineText(nmDecimalDigits(nSmall(operand(at))));
+    do nmRewind(at);
+    do emit(106,node); do emit(109,node); do emit(79,32);
+    nmRewind(end);
+}
+
+nmInverse(v:NumQuad,s) = nTrim(nNot(v),s & 255);
+nmNotConstant(value,type) = {
+    s = nmIntegral(type);
+    nmSave(nmInverse(nmConst(value,s),s),s);
+}
+nmNot(start,type) = {
+    s = nmIntegral(type);
+    nmLiteral(start,here(),s) => {
+        bitsValue = nmInverse(nmLoad(start,s),s);
+        do nmRewind(start);
+        do nmPush(bitsValue,s);
+        type;
+    }
+    words = nmWords(s);
+    mask = 0xffff_ffff >> ((0 -% s) & 31);
+    tmp = localCount();
+    when words > 1 {
+        do remember(tmp+words-1);
+        each i in 1..words { do emit(115,tmp+words-i); }
+    }
+    each i < words {
+        when i != 0 { do emit(103,tmp+i); }
+        do emit(105,mask);
+        do simple(94);
+    }
+    type;
+}
+
+// Extract the sign once. Form the magnitude with raw word subtraction,
+// so even the most negative value is representable. Negating a limb
+// borrows exactly when any lower limb is nonzero.
+nmMinusOut() = { do emit(105,45); simple(119); }
+nmUnsigned(words,width) = {
+    first = localCount()+1;
+    do remember(first+words-1);
+    each i < words { do emit(115,first+words-1-i); }
+    do emit(103,first+words-1);
+    do emit(105,1 << ((width-1) & 31));
+    do simple(38);
+    skip = simple(90);
+    do nmMinusOut();
+    each i < words {
+        do emit(105,0);
+        when i != 0 {
+            each j < i {
+                do emit(103,first+j);
+                when j != 0 { do simple(124); }
+            }
+            do emit(105,0);
+            do simple(2);
+            do simple(45);
+        }
+        do emit(103,first+i);
+        do simple(45);
+        when width < 32 { do emit(105,(1 << width)-1); do simple(38); }
+        do emit(115,first+i);
+    }
+    do patch(skip);
+    do simple(69);
+    each i < words { do emit(103,first+i); }
+    0;
+}
+// A single backpatch chain per used width. Native signed 8, 16 and 32
+// share the 32-bit routine. A zero sign mask means unsigned.
+nmDecimalChain(words) = { words == 1 => 23344; 23140 + 2*words; }
+nmPrint(start,type,wasm:bool) = {
+    s = nmIntegral(type);
+    words = nmWords(s);
+    s < 256 and words == 1 => true;
+    literal = nmLiteral(start,here(),s);
+    when literal {
+        value = nExtend(nmLoad(start,s),s);
+        negative = s >= 256 and nMinus(value);
+        !negative and (value.b | value.c | value.d) == 0 => {
+            do nmRewind(start); do emit(105,value.a); true;
+        }
+        when wasm and negative {
+            mag = nAbs(value,true);
+            do nmRewind(start);
+            do nmMinusOut();
+            (mag.b | mag.c | mag.d) == 0 => { do emit(105,mag.a); true; }
+            do nmPush(mag,s);
+        }
+    }
+    when wasm {
+        when !literal and s >= 256 { do nmUnsigned(words,s & 255); }
+        words == 1 => true;
+    }
+    when !wasm {
+        mask = { s >= 256 => 1 << ((s-1) & 31); 0; };
+        do emit(105,mask);
+    }
+    do nmUncache();
+    chain = nmDecimalChain(words);
+    mem[chain:le32] -> emit(99,mem[chain:le32]);
+    do simple(100);
+    false;
+}
+// Long division in base 65536 keeps each dividend below 655360.
+// The recursion is bounded by the decimal width (20 or 39 digits).
+nmDecimalFrame(words,wasm:bool) = {
+    chain = mem[nmDecimalChain(words):le32];
+    chain == 0 => 0;
+    link [at = chain] = {
+        prev = operand(at);
+        do patch(at);
+        prev == 0 => 0;
+        next prev;
+    };
+    // JIR 153 denotes a private native line formatter. The standard
+    // call edge keeps reachability and incremental relocation intact.
+    // Wasm retains the byte-oriented import and portable long division.
+    !wasm => {
+        do emit(70,(words+1)*256);
+        do emit(153,words);
+        do emit(105,0);
+        emit(82,words+1);
+    }
+    start = emit(70,words*256 + 2 + words);
+    each i < words {
+        src = 129+i;
+        dst = 2+words-i;
+        each j < 2 {
+            when i+j != 0 {
+                do emit(103,2); do emit(105,16); do simple(5);
+            }
+            do emit(103,src);
+            when j == 0 { do emit(105,16); do simple(6); }
+            when j != 0 { do emit(105,65535); do simple(38); }
+            when i+j != 0 { do simple(124); }
+            do emit(115,1);
+            do emit(103,1); do emit(105,10); do simple(37); do emit(115,2);
+            when j != 0 { do emit(103,dst); do emit(105,16); do simple(5); }
+            do emit(103,1); do emit(105,10); do simple(47);
+            when j != 0 { do simple(124); }
+            do emit(115,dst);
+        }
+    }
+    each i < words {
+        do emit(103,3+i);
+        when i != 0 { do simple(124); }
+    }
+    tail = simple(90);
+    each i < words { do emit(103,3+i); }
+    do emit(99,start);
+    do simple(100);
+    do patch(tail);
+    when wasm { do simple(69); }
+    do emit(103,2);
+    do emit(105,48);
+    do simple(43);
+    do simple(119);
+    do emit(105,0);
+    emit(82,words);
+}
+nmPrintSupport(wasm:bool) = {
+    when !wasm { do nmDecimalFrame(1,false); }
+    do nmDecimalFrame(2,wasm);
+    nmDecimalFrame(4,wasm);
+}

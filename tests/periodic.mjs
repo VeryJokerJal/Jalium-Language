@@ -170,15 +170,27 @@ function independent({all,compile,execute}) {
       write from data[4..16];
       0;
   }`
+  // Both calls to first have to use a single table. The second one
+  // consumes a different word and sees the entire input domain.
+  const repeated=source.replace("-> second(x);","-> first(second(x));")
+  const nested=repeated.replace("main={","helper(x)={write 66; first(x);} main={")
+    .replace("first(second(x))","helper(second(x))")
   for(const t of all) {
     const image=Buffer.from(compile(source,t,release))
+    const shared=Buffer.from(compile(repeated,t,release))
+    const indirect=Buffer.from(compile(nested,t,release))
     if(t==="wasm32") {
       const original=compile(source,t)
       assert(image.length<original.length*.6, "one failed proof disabled the independent kernels")
+      assert(shared.length<image.length+256, "duplicate lookup table for the same function")
+      assert(indirect.length<image.length+256, "missed a second caller inside a helper")
     }
-    const run=runner(t,image,execute)
+    const run=runner(t,image,execute), twice=runner(t,shared,execute), via=runner(t,indirect,execute)
     for(const v of [0,0x100,0x7fffffff,0x80000000,0xfffffff7]) {
       check(run,packet(v),Buffer.concat([Buffer.of(65),packet(a.step(v),b.step(v),c.step(v))]))
+      const words=packet(a.step(v),a.step(b.step(v)),c.step(v))
+      check(twice,packet(v),Buffer.concat([Buffer.of(65),words]))
+      check(via,packet(v),Buffer.concat([Buffer.of(66,65),words]))
     }
   }
 }

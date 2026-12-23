@@ -193,7 +193,92 @@ commitEdit(start, index) = {
     do pending(index, 0);
     commitChanges(start);
 }
+// The first update has already passed normal name resolution, type,
+// mutability, effect and checked-arithmetic checks. Its exact prefix
+// may describe more writes to the same local in the same suite. Only
+// consume a complete positive decimal followed by its semicolon.
+// Leave all other spellings at the normal lexer's original cursor.
+sameUpdate(first,at,n) = {
+    mem[first:le32] != mem[at:le32] => false;
+    tail = n-%4;
+    mem[first+%tail:le32] != mem[at+%tail:le32] => false;
+    n <= 8 => true;
+    mem[first+%4:le32] != mem[at+%4:le32] => false;
+    n <= 12 => true;
+    each i in 2..(n-1)/4 {
+        mem[first+%4*%i:le32] != mem[at+%4*%i:le32] => false;
+    }
+    true;
+}
+moreMonotone(id,first,nameEnd) = {
+    end = here();
+    end < 20 or mem[300:le32] != end or kind(id) != 1 or first < Layout.source
+        or nameEnd <= first or target() == 'D' or target() == 'Q' => 0;
+    key = mem[304:le32];
+    op = key >> 8;
+    index = slot(id);
+    wrap = op == 0;
+    index == 0 or index > 128 or (key & 255) != index => 0;
+    when !wrap {
+        op < 141 or op > 146 or !scanOp(end-20,0,103,index) or opcode(end-15) != 105
+            or opcode(end-10) != op or !scanOp(end-5,0,115,index) => 0;
+    }
+    arrow = gap(nameEnd,false);
+    mem[arrow] != '-' or mem[arrow+1] != '>' => 0;
+    right = gap(arrow+2,false);
+    size = nameEnd-first;
+    !sameName(first,right,size) => 0;
+    operator = gap(right+size,false);
+    product = op == 143 or op == 146;
+    symbol = { product => '*'; op == 142 or op == 145 => '-'; '+'; };
+    when !wrap { mem[operator] != symbol => 0; }
+    when wrap {
+        mem[operator+1] != '%' or mem[operator] != '+' and mem[operator] != '-' => 0;
+    }
+    suffix = { wrap => 2; 1; };
+    negative = wrap and mem[operator] == '-';
+    digits = gap(operator+suffix,false);
+    digits >= cursor() or !isDigit(mem[digits]) => 0;
+    width = digits-first;
+    width < 5 or width > 128 => 0;
+    each i < width { mem[first+i] == 10 => 0; }
+    last = sourceEnd();
+    initial = { wrap => mem[312:le32]; operand(end-15); };
+    total [at=cursor(),line=lineNumber(),acc=initial] = {
+        at+%width >= last => acc;
+        c = mem[at];
+        c == 10 => next at+%1,line+%1,acc;
+        c == ' ' or c == 9 or c == 13 => next at+%1,line,acc;
+        !sameUpdate(first,at,width) => acc;
+        start = at+%width;
+        value := 0;
+        stop [p=start] = {
+            byte = mem[p];
+            byte == ';' => p+%1;
+            digit = byte-%'0';
+            digit >= 10 or p-%start >= 9 => 0;
+            value -> value*%10+%digit;
+            next p+%1;
+        };
+        stop == 0 or value == 0 or product and value == 1 => acc;
+        !wrap and (product and acc > 0xffff_ffff/value or !product and acc > 0xffff_ffff-value) => acc;
+        // No new name, scope, or effect. Preserve the first unmatched
+        // token's line by committing only after the full statement.
+        mem[128:le32] -> stop;
+        mem[136:le32] -> line;
+        negative => next stop,line,acc-%value;
+        product => next stop,line,acc*%value;
+        next stop,line,acc+%value;
+    };
+    total == initial => 0;
+    wrap => foldUpdate(end,index,total-%initial);
+    do fix(end-15,total);
+    0;
+}
 changeValues() = {
+    first = mem[220:le32];
+    nameEnd = cursor();
+    firstId = token();
     start = here();
     do beginRule(0, 0);
     mem[8192:le32] -> 1;
@@ -212,6 +297,10 @@ changeValues() = {
     };
     mem[8192:le32] -> 0;
     do commitChanges(start);
+    when count == 1 and token() == ';' and mem[300:le32] == here()
+        and (mem[304:le32] < 129 or mem[304:le32] >= 141*256) {
+        do moreMonotone(firstId,first,nameEnd);
+    }
     endStatement();
 }
 

@@ -92,14 +92,21 @@ export function runX64(m) {
     r[4]+=8
     return value
   }
+  // Keep wide bit patterns precise without changing ordinary addresses.
+  function word64(bits) {
+    const v=BigInt.asIntN(64,bits)
+    return Number.isSafeInteger(Number(v))?Number(v):v
+  }
   function flags(v,n=width) {
     const x=n===8?v:n===4?v>>>0:v&255
-    zero=x===0
+    zero=x===0||x===0n
     sign=n===8?x<0:n===4?(x|0)<0:x>=128
     return x
   }
   function condition(k) {
     switch(k) {
+      case 0:return overflow
+      case 1:return !overflow
       case 2:return carry
       case 3:return !carry
       case 4:return zero
@@ -119,6 +126,28 @@ export function runX64(m) {
     const left=get(to)
     const incoming=op===2&&carry?1:0
     let value
+    if(width===8 && op===2) { // ADC, including carry from NEG on the low limb
+      const a=BigInt.asUintN(64,BigInt(left)),b=BigInt.asUintN(64,BigInt(right))
+      const total=a+b+BigInt(incoming)
+      const signed=BigInt.asIntN(64,a)+BigInt.asIntN(64,b)+BigInt(incoming)
+      carry=total>0xffffffffffffffffn
+      overflow=signed!==BigInt.asIntN(64,signed)
+      set(to,flags(word64(total)))
+      return
+    }
+    if(width===8 && op===1) {
+      carry=overflow=false
+      set(to,flags(word64(BigInt(left)|BigInt(right))))
+      return
+    }
+    if(width===8 && op===7) {
+      const a=BigInt.asUintN(64,BigInt(left)),b=BigInt.asUintN(64,BigInt(right))
+      const signed=BigInt.asIntN(64,a)-BigInt.asIntN(64,b)
+      overflow=signed!==BigInt.asIntN(64,signed)
+      carry=a<b
+      flags(word64(signed))
+      return
+    }
     if(width===4)right>>>=0
     if(width===1)right&=255
     switch(op) {
@@ -137,8 +166,7 @@ export function runX64(m) {
       case 6:value=left^right;carry=false;break
       default:throw Error("unsupported arithmetic group "+op)
     }
-    // All supported 64-bit values are safe JS integers. For narrower
-    // operations derive signed overflow from sign extension.
+    // Derive narrow signed overflow from sign extension.
     overflow=false
     if(width<8 && (op===0||op===2||op===5||op===7)) {
       const shift=32-width*8
@@ -205,8 +233,69 @@ export function runX64(m) {
       }
       continue
     }
+    if(!small&&(op===0x112||op===0x113||op===0x117)) { // MOVLPS / MOVHPS
+      const other=addr(),at=~other
+      if(other>=0||at+8>ram.length)throw Error("invalid half-vector address")
+      if(op===0x112){
+        if(profile&&at>=profile.stack)profile.stackLoad+=8
+        xmm.set(ram.subarray(at,at+8),reg*16)
+      }else{
+        const off=reg*16+(op===0x117?8:0)
+        written(at,8)
+        ram.set(xmm.subarray(off,off+8),at)
+      }
+      continue
+    }
+    if(small&&(op===0x160||op===0x161||op===0x162||op===0x169||op===0x16a||op===0x167)) {
+      const other=addr()
+      if(other<0)throw Error("expected packed register")
+      const x=reg*16,y=other*16
+      if(op===0x167){ // PACKUSWB saturates signed words before narrowing.
+        const out=new Uint8Array(16)
+        for(let i=0;i<16;i++)
+          out[i]=Math.min(255,Math.max(0,lanes.getInt16((i<8?x:y)+2*(i&7),true)))
+        xmm.set(out,x)
+      }else{ // PUNPCKL/H, read both sources before updating either.
+        const n=1<<(op&3),off=op&8?8:0
+        const a=xmm.slice(x+off,x+off+8),b=xmm.slice(y+off,y+off+8)
+        for(let i=0;i<8;i+=n){
+          xmm.set(a.subarray(i,i+n),x+2*i)
+          xmm.set(b.subarray(i,i+n),x+2*i+n)
+        }
+      }
+      continue
+    }
+    if(small&&op===0x1c4) { // PINSRW loads exactly one 16-bit source.
+      const other=addr(),lane=ram[pc++]&7
+      lanes.setUint16(reg*16+2*lane,get(other,2),true)
+      continue
+    }
+    if(small&&(op===0x1c5||op===0x171||op===0x175||op===0x16f||op===0x1da||op===0x1de)) {
+      const other=addr()
+      if(other<0)throw Error("expected SSE2 register")
+      const x=reg*16,y=other*16
+      if(op===0x1c5) { // PEXTRW to a general register, zero-extended.
+        set(reg,lanes.getUint16(y+2*(ram[pc++]&7),true),4)
+      } else if(op===0x171) { // PSRLW / PSLLW immediate
+        if(group!==2&&group!==6)throw Error("unsupported packed shift")
+        const shift=ram[pc++]
+        for(let j=0;j<16;j+=2){
+          const v=lanes.getUint16(y+j,true)
+          lanes.setUint16(y+j,shift>=16?0:group===6?v<<shift:v>>>shift,true)
+        }
+      } else if(op===0x175) { // PCMPEQW
+        for(let j=0;j<16;j+=2)
+          lanes.setUint16(x+j,lanes.getUint16(x+j,true)===lanes.getUint16(y+j,true)?65535:0,true)
+      } else if(op===0x16f)xmm.copyWithin(x,y,y+16) // MOVDQA
+      else { // PMINUB / PMAXUB
+        if(profile)profile.vectorMinMax=(profile.vectorMinMax||0)+1
+        const select=op===0x1da?Math.min:Math.max
+        for(let j=0;j<16;j++)xmm[x+j]=select(xmm[x+j],xmm[y+j])
+      }
+      continue
+    }
     if(small&&(op===0x1ef||op===0x1f6||op===0x1fe||op===0x1d4||op===0x170||op===0x17e||op===0x16e||
-              op===0x1db||op===0x1eb||op===0x1fa||op===0x162)) {
+              op===0x1db||op===0x1eb||op===0x1fa)) {
       const other=addr()
       if(other<0)throw Error("expected register SIMD operand")
       const x=reg*16,y=other*16
@@ -214,12 +303,6 @@ export function runX64(m) {
         if(width!==2)throw Error("unexpected MOVD width")
         xmm.fill(0,x,x+16)
         lanes.setUint32(x,get(other,4),true)
-      } else if(op===0x162) { // PUNPCKLDQ
-        const left=xmm.slice(x,x+8),right=xmm.slice(y,y+8)
-        for(let i=0;i<2;i++) {
-          xmm.set(left.subarray(i*4,i*4+4),x+8*i)
-          xmm.set(right.subarray(i*4,i*4+4),x+8*i+4)
-        }
       } else if(op===0x1ef || op===0x1db || op===0x1eb) { // PXOR, PAND, POR
         for(let j=0;j<16;j++) {
           const a=xmm[x+j],b=xmm[y+j]
@@ -337,6 +420,10 @@ export function runX64(m) {
         if(x<0){moveSlot(~x,r[4]-base);r[4]+=8}
         else set(x,pop(),8)
         break
+      case 0x99: // CQO
+        if(width!==8)throw Error("unexpected CDQ")
+        set(2,BigInt.asIntN(64,BigInt(get(0)))<0n?-1:0)
+        break
       case 0xf7:
         x=addr()
         if(group===0&&width===4){alu(8,x,s32());break} // TEST r/m32, imm32
@@ -346,13 +433,22 @@ export function runX64(m) {
           carry=overflow=product>0xffffffffn
           break
         }
-        if(group===3){set(x,-get(x));break}
-        if(group!==6)throw Error("unexpected F7/"+group)
-        if(width===8) {
-          if(r[2]!==0)throw Error("wide dividend")
-          const n=BigInt(r[0]),d=BigInt(get(x))
-          set(0,Number(n/d));set(2,Number(n%d));break
+        if(group===3){ // NEG
+          const value=BigInt.asUintN(width*8,BigInt(get(x)))
+          carry=value!==0n
+          overflow=value===1n<<BigInt(width*8-1)
+          set(x,flags(width===8?word64(-value):-Number(value)))
+          break
         }
+        if(width===8 && (group===6||group===7)) {
+          if(profile)profile.divides64=(profile.divides64??0)+1
+          const as=group===7?BigInt.asIntN:BigInt.asUintN
+          const n=as(128,(BigInt(get(2))<<64n)|BigInt.asUintN(64,BigInt(get(0))))
+          const d=as(64,BigInt(get(x)))
+          if(!d||as(64,n/d)!==n/d)throw Error("hardware divide exception")
+          set(0,word64(n/d));set(2,word64(n%d));break
+        }
+        if(group!==6)throw Error("unexpected F7/"+group)
         y=get(x)
         if(!y)throw Error("division by zero")
         v=get(2,4)*2**32+get(0,4)
@@ -369,7 +465,16 @@ export function runX64(m) {
         x=addr();y=op===0xc1?s8():get(1,1)
         if(group===1 && width===4){set(x,get(x)>>>y|get(x)<<(32-y));break}
         if(group!==4&&group!==5)throw Error("unexpected shift")
-        set(x,group===4?get(x)<<y:get(x)>>>y);break
+        if(width===8) {
+          const value=BigInt.asUintN(64,BigInt(get(x))),count=BigInt(y&63)
+          set(x,word64(group===4?value<<count:value>>count))
+        } else set(x,group===4?get(x)<<y:get(x)>>>y)
+        break
+      case 0x1bc: // BSF, low nonzero bit of the first decimal digit.
+        if(width!==4)throw Error("unsupported BSF width")
+        x=get(addr());zero=x===0
+        if(!zero)set(reg,31-Math.clz32(x&-x))
+        break
       case 0x1af:case 0x6b:case 0x69:
         x=addr()
         y=op===0x1af?get(reg):op===0x6b?s8():s32()

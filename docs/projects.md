@@ -131,6 +131,54 @@ try {
 
 [导入检查](../web/compiler.mjs)按四个字节筛选可能包含大写首字母的区域，再逐字节核对 `Std`、`Big` 和 `Dec`。每段连续 32 字节必定覆盖一个下标为 `32k + 31` 的字节，因此识别可能需要大整数的字面量时可以先检查这些位置。编辑期间，[会话](../web/session.mjs)只检查新内容和两端各至多 31 个字节，删除操作也可能把两个片段接成导入。是否使用标准库由编译器解析后决定。
 
+### 一次提交 256 个字节
+
+把一批输入交给只使用同步 `read`、`write` 和 `print` 的程序时，可以用 [openByteProgram](../web/bytes.mjs)。这个示例按降序提交全部字节，退出码为 0，输出 256 行，从 256 到 1。
+
+```js
+import { openCompiler } from "./web/compiler.mjs"
+import { openByteProgram } from "./web/bytes.mjs"
+
+const compile = await openCompiler(compilerBytes)
+const source = "main [b=read] = { b == 256 => 0; print b + 1; next read; }"
+const image = compile(source, "wasm32", { release: true })
+const program = openByteProgram(await WebAssembly.compile(image))
+const input = Uint8Array.from({length: 256}, (_, i) => 255 - i)
+const output = new Uint8Array(11 * input.length)
+const {status, bytes} = program.run(input, output)
+console.log(status, new TextDecoder().decode(bytes))
+```
+
+一次 `run` 对应一份完整输入。省略第二个参数时，返回的 `bytes` 归调用者持有。传入输出数组时，返回值只覆盖写入区，重复使用数组会改变先前的视图。每个 `u32` 最多占十位数字，示例为每行另外预留一个换行字节。若空间不足，调用抛出 `RangeError`，之前完成的分块可能已写入。
+
+批量入口每次最多读取 4,096 字节。连续请求的输出长度相同时，宿主复用 Wasm 页上的视图，每次都会重新写入并复制新结果。若输出区会覆盖还没读取的分块，宿主先复制输入。这也适用于两个 `SharedArrayBuffer` 对象指向同一片内存的情形。调用期间其他线程应避免写入这两个区域。
+
+`program.batched` 表示是否启用了[批量入口](optimization.md#wasm-批量入口)。编译器必须证明每个输入都独立产生一行数字或一个字节。较短的程序也可能走普通入口。普通入口每次新建实例，按原顺序调用 `main`。两种路径都可以传入空数组或任意长度的字节数组。需要实时交互时请直接提供 `env.read` 和 `env.write` 并调用 `main`。
+
+上面的短程序走普通入口。下面把同一批输入交给 128 个连续变换。复用前面的 `compile`、`input` 和 `output`，检查编译器是否生成批量入口，并独立核对 256 行答案。
+
+```js
+const update = "x -> (x + 1000001) ^ 73;"
+const pipeline = `main [b = read] = {
+    b == 256 => 0;
+    x := b;
+    ${update.repeat(128)}
+    print x;
+    next read;
+}`
+const compiled = compile(pipeline, "wasm32", { release: true })
+const batch = openByteProgram(await WebAssembly.compile(compiled))
+const reply = batch.run(input, output)
+const expected = Array.from(input, x => {
+    for (let i = 0; i < 128; i++) x = (x + 1000001) ^ 73
+    return x + "\n"
+}).join("")
+if (!batch.batched || reply.status || new TextDecoder().decode(reply.bytes) !== expected)
+    throw new Error("批量计算验证失败")
+```
+
+重复调用同一个 `batch` 时可以换任意长度、任意顺序的输入。生产程序可以直接使用编译好的 Wasm 模块，省去启动时的源码编译。
+
 ## 取消、隔离与重启
 
 `openNativeSession`、`openSession` 和 `openWorkerSession` 都接受带有 `signal` 的最后一个选项参数，适用于 `compile`、`edit`、`repeat`。排队时取消只跳过该请求。处理中取消会丢弃未确认的结果，保留上一次成功的源码。下一次 `edit` 或 `repeat` 自动重建。调用 `restart()` 可以主动丢弃缓存，在新进程或新实例中重新编译上一次成功的源码。

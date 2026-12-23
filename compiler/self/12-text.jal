@@ -47,7 +47,7 @@ internText(node, hash, n) = {
     node;
 }
 
-readText() = {
+textTop() = {
     mem[1160] -> 1;
     bottom = Layout.instructions + here() + 128;
     when textCursor() == Layout.image {
@@ -55,7 +55,25 @@ readText() = {
         each i < 256 { mem[textBuckets + i * 4:le32] -> 0; }
         mem[8392:le32] -> textBuckets;
     }
-    top = textCursor();
+    textCursor();
+}
+nmLineText(n) = {
+    top = textTop();
+    Layout.instructions + here() + 140 + n > top => failTooLarge();
+    hash := 0;
+    each i < n {
+        c = mem[23299+n-i];
+        mem[top-i-1] -> c;
+        hash -> hash *% 31 +% c;
+    }
+    when mem[204] != 0 and top-n <= Layout.instructions + mem[332:le32] + 140 {
+        do invalidateTail();
+    }
+    internText(top-n-12,hash,n);
+}
+readText() = {
+    top = textTop();
+    bottom = Layout.instructions + here() + 128;
     node [at = cursor(), n = 0, hash = 0] = {
         bottom + 12 + n > top => failTooLarge();
         c = mem[at];

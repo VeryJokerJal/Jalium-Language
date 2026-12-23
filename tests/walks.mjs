@@ -1,10 +1,11 @@
-// Check every state and aggregate against an independent full-state
-// history. The compiler uses one checkpoint and no history table.
+// Compare both bounded history and checkpoint lowering against a full
+// sequence oracle. It also models the priority of checked operations.
 import {strict as assert} from "node:assert"
 import {machine} from "./isa/host.mjs"
 
 const max=0xffffffff
 const divide=Buffer.from("a208c11a2594021b","hex") // UDIV, MSUB on ARM64
+const history=Buffer.from("e0e7074fe00300ad","hex") // MOVI, STP Q0, Q0 on ARM64
 function walk({list=false,words=false,size=256,op="+%",before=false,start=false,recover=false,spill=0}={}) {
   const update=op?`s->s ${op} v;`:""
   return `
@@ -21,7 +22,8 @@ function walk({list=false,words=false,size=256,op="+%",before=false,start=false,
     }
     main={
       read into bytes[0..276]!=276=>65;
-      each j < ${list?"bytes[16:le32]":size} { nodes[${list?"":"j"}] -> bytes[j+20]; }
+      each j < ${list?"bytes[16:le32]":Math.min(256,size)} { nodes[${list?"":"j"}] -> bytes[j+20]; }
+      ${size>256?"nodes[256] -> 9;":""}
       write 33;
       s=traverse(bytes[0:le32],bytes[4:le32],bytes[8:le32],bytes[12:le32])${recover?" catch err=>err":""};
       print s;
@@ -62,7 +64,7 @@ function oracle(o,data) {
     if(o.before&&!apply(v,1))return overflow
     if(v>=n)return [71,"!"]
     let k=v
-    v=data[20+v]
+    v=v===256?9:data[20+v]
     values.push([o.before?k:v,v])
     if(!o.before&&!apply(v,1))return overflow
     --left
@@ -84,6 +86,10 @@ export function verifyWalks({all,compile,seedCompile,execute}) {
     packet(29,5,2,13,31),packet(0,4,1,10,0),packet(max,0,1,1),packet(max,max,1,2)]
   const huge=[packet(0,0,0,max,256,1,0),packet(0,max,0,max,256,2,0),
     packet(0,0,0,max,256,255,1),packet(0,2047,0,max,256,35,221),
+    packet(256,129,0,max),packet(257,129,0,max),
+    packet(0,0xfffffff0,0,max,256,1,255),packet(0,0x80000001,0,max,256,256,0),
+    packet(0,0x7fff0001,0,0x800000c1,256,192,64),packet(0,126,0,255,256,256,0),
+    packet(0,3,0,256,256,256,0),packet(0,5,0,257,256,256,0),
     packet(3,max,16,0x80000000,32,9,8),packet(4,0,max-1023,max,48,12,17),
     packet(0,0,0,333333,256,1,1),packet(0,0,0,2468345,256,61,0),
     packet(0,1,0,max,128,7,17),packet(32,91,0,max,128,51,111)]
@@ -95,6 +101,8 @@ export function verifyWalks({all,compile,seedCompile,execute}) {
     huge.push(data)
   }
   const positive=[{}, {spill:77,op:"^"}, {spill:108,op:"+",start:true,recover:true,before:true}, {op:""}, {op:"-%",before:true}, {op:"^",start:true}, {op:"&"},
+    {op:"|"}, {op:"|",before:true}, {op:"&",before:true}, {op:"+%",before:true},
+    {op:"-%"}, {op:"^",before:true}, {size:255,op:"+%"}, {size:257,op:"-%"}, {list:true,op:"-%"},
     {words:true,op:"|",start:true,before:true}, {words:true,op:"-%"}, {size:32,op:"+"},
     {op:"-",before:true}, {op:"+",recover:true}, {op:"-",recover:true,start:true},
     {op:"+",recover:true,before:true}, {list:true,words:true,op:"^"},
@@ -107,7 +115,11 @@ export function verifyWalks({all,compile,seedCompile,execute}) {
       const bin=Buffer.from(compile(src,target,{release}))
       const label=target+" "+JSON.stringify(o)
       assert.deepEqual(bin,Buffer.from(seedCompile(src,target,{release})),label+" seed")
-      if(target.endsWith("-arm64"))assert.equal(bin.includes(divide),release,label+" lowering")
+      if(target.endsWith("-arm64")){
+        assert.equal(bin.includes(divide),release,label+" lowering")
+        const eligible=!o.list&&!o.words&&(o.size??256)===256&&!["+","-"].includes(o.op)
+        assert.equal(bin.includes(history),release&&eligible,label+" bounded history")
+      }
       const run=target==="wasm32"?null:machine(target,bin)
       for(const data of release?small.concat(huge):small) {
         const [status,out]=oracle(o,data)

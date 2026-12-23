@@ -18,7 +18,7 @@ export function verifyArmWindows({all,directCompile,seedCompile,execute}) {
       // the counted loop, after its precheck and before the matching
       // increment, comparison and B.LO to the first loop instruction.
       if(release && expect!==undefined){
-        let found=false, subset=false, clipped=false
+        let found=false, subset=false, clipped=false, guarded=false
         const word=i=>image.readUInt32LE(i)
         for(let i=12;i+4<=image.length;i+=4){
           const branch=word(i)
@@ -31,6 +31,8 @@ export function verifyArmWindows({all,directCompile,seedCompile,execute}) {
               && (word(first-12)&31)===((word(i-4)>>>16)&31) && ((word(i+8)&0xff00001f)>>>0)===0x54000003)clipped=true
           for(let p=first;p<i-8;p+=4){
             const op=(word(p)&0xffe0fc00)>>>0
+            if(typeof expect==="number" && (word(p)&0xff00001f)>>>0===0x54000002 &&
+                ((word(p-4)&0xfffffc1f)>>>0)===0x7100001f+expect*1024)guarded=true
             if(op===0x6a200000 && (word(p)&31)===31)subset=true
             if(op===0xb8205800 || op===0x38204800){
               found=true
@@ -40,6 +42,10 @@ export function verifyArmWindows({all,directCompile,seedCompile,execute}) {
           }
         }
         if(expect==="ordered" || expect==="clipped")assert.equal(clipped,expect==="clipped",target+" "+src)
+        if(typeof expect==="number"){
+          assert(guarded, target+" missing in-loop capacity check")
+          assert(outputs.every(([status])=>status===71),src)
+        }
         assert.equal(found,!!expect,target+" "+src)
         if(src.includes("(a&b)==(b)") || src.includes("(a)==(a|b)"))assert(subset,src)
         if(found)++plans
@@ -111,7 +117,9 @@ export function verifyArmWindows({all,directCompile,seedCompile,execute}) {
   // Only a proven limit can absorb the bias of a checked
   // access. Sibling loads in a store value use separate bases.
   check(bucket.replace("i+%8","i+8"),bytes,true)
-  check(bucket.replace("i+%8","i+9"),bytes,false)
+  // The addition fits u32 but the last access must still fault. A
+  // register loop is legal only with the per-iteration bounds branch.
+  check(bucket.replace("i+%8","i+9"),bytes,25)
   for(const type of ["",":u32"])for(const op of ["+","+%"]){
     for(const index of ["i"+op+"8","i"+op+"0","i"+op+"4"]){
       check(`buffer a[17]${type};
@@ -137,7 +145,7 @@ export function verifyArmWindows({all,directCompile,seedCompile,execute}) {
           a[i${op}9]->a[i${op}8]+%1;
         }
         write from a[0..17];0;}`
-    check(expr,bytes,op==="+%",(data,[x])=>{
+    check(expr,bytes,17,(data,[x])=>{
       const expected=Buffer.alloc(17)
       for(let i=0;i<9;i++){
         expected[i+8]=expected[i]+x

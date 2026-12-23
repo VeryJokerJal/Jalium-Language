@@ -1,0 +1,39 @@
+buffer data[8192];
+
+// Return 75 or 76 to the caller before publishing an incomplete frame.
+process(base)? = {
+    each i < 256 {
+        pos = base + i * 16;
+        a = i64.fromBits(data[pos:le32], data[pos + 4:le32]);
+        b = i64.fromBits(data[pos + 8:le32], data[pos + 12:le32]);
+        q = a / b;
+        r = a % b;
+        data[pos:le32] -> bits(q);
+        data[pos + 4:le32] -> bits(q, 1);
+        data[pos + 8:le32] -> bits(r);
+        data[pos + 12:le32] -> bits(r, 1);
+    }
+    0;
+}
+
+main [carry = 0] = {
+    // Never wait for a second batch when the first one is ready.
+    n = read once into data[carry..data.size];
+    n == 0 and carry == 0 => 0;
+    n == 0 => 65;
+    used = carry + n;
+    used < 4096 => next used;
+    frames = used / 4096;
+    each frame < frames {
+        base = frame * 4096;
+        error = process(base) catch code => code;
+        error != 0 => {
+            write from data[0..base];
+            71;
+        }
+    }
+    processed = frames * 4096;
+    write from data[0..processed];
+    when used > processed { copy data[processed..used] into data; }
+    next used - processed;
+}

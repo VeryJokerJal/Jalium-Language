@@ -27,11 +27,16 @@ function Invoke-JaliumProcess([string]$Executable, [byte[]]$Program, [byte[]]$Da
         $pipe.Write($Data, 0, $Data.Length)
         $pipe.Close()
         $proc.WaitForExit()
-        $copy.GetAwaiter().GetResult()
+        [void]$copy.GetAwaiter().GetResult()
         $message = $err.GetAwaiter().GetResult()
         if ($proc.ExitCode) {
             if ($null -eq $Program) { $message += [Text.Encoding]::UTF8.GetString($buffer.ToArray()) }
-            throw "Jalium exit $($proc.ExitCode) $message"
+            # Bootstrap callers still receive an exception. The command-line
+            # entry point can return the compiler status without parsing text.
+            $failure = [InvalidOperationException]::new("Jalium exit $($proc.ExitCode) $message")
+            $failure.Data['JaliumExitCode'] = $proc.ExitCode
+            $failure.Data['JaliumDiagnostic'] = $message
+            throw $failure
         }
         return ,$buffer.ToArray()
     } finally {

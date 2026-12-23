@@ -22,11 +22,30 @@ export function runArm(m) {
   const read = i => i===31 ? 0 : r[i]
   // Integer homes normally retain just their word result. Preserve
   // a product exactly until the last wide guard or a register write.
-  let productReg=-1,fullProduct=0n
-  const write = (i,x) => {
-    if(productReg===i)productReg=-1
-    if(i!==31)r[i]=x
+  // The normal register file uses Numbers for addresses and u32s.
+  // Retain high words of integer pairs across BFI, divide and MSUB.
+  const high=new Uint32Array(32)
+  let split=0
+  const readX=i=>(split&(1<<i))?(BigInt(high[i])<<32n)|BigInt(read(i)>>>0)
+    :BigInt.asUintN(64,BigInt(read(i)))
+  function writeX(i,bits) {
+    if(i===31)return
+    // Fall back to the ordinary register representation as soon as a
+    // wide result fits exactly. Addresses and wall-clock quotients may
+    // exceed 32 bits even when the original operand needed two words.
+    const value=Number(BigInt.asIntN(64,bits))
+    if(Number.isSafeInteger(value)){write(i,value);return}
+    write(i,Number(bits&0xffffffffn))
+    high[i]=Number(BigInt.asUintN(64,bits)>>32n)
+    split|=1<<i
   }
+  let productReg=-1,fullProduct=0n
+  const writeSP = (i,x) => {
+    if(productReg===i)productReg=-1
+    split&=~(1<<i)
+    r[i]=x
+  }
+  const write=(i,x)=>{if(i!==31)writeSP(i,x)}
   function condition(n) {
     switch(n) {
       case 0:return zero
@@ -69,11 +88,13 @@ export function runArm(m) {
     if(load) {
       if(profile&&at>=profile.stack)profile.stackLoad+=size
       const x=size===8?load64(at):size===4?view.getUint32(at,true):size===2?view.getUint16(at,true):view.getUint8(at)
-      write(reg,x)
+      if(size===8&&!Number.isSafeInteger(x))writeX(reg,view.getBigUint64(at,true))
+      else write(reg,x)
     } else {
       const x=read(reg)
       written(at,size)
-      if(size===8)store64(at,x)
+      if(size===8&&(split&(1<<reg)))view.setBigUint64(at,readX(reg),true)
+      else if(size===8)store64(at,x)
       else if(size===4)view.setUint32(at,x,true)
       else if(size===2)view.setUint16(at,x,true)
       else view.setUint8(at,x)
@@ -102,7 +123,7 @@ export function runArm(m) {
     } else if(top===0x54) {
       if(condition(w&15))pc=origin+(((w<<8)>>13)*4)
     } else if((top&0x7e)===0x34) {
-      const value=wide?read(dst):read(dst)>>>0
+      const value=wide?(split&(1<<dst)?Number(readX(dst)!==0n):read(dst)):read(dst)>>>0
       if((value!==0)===!!(top&1))pc=origin+(((w<<8)>>13)*4)
     } else if ((top&0x7e)===0x36) {
       const bit=(wide?32:0)+(w>>>19&31)
@@ -119,17 +140,37 @@ export function runArm(m) {
         negative=BigInt.asIntN(64,diff)<0n
         overflow=fullProduct>=(1n<<63n)&&diff<(1n<<63n)
       }else arithmetic(true,true,true,read(a),read(b)>>>0)
+    } else if((w&0xfffffc00)>>>0===0xb3607c00) { // BFI Xd,Xn,#32,#32
+      writeX(dst,(BigInt(read(a)>>>0)<<32n)|BigInt(read(dst)>>>0))
     } else if((w&0xfffffc00)>>>0===0xd360fc00) {
-      const value=read(a)
-      if(!Number.isSafeInteger(value)||value<0)throw Error("imprecise high half")
-      write(dst,Math.floor(value/0x100000000))
+      write(dst,Number(readX(a)>>32n))
+    } else if((w&0xffe0fc1f)>>>0===0xeb00001f) { // CMP Xn,Xm
+      const lhs=readX(a),rhs=readX(b)
+      const signed=BigInt.asIntN(64,lhs)-BigInt.asIntN(64,rhs)
+      zero=lhs===rhs;carry=lhs>=rhs
+      negative=BigInt.asIntN(64,signed)<0n
+      overflow=signed!==BigInt.asIntN(64,signed)
+    } else if((w&0xffe0fc00)>>>0===0xda000000) { // SBC Xd, Xn, Xm
+      writeX(dst,readX(a)-readX(b)-(carry?0n:1n))
+    } else if((w&0xffe08000)>>>0===0x9b008000) { // MSUB Xd,Xn,Xm,Xa
+      writeX(dst,readX(c)-readX(a)*readX(b))
+    } else if((w&0xffe0f800)>>>0===0x9ac00800) { // UDIV and SDIV
+      if(profile)profile.divides64=(profile.divides64??0)+1
+      const as=w&1024?BigInt.asIntN:BigInt.asUintN
+      const lhs=as(64,readX(a)),rhs=as(64,readX(b))
+      const bits=rhs?lhs/rhs:0n
+      if((split&((1<<a)|(1<<b)))||!Number.isSafeInteger(Number(bits)))writeX(dst,bits)
+      else write(dst,Number(bits))
     } else if((w&0xffe0fc00)>>>0===0x8b202000) {
-      r[dst]=r[a]+(read(b)&65535) // ADD Xd, Xn, Wm, UXTH
+      writeSP(dst,r[a]+(read(b)&65535)) // ADD Xd, Xn, Wm, UXTH
     } else if((w&0xffe0fc00)>>>0===0x8b204000) {
-      r[dst]=r[a]+(read(b)>>>0) // ADD Xd, Xn, Wm, UXTW
+      writeSP(dst,r[a]+(read(b)>>>0)) // ADD Xd, Xn, Wm, UXTW
     } else if((w&0xffe0e000)>>>0===0x8b200000 && (w>>>10&7)<=4) {
       // ADD Xd, Xn, Wm, UXTB #shift
-      r[dst]=r[a]+((read(b)&255)<<(w>>>10&7))
+      writeSP(dst,r[a]+((read(b)&255)<<(w>>>10&7)))
+    } else if((w&0xbfe0fc00)>>>0===0x0b202000) { // ADD or SUB Wd, Wn, Wm, UXTH
+      const value=arithmetic(false,top&64,false,r[a],read(b)&65535)
+      writeSP(dst,value)
     } else if((top&0x1f)===0x11 || (top&0x1f)===0x0b) {
       const flags=top&32, immediate=top&16
       const left=immediate?r[a]:read(a)
@@ -137,8 +178,22 @@ export function runArm(m) {
       if(!immediate && (mode>1 || mode && wide || !wide && shift>=32))throw Error("unsupported add shift")
       const right=immediate?(w>>>10&4095)*(w&0x400000?4096:1)
         :mode===1?read(b)>>>shift:read(b)*2**shift
-      const value=arithmetic(wide,top&64,flags,left,right)
-      if(dst!==31 || immediate&&!flags)r[dst]=value
+      if(wide && split && (split&((1<<a)|(immediate?0:1<<b)))) {
+        const lhs=immediate&&a===31?BigInt(r[31]):readX(a)
+        const rhs=immediate?BigInt(right):BigInt.asUintN(64,readX(b)<<BigInt(shift))
+        const sub=top&64,total=lhs+(sub?-rhs:rhs)
+        const signed=BigInt.asIntN(64,lhs)+(sub?-1n:1n)*BigInt.asIntN(64,rhs)
+        const value=BigInt.asIntN(64,total)
+        if(flags) {
+          carry=sub?lhs>=rhs:total>0xffffffffffffffffn
+          overflow=signed!==value;negative=value<0n;zero=value===0n
+        }
+        if(dst!==31)writeX(dst,value)
+        else if(immediate&&!flags)writeSP(31,Number(value))
+      } else {
+        const value=arithmetic(wide,top&64,flags,left,right)
+        if(dst!==31 || immediate&&!flags)writeSP(dst,value)
+      }
     } else if((w&0xffe08000)===0x13800000 && a===b) {
       const x=read(a),s=(w>>>10)&31
       write(dst,(x>>>s|x<<(32-s))>>>0)
@@ -155,11 +210,19 @@ export function runArm(m) {
     } else if((top&0x1f)===0x0a && (!(w&0x00a0fc00) || !wide && (w&0x00e08000)===0x00c00000)) {
       const left=read(a),x=read(b),s=(w>>>10)&31
       const right=(w&0x00c00000)===0x00c00000?(x>>>s|x<<(32-s))>>>0:x
-      if(wide && a===31 && (top&0x60)===0x20)write(dst,right)
+      if(wide && a===31 && (top&0x60)===0x20) {
+        if(split&(1<<b))writeX(dst,readX(b))
+        else write(dst,right)
+      }
       else {
         const v=(top&0x40)?left^right:(top&0x20)?left|right:left&right
         write(dst,v>>>0)
       }
+    } else if((w&0xfffffc1f)>>>0===0xf260001f) { // TST Xn, #0x100000000
+      const value=read(a)
+      if(!Number.isSafeInteger(value)||value<0)throw Error("imprecise packed tag")
+      zero=(Math.floor(value/0x100000000)&1)===0
+      negative=carry=overflow=false
     } else if((top===0x12 || top===0x32 || top===0x52 || top===0x72) && !(w&0x00c00000)) {
       // DecodeBitMasks for 32-bit AND/ORR/EOR/ANDS. Reconstruct and rotate
       // one element, then double it until all 32 bits are populated.
@@ -180,6 +243,10 @@ export function runArm(m) {
       const kind=top&0x60
       if(wide && kind===0x60 && shift===32 && r[dst]>=0 && r[dst]<=0xffffffff) {
         write(dst,r[dst]+imm)
+        continue
+      }
+      if(wide && kind===0x40 && shift>=32){
+        writeX(dst,BigInt(imm))
         continue
       }
       if(shift>=32)throw Error("unsupported move width")
@@ -244,6 +311,16 @@ export function runArm(m) {
       write(dst,(read(a)-read(b)-(carry?0:1))>>>0)
     } else if((w&0xffe00c00)>>>0===0x5a800400) { // CSNEG Wd,Wn,Wm,cond
       write(dst,(condition(w>>>12&15)?read(a):-read(b))>>>0)
+    } else if((w&0xffe00c10)>>>0===0xba400800) { // CCMN Xn, #imm5, #nzcv, cond
+      if(condition(w>>>12&15)) {
+        const operand=readX(a),total=operand+BigInt(b)
+        const signed=BigInt.asIntN(64,operand)+BigInt(b)
+        const result=BigInt.asIntN(64,total)
+        carry=total>0xffffffffffffffffn;overflow=result!==signed
+        negative=result<0n;zero=result===0n
+      } else {
+        negative=!!(w&8);zero=!!(w&4);carry=!!(w&2);overflow=!!(w&1)
+      }
     } else if((w&0xffe00c10)>>>0===0x7a400800) { // CCMP Wn, #imm5, #nzcv, cond
       if(condition(w>>>12&15))arithmetic(false,true,true,read(a),b)
       else {
@@ -255,6 +332,10 @@ export function runArm(m) {
     } else if((w&0xffe0fc1f)>>>0===0xf8a05800) { // PRFM PLDL1KEEP, [Xn, Wm, UXTW #3]
       // Model only the address, never an actual load or register write.
       const at=r[a]+(read(b)>>>0)*8-base
+      if(at<0||at+8>m.ram.length)throw Error("prefetch outside image")
+      if(profile)profile.prefetches=(profile.prefetches??0)+1
+    } else if((w&0xffc0001f)>>>0===0xf9800000) { // PRFM PLDL1KEEP, [Xn,#imm]
+      const at=r[a]+(w>>>10&4095)*8-base
       if(at<0||at+8>m.ram.length)throw Error("prefetch outside image")
       if(profile)profile.prefetches=(profile.prefetches??0)+1
     } else if((top&0x3f)===0x39 || (top&0x3f)===0x38) {
@@ -396,14 +477,8 @@ export function runArm(m) {
       for(let j=0;j<16;j+=4)value=(min?Math.min:Math.max)(value,lanes.getUint32(a*16+j,true))
       vectors.fill(0,dst*16,dst*16+16)
       lanes.setUint32(dst*16,value,true)
-    } else if((w&0xffe0fc00)===0x6ea06400||(w&0xffe0fc00)===0x6ea06c00||
-              (w&0xffe0fc00)===0x4e601c00) { // UMAX / UMIN .4S and BIC .16B
-      const op=w&0xffe0fc00
-      for(let j=0;j<16;j+=4) {
-        const x=lanes.getUint32(a*16+j,true),y=lanes.getUint32(b*16+j,true)
-        const z=op===0x6ea06400?Math.max(x,y):op===0x6ea06c00?Math.min(x,y):x&~y
-        lanes.setUint32(dst*16+j,z,true)
-      }
+    } else if((w&0xffe0fc00)===0x4e601c00) { // BIC .16B
+      for(let j=0;j<16;j++)vectors[16*dst+j]=vectors[16*a+j]&~vectors[16*b+j]
     } else if((w&0xffe0fc00)===0x4e60d400||(w&0xffe0fc00)===0x4ee0d400||
               (w&0xffe0fc00)===0x6e60dc00||(w&0xffe0fc00)===0x6e60fc00||
               (w&0xffe0fc00)===0x4e60e400||(w&0xffe0fc00)===0x6e60e400||
@@ -533,13 +608,18 @@ export function runArm(m) {
       vectors.fill(0,dst*16,dst*16+16)
       if(double)lanes.setFloat64(dst*16,result,true)
       else lanes.setFloat32(dst*16,result,true)
-    } else if(top===0xac || top===0xad) {
-      const off=((w<<10)>>25)*16, load=w&0x00400000
+    } else if((w&0xffe0fc00)>>>0===0xfc607800) { // LDR Dd,[Xn,Xm,LSL #3]
+      vector(true,dst,r[a]+read(b)*8,8)
+    } else if((w&0xffc00000)>>>0===0xfd400000) { // LDR Dd,[Xn,#imm]
+      vector(true,dst,r[a]+((w>>>10)&4095)*8,8)
+    } else if(top===0xac || top===0xad || top===0x6c || top===0x6d) {
+      const size=top&128?16:8
+      const off=((w<<10)>>25)*size, load=w&0x00400000
       const mode=w>>>23&3,addr=r[a]
       if(mode===0)throw Error("unexpected SIMD pair mode")
       const ptr=mode===1?addr:addr+off
-      vector(load,dst,ptr,16)
-      vector(load,c,ptr+16,16)
+      vector(load,dst,ptr,size)
+      vector(load,c,ptr+size,size)
       if(mode!==2)r[a]=addr+off
     } else if(top===0xa8 || top===0xa9 || top===0x28 || top===0x29) {
       const width=top<0x80?4:8
@@ -558,10 +638,12 @@ export function runArm(m) {
       if(target>=start && target<limit)pc=target
       else {
         m.invoke(target)
+        split&=~0x3ffff
         pc=r[30]
       }
     } else if(w===0xd4001001||w===0xd4000001) {
       carry=m.syscall(r[m.os==="macos"?16:8])
+      split&=~1
     } else if((w&0xff800000)>>>0===0x3d800000) { // STR/LDR Qd, [Xn,#imm]
       vector(w&0x00400000,dst,r[a]+((w>>>10)&4095)*16,16)
     } else if((w&0xffe0fc00)===0x0cc07000) { // LD1 {Vd.8B}, [Xn], Xm
@@ -585,10 +667,11 @@ export function runArm(m) {
         permute[j]=vectors[src*16+(j&~width)+second]
       }
       vectors.set(permute,16*dst)
-    } else if((w&0xffe0fc00)===0x4e000000) { // TBL Vd.16B, {Vn.16B}, Vm.16B
+    } else if((w&0xffe08c00)===0x4e000000) { // TBL/TBX, one to four consecutive Q registers
+      const length=16*(1+(w>>>13&3))
       for(let j=0;j<16;j++){
         const index=vectors[16*b+j]
-        permute[j]=index<16?vectors[16*a+index]:0
+        permute[j]=index<length?vectors[(16*a+index)&511]:w&4096?vectors[16*dst+j]:0
       }
       vectors.set(permute,16*dst)
     } else if((w&0xffe0fc00)===0x6e203400 || (w&0xffe0fc00)===0x6e208400) { // CMHI, SUB .16B
@@ -615,21 +698,42 @@ export function runArm(m) {
         else view.setUint32(ptr+j*4,lanes.getUint32(offset,true),true)
       }
       if(w&0x800000)r[a]+=32
-    } else if((w&0xfffffc00)===0x4cdf4800) { // LD3 .4S with post-increment
-      const ptr=r[a]-base
-      if(ptr<0||ptr+48>m.ram.length)throw Error("LD3 outside memory")
-      if(profile&&ptr>=profile.stack)profile.stackLoad+=48
-      for(let j=0;j<12;j++) {
-        const offset=((dst+j%3)&31)*16+Math.floor(j/3)*4
-        lanes.setUint32(offset,view.getUint32(ptr+j*4,true),true)
+    } else if((w&0xbf9fc000)===0x0d9f0000 || (w&0xbf9fcc00)===0x0d9f8000) {
+      // LD1..4 / ST1..4 on one B or S lane with immediate post-index.
+      const length=1+(w>>>21&1)+2*(w>>>13&1),size=w&0x8000?4:1
+      const lane=(w>>>30&1)*8+(w>>>10&7),ptr=r[a]-base,bytes=length*size
+      if(ptr<0||ptr+bytes>m.ram.length)throw Error("SIMD lane outside memory")
+      if(!(w&0x400000))written(ptr,bytes)
+      else if(profile&&ptr>=profile.stack)profile.stackLoad+=bytes
+      for(let i=0;i<length;i++) {
+        const at=((dst+i)&31)*16+lane,p=ptr+i*size
+        for(let j=0;j<size;j++){
+          if(w&0x400000)vectors[at+j]=m.ram[p+j]
+          else m.ram[p+j]=vectors[at+j]
+        }
       }
-      r[a]+=48
-    } else if((w&0xfffffc00)===0x4cdf0000) { // LD4 {Vd.16B..Vd+3.16B}, [Xn], #64
-      const ptr=r[a]-base
-      if(ptr<0||ptr+64>m.ram.length)throw Error("LD4 outside memory")
-      if(profile&&ptr>=profile.stack)profile.stackLoad+=64
-      for(let j=0;j<64;j++)vectors[((dst+(j&3))&31)*16+(j>>>2)]=m.ram[ptr+j]
-      r[a]+=64
+      r[a]+=bytes
+    } else if((w&0xff60f400)===0x6e206400) { // UMIN / UMAX .16B or .4S
+      if(profile)profile.vectorMinMax=(profile.vectorMinMax||0)+1
+      const size=w&0x800000?4:1,select=w&2048?Math.min:Math.max
+      for(let i=0;i<16;i+=size) {
+        if(size===1)vectors[16*dst+i]=select(vectors[16*a+i],vectors[16*b+i])
+        else lanes.setUint32(16*dst+i,select(lanes.getUint32(16*a+i,true),lanes.getUint32(16*b+i,true)),true)
+      }
+    } else if((w&0xffbfb400)===0x4c9f0000) { // LD3/4 or ST3/4 .16B/.4S with post-index
+      const length=w&0x4000?3:4,size=w&0x800?4:1
+      const ptr=r[a]-base,bytes=length*16
+      if(ptr<0||ptr+bytes>m.ram.length)throw Error("SIMD structure outside memory")
+      if(!(w&0x400000))written(ptr,bytes)
+      else if(profile&&ptr>=profile.stack)profile.stackLoad+=bytes
+      for(let j=0;j<bytes;j+=size){
+        const i=j/size,at=((dst+i%length)&31)*16+Math.floor(i/length)*size
+        for(let k=0;k<size;k++){
+          if(w&0x400000)vectors[at+k]=m.ram[ptr+j+k]
+          else m.ram[ptr+j+k]=vectors[at+k]
+        }
+      }
+      r[a]+=bytes
     } else if((w&0xfffffc00)===0x4c9f2000) { // ST1 {Vd.16B..Vd+3.16B}, [Xn], #64
       for(let j=0;j<4;j++)vector(false,(dst+j)&31,r[a]+j*16,16)
       r[a]+=64

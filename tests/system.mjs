@@ -123,9 +123,12 @@ export async function verifySystem({compile,invalid,format}) {
     let out=""
     const local=nodeSystem([])
     const open=local.files.open
-    local.files.open=()=>open(Buffer.from(fileURLToPath(new URL("README.md",root))))
+    local.files.open=path=>{
+      assert.equal(Buffer.from(path).toString(),"README.md")
+      return open(Buffer.from(fileURLToPath(new URL("README.md",root))))
+    }
     assert.equal(runSystem(host,{write:c=>out+=String.fromCharCode(c)},local),0)
-    assert.equal(out,"# Jalium\n")
+    assert.equal(out,bytes("README.md").subarray(0,8).toString("latin1")+"\n")
     assert.equal(runSystem(module(slots),{},local),0)
     const env=module(argumentsSource.replace("argumentInto","environmentInto"))
     let item=""

@@ -145,7 +145,7 @@ int main() {
     for (auto count:bins) std::printf("%u\\n",count);
 }
 """
-    build(targets["cpp"], "cpp", native.encode(), cxx, scale.cpp_flags())
+    build(targets["cpp"], "cpp", native.encode(), cxx, scale.cpp_flags(checked=True))
     for name in ("jalium", "jalium-dev"):
         build(targets[name], name, source.encode(), ROOT/"bin/jalc", [], stdlib=(ROOT/"stdlib/Std.jalpkg").read_bytes())
     seeds = [0, 1, 123456789, 0x80000000, 0xffffffff, seed & 0xffffffff]
@@ -220,7 +220,7 @@ main = {
     expected.extend(f"{sum(expected)}\n".encode())
     for name, path in targets.items():
         if name == "cpp":
-            build(path, name, cpp_src.encode(), cxx, scale.cpp_flags())
+            build(path, name, cpp_src.encode(), cxx, scale.cpp_flags(checked=True))
         else:
             build(path, name, jal_src.encode(), ROOT/"bin/jalc", [])
         result = subprocess.run([path], stdout=subprocess.PIPE, check=True, timeout=30)
@@ -246,7 +246,7 @@ def main():
                for name in ("cpp", "jalium", "jalium-dev")}
     check_primes(targets, args.cxx)
     check_generation(targets, args.cxx, args.seed)
-    build(targets["cpp"], "cpp", cpp(), args.cxx, scale.cpp_flags())
+    build(targets["cpp"], "cpp", cpp(), args.cxx, scale.cpp_flags(checked=True))
     for size in sizes:
         src = jalium(size)
         for name in ("jalium", "jalium-dev"):

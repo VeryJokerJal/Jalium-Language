@@ -47,11 +47,22 @@ function samples(id, value) {
 
 export function verifySources({all, build, compile, execute, format, check, source}) {
   let blocks = 0, programs = 0, renderings = 0
-  for (const path of ["README.md", ...files("docs").filter(p => p.endsWith(".md"))]) {
+  const guides = readdirSync(".").filter(p => /^(README|GUIDE)(?:\.[\w-]+)?\.md$/.test(p)).sort()
+  for (const path of [...guides, ...files("docs").filter(p => p.endsWith(".md"))]) {
     for (const match of read(path).matchAll(/^```jalium\r?\n([\s\S]*?)^```[ \t]*\r?$/gm)) {
-      const text = match[1]
+      let text = match[1]
       const line = read(path).slice(0, match.index).split("\n").length
       try {
+        // The localized intros quote the Clip declaration. Require an exact
+        // match with the example, then run it through both front ends with
+        // the entry point of the same example.
+        if (path.startsWith("README.") && text.startsWith("object Clip(")) {
+          const complete = source("clip")
+          const entry = complete.indexOf("main noalloc")
+          assert(entry > 0)
+          assert.equal(text.trimEnd(), complete.slice(0, entry).trimEnd(), path)
+          text += "\n" + complete.slice(entry)
+        }
         // Supply the same package as the CLI to both compiler hosts.
         const pkg = /\buse\s+(?:::\s*)?Std\s*\.\s*UI\b/.test(text) ? "Std.UI" : "Std"
         const options = /\buse\s+(?:::\s*)?Std\b/.test(text)

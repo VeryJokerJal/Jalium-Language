@@ -1,0 +1,521 @@
+// Recognize a complete, total byte-to-output transducer, after linking.
+// There are no other effects, users of the input or exits before EOF.
+// A scalar loop must flush every available group before another read.
+// An explicit range read keeps its exact original fill semantics.
+// Read at the high end of the block. After decoding k bytes, at
+// most k*rowBytes+16 bytes have been touched at the low end. With
+// gap >= n*(rowBytes-1)+16, the next input byte at gap+k is safe.
+// Only a successful read can reach the expansion loop. ARM POSIX
+// sizes its workspace after that read, relative to the same saved
+// input each time. Win32 keeps its aligned OS slot below the input.
+lineMapChunk(rowBytes) = {
+    rowBytes == 1 => 4096-16;
+    isArm() and !isWindows() => ((4096-16)/rowBytes) & 0xffff_fff0;
+    ((3072-32)/rowBytes) & 0xffff_fff0;
+}
+lineMapGap(rowBytes) = {
+    rowBytes == 1 => 0;
+    lineMapChunk(rowBytes)*(rowBytes-1)+16;
+}
+lineTableEnd(p,slotNo,locals) = {
+    !scanOp(p,0,103,slotNo) or opcode(p+5) != 105 or !scanOp(p,2,5,0)
+        or !scanOp(p,3,105,0) or !scanOp(p,4,43,0) or !scanOp(p,5,111,0x8020) => 0;
+    scale = operand(p+5);
+    q = {
+        scale == 2 and textBytes() == 1024 => p+30;
+        scale != 1 or textBytes() != 516
+            or !scanOp(p,6,105,65535) or !scanOp(p,7,38,0) => 0;
+        opcode(p+40) == 105 and scanOp(p,9,43,0) => p+50;
+        p+40;
+    };
+    q == 0 => 0;
+    locals == slotNo and opcode(q) != 115 => q;
+    end = {
+        locals == slotNo => q;
+        !scanOp(q,0,115,locals) or !scanOp(q,1,103,locals) => 0;
+        q+10;
+    };
+    end == 0 or !scanOp(end,0,115,slotNo) or !scanOp(end,1,103,slotNo) => 0;
+    end+10;
+}
+lineLookup(p,slotNo,locals) = {
+    out = lineTableEnd(p,slotNo,locals);
+    out == 0 or !scanOp(out,0,113,0) and !scanOp(out,0,119,0) => 0;
+    out+5;
+}
+singleLineMap(p,locals) = {
+    locals == 0 or capacity() != 0
+        or here() < 95 or here() > 145 => 0;
+    // All three tests are equivalent for a byte or the EOF sentinel.
+    eof = scanOp(p,4,105,256) and (scanOp(p,5,1,0) or scanOp(p,5,4,0))
+        or scanOp(p,4,105,255) and scanOp(p,5,62,0);
+    !eof or !scanOp(p,1,114,0) or !scanOp(p,2,115,1) or !scanOp(p,3,103,1)
+        or !scanOp(p,6,90,p+45)
+        or !scanOp(p,7,105,0) or !scanOp(p,8,82,0) => 0;
+    end = {
+        locals == 1 => lineLookup(p+45,1,1);
+        !scanOp(p,9,103,1) or !scanOp(p,10,115,2) => 0;
+        lineLookup(p+55,2,locals);
+    };
+    end+5 != here() or !scanOp(end,0,74,p+5) => 0;
+    1;
+}
+lineMapSize() = {
+    !nativeTables() or directory() != 0
+        or systemUsed() != 0 or tcpUsed() != 0 or mem[1144:le32] != 0
+        or entry() != 10 or opcode(10) != 70 or textHead() != textCursor()
+        or textHead() == Layout.image or mem[textHead():le32] != textBytes() => 0;
+    p = entry();
+    locals = operand(p);
+    locals < 4 => singleLineMap(p,locals);
+    here() < 180 or here() > 210 or locals > 5 or opcode(p+15) != 73 => 0;
+    // Unused package buffers keep their original indices. The live
+    // input must fill the whole linked writable area starting at zero.
+    input = operand(p+15);
+    input >= bufferCount() or stride(input) != 1 or bufferBase(input) != 0
+        or isList(input) or automatic(input) or capacity() != bufferSize(input) => 0;
+    n = operand(p+10);
+    n < 16 or n > 4096 or n > capacity()
+        or !scanOp(p,1,105,0) or opcode(p+10) != 105
+        or !scanOp(p,4,115,1) or !scanOp(p,5,103,1) or !scanOp(p,6,105,0)
+        or !scanOp(p,7,1,0) or !scanOp(p,8,90,p+55)
+        or !scanOp(p,9,105,0) or !scanOp(p,10,82,0) => 0;
+    !scanOp(p,11,103,1) or !scanOp(p,12,115,2) or !scanOp(p,13,105,0)
+        or !scanOp(p,14,115,3) or !scanOp(p,15,103,3) or !scanOp(p,16,103,2)
+        or !scanOp(p,17,60,0) or !scanOp(p,18,90,here()-5)
+        or !scanOp(p,19,103,3) or !scanOp(p,20,108,input) or !scanOp(p,21,115,4) => 0;
+    end = lineLookup(p+110,4,locals);
+    end+15 != here() or !scanOp(end,0,65,259)
+        or !scanOp(end,1,74,p+75) or !scanOp(end,2,74,p+5) => 0;
+    n;
+}
+
+// Reconstitute all 256 u32s from the private little-endian literal.
+// Use a common row width whenever possible. Mixed lengths use the
+// final byte of each slot. Padding is never part of the output.
+lineRows(bias,raw:bool) = {
+    half = textBytes() == 516;
+    scale = { half => 2; 4; };
+    last = textHead()+11+textBytes();
+    raw => {
+        // write takes only the low byte. Emit a one-byte map and
+        // translate the input in place. No output buffer is needed.
+        each i < 256 {
+            row = Residue.first+16*i;
+            mem[row+14] -> mem[last-i*scale] +% bias;
+            mem[row+15] -> 1;
+        }
+        1;
+    }
+    largest := 0;
+    variable := false;
+    each i < 256 {
+        end = last-i*scale;
+        lo = mem[end] | (mem[end-1]<<8);
+        value = { half => lo +% bias; lo | (mem[end-2]<<16) | (mem[end-3]<<24); };
+        row = Residue.first+16*i;
+        mem[row+14] -> 10;
+        size [n=value,k=2] = {
+            mem[row+15-k] -> 48+n%10;
+            n < 10 => k;
+            next n/10,k+1;
+        };
+        mem[row+15] -> size;
+        when i != 0 and largest != size { variable -> true; }
+        when size > largest { largest -> size; }
+    }
+    // Up to 10 decimal digits and one newline. Variable rows
+    // add one length byte, so a complete table fits in 3072 bytes.
+    variable => 256+largest+1;
+    largest;
+}
+lineMapRows(mode) = {
+    half = textBytes() == 516;
+    q = { mode != 1 => entry()+150; operand(entry()) == 1 => entry()+85; entry()+95; };
+    bias = { half and opcode(q) == 105 => operand(q); 0; };
+    sink = { mode == 1 => here()-10; here()-20; };
+    lineRows(bias,opcode(sink) == 119);
+}
+// Eight decimal digits fit in one register and one scaled load. If
+// all longer rows have the same leading digits, store those digits
+// once, immediately following the newline of the preceding row.
+// Generate the initial prefix once and exclude the final one from I/O.
+lineMapSeparator(width) = {
+    width < 9 or width > 11 => 0;
+    prefix = width-9;
+    base = Residue.first+15-width;
+    value := 10;
+    each j < prefix {
+        byte = mem[base+j];
+        each i in 1..256 { mem[base+j+i*16] != byte => 0; }
+        value -> value | (byte << (8+8*j));
+    }
+    value;
+}
+
+// D16 holds the newline and optional prefix. The post-index of STP
+// is scaled by eight. Eight destinations advance by eight rows each.
+// Store in order so that only the padding overlaps. Tail code uses
+// the first pointer, which also supplies the final byte count.
+armDigitRows(width,separator) = {
+    prefix = width-9;
+    when prefix != 0 {
+        do armLiteral(4,separator >> 8);
+        do word32(0xb900_0124);
+    }
+    do word32(0x9100_012d + prefix*1024);
+    do word32(0xfd44_0390);
+    do word32(0x7100_2063);
+    tail = position(); do word32(0);
+    each i in 1..8 { do word32(0x9100_01b3 + i + i*width*1024); }
+    start = position();
+    each i in 1..8 {
+        index = { i < 3 => i; i+1; };
+        do word32(0x3940_0180 + i*1024 + index);
+    }
+    do word32(0x3840_8580);
+    each i < 8 {
+        index = { i < 3 => i; i+1; };
+        do word32(0xfc60_7b80 + index*65536 + i);
+    }
+    each i < 8 {
+        dest = { i == 0 => 13; i+19; };
+        do word32(0x6c80_4000 + width*32768 + dest*32 + i);
+    }
+    do word32(0x7100_2063);
+    do word32(0x5400_0002 | (((start -% position()) << 3) & 0x00ff_ffe0));
+    do image32(tail,0x5400_0003 + (position()-tail)*8);
+    do word32(0x3100_2063); do word32(0x5400_00e0);
+    do word32(0x3840_1584); do word32(0xfc64_7b80);
+    do word32(0x6d00_41a0); do word32(0x9100_01ad + width*1024);
+    do word32(0x7100_0463); do word32(0x54ff_ff61);
+    when prefix != 0 { do word32(0xd100_01ad + prefix*1024); }
+    0;
+}
+// A single OS read returns currently available bytes. Do not call the
+// exact-range helper here. A peer can send one byte and await its line
+// without ever filling a buffer or closing its end of the pipe.
+armReadSome(count) = {
+    isWindows() => {
+        do word32(0x1280_0120);
+        do armImport(96);
+        do word32(0xaa13_03e1);
+        do armLiteral(2,count);
+        do word32(0x9100_23e3); do word32(0xd280_0004);
+        do armReadFile();
+        word32(0x2a00_03e3);
+    }
+    do word32(0xd280_0000);
+    do word32(0xaa13_03e1);
+    do armLiteral(2,count);
+    when isDarwin() {
+        do word32(0xd280_0070); do word32(0xd400_1001);
+        do word32(0x5400_0083);
+    }
+    when isLinux() {
+        do word32(0xd280_07e8); do word32(0xd400_0001);
+        do word32(0xf100_001f); do word32(0x5400_008a);
+    }
+    do armIOError();
+    word32(0x2a00_03e3);
+}
+// Four 64-byte register groups cover the byte alphabet. Each lane
+// matches exactly one group. TBX retains the previous result in lanes
+// whose reduced index is outside this group.
+armByteRows() = {
+    do word32(0xaa1c_03ec);
+    each i < 4 { do word32(0x4cdf_2180 + 4*i); }
+    do armLiteral(5,64); do word32(0x4e01_0cb2);
+    start = position();
+    do word32(0x3dc0_01b0);
+    do word32(0x4e10_6011);
+    each i in 1..4 {
+        do word32(0x6e32_8610); do word32(0x4e10_7011 + 128*i);
+    }
+    do word32(0x3c81_05b1);
+    start;
+}
+// Four independent constant-width addresses can be in flight together.
+// Keep the stores in input order because their 16-byte ranges overlap.
+armFourRows(width) = {
+    start = position();
+    each i in 1..4 { do word32(0x3940_0184 + 1025*i); }
+    do word32(0x3840_4584);
+    each i < 4 { do word32(0x9b0e_7084 + 33*i); }
+    each i < 4 { do word32(0x3dc0_0080 + 33*i); }
+    each i < 4 { do word32(0x3c80_05a0 + width*4096 + i); }
+    start;
+}
+// Reserve the next group before each iteration. Restore the exact
+// remainder on exit. A short read never needs an out-of-range load.
+armRowGroups(width) = {
+    step = { width == 1 => 16*1024; 4*1024; };
+    do word32(0x7100_0063 + step);
+    tail = position(); do word32(0);
+    loopAt = { width == 1 => armByteRows(); armFourRows(width); };
+    do word32(0x7100_0063 + step);
+    do word32(0x5400_0002 | (((loopAt -% position()) << 3) & 0x00ff_ffe0));
+    do image32(tail,0x5400_0003 + (position()-tail)*8);
+    do word32(0x3100_0063 + step);
+    done = position(); do word32(0);
+    done;
+}
+armRegularRows(width,variable:bool) = {
+    do word32(0xaa09_03ed);
+    done = { variable => 0; armRowGroups(width); };
+    head = position();
+    when width == 1 {
+        do word32(0x3940_01a4); do word32(0x3864_6b84); do word32(0x3800_15a4);
+    }
+    when width > 1 {
+        // Advance by the actual length. Overlapping stores never
+        // expose the excess bytes from a 16-byte load.
+        do word32(0x3840_1584);
+        do word32(0x9b0e_7085);
+        do word32(0x3dc0_00a0);
+        // Fixed width uses STR Q0,[X13],#width. No separate pointer add.
+        when !variable { do word32(0x3c80_05a0 + width*4096); }
+        when variable {
+            do word32(0x3d80_01a0);
+            do word32(0x3940_00a4 + (width-1)*1024); do word32(0x8b04_01ad);
+        }
+    }
+    do word32(0x7100_0463);
+    do word32(0x5400_0001 | (((head -% position()) << 3) & 0x00ff_ffe0));
+    when done != 0 { do image32(done,0x5400_0000 + (position()-done)*8); }
+    0;
+}
+armLineMap(n,width,variable:bool,separator) = {
+    rowBytes = { variable => width-1; width; };
+    count = lineMapChunk(rowBytes);
+    extra = { isWindows() => 16; 0; };
+    dynamic = n == 1 and width > 1 and !isWindows();
+    when n == 1 {
+        gapBytes = { dynamic => 0; lineMapGap(rowBytes)+extra; };
+        stack = gapBytes+count;
+        when stack == 4096 { do word32(0xd140_07ff); }
+        when stack < 4096 { do word32(0xd100_03ff + stack*1024); }
+        when isWindows() { do word32(0xb900_03ff); }
+        do word32(0x9100_03f3 + gapBytes*1024);
+    }
+    when !isWindows() and width > 1 and separator == 0 { do armLiteral(14,width); }
+    // X15 = 1 - maximum line length.
+    when dynamic { do word32(0x9280_000f + (rowBytes-2)*32); }
+    readHead = position();
+    when n == 1 { do armReadSome(count); }
+    when n != 1 and isWindows() {
+        do armLiteral(20,n); do word32(0x2a14_03f5);
+        do word32(0xaa13_03f6); do armReady(73);
+    }
+    when n != 1 and !isWindows() {
+        do armLiteral(10,n);
+        do armPinLoop(73,19,10,3,false,isDarwin());
+    }
+    do word32(0x3500_0083);
+    do word32(0x5280_0000);
+    do armExit();
+    when width == 1 { do word32(0xaa13_03e9); }
+    when width > 1 {
+        when dynamic {
+            // Round n up to 16, then allocate only the expansion
+            // plus a vector of padding. The maximum is one page.
+            do word32(0x1100_3c69); do word32(0x121c_6d29);
+            do word32(0x9b0f_4d29); do word32(0xd100_4129);
+            do word32(0x9100_013f);
+        }
+        when n == 1 and !dynamic { do word32(0x9100_03e9 + extra*1024); }
+        when n != 1 { do armAddress(9,n); }
+        when isWindows() and separator == 0 { do armLiteral(14,width); }
+        do word32(0xaa13_03ec);
+    }
+    when separator != 0 { do armDigitRows(width,separator); }
+    when separator == 0 { do armRegularRows(width,variable); }
+    when isWindows() {
+        do word32(0x4b09_01b4); do word32(0xaa09_03f6);
+        do armTransferLoop(79);
+    }
+    when !isWindows() {
+        do word32(0x4b09_01aa);
+        do armPinLoop(79,9,10,11,false,isDarwin());
+    }
+    do word32(0x1400_0000 | ((readHead -% position()) >> 2 & 0x03ff_ffff));
+    0;
+}
+xDecimalRow(width,at,separator) = {
+    separator != 0 => {
+        // Load eight digits with a scaled address, then append LF
+        // and the shared prefix directly from R10D.
+        pos = at+width-9;
+        do word32(0xc604_8b49);
+        do word16(0x8949); do byte8(0x40); do byte8(pos);
+        do word16(0x8945); do byte8(0x50); byte8(pos+8);
+    }
+    do word16(0xc06b); do byte8(width);
+    // MOVDQU XMM0,[R14+RAX] folds the immutable table base.
+    do word32(0x6f0f_41f3); do word16(0x0604);
+    do word32(0x7f0f_41f3);
+    at == 0 => byte8(0);
+    do byte8(0x40); byte8(at);
+}
+// For decimal rows, RDX starts negative and advances up to four
+// bytes ahead, relative to RCX (the end of the input). For a raw
+// map it counts down from the input length. Restore the exact tail.
+xRowGroups(width,separator) = {
+    raw = width == 1;
+    lanes = { raw => 8; 4; };
+    when raw { do word16(0xea83); do byte8(lanes); do byte8(0x72); }
+    when !raw { do word32(0x04c2_8348); do byte8(0x7f); }
+    tail = position();
+    do byte8(0);
+    loopAt = position();
+    each i < lanes {
+        when raw {
+            do word32(0x40b6_0f41); do byte8(i);
+            do word32(0x0604_8a41);
+            do word16(0x8841); do byte8(0x40); do byte8(i);
+        }
+        when !raw {
+            do word32(0x1144_b60f); do byte8(252+i);
+            do xDecimalRow(width,i*width,separator);
+        }
+    }
+    do word16(0x8349); do byte8(0xc0); do byte8(lanes*width);
+    when raw { do word16(0xea83); do byte8(lanes); do xPinBack(0x73,loopAt); }
+    when !raw { do word32(0x04c2_8348); do xPinBack(0x7e,loopAt); }
+    do xPinJump(tail);
+    when raw { do word16(0xc283); do byte8(lanes); }
+    when !raw { do word32(0x04ea_8348); }
+    do byte8(0x74);
+    done = position();
+    do byte8(0);
+    done;
+}
+// RSI and R9 describe the bytes to write. R14 holds the
+// immutable row table, R15 the writable input area. Their values
+// survive both POSIX system calls.
+xLineMap(n,width,variable:bool,separator) = {
+    rowBytes = { variable => width-1; width; };
+    count = lineMapChunk(rowBytes);
+    when n == 1 {
+        gapBytes = lineMapGap(rowBytes);
+        do word16(0x8148); do byte8(0xec); do word32(gapBytes+count);
+        when gapBytes == 0 { do word16(0x8949); do byte8(0xe7); }
+        when gapBytes != 0 { do word32(0x24bc_8d4c); do word32(gapBytes); }
+        when isWindows() { do word16(0x0489); do byte8(0x24); }
+    }
+    readHead = position();
+    when n == 1 and isWindows() {
+        do xWindowsBuffer(114,count);
+        do byte8(0x3d); do word32(count);
+        do byte8(0x76); do byte8(xExitSize()); do xIOError();
+    }
+    when n == 1 and !isWindows() {
+        do xPinCursor(0);
+        do word16(0xff31);
+        do byte8(0xba); do word32(count);
+        when isDarwin() {
+            do byte8(0xb8); do word32(0x0200_0003);
+            do word16(0x050f); do byte8(0x73);
+        }
+        when isLinux() {
+            do word16(0xc031); do word16(0x050f);
+            do word16(0x8548); do word16(0x79c0);
+        }
+        do byte8(xExitSize()); do xIOError();
+    }
+    when n != 1 {
+        do word16(0xb941); do word32(n);
+        do xInlineSpan(73,0);
+    }
+    do word16(0xc085); do byte8(0x75); do byte8(xExitSize()-5);
+    do xExit();
+    do word16(0xc289);
+    when width == 1 and n != 1 { do xPinCursor(0); }
+    when width > 1 {
+        when n == 1 and !isWindows() { do word16(0x8948); do byte8(0xe6); }
+        when n != 1 { do word16(0x8d49); do byte8(0xb7); do word32(n); }
+        // RCX is one past the input. A negative index walks to zero,
+        // serving as both the array offset and the loop counter.
+        do word32(0x070c_8d49);
+        do word16(0xf748); do byte8(0xda);
+    }
+    do word16(0x8949); do byte8(0xf0);
+    when separator != 0 {
+        do word16(0xba41); do word32(separator);
+        when width > 9 { do word16(0xc741); do byte8(0); do word32(separator >> 8); }
+    }
+    done = { variable => 0; xRowGroups(width,separator); };
+    head = position();
+    when width == 1 {
+        do word32(0x00b6_0f41); do word32(0x0604_8a41);
+        do word16(0x8841); do byte8(0); do word16(0xff49); do byte8(0xc0);
+    }
+    when width > 1 {
+        do word32(0x1104_b60f);
+        do xDecimalRow(width,0,separator);
+        when !variable { do word16(0x8349); do byte8(0xc0); do byte8(width); }
+        when variable {
+            do word32(0x44b6_0f41); do byte8(6); do byte8(width-1);
+            do word16(0x0149); do byte8(0xc0);
+        }
+    }
+    when width == 1 { do word16(0xcaff); }
+    when width > 1 { do word16(0xff48); do byte8(0xc2); }
+    do byte8(0x75); do byte8(head -% position() -% 1);
+    when done != 0 { do xPinJump(done); }
+    do word16(0x8945); do byte8(0xc1);
+    do word16(0x2941); do byte8(0xf1);
+    when isWindows() { do word16(0x8945); do byte8(0xcc); }
+    do xTransferLoop(79);
+    do byte8(0xe9); do word32(readHead -% position() -% 4);
+    0;
+}
+emitLineMap() = {
+    n = lineMapSize();
+    n == 0 => false;
+    shape = lineMapRows(n);
+    width = shape & 255;
+    variable = shape >= 256;
+    separator = { variable => 0; lineMapSeparator(width); };
+    // Permit a full 16-byte load from the final row.
+    pad = { width == 1 => 0; align(16-width,4); };
+    // Start executing at the first instruction, with a PC-relative
+    // pointer to the table after the non-returning loop.
+    literalAt = position();
+    when !isArm() { do word16(0x8d4c); do byte8(0x35); }
+    do word32(0);
+    when n != 1 and width > 1 {
+        // The sole read is always into [0..n]. Extra buffer capacity
+        // can back the output before extending the zero-fill region.
+        largest = { variable => width-1; width; };
+        extent = n + largest*n + 16;
+        when extent > capacity() { mem[348:le32] -> extent-capacity(); }
+    }
+    when isArm() { do armLineMap(n,width,variable,separator); }
+    when !isArm() {
+        mem[8640:le32] -> 0xffff_ffff;
+        do xLineMap(n,width,variable,separator);
+    }
+    when separator != 0 { each i < ((0-%position()) & 7) { do byte8(0); } }
+    when isArm() { do image32(literalAt,0x1000_001c + (position()-literalAt)*8); }
+    when !isArm() { do image32(literalAt+3,position()-literalAt-7); }
+    separator != 0 => {
+        each i < 256 {
+            row = Residue.first+16*i;
+            do word32(mem[row+6:le32]); do word32(mem[row+10:le32]);
+        }
+        when isArm() { do word64(separator); }
+        true;
+    }
+    each i < 256 {
+        row = Residue.first+16*i;
+        len = mem[row+15];
+        each j < len { do byte8(mem[row+15-len+j]); }
+        when variable {
+            each j in len..width-1 { do byte8(0); }
+            do byte8(len);
+        }
+    }
+    each i < pad { do byte8(0); }
+    true;
+}

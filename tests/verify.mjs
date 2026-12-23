@@ -32,6 +32,7 @@ import { verifyRecords } from "./records.mjs"
 import { verifyNumbers } from "./numbers.mjs"
 import { verifyFloating } from "./floating.mjs"
 import { verifyArithmetic } from "./numeric-arithmetic.mjs"
+import { verifyCommunity } from "./community.mjs"
 import { verifyOverflow } from "./overflow.mjs"
 import { verifyStdlib } from "./stdlib.mjs"
 import { verifyModules } from "./modules.mjs"
@@ -51,6 +52,7 @@ import { verifyWordMaps } from "./word-maps.mjs"
 import { verifyStreams } from "./streams.mjs"
 import { verifyTransfers } from "./transfers.mjs"
 import { verifyLinearEntry } from "./linear-entry.mjs"
+import { verifyScalarCalls } from "./scalar-calls.mjs"
 import { verifyContinuations } from "./continuations.mjs"
 import { verifyByteScans } from "./byte-scans.mjs"
 import { verifyDivision } from "./division.mjs"
@@ -337,6 +339,7 @@ verifyCAbi({all, directCompile, selfWasm, nativeCompiler, run})
 verifyOverflow({all,directCompile,seedCompile})
 await verifyNumbers({all,directCompile,seedCompile,execute,selfWasm,nativeCompiler})
 verifyArithmetic({all,directCompile,seedCompile,execute})
+await verifyCommunity({directCompile,seedCompile,selfWasm,nativeCompiler})
 verifyFloating({all,directCompile,seedCompile,execute})
 verifyResync({ ...suite, run, host })
 verifyApplications(suite)
@@ -529,6 +532,7 @@ await verifyStdlib({directCompile, seedCompile, selfWasm, format})
 await verifyLayouts({all, nativeCompiler, selfWasm, directCompile, execute})
 await verifySessions({ all, nativeCompiler, selfWasm, directCompile, execute, compilerSource })
 await verifyLinearEntry({all,nativeCompiler,selfWasm,directCompile,execute})
+await verifyScalarCalls({all,nativeCompiler,selfWasm,directCompile})
 await verifyContinuations({all,nativeCompiler,selfWasm,directCompile})
 await verifyContinuity({selfWasm, nativeCompiler, directCompile})
 console.log("ok  worker full builds, edits, checkout, settlement, budget, clip, pipeline, pickup, capacity, reel and recovery",

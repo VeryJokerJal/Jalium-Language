@@ -1,0 +1,374 @@
+// JIR 151 consumes two low-word-first integers. Bit 8 selects signed
+// order and signed division. On native targets bits 9 and 10 request
+// zero and MIN/-1 guards. Bit 11 returns a zero payload with a status
+// to the caller. Frames with pending defers keep explicit JIR branches.
+wideIntArmFalse(op,signed:bool) = {
+    op == 1 => 1;
+    op == 2 => 0;
+    signed => { op == 60 => 10; op == 62 => 13; op == 3 => 12; 11; }
+    op == 60 => 2; op == 62 => 9; op == 3 => 8; 3;
+}
+// Emit fallible guards at the use site. A failure return resets the
+// stack even if a previous argument or subexpression is live.
+wideIntArmCheck(arg,status,bad,good) = {
+    (arg & 2048) == 0 => armTrap(71,bad,good);
+    at = position();
+    do word32(0);
+    do armFailureReturn(status);
+    image32(at,good + (position()-at)*8);
+}
+wideIntXCheck(arg,status) = {
+    (arg & 2048) == 0 => { status == 75 => xNegTrap(); xZeroTrap(); }
+    shape = operand(mem[8472:le32]) >> 8;
+    short = (shape >> 8) <= 32;
+    // Skip the failure return on successful NEG (JNO) or a nonzero divisor (JNZ).
+    good = { status == 75 => 1; 5; };
+    when short { do word16(0x70 + good); }
+    when !short { do word16(0x800f + good*256); do word32(0); }
+    start = position();
+    do xFailureReturn(shape,status);
+    short => xPinJump(start-1);
+    image32(start-4,position()-start);
+}
+// Operands in X3 and X5. In particular, never test just the low word
+// for zero. A multiple of 2^32 is a perfectly valid divisor.
+wideIntArmGuard(arg) = {
+    when (arg & 512) != 0 {
+        do wideIntArmCheck(arg,76,0xb400_0005,0xb500_0005);
+    }
+    when (arg & 1024) != 0 {
+        // CMP XZR, X3 sets V only for MIN. CCMN tests X5+1 for
+        // zero only in that case. Neither operand has been changed.
+        do word32(0xeb03_03ff); do word32(0xba41_68a0);
+        do wideIntArmCheck(arg,75,0x5400_0000,0x5400_0001);
+    }
+    0;
+}
+wideIntArm(arg) = {
+    op = arg & 255;
+    signed = (arg & 256) != 0;
+    do armPackArgs(4);
+    // BFI preserves precisely the low 32 bits of the first slot.
+    do word32(0xb360_7c83);
+    do word32(0xb360_7cc5);
+    fpCompare(op) => {
+        do word32(0xeb05_007f);
+        do word32(0x1a9f_07e3 + wideIntArmFalse(op,signed)*4096);
+        1;
+    }
+    do wideIntArmGuard(arg);
+    div = { signed => 0x9ac5_0c60; 0x9ac5_0860; };
+    when op == 47 { do word32(div + 3); }
+    when op == 37 { do word32(div + 4); do word32(0x9b05_8c83); }
+    do word32(0xd360_fc64);
+    do word32(0x2a03_03e3);
+    2;
+}
+wideIntXTest(op,signed:bool) = {
+    op == 1 => 0x94;
+    op == 2 => 0x95;
+    signed => { op == 60 => 0x9c; op == 62 => 0x9f; op == 3 => 0x9e; 0x9d; }
+    op == 60 => 0x92; op == 62 => 0x97; op == 3 => 0x96; 0x93;
+}
+// RAX dividend and RCX divisor. IDIV faults on either exception.
+wideIntXDivide(arg) = {
+    when (arg & 512) != 0 {
+        do word16(0x8548); do byte8(0xc9);
+        do wideIntXCheck(arg,76);
+    }
+    when (arg & 1024) != 0 {
+        // Division by -1 is a checked NEG with zero remainder.
+        // Bypass CQO/IDIV, including for MIN where IDIV would fault.
+        do word32(0xfff9_8348);
+        short = (arg & 2048) == 0 or (operand(mem[8472:le32]) >> 16) <= 32;
+        when short { do word16(0x75); }
+        when !short { do word16(0x850f); do word32(0); }
+        neg = position();
+        do word16(0xf748); do byte8(0xd8);
+        do wideIntXCheck(arg,75);
+        do word16(0xd231); do word16(0x05eb);
+        when short { do xPinJump(neg-1); }
+        when !short { do image32(neg-4,position()-neg); }
+    }
+    (arg & 256) != 0 => { do word16(0x9948); do word16(0xf748); byte8(0xf9); }
+    do word16(0xd231); do word16(0xf748); byte8(0xf1);
+}
+wideIntX(arg) = {
+    op = arg & 255;
+    signed = (arg & 256) != 0;
+    // Pop RHS into RCX, then LHS into RAX. A stack slot carries only
+    // one valid u32, even when its stale upper bytes happen to be zero.
+    do word16(0x595a); do word16(0xc989);
+    do word32(0x20e2_c148); do word16(0x0948); do byte8(0xd1);
+    do word16(0x585a); do word16(0xc089);
+    do word32(0x20e2_c148); do word16(0x0948); do byte8(0xd0);
+    fpCompare(op) => {
+        do word32(0x0fc8_3948); do byte8(wideIntXTest(op,signed)); do byte8(0xc0);
+        do word16(0xb60f); byte8(0xc0);
+    }
+    do wideIntXDivide(arg);
+    when op == 37 { do word16(0x8948); do byte8(0xd0); }
+    do word16(0xc289); do byte8(0x52);
+    word32(0x20e8_c148);
+}
+
+// Fold a division and a remainder of the same two locals into one
+// hardware divide. Operands must still have exactly the same values,
+// no incoming edge may enter the fused region, and both stores remain
+// observable. The same lowering also works for a single local result.
+wideIntMate(at,arg) = {
+    at+70 > here() or opcode(at+55) != 151 or opcode(at+60) != 115
+        or opcode(at+65) != 115 or operand(at+55) != (arg ^ 10) => false;
+    each i < 4 {
+        v = operand(at+5*i);
+        v == operand(at+25) or v == operand(at+30) or !scanOp(at,7+i,103,v) => false;
+    }
+    each i < 7 { following(at+30+5*i) == 0 => false; }
+    true;
+}
+wideIntArmOut(at,reg) = {
+    do word32(0xd360_fc02 + reg*32);
+    do armLocal(115,operand(at+25),2);
+    armLocal(115,operand(at+30),reg);
+}
+wideIntXOut(at,reg) = {
+    // Store the low word only after the high one, even when both
+    // targets alias. Preserve RDX until its remainder is consumed.
+    do word16(0xc189 + reg*2048);
+    when reg == 0 { do word32(0x20e8_c148); }
+    when reg != 0 { do word32(0x20ea_c148); }
+    do xLocal(0x89,reg,operand(at+25));
+    xLocal(0x89,1,operand(at+30));
+}
+wideIntLocals(at,arm:bool) = {
+    at+35 > here() or opcode(at+20) != 151 or opcode(at+25) != 115
+        or opcode(at+30) != 115 => false;
+    arg = operand(at+20);
+    rem = (arg & 255) == 37;
+    !rem and (arg & 255) != 47 => false;
+    each i < 6 {
+        nextOp = following(at+5*i);
+        nextOp == 0 or i < 3 and nextOp != 103 => false;
+    }
+    both = wideIntMate(at,arg);
+    when arm {
+        each i < 4 { do armLocal(103,operand(at+5*i),3+i); }
+        do word32(0xb360_7c83); do word32(0xb360_7cc5);
+        do wideIntArmGuard(arg);
+        when (arg & 256) != 0 { do word32(0x9ac5_0c67); }
+        when (arg & 256) == 0 { do word32(0x9ac5_0867); }
+        when both or rem { do word32(0x9b05_8ce8); }
+        first = { rem => 8; 7; };
+        do wideIntArmOut(at,first);
+        when both { do wideIntArmOut(at+35,15-first); }
+    }
+    when !arm {
+        do xLocal(0x8b,0,operand(at));
+        do xLocal(0x8b,2,operand(at+5));
+        do word32(0x20e2_c148); do word16(0x0948); do byte8(0xd0);
+        do xLocal(0x8b,1,operand(at+10));
+        do xLocal(0x8b,2,operand(at+15));
+        do word32(0x20e2_c148); do word16(0x0948); do byte8(0xd1);
+        do wideIntXDivide(arg);
+        first = { rem => 2; 0; };
+        do wideIntXOut(at,first);
+        when both { do wideIntXOut(at+35,2-first); }
+    }
+    when both { do combine(13); }
+    when !both { do combine(6); }
+    true;
+}
+// JIR 153 can only occur as the first instruction in a private
+// formatter. Use the ordinary call ABI for N low-first words and one
+// sign mask. Put the complete line, including LF, in stack scratch.
+// All stores are local until the normal short-write loop takes over.
+wideIntLineArm(words,space) = {
+    // The caller already supplied W3..W7. X1:X0 is the magnitude,
+    // W2 the sign bit (zero for a positive or unsigned argument).
+    do word32(0x2a03_03e0);
+    when words >= 2 { do word32(0xb360_7c80); }
+    when words == 4 {
+        do word32(0x2a05_03e1); do word32(0xb360_7cc1);
+    }
+    do word32(0x6a00_0002 + (words+3)*65536 + (words+2)*32);
+    skip = position();
+    do word32(0);
+    when words == 1 {
+        // Unsigned magnitude modulo 2^width, even for the minimum.
+        do word32(0x4b00_03e0); do word32(0x0b02_0041);
+        do word32(0x5100_0421); do word32(0x0a01_0000);
+    }
+    when words == 2 { do word32(0xcb00_03e0); }
+    when words == 4 {
+        do word32(0xeb00_03e0); do word32(0xda01_03e1);
+    }
+    do image32(skip,0x5400_0000 + (position()-skip)*8);
+    do word32(0xd100_03ff + space*1024);
+    do word32(0x9100_03e9 + (space-1)*1024);
+    do word32(0x5280_002a); do word32(0x5280_014b); do word32(0x3900_012b);
+    when words > 1 {
+        // One group is four decimal digits. The remainders carried
+        // into a 32-bit limb never exceed 9999.
+        do word32(0x2a0b_03e3);
+        do armLiteral(11,10000); do armLiteral(16,100);
+        do armLiteral(17,205); do armLiteral(4,0x3030_3030);
+    }
+    loopAt = position();
+    when words == 4 {
+        // Divide high 64, then two 32-bit limbs.
+        // Keep the low half intact until its upper limb is consumed.
+        do word32(0x9acb_082c); do word32(0x9b0b_858d);
+        do word32(0xaa0c_03e1);
+        do word32(0xd360_fc0f); do word32(0xb360_7daf);
+        do word32(0x9acb_09ee); do word32(0x9b0b_bdcd);
+        do word32(0xb360_7da0);
+    }
+    when words == 1 {
+        do word32(0x1acb_080c); do word32(0x1b0b_818d);
+    }
+    when words != 1 {
+        do word32(0x9acb_080c); do word32(0x9b0b_818d);
+    }
+    when words == 4 { do word32(0xb360_7dcc); }
+    when words == 1 {
+        do word32(0x1100_c1ad); do word32(0x381f_fd2d); do word32(0x1100_054a);
+    }
+    when words > 1 {
+        // Put the hundreds and the remaining two digits in separate
+        // halfwords. floor(205*x/2048) is exact for 0 <= x < 100.
+        // Each product fits in 16 bits. Split both pairs together.
+        do word32(0x1ad0_09a5); do word32(0x1b10_b4a6); do word32(0x2a06_40a5);
+        do word32(0x1b11_7ca6); do word32(0x530b_7cc6); do word32(0x1200_8cc6);
+        do word32(0x1b03_94c5); do word32(0x2a05_20c6); do word32(0x0b04_00c5);
+        do word32(0xb81f_cd25); do word32(0x1100_114a);
+    }
+    do word32(0xaa0c_03e0);
+    when words == 4 { do word32(0xb600_0001 - (position()-loopAt)*8); }
+    do word32(0xb600_0000 - (position()-loopAt)*8);
+    when words > 1 {
+        // Discard only the leading zero bytes of the final group.
+        // The sentinel in byte three leaves a single digit for zero.
+        do word32(0x3208_00c6); do word32(0x5ac0_00c6); do word32(0x5ac0_10c6);
+        do word32(0x5303_7cc6); do word32(0x8b06_0129); do word32(0x4b06_014a);
+    }
+    do word32(0x3400_0082); do word32(0x5280_05ad);
+    do word32(0x381f_fd2d); do word32(0x1100_054a);
+    when isWindows() {
+        do word32(0xaa1e_03f9); do word32(0xaa09_03f6); do word32(0x2a0a_03f4);
+        do armTransferLoop(79);
+    }
+    when !isWindows() { do armPinLoop(79,9,10,11,false,isDarwin()); }
+    do word32(0x9100_03ff + space*1024);
+    do word32(0x5280_0003);
+    isWindows() => word32(0xd65f_0320);
+    word32(0xd65f_03c0);
+}
+wideIntLineX(words,space) = {
+    // The nearest stack argument (RSP+8) is the sign mask. Assemble
+    // R10:RAX from the low 32 bits of each successive 8-byte slot.
+    do word32(0x0024_448b + (words+1)*0x0800_0000);
+    when words == 4 {
+        do word32(0x2024_4c8b); do word32(0x20e1_c148);
+        do word16(0x0948); do byte8(0xc8);
+        do byte8(0x44); do word32(0x1824_548b);
+    }
+    do word32(0x0824_548b);
+    when words == 1 { do word16(0xc221); }
+    when words > 1 {
+        do word32(0x1024_4c8b); do word16(0xca21);
+        do word32(0x20e1_c148);
+        when words == 2 { do word16(0x0948); do byte8(0xc8); }
+        when words == 4 { do word16(0x0949); do byte8(0xca); }
+    }
+    do word16(0x8941); do byte8(0xd0);
+    do word16(0xd285); do word16(0x74);
+    skip = position()-1;
+    when words == 1 {
+        do word16(0xd8f7); do word16(0xd201);
+        do word16(0xcaff); do word16(0xd021);
+    }
+    when words > 1 { do word16(0xf748); do byte8(0xd8); }
+    when words == 4 { do word32(0x00d2_8349); do word16(0xf749); do byte8(0xda); }
+    do xPinJump(skip);
+    do word32(0x00ec_8348 + space*0x0100_0000);
+    do word32(0x2474_8d48); do word32(0x0a06_c600 + space-1);
+    when words == 1 { do word32(0x0000_0ab9); }
+    when words > 1 { do word32(0x0027_10b9); }
+    do word32(0x01b9_4100);
+    do word16(0); do byte8(0);
+    loopAt = position();
+    do word16(0xd231);
+    when words == 4 {
+        // DIV consumes RDX:RAX, so the high digit's remainder is
+        // already in place for the low word. Save the quotient in R10.
+        do word16(0x8949); do byte8(0xc3);
+        do word16(0x894c); do byte8(0xd0);
+        do word16(0xf748); do byte8(0xf1);
+        do word16(0x8949); do byte8(0xc2);
+        do word16(0x894c); do byte8(0xd8);
+    }
+    when words > 1 { do byte8(0x48); }
+    do word16(0xf1f7);
+    when words == 1 {
+        do word32(0x4830_c283); do word32(0x1688_ceff);
+        do word16(0xff41); do byte8(0xc1);
+    }
+    when words > 1 {
+        // EDX holds a remainder below 10000. Its exact hundreds are
+        // (r * 5243) >> 19. Form two halfwords and split both by 10.
+        do word32(0x147b_fa69); do word32(0xefc1_0000); do byte8(0x13);
+        do word32(0x64df_6b44); do word32(0xc1da_2944); do word32(0xd709_10e2);
+        do word32(0x00cd_d769); do word32(0xeac1_0000); do word32(0x0fe2_810b); do word16(0x0f00); do byte8(0x00);
+        do word32(0x0ada_6b44); do word32(0xc1df_2944); do word32(0xfa09_08e7);
+        // Keep numeric digits in EDX until the final group is known.
+        do word32(0x3030_ba8d); do word32(0x8348_3030); do word32(0x3e89_04ee); do word32(0x04c1_8341);
+    }
+    when words == 4 {
+        do word16(0x854d); do byte8(0xd2);
+        do word16(0x75 + (254+loopAt-position())*256);
+    }
+    when words > 1 { do byte8(0x48); }
+    do word16(0xc085); do word16(0x75 + (254+loopAt-position())*256);
+    when words > 1 {
+        // BSF counts the leading zero bytes, leaving at least one digit.
+        do word32(0x0000_ca81); do word32(0xbc0f_0100); do word32(0x03ea_c1d2);
+        do word32(0x41d6_0148); do word16(0xd129);
+    }
+    do word16(0x8545); do byte8(0xc0);
+    do word16(0x0974); do word32(0xc6ce_ff48); do word16(0x2d06);
+    do word16(0xff41); do byte8(0xc1);
+    when isWindows() { do word16(0x8945); do byte8(0xcc); }
+    do xTransferLoop(79);
+    do word32(0x00c4_8348 + space*0x0100_0000);
+    do word16(0xc031); do byte8(0xc2);
+    word16((words+1)*8);
+}
+wideIntLine(words,arm:bool) = {
+    space = { words == 1 => 16; words == 2 => 32; 48; };
+    when arm { do wideIntLineArm(words,space); }
+    when !arm { do wideIntLineX(words,space); }
+    combine(3);
+}
+
+wideIntWJoin(hi) = {
+    do byte8(173);
+    do fpWLocal(32,hi); do byte8(173);
+    do byte8(66); do byte8(32); do byte8(134); byte8(132);
+}
+wideIntWasm(arg,temp,pair) = {
+    op = arg & 255;
+    sign = { arg >= 256 => 0; 1; };
+    do fpWLocal(33,temp+2); do fpWLocal(33,temp+1);
+    do fpWLocal(33,temp); do wideIntWJoin(temp);
+    do fpWLocal(32,temp+1); do wideIntWJoin(temp+2);
+    op == 1 or op == 2 => byte8(80 + op);
+    fpCompare(op) => {
+        cmp = { op == 60 => 83; op == 62 => 85; op == 3 => 87; 89; };
+        byte8(cmp + sign);
+    }
+    div = { op == 47 => 127; 129; };
+    do byte8(div + sign);
+    do fpWLocal(34,pair); do byte8(167);
+    do fpWLocal(32,pair); do byte8(66); do byte8(32); do byte8(136);
+    byte8(167);
+}

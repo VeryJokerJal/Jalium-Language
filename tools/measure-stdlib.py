@@ -63,14 +63,15 @@ def stats(values):
     return {"median_ms": statistics.median(values), "samples_ms": values}
 
 
-def recovery(src):
+def recovery(src, header):
     # Exercise the public host after a rejected edit. repeat() must restore
     # the last good image, even though the old compiler process has exited.
     script = """
 import fs from "node:fs"
 import assert from "node:assert/strict"
 import {openNativeSession} from "./tools/native-session.mjs"
-const session=openNativeSession("wasm32",{stdlib:fs.readFileSync("stdlib/Std.jalpkg")})
+const opts=process.argv[2]==="std"?{stdlib:fs.readFileSync("stdlib/Std.jalpkg")}:{}
+const session=openNativeSession("wasm32",opts)
 const times=[]
 try {
   const first=await session.compile(fs.readFileSync(0))
@@ -85,13 +86,12 @@ try {
 } finally { await session.close() }
 console.log(JSON.stringify(times))
 """
-    times = subprocess.check_output(["node", "--input-type=module", "-e", script, str(samples)],
-                                    cwd=ROOT, input=src)
+    times = subprocess.check_output(["node", "--input-type=module", "-e", script, str(samples),
+                                     "std" if header else "plain"], cwd=ROOT, input=src)
     return stats(json.loads(times))
 
 
-def case(src, at, edit):
-    header = prefix if b"Std." in src else b""
+def case(src, at, edit, header=prefix):
     packet = header + b"b" + src
     modified = src[:at] + edit + src[at+len(edit):]
     changed = measure(header + b"b" + modified)[2]
@@ -105,12 +105,11 @@ def case(src, at, edit):
         assert all(row[1:] == values[0][1:] for row in values)
         result[step] = {**stats([v[0] for v in values]), "functions": values[0][1],
                         "reused": values[0][2], "backend": values[0][3]}
-    result["recovery"] = recovery(modified)
+    result["recovery"] = recovery(modified, header)
     return result, ref
 
 
-def size_matrix(src):
-    header = prefix if b"Std." in src else b""
+def size_matrix(src, header=prefix):
     sizes, digests = {}, {}
     for name, tag in base["TAGS"].items():
         if tag == b"?":
@@ -184,8 +183,11 @@ def main():
         print("Measuring",name,file=sys.stderr,flush=True)
         src = use + body
         at = src.index(b"Stock(10,")+6 if name == "orders" else src.rindex(b"42")
-        result, _ = case(src, at, b"11" if name=="orders" else b"43")
-        sizes, digests = size_matrix(src)
+        # Only the plain control omits the standard package. A grouped
+        # import can be spelled "use Std;" and contain no dotted name.
+        header = b"" if name == "plain" else prefix
+        result, _ = case(src, at, b"11" if name=="orders" else b"43", header)
+        sizes, digests = size_matrix(src, header)
         result["bytes_dev_release"] = sizes
         if name == "orders":
             result["release_sha256"] = digests
@@ -193,12 +195,12 @@ def main():
         if name!="orders":
             text = use + large
             pos, replacement, shift = next(base["project_edits"](text,1))
-            large_result, image = case(text, pos, replacement)
+            large_result, image = case(text, pos, replacement, header)
             assert run_wasm(image, bytes([7])) == (answer, b"")
             changed = text[:pos] + replacement + text[pos+len(replacement):]
-            assert run_wasm(measure((prefix if use else b"")+b"b"+changed)[2], bytes([7])) == (answer+shift, b"")
+            assert run_wasm(measure(header+b"b"+changed)[2], bytes([7])) == (answer+shift, b"")
             large_result["wasm_bytes"] = len(image)
-            large_result["additional_functions"] = remaining_functions(prefix if use else b"",text)
+            large_result["additional_functions"] = remaining_functions(header,text)
             result["large"] = large_result
         data[name] = result
     folder = ROOT / "examples/standard"

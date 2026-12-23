@@ -76,7 +76,7 @@ def full(target, release, unit, records, rounds):
                        **copied)
 
 
-def edit_session(target, unit, first_image, changes, *, package=b""):
+def edit_session(target, unit, first_image, changes, *, package=b"", on_edit=None):
     """Time development edits and check each against an untimed full compile.
 
     Package bytes are sent on every parse. A repeat must return the exact
@@ -119,6 +119,8 @@ def edit_session(target, unit, first_image, changes, *, package=b""):
             if digest in seen or image != build(tag, working)[2]:
                 raise RuntimeError(f"stale image after edit at {offset} on {target}")
             seen.add(digest)
+            if on_edit is not None:
+                on_edit(len(events), image)
             events.append(dict(offset=offset, sha256=digest, **event))
         if request(b"=", time.perf_counter_ns())[0] != image:
             raise RuntimeError("repeat lost the final edit")

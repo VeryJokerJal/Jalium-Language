@@ -38,15 +38,9 @@ run("shardlog",*py,"tests/phase2-deep.py",out/"deep-hosts")
 run("reg",*py,"tests/phase2-regression.py",out/"suite")
 run("net-containers",*py,"tests/net-containers.py",args.arm_image,args.x64_image)
 run("m13-refresh",*py,"tools/measure-stdlib.py")
-# The historical release script pins a different digest. Touch only the disposable kit.
-metrics=root/"docs/stdlib-m13-measurements.json"
-prior=metrics.read_bytes()
-try:
-    shutil.copyfile(out/"m13-refresh",metrics)
-    run("std-build",*py,"tools/release-stdlib.py",out/"std")
-    run("stdlog",*py,"tests/stdlib-release.py",out/"std")
-finally:
-    metrics.write_bytes(prior)
+# Keep the historical record intact, including during a failed verification.
+for log, script in (("std-build", "tools/release-stdlib.py"), ("stdlog", "tests/stdlib-release.py")):
+    run(log, *py, script, out/"std", "--measurements", out/"m13-refresh")
 run("ui-build",*py,"tools/release-ui.py",out/"uikit")
 run("re-ui",*py,"tests/ui-release.py",out/"uikit")
 run("matrixlog","node","tests/phase2.mjs",out/"images")

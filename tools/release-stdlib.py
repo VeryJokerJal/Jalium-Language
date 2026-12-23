@@ -30,7 +30,7 @@ def archive(files, executables=()):
     return buf.getvalue()
 
 
-def library():
+def library(measurements):
     patterns = [
         "docs/stdlib-m13.md", "docs/stdlib-m13-measurements.json",
         "docs/stdlib-m12.md", "docs/stdlib-m12-measurements.json",
@@ -53,6 +53,9 @@ def library():
             raise ValueError("Missing release input: " + pattern)
         for path in matches:
             files[path.relative_to(ROOT).as_posix()] = path.read_bytes()
+    # Use exactly the record which pins the binaries, without changing
+    # the historical record in the working tree.
+    files["docs/stdlib-m13-measurements.json"] = measurements
     # The offline handbook retains local section links and Std references.
     # Do not send readers to unrelated chapters outside the distribution.
     for name in files:
@@ -165,14 +168,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--measurements", type=Path,
+                        default=ROOT / "docs/stdlib-m13-measurements.json",
+                        help="pin the package and all 24 images to a measure-stdlib.py report")
     opts = parser.parse_args()
     subprocess.run(["node", "tools/pack-stdlib.mjs", "--check"], cwd=ROOT, check=True)
-    metrics = json.loads((ROOT / "docs/stdlib-m13-measurements.json").read_bytes())
+    measurements = opts.measurements.read_bytes()
+    metrics = json.loads(measurements)
     # Host compiler updates are compatible when they produce the same
     # validated application. Pin the actual deliverables, not the host CPU.
     if hashlib.sha256((ROOT/"stdlib/Std.jalpkg").read_bytes()).hexdigest() != metrics["sha256"]["stdlib/Std.jalpkg"]:
-        raise ValueError("Revalidate changed Std package")
-    outputs = {"Jalium-Std2-M13.zip": library(),
+        raise ValueError("Revalidate changed Std package with tools/measure-stdlib.py and --measurements")
+    outputs = {"Jalium-Std2-M13.zip": library(measurements),
                "Jalium-HTTP-M13.zip": http_example(metrics["http"]["release_sha256"]),
                "Jalium-Data-M13.zip": data_example(metrics["files"]["release_sha256"]),
                "Jalium-Orders-M13.zip": applications(metrics["orders"]["release_sha256"])}

@@ -74,7 +74,8 @@ constantImage() = {
 // Consume only instructions with no incoming edge. A merged operand
 // cannot be patched independently of the instruction it shares.
 following(at) = {
-    at + 5 >= here() or mem[labelBase() + 9 + at] == 1 => 0;
+    // A symbolic walk does not merge instructions or need backend labels.
+    at + 5 >= here() or labelBase() != 0 and mem[labelBase() + 9 + at] == 1 => 0;
     opcode(at + 5);
 }
 combine(count) = {
@@ -276,6 +277,62 @@ extentLimit(at, slotNo, maximum) = {
             and op != 111 and op != 114 and op != 115 and op != 119 and op != 120 => maximum;
     }
     maximum;
+}
+
+// A constant end in bounds leaves one possible fault for start..end.
+// SUBS/SUB checks the order and gives the byte count in one operation.
+// Only consume the store after a read if no label targets that store.
+fixedEndRange(at,arm:bool) = {
+    following(at) != 105 => false;
+    op = following(at + 5);
+    op != 73 and op != 79 and op != 152 => false;
+    region = operand(at + 10);
+    last = operand(at + 5);
+    region >= 32 or last > bufferSize(region) => false;
+    base = bufferBase(region);
+    first = operand(at);
+    do combine(2);
+    !arm => {
+        do byte8(0x44); do xLocal(0x8b, 0, first);
+        do word16(0xb941); do word32(last);
+        do word16(0x2945); do byte8(0xc1);
+        do xValidRange(0x73);
+        when base != 0 { do word16(0x8141); do byte8(0xc0); do word32(base); }
+        do xTransfer(op);
+        true;
+    }
+    src = armPinSource(first, 3);
+    do armLiteral(10, last);
+    do word32(0x6b00_014a + src * 65536);
+    do armTrap(71, 0x5400_0003, 0x5400_0002);
+    // A short read can address the buffer with the cursor directly.
+    op == 152 and base == 0 and !isWindows() => {
+        do armPinOnce(isDarwin(),src);
+        do armReadResult();
+        true;
+    }
+    isWindows() or op == 152 or sharedIO(op) => {
+        when base == 0 { do word32(0x2a00_03e9 + src*65536); }
+        when base != 0 {
+            do armLiteral(9,base);
+            do word32(0x0b00_0129 + src * 65536);
+        }
+        do armIO(op);
+        true;
+    }
+    ptr = { base == 0 => 19; do armAddress(9,base); 9; };
+    do word32(0x8b20_4009 + ptr*32 + src*65536);
+    progress = {
+        op != 73 => 11;
+        when following(at + 10) == 115 {
+            dst = operand(at + 15);
+            armPinned(dst) => { do combine(3); armEntryReg(dst); }
+        }
+        3;
+    };
+    do armPinLoop(op, 9, 10, progress, true, isDarwin());
+    when progress == 3 { do armReadResult(); }
+    true;
 }
 
 // If only the upper endpoint is dynamic, 0..last needs a single
@@ -1442,6 +1499,7 @@ nativeInstruction(at, arm:bool) = {
     arg = operand(at);
     when op == 70 {
         do startFrame(at);
+        opcode(at+5) == 153 => wideIntLine(operand(at+5),arm);
         arm and mark == 2 and arg == 771 and isRelease() and armPinProbe(at) => 0;
         arm and mark == 2 and arg == 770 and isRelease() and scanEqual(at) => 0;
         arm and mark == 2 and arg == 66561 and isRelease() and pairAddLeaf(at,true) => 0;
@@ -1458,7 +1516,7 @@ nativeInstruction(at, arm:bool) = {
         }
         do registerArgs(arg, arm);
     }
-    op == 103 and isRelease() and mem[296:le32] == 0 and !inRegisterFrame() and affineInputs(at, arm) => 0;
+    op == 103 and isRelease() and mem[296:le32] == 0 and !inRegisterFrame() and (fixedEndRange(at,arm) or wideIntLocals(at,arm) or affineInputs(at, arm)) => 0;
     op == 103 and isRelease() and textBytes() >= 256 and mem[296:le32] == 0
         and !inRegisterFrame() and wordMapStart(at, arg, arm) => 0;
     op == 103 and mark == 1 and mem[296:le32] == 0 and mem[8484:le32] < 9 and flowWordMap(at, arg, arm, target() == 119) => 0;
@@ -1466,7 +1524,7 @@ nativeInstruction(at, arm:bool) = {
         and (mem[8484:le32] < 9 and scanClear(at,arg,arm)
             or arm and mem[8484:le32] < 9 and scanFold(at,arg)
             or byteSum(at, arg, arm) or !inRegisterFrame() and (arm and (fpRange(at,arg) or armPinLineLoop(at,arg) or armPinGather(at,arg) or scanLoop(at,arg))
-            or scalarEach(at, arg, arm) or flowLoop(at, arg, arm)
+            or adjacentPass(at,arg,arm) or scalarEach(at, arg, arm) or flowLoop(at, arg, arm)
             or textBytes() >= 256 and wordMapLoop(at, arg, arm, 0)) or arm and armPinWindow(at,arg)) => 0;
     op == 103 and isRelease() and textBytes() >= 1024 and lookupLoop(at, arg, arm) => 0;
     op == 103 and offsetArgument(at, arg, arm) => 0;
@@ -1496,6 +1554,7 @@ nativeInstruction(at, arm:bool) = {
     op == 121 => { mem[296:le32] -> 1; 0; }
     when op == 105 {
         when isRelease() and mem[296:le32] == 0 and !inRegisterFrame() {
+            opcode(at+5) == 115 and wideIntStart(at,arm) => 0;
             arm and batchPlan(at,arg) => batchEmit(at);
             span = fixedArgs(at, arm);
             span != 0 => {
@@ -1632,7 +1691,8 @@ nativePass(pass) = {
         when isLinux() and isArm() { do arm64LinuxStart(); }
         when isLinux() and !isArm() { do x64LinuxStart(); }
     }
-    do nativeTexts();
+    mapped = emitLineMap();
+    when !mapped { do nativeTexts(); }
     arm = isArm();
     do chainReset();
     when tcpUsed() != 0 {
@@ -1646,7 +1706,7 @@ nativePass(pass) = {
     when pass == 0 { do nativeTargets(); }
     tiny = constantProgram();
     when tiny { do constantImage(); }
-    when !tiny { do nativeSections(arm); }
+    when !tiny and !mapped { do nativeSections(arm); }
     when target() == 118 and position() > 1044992 { do armThunks(); }
     when isWindows() { mem[284:le32] -> align(position() - 512, 4096) + 512; }
     when capacity() != 0 {

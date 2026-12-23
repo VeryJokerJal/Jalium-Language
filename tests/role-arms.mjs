@@ -157,7 +157,15 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
     for(const target of all.filter(t=>t.endsWith("arm64")))for(const release of [false,true]){
       const image=Buffer.from(directCompile(src,target,{release}))
       assert.deepEqual(image,Buffer.from(seedCompile(src,target,{release})),target+" "+src)
-      const planned=signature(image)>=0
+      const pairAt=signature(image)
+      const planned=pairAt>=0
+      if(planned && src===stream(6)) {
+        const payload=image.readUInt32LE(4*pairAt)&31
+        const body=image.subarray(4*(pairAt+2),4*(pairAt+24))
+        const words=Array.from({length:body.length>>>2},(_,i)=>body.readUInt32LE(4*i))
+        assert.equal((words[0]&0xffe0fc1f)>>>0,0x1b007c02,target+" issue independent multiply first")
+        assert(words.includes(0xf260001f+32*payload),target+" test packed tag")
+      }
       if(plan!==undefined && target==="linux-arm64")assert.equal(planned,plan&&release,src)
       if(planned)inline++
       const run=machine(target,image)
@@ -239,6 +247,7 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
   }
   // MOV W0,#32, STP XZR,XZR, SUBS W0,W0,#1, B.NE
   const init=Buffer.from("00048052ff7fbfa900040071c1ffff54","hex")
+  const extended=Buffer.from("00108052ff7fbfa900040071c1ffff54","hex") // 128 pairs
   let accelerated=0, fallbacks=0, compared=0
   function cycles(src,enabled,inputs=wideInputs,small=false,extend=0){
     const ref=directCompile(src,"wasm32",{release:false})
@@ -249,7 +258,9 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
     for(const target of all.filter(t=>t.endsWith("arm64"))){
       const image=Buffer.from(directCompile(src,target,{release:true}))
       assert.deepEqual(image,Buffer.from(seedCompile(src,target,{release:true})),target+" "+src)
-      assert.equal(image.includes(init),enabled,target+" "+src)
+      assert.equal(image.includes(init),enabled&&!extend,target+" "+src)
+      assert.equal(image.includes(extended),enabled&&!!extend,target+" "+src)
+      if(extend)assert(image.includes(Buffer.from("ff032091","hex")),target+" missing 2 KiB restore")
       const compact=Buffer.from("007c1a53e40f208b","hex") // LSR #26, ADD UXTB #3
       assert.equal(image.includes(compact),enabled&&small)
       if(extend){
@@ -346,7 +357,7 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
       const text=phase===32?delayed:delayed.replace("v^i","v^(i&65535)")
       const image=Buffer.from(directCompile(text,target,{release:true}))
       assert.deepEqual(image,Buffer.from(seedCompile(text,target,{release:true})))
-      assert(image.includes(init))
+      assert(image.includes(extended))
       const run=machine(target,image)
       for(const start of phase===32?[0,31,0xffffff9f,0xfffffffe]:[0xfffdffff]){
         const buf=Buffer.alloc(16,255)

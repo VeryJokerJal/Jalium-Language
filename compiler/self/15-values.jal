@@ -45,6 +45,21 @@ constantOp(op, a, b) = {
     failConstant();
 }
 
+constantPart() = {
+    value = constantExpr(0);
+    do requireInt(constantType());
+    value;
+}
+constantParts(tag) = {
+    id = openParts(tag);
+    n = flags(id);
+    a = constantPart();
+    b = { n >= 2 => { do need(','); constantPart(); } 0; };
+    c = { n == 4 => { do need(','); constantPart(); } 0; };
+    d = { n == 4 => { do need(','); constantPart(); } 0; };
+    do need(')');
+    constantValue(id,nmSave(NumQuad(a,b,c,d),tag-1024));
+}
 constantAtom() = {
     t = token();
     hint = mem[8676:le32];
@@ -65,10 +80,18 @@ constantAtom() = {
         constantValue(2, 0);
     }
     t == '(' => {
+        mem[8676:le32] -> hint;
         do advance();
         n = constantExpr(0);
         do need(')');
         n;
+    }
+    t == '~' => {
+        targetHint = { hint == 0 => 1; hint; };
+        mem[8676:le32] -> targetHint;
+        do advance();
+        n = constantExpr(10);
+        nmNotConstant(n,constantType());
     }
     t == '-' or t == '!' => {
         line = lineNumber();
@@ -82,6 +105,7 @@ constantAtom() = {
             do advance();
             constantValue(mem[8684:le32],v);
         }
+        when t == '-' and (token() == '(' or token() == '-') { mem[8676:le32] -> hint; }
         n = constantExpr(10);
         t == '-' and constantType() >= 65536 => {
             type = constantType();
@@ -103,6 +127,7 @@ constantAtom() = {
         constantValue(mem[8684:le32],v);
     }
     shape = literalShape(t);
+    shape >= 1024 => constantParts(shape);
     shape != 0 => {
         type = numericLiteral(shape);
         v = nmSave(nmMagnitude(),shape);
@@ -172,6 +197,25 @@ defineConstant(id) = {
     mem[id + 4:le32] -> constantType() + 15;
     mem[id + 8:le32] -> value;
     mem[id + 12:le32] -> inferred;
+    terminator();
+}
+
+// Top-level scalar cells share the bounds and effect tracking of storage.
+// Save constants until the entry frame is known, including wide literals.
+globalMask() = mem[23152:le32];
+defineGlobal() = {
+    currentModule() != 0 or !storageOpen() => { do location(); print "declare mutable globals at file scope before functions"; stop 65; }
+    id = takeName();
+    token() != ':' or mem[cursor()] != '=' => failSyntax();
+    do advance();
+    do need('=');
+    when token() == '-' { mem[8676:le32] -> 1; }
+    value = constantExpr(0);
+    n = bufferCount();
+    do addBuffer(id, 1, constantType());
+    mem[id + 4:le32] -> 22;
+    mem[23156 + 4*n:le32] -> value;
+    mem[23152:le32] -> globalMask() | (1 << n);
     terminator();
 }
 

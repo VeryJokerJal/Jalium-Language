@@ -42,6 +42,8 @@ literalShape(id) = {
     shape == 0 => 0;
     at = gap(cursor(), false);
     shape >= 512 => { mem[at] == '.' => shape; 0; }
+    // The 1024 tag selects raw u32 components instead of a magnitude.
+    (shape & 255) >= 32 and mem[at] == '.' => shape + 1024;
     mem[at] != '(' => 0;
     c = mem[gap(at + 1, false)];
     c == '-' or isDigit(c) => shape;
@@ -49,14 +51,21 @@ literalShape(id) = {
 }
 numericType(shape) = { do advance(); nmType(shape); }
 numericWord(i) = mem[8640 + 8 * i:le32] | (mem[8644 + 8 * i:le32] << 16);
+fromBitsName() = {
+    do need('.');
+    at = mem[identifier():le32];
+    mem[at:le32] != le"from" or mem[at + 4:le32] != le"Bits" or isWord(mem[at + 8]) => failType();
+    advance();
+}
+openParts(tag) = {
+    id = numericType(tag - 1024);
+    do fromBitsName();
+    do need('(');
+    id;
+}
 numericLiteral(shape) = {
     id = numericType(shape);
-    when shape >= 512 {
-        do need('.');
-        at = mem[identifier():le32];
-        mem[at:le32] != le"from" or mem[at + 4:le32] != le"Bits" or isWord(mem[at + 8]) => failType();
-        do advance();
-    }
+    when shape >= 512 { do fromBitsName(); }
     do need('(');
     negative = token() == '-';
     when negative {

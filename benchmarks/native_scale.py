@@ -20,6 +20,13 @@ COMMANDS = {
            '-p:CppCompilerAndLinker=gcc -p:NuGetAudit=false --disable-build-servers -o out'),
 }
 
+# Keep the original six-language run and consumers of COMMANDS unchanged.
+# The optional control needs a prebuilt compiler, runtime and standard library.
+def command(lang):
+    if lang == 'Kaula':
+        return 'build/bin/kaulac -cc gcc -no-cache -release -output-dir . input.kl'
+    return COMMANDS[lang]
+
 
 def generate(lang, n):
     if lang == 'Jalium':
@@ -29,6 +36,14 @@ def generate(lang, n):
         main = 'main [v = read] = { v == seed => 0; y := v;'
         call = 'when true {{ z = f{}(y); y -> z; }}'
         finish = 'print y; next read; }'
+    elif lang == 'Kaula':
+        lines = ['import std.io extern fn read(fd: i32, buf: *u8, n: u64) -> i64']
+        start = 'fn stage{}(a: u32) u32 {{ u32 x = a'
+        end = 'return x }'
+        main = ('fn main() { u8 b[1] = [0]; while (read(0, &b[0], 1) == 1) { '
+                'u32 y = as<u32>(b[0]);')
+        call = 'y=stage{}(y);'
+        finish = 'std.io.println(y) } }'
     elif lang == 'Rust':
         lines = ['use std::io::{self, Read};']
         start = 'fn f{}(mut x: u32) -> u32 {{'
@@ -90,10 +105,10 @@ def oracle(n, inputs):
     return ''.join(f'{x+acc}\n' for x in vals).encode()
 
 
-def measure(args, data=b''):
+def measure(args, data=b'', cwd=None):
     with tempfile.TemporaryFile() as record:
         fd = record.fileno()
-        output = subprocess.check_output([METER, str(fd), *args], input=data, pass_fds=(fd,))
+        output = subprocess.check_output([METER, str(fd), *args], input=data, pass_fds=(fd,), cwd=cwd)
         record.seek(0)
         ms, rss = record.read().split()
         return [float(ms), int(rss)], output
@@ -103,14 +118,14 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def run(n, lang, directory, repeats):
-    cmd = COMMANDS[lang].split()
+def run(n, lang, directory, repeats, kaula_root=None):
+    cmd = command(lang).split()
     if lang == 'Jalium':
         cmd[0] = str(ROOT/'jal')
     source = generate(lang,n)
     name = next(arg for arg in cmd if arg.startswith('input.'))
 
-    exe = Path('out/input' if lang == 'C#' else 'app')
+    exe = Path({'C#':'out/input', 'Kaula':'input'}.get(lang, 'app'))
     builds = []
     for attempt in range(repeats):
         folder = Path(directory)/str(attempt)
@@ -118,7 +133,13 @@ def run(n, lang, directory, repeats):
         os.chdir(folder)
         Path(name).write_bytes(source)
         try:
-            builds.append(measure(cmd)[0])
+            if lang == 'Kaula':
+                # Use the prepared Kaula runtime in its own checkout. User
+                # sources and destinations are fresh on every invocation.
+                args = [*cmd[:-2], str(folder), str(folder/name)]
+                builds.append(measure(args, cwd=kaula_root)[0])
+            else:
+                builds.append(measure(cmd)[0])
         except subprocess.CalledProcessError as exc:
             print(exc.output.decode(errors='replace'), file=sys.stderr)
             raise
@@ -132,7 +153,7 @@ def run(n, lang, directory, repeats):
             raise ValueError((lang,actual[:60],expected[:60]))
         if i:
             runs.append(result)
-    return dict(language=lang,lines=n,command=COMMANDS[lang],source_bytes=len(source),
+    return dict(language=lang,lines=n,command=command(lang),source_bytes=len(source),
                 source_sha256=digest(source),binary_bytes=exe.stat().st_size,
                 binary_sha256=digest(exe.read_bytes()),input_hex=data.hex(),
                 output_sha256=digest(expected),build_ms_rss_bytes=builds,
@@ -141,14 +162,19 @@ def run(n, lang, directory, repeats):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--languages', nargs='+', choices=COMMANDS, default=list(COMMANDS))
+    parser.add_argument('--languages', nargs='+', choices=[*COMMANDS, 'Kaula'], default=list(COMMANDS))
     parser.add_argument('--lines', nargs='+', type=int, choices=[100000,1000000], default=[100000,1000000])
+    parser.add_argument('--kaula-root', type=Path, help='Kaula checkout with build/bin/kaulac')
     args = parser.parse_args()
+    if 'Kaula' in args.languages:
+        if not args.kaula_root or not (args.kaula_root/'build/bin/kaulac').is_file():
+            parser.error('Kaula needs --kaula-root with the compiler, std and runtime built')
+        args.kaula_root = args.kaula_root.resolve()
     for n in args.lines:
         for lang in args.languages:
             with tempfile.TemporaryDirectory() as tmp:
                 try:
-                    print(json.dumps(run(n,lang,tmp,3)),flush=True)
+                    print(json.dumps(run(n,lang,tmp,3,args.kaula_root)),flush=True)
                 finally:
                     os.chdir(ROOT)
 

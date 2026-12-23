@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Recompute local benchmark scores from raw samples, without compiling or writing files."""
+"""Recompute local benchmark scores. Compilation is opt-in and uses only pipes."""
 import argparse
 import hashlib
 import json
@@ -233,6 +233,74 @@ def check_imports(rows, targets, compiler):
                 times={k: wire.distribution(t) for k, t in times.items()}, release_bytes=sizes)
 
 
+def check_import_sessions(rows, full, compiler, *, minimum=51):
+    """Replay both edit streams and tie each opening image to the full matrix."""
+    import imports as std_imports
+
+    builds = {(r["project"], r["target"]): r for r in full if not r["release"] and r["project"] != "core"}
+    generators = {"local": std_imports.measure.local_edits, "public": std_imports.measure.project_edits}
+    pending = {(*key, kind) for key in builds for kind in generators}
+    times = {kind: [] for kind in generators}
+    expected_cases, openings, reuse = {}, [], []
+    peak, idle, count = 0, 0, None
+    for row in rows:
+        case = row["project"], row["target"], row["kind"]
+        label = f"import session {case}"
+        require(case in pending, label + " duplicate or unexpected case")
+        pending.remove(case)
+        name, target, kind = case
+        build = builds[name, target]
+        session = row["session"]
+        edits, start = session["edits"], session["open"]
+        if count is None:
+            count = len(edits)
+        require(minimum <= count == len(edits) <= 5039, label + " edit count")
+        require(row["compiler_sha256"] == compiler["native"] and row["stdlib_sha256"] == compiler["stdlib"]
+                and row["rss_method"] == build["rss_method"], label + " measurement")
+        require(row["lines"] == build["lines"] == 100_000 and row["source_sha256"] == build["source_sha256"]["group"]
+                and row["input_sha256"] == build["input_sha256"] and row["image_sha256"] == build["image_sha256"]
+                and start["size"] == build["image_bytes"], label + " opening build")
+
+        # All targets use identical source bytes and input. Reconstruct the
+        # final text and every expected output once per project and edit kind.
+        if (name, kind) not in expected_cases:
+            src, names, _, answer = std_imports.program(name, 100_000)
+            original = std_imports.sources(src, names)["group"]
+            working = bytearray(original)
+            outputs = []
+            for offset, value, shift in generators[kind](original, count):
+                working[offset:offset+len(value)] = value
+                outputs.append((offset, str(max(5, (int(answer)+shift) & 0xffffffff))))
+            expected_cases[name, kind] = wire.digest(working), outputs
+        digest, expected = expected_cases[name, kind]
+        require(row["final_sha256"] == digest and row["expected"] == expected[-1][1]
+                and [(e["offset"], e["expected"]) for e in edits] == expected,
+                label + " edit offsets, result or final source")
+        hashes = {e["sha256"] for e in edits} | {row["image_sha256"]}
+        require(len(hashes) == count+1 and all(len(h) == 64 and len(bytes.fromhex(h)) == 32 for h in hashes),
+                label + " stale or invalid image")
+        events = [start, *edits]
+        require(start["reused"] == 0 and start["backend"] == 0 and start["functions"] > 0
+                and all(e["functions"] == start["functions"] and 0 <= e["reused"] < e["functions"]
+                        and e["backend"] in (0, 1) and e["size"] > 0 and e["idle_bytes"] > 0 for e in events),
+                label + " function reuse, image or memory")
+        require(math.isfinite(start["ms"]) and start["ms"] > 0 and session["peak_bytes"] > 0
+                and session["max_idle_bytes"] == max(e["idle_bytes"] for e in events),
+                label + " opening or memory")
+        t = [e["ms"] for e in edits]
+        check_values(t, session["ms"], label + " timings")
+        require(session["all_under_10_ms"] == (max(t) < 10), label + " time limit")
+        times[kind].extend(t)
+        openings.append(start["ms"])
+        reuse.extend(e["reused"] for e in edits)
+        peak = max(peak, session["peak_bytes"])
+        idle = max(idle, session["max_idle_bytes"])
+    require(rows and not pending, "incomplete import edit matrix")
+    return dict(sessions=len(rows), edits=len(reuse), min_reused=min(reuse), peak_bytes=peak,
+                idle_bytes=idle, opens=wire.distribution(openings),
+                **{k: wire.distribution(t) for k, t in times.items()})
+
+
 def check_pool(result, unit, replay, compiler):
     args = result["args"]
     batch, groups = args["batch"], result["groups"]
@@ -306,6 +374,26 @@ def check_pool(result, unit, replay, compiler):
                                 speedup=ns("ordinary")/ns("jalium"), cpp_over_jalium=ns(best)/ns("jalium"),
                                 min_speedup=min(pairs), rounds_100=sum(x >= 100 for x in pairs)))
     return reports
+
+
+def check_batch256(result, unit, stream, replay, compiler):
+    # One request on a single process per trial. For the memory test,
+    # stage all inputs first. For the pipe test include I/O and formatting.
+    args = result["args"]
+    require(args["workers"] == [1] and args["channel"] == "both" and args["batch"] == 256
+            and args["rounds"] == 35 and result["groups"] == 1, "256-record timing boundaries")
+    rows = check_pool(result, unit, replay, compiler)
+    for key in ("ordinary", "jalium"):
+        require(result["builds"]["pipe"]["products"][key]["sha256"] == stream["products"][key]["sha256"],
+                "different pipe executable at 256 records")
+    for row in rows:
+        samples = {s["name"]: [] for s in result["trials"][0]["samples"] if s["channel"] == row["channel"]}
+        for trial in result["trials"]:
+            for sample in trial["samples"]:
+                if sample["channel"] == row["channel"]:
+                    samples[sample["name"]].append(sample["times_ns"][0])
+        row["batch_ns"] = {k: wire.distribution(v) for k, v in samples.items()}
+    return rows
 
 
 def check_suite(result, archived, compiler):
@@ -466,7 +554,8 @@ def check_task(row, workload, replay):
 
 def evaluate(data, current=False, replay=False):
     compiler = data["compiler"]
-    require(data["schema"] == 1, "unsupported results format")
+    require(data["schema"] in (1, 2) and ("batch256" in data) == (data["schema"] == 2),
+            "unsupported or incomplete results format")
     if current:
         for name, p in (("native", "bin/jalc"), ("wasm", "bin/jalc.wasm"), ("stdlib", "stdlib/Std.jalpkg"),
                         ("linux", "bin/hosts/linux-arm64/jalc")):
@@ -496,6 +585,7 @@ def evaluate(data, current=False, replay=False):
                 for r in rows}
 
     require(images(data["imports"]) == images(data["imports_concurrent"]), "non-deterministic import builds")
+    sessions = check_import_sessions(data["import_sessions"], data["imports"], compiler)
     linux_wire = check_wire(secondary, unit, replay, linux=True)
     linux = check_suite(data["linux"], False, compiler)
     cross = next(r for r in matrix if r["target"] == "linux-arm64")
@@ -515,6 +605,7 @@ def evaluate(data, current=False, replay=False):
         require(group["source_sha256"] == control["source_sha256"]
                 and all(group["products"][k]["sha256"] == control["products"][k]["sha256"]
                         for k in ("ordinary", "jalium")), channel + " pool code changed")
+    batches = check_batch256(data["batch256"], unit, stream, replay, compiler) if data["schema"] == 2 else []
     suite = check_suite(suites[0], False, compiler)
     archive = check_suite(suites[1], True, compiler)
     compiled = check_scale(data["scale"], [100000])
@@ -527,6 +618,11 @@ def evaluate(data, current=False, replay=False):
         "imports_peak_32_mib": imported["peak_bytes"] <= 32*MIB,
         "imports_concurrent_under_100_ms": all(t["max"] < 100 for t in concurrent["times"].values()),
         "imports_concurrent_peak_32_mib": concurrent["peak_bytes"] <= 32*MIB,
+        "imports_open_under_100_ms": sessions["opens"]["max"] < 100,
+        "imports_local_under_10_ms": sessions["local"]["max"] < 10,
+        "imports_public_under_100_ms": sessions["public"]["max"] < 100,
+        "imports_sessions_peak_32_mib": sessions["peak_bytes"] <= 32*MIB,
+        "imports_sessions_idle_8_mib": sessions["idle_bytes"] <= 8*MIB,
         "wire_stream_100x_saved": metric["stream_ns"]["speedup"] >= 100,
         "wire_round_trip_100x_saved": metric["round_trip_ns"]["speedup"] >= 100,
         "resident_100x_same_source": pool["speedup"] >= 100,
@@ -559,14 +655,54 @@ def evaluate(data, current=False, replay=False):
         "linux_wire_all_timings_faster_than_cpp":
             all(v["cpp_over_jalium"] > 1 for v in linux_wire["timings"].values()),
     }
+    for batch in batches:
+        key = "batch256_" + batch["channel"]
+        goals[key + "_100x"] = batch["speedup"] >= 100
+        goals[key + "_faster_than_cpp"] = batch["cpp_over_jalium"] > 1
     for key, task in extra.items():
         goals[key + "_total_100x"] = task["speedup"] >= 100
         goals[key + "_faster_than_cpp"] = task["cpp_over_jalium"] > 1
     return dict(wire=wire_result, matrix=matrix_result, imports=imported, resident=pool, wide=wide,
-                imports_concurrent=concurrent, benchlang=suite,
+                batch256=batches,
+                imports_concurrent=concurrent, import_sessions=sessions, benchlang=suite,
                 archive=archive, linux=linux, linux_wire=linux_wire, scale=compiled, stress=stress,
                 **extra, goals=goals,
                 failed=[k for k,v in goals.items() if not v])
+
+
+def rebuild_imports(rows):
+    """Repeat the measured edits with the other two import spellings.
+
+    Called only on validated records. The offset of every edit depends on
+    the prefix, so regenerate edits for each source. Each session also
+    compares every result byte with a new full build of that source.
+    """
+    import imports as std_imports
+
+    lib = (ROOT / "stdlib/Std.jalpkg").read_bytes()
+    package = b"S%d\n" % len(lib) + lib
+    generators = {"local": std_imports.measure.local_edits, "public": std_imports.measure.project_edits}
+    openings = edits = 0
+    for name in std_imports.measure.PROJECTS:
+        src, names, _, _ = std_imports.program(name, 100_000)
+        units = std_imports.sources(src, names)
+        for record in rows:
+            if record["project"] != name:
+                continue
+            target, kind = record["target"], record["kind"]
+            expected = [e["sha256"] for e in record["session"]["edits"]]
+            for spelling in ("explicit", "star"):
+                unit = units[spelling]
+                label = f"{name} {target} {kind} {spelling}"
+                baseline = project_matrix.build(package + project_matrix.TARGETS[target], unit)[2]
+                require(wire.digest(baseline) == record["image_sha256"], label + " opening image")
+                changes = generators[kind](unit, len(expected))
+                session, _, _ = project_matrix.edit_session(
+                    target, unit, baseline, ((pos, value) for pos, value, _ in changes), package=package)
+                require([e["sha256"] for e in session["edits"]] == expected, label + " edited images")
+                openings += 1
+                edits += len(expected)
+    return dict(openings=openings, edits=edits)
 
 
 def main():
@@ -574,10 +710,15 @@ def main():
     parser.add_argument("file", type=Path, nargs="?", default=HERE / "results.json")
     parser.add_argument("--current", action="store_true", help="compare local compiler and Std to the report")
     parser.add_argument("--replay", action="store_true", help="regenerate wire, walk, divisor and dispatch reference data")
+    parser.add_argument("--rebuild-imports", action="store_true",
+                        help="also rebuild explicit and wildcard edits against use Std (implies --current)")
     parser.add_argument("--goals", action="store_true", help="also fail on unmet performance goals")
     args = parser.parse_args()
     try:
-        result = evaluate(json.loads(args.file.read_bytes()), args.current, args.replay)
+        data = json.loads(args.file.read_bytes())
+        result = evaluate(data, args.current or args.rebuild_imports, args.replay)
+        if args.rebuild_imports:
+            result["rebuilt_imports"] = rebuild_imports(data["import_sessions"])
     except (OSError, ValueError, KeyError, IndexError, ArithmeticError, TypeError, RuntimeError) as exc:
         parser.error(f"invalid report ({exc})")
     print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))

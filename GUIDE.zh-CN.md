@@ -288,6 +288,18 @@ echo "$?"
 
 这里三帧中有两帧有效，退出码为 2。故意给出的截断输入 `printf '\003AB'` 会触发错误，退出码为 65。示例只演示协议解析，计数与错误码共用退出状态，适合小样本。
 
+## 在 Jalium 与原生程序之间传值
+
+自举后，安装 Node.js 和 C/C++ 工具链，在仓库根目录运行以下命令。
+
+```sh
+./jal run examples/interop/call.jal --link examples/interop/sum.c --link examples/interop/scale.cpp
+```
+
+[调用端](examples/interop/call.jal)用 `extern` 声明 C 求和函数，用 `extern "C++"` 声明 C++ 全局函数。输入 5、7、9，先求和再翻倍，输出 `42`。
+
+反向调用时，写 `export jal_add(left, right) = left + right;`，省略程序入口 `main`。用 `--shared` 生成动态库，配合 `--header` 输出 C 和 C++ 共用的声明。C# 通过 P/Invoke 调用同一份库。每次调用后先读 `jal_last_status()`，状态为 0 才使用结果。完整命令见[五个调用方向](docs/interop.md)。
+
 ## 从机器码重新构建
 
 ```sh

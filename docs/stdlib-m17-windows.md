@@ -1,5 +1,7 @@
 # M17 增量 · 自绘窗口与单文件 Windows 应用
 
+若 Windows 应用由现有 C# 工程启动，计算模块可[单独构建为 DLL](interop.md#windows-powershell)。进程和 DLL 的目标架构要一致，部署时还要提供所链接的原生依赖。
+
 当前 UI 应用包在 `bin/releases/Std2-M17-Drawn`，移动端在同级 `Std2-M17-Drawn-Mobile`。原 `Std2-M17` 是冻结的历史验收快照。新包沿用 Std.UI M16 的模块接口，宿主和打包工具需要同时更新。
 
 ## 交付和启动

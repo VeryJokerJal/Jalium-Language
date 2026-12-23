@@ -58,6 +58,16 @@ object Clip(start, frames, ticks) {
 [basics.jal](examples/basics.jal) → `21`, `231`<br>
 [clip.jal](examples/clip.jal) → `12 15 128 6 41 112 8 6` (各値は別の行に出力)
 
+## ネイティブ連携
+
+`extern` で C 関数を、`extern "C++"` で C++ のグローバル関数を呼び出せます。Node.js と C/C++ コンパイラを用意し、macOS または Linux で次のコマンドを実行すると、C が求めた合計 21 を C++ が 2 倍し、`42` が表示されます。
+
+```sh
+./jal run examples/interop/call.jal --link examples/interop/sum.c --link examples/interop/scale.cpp
+```
+
+[exports.jal](examples/interop/exports.jal) の `export` 関数は C ABI で公開されます。`--shared` で共有ライブラリを、`--header` で C/C++ 用ヘッダーを生成できます。[C# の例](examples/interop/csharp/Program.cs) は P/Invoke を使います。[ビルド手順と型の対応表（中国語）](docs/interop.md)
+
 ## 対応プラットフォーム
 
 | 環境 | ターゲット | UI と検証範囲 |

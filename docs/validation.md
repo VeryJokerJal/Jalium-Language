@@ -1,5 +1,14 @@
 # Jalium 验证记录
 
+## 复验原生互调
+
+自举后在仓库根目录运行 `node tests/interop.mjs --dotnet`。本机需有 C/C++ 工具链和 .NET 10 SDK。省略 `--dotnet` 会跳过 C#，应单独记录这一项。
+
+- [声明与代码生成](../tests/c-abi.mjs)随 `node tests/verify.mjs` 运行，覆盖六个桌面目标。实际装载和调用需要相应的宿主环境。
+- [宿主往返](../tests/interop.mjs)检查 Jalium 调用 C 和 C++、反向调用、视图写回、错误恢复与 C++ 异常处理。手动复现见[构建步骤](interop.md)。
+
+## 测量环境
+
 本轮使用 Apple M6、16 GiB 内存、macOS 27.4 ARM64（26D5036g）、Node v26.11.1 和 Python 3.9.6。原生执行覆盖当前 Mac。WebAssembly 在本机 Node 和 WebKit 中执行。其余五个原生目标使用项目指令模拟器对照。
 
 [核心标准库 M8 发布验收](stdlib-release.md)记录了独立库包、六模块订单、目标平台、迁移和资源测量结果。

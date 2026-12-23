@@ -11,7 +11,7 @@ printf '\005+A\003+B\004+A\003-A-A+C\005' | ./jal run examples/orders
 ./jal build examples/orders --target linux-x64 -o orders-linux
 ```
 
-命令行只取当前目录直接包含的、文件名不以点开头且以小写 `.jal` 结尾的文件。POSIX 按 C 区域设置排序，PowerShell 按序号排序。建议使用 `00-stock.jal` 这样的 ASCII 文件名固定顺序。相邻文件之间额外插入一个换行，防止最后一行的注释吞掉下个文件。源码在内存或管道中连接，诊断行号按连接后的源码计算。需要一个顶层 `main`。
+命令行只取当前目录直接包含的、文件名不以点开头且以小写 `.jal` 结尾的文件。POSIX 按 C 区域设置排序，PowerShell 按序号排序。建议使用 `00-stock.jal` 这样的 ASCII 文件名固定顺序。相邻文件之间额外插入一个换行，防止最后一行的注释吞掉下个文件。源码在内存或管道中连接，诊断行号按连接后的源码计算。可执行程序需要一个顶层 `main`。
 
 POSIX 入口 `jal build` 和 `jal check` 用管道按顺序连接文件。安装带有单个换行字节的 [line-feed](../bootstrap/line-feed) 时，可在一次 `cat` 中插入多个分隔符。参数累计约 32 KiB 时分批，批次之间仍保留一个换行。精简安装缺少该文件时，逐个读取并显式插入换行。批量读取不创建拼接后的源文件，也不改变错误行号。
 
@@ -33,6 +33,19 @@ POSIX 入口 `jal build` 和 `jal check` 用管道按顺序连接文件。安装
 ```
 
 相同编号和数量重试会重放第一次有效请求的结果。换数量返回 409，数量为零返回 400，库存不足返回 422。重复取消返回 204，取消未知或未成功的请求返回 404。协议截断时退出 65。这里的账本有 256 个编号，标准输入入口单进程顺序执行。需要监听端口时可选择下面的清单。
+
+## 构建供宿主链接的库
+
+将同一库的源码放入一个目录或一份 `.jalproj`，用 `export` 标记入口。动态库省略 `main`。需要宿主自行链接时选 `--object`，需要运行时加载时选 `--shared`。两者都能配合 `--header` 生成头文件。
+
+```sh
+out=$(mktemp -d)
+./jal build examples/interop/exports.jal --object --header "$out/jal.h" -o "$out/jal.o"
+cc -I"$out" examples/interop/from-c.c "$out/jal.o" -o "$out/host"
+"$out/host"
+```
+
+以上命令适用于 macOS 和 Linux，预期输出 `42`。Windows、C++ 和 C# 的步骤见[互调指南](interop.md)。
 
 ## 一个工程的多个入口
 

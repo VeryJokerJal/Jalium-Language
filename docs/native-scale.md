@@ -1,5 +1,7 @@
 # Native builds at 100,000 and 1,000,000 lines
 
+These measurements cover standalone executables. For a shared library or an object file linked into a C or C++ host, see the [native build guide](interop.md). Measure host startup, library loading and calls separately when comparing those builds.
+
 This benchmark measures a generated single-file arithmetic workload. It exercises parsing, optimization, code generation and native linking. It does not measure a production application with dependencies, assets, generic types, or a large module graph. The adjacent macOS benchmarks in the README use other workloads and compiler revisions.
 
 ## Runtime retest

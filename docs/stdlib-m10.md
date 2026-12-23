@@ -2,7 +2,7 @@
 
 M10 为 Std2 增加 `Std.System`、`Std.IO.File`、`Std.Time` 和 `Std.Diagnostics`。完整包现在有 11 个模块、467 个索引函数声明。使用这四个模块时请同步更新编译器和库包。安装时把 `stdlib/Std.jalpkg` 放到工具链根目录的同名位置并重开编译会话。[包格式与裁剪](stdlib-m9.md#包格式与离线裁剪)保持兼容。
 
-在仓库根目录运行下面的命令。[示例](../examples/standard/system/main.jal)会读取当前目录下 README.md 的前八个字节，输出 `# Jalium`。
+在仓库根目录运行下面的命令。[示例](../examples/standard/system/main.jal)会读取当前目录下 `README.md` 的前八个字节，原样输出后换行。可用 `head -c 8 README.md` 核对读取内容。
 
 ```sh
 ./jal check examples/standard/system

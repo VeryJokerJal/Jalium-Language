@@ -2,6 +2,17 @@
 
 Jalium 可用 `extern` 调用 C 函数，用 `extern "C++"` 调用全局 C++ 函数。`export` 把一个普通的 Jalium 函数按 C ABI 导出。C 和 C++ 可以包含自动生成的头文件，C# 可以用 P/Invoke 加载同一个动态库。
 
+## 选择构建方式
+
+| 目标 | 命令选项 | 入口与产物 |
+| --- | --- | --- |
+| 直接运行调用 C/C++ 的程序 | `run --link` | 需要 `main`，按需重复传入 `--link` |
+| 交付可执行程序 | `build --link` | 需要 `main`，用 `-o` 指定新文件 |
+| 让宿主负责链接 | `build --object` | 生成目标文件，依赖交给宿主链接 |
+| 让 C、C++、C# 加载同一份库 | `build --shared` | 至少一个 `export`，省略 `main` |
+
+源码路径紧跟 `run` 或 `build`。构建时 `-o` 和可选的 `--header` 要指向两个不同的新文件，父目录须已存在。`--object` 不能与 `--shared` 或 `--link` 同用。
+
 ## 跑通五个调用方向
 
 在仓库根目录运行。首次使用先执行 `./bootstrap/self`，更新已有编译器用 `./bootstrap/self --replace`。互操作构建需要 Node.js 和目标平台的 Clang 或 GCC 工具链。直接导入 C++ 函数还需要匹配的 C++ 编译器及运行库。下面的 C# 示例使用 .NET 10 SDK。

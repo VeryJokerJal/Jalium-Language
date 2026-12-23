@@ -1,10 +1,12 @@
 # M14 · 窗口、控件与中文输入
 
+本页所列截图和报告是本地验证产物，文件名相对于 `bin/ui/verification/m14/`。当前控件的源码和运行入口见[自绘控件指南](ui-controls.md)。
+
 > 当前构建请看 [M17 自绘窗口与单文件交付](stdlib-m17-windows.md)。Windows 直接运行 EXE，各平台使用系统字体。下文原发行目录及测量数据仅适用于当时的版本。
 
 [山海明信片](../examples/ui/postcard/main.jal)是一个实时预览编辑器。输入题字，选择晨雾、落日或蓝夜，切换飞鸟。按 Tab、Shift+Tab 移动焦点，按空格操作按钮。恢复默认会将题字和光线一起重置。内容只保存在当前窗口中。
 
-![明信片编辑器](../bin/ui/verification/m14/edited-900.png)
+明信片编辑器（`edited-900.png`）
 
 ## 运行和安装
 

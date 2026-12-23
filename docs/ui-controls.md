@@ -1,5 +1,7 @@
 # Jalium 自绘控件
 
+在已有 C# 窗口里调用 Jalium 计算逻辑，可从 [P/Invoke 示例](../examples/interop/csharp/Program.cs)开始。控件对象留在宿主一侧，跨库传递[标量或数组](interop.md#函数签名)。
+
 控件逻辑、状态、布局与绘图命令由 Jalium 源码实现。平台宿主负责窗口、事件、系统字体排版、输入法、辅助功能和提交画面。Apple 平台使用 Metal，Windows 使用 DirectX 12，Linux 使用 Vulkan，离线网页使用 Wasm 软件光栅器。编译和运行这些示例无需 .NET、Jalium.UI 程序集或外部字体。宿主沿用既有的 JUI1 协议，仍包含各平台的原生代码。
 
 ## 开始使用

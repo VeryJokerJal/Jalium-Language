@@ -1,5 +1,7 @@
 # M11 · 从同一个 Jalium 工程打开窗口
 
+在已有 .NET 窗口里复用 Jalium 计算时，可以保留原窗口和事件循环，按 [C# 示例](../examples/interop/csharp/Program.cs)加载[导出的动态库](interop.md)。
+
 > 当前构建请看 [M17 自绘窗口与单文件交付](stdlib-m17-windows.md)。Windows 直接运行 EXE，各平台使用系统字体。下文原发行目录及测量数据仅适用于当时的版本。
 
 [海湾示例](../examples/ui/bay/main.jal)把场景、命中检测、状态和绘制顺序都放在 Jalium 源码中。单击下方的「晨光」或「暮色」，缩放窗口，再按空格或回车切换。桌面按 Esc 或关闭窗口退出。浏览器用 Tab 聚焦画布，关闭页面时结束场景。

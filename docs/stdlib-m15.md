@@ -1,10 +1,12 @@
 # M15 · 材质、主题与动画
 
+本页所列截图和报告是本地验证产物，文件名相对于 `bin/ui/verification/m15/`。当前控件的源码和运行入口见[自绘控件指南](ui-controls.md)。
+
 > 当前构建请看 [M17 自绘窗口与单文件交付](stdlib-m17-windows.md)。Windows 直接运行 EXE，各平台使用系统字体。下文原发行目录及测量数据仅适用于当时的版本。
 
 [光谱透镜](../examples/ui/prism/main.jal)展示同一条光谱透过云母、亚克力和液态玻璃的变化。拖动或按方向键移动透镜，点击加减按钮调整模糊，按 Tab 选择控件，用空格操作。动画默认静止。播放后可以暂停、继续，重置会恢复系统主题和初始透镜位置。
 
-![光谱透镜在 macOS 上的窗口内容](../bin/ui/verification/m15/m15mac-900-66.png)
+光谱透镜在 macOS 上的窗口内容（`m15mac-900-66.png`）
 
 ## 离线使用
 
@@ -100,9 +102,9 @@ main noalloc [state=1] = {
 
 ### 与 Jalium.UI 的独立比较
 
-[参考探针](../tests/ui-reference.mm)通过本地 Jalium.UI 的原生接口，用 Metal 离屏绘制 18 组 320×200 的场景。两次参考输出逐字节一致。[报告](../bin/ui/verification/m15/report.json)记录当时的参考源码修订、实际加载的两个本地动态库摘要、各后端输入输出摘要、逐场景 RGB 误差和尾部分布。修订号标识参考工作树，实际执行文件以动态库摘要为准。应用不链接这些参考库。
+[参考探针](../tests/ui-reference.mm)通过本地 Jalium.UI 的原生接口，用 Metal 离屏绘制 18 组 320×200 的场景。两次参考输出逐字节一致。报告（`report.json`）记录当时的参考源码修订、实际加载的两个本地动态库摘要、各后端输入输出摘要、逐场景 RGB 误差和尾部分布。修订号标识参考工作树，实际执行文件以动态库摘要为准。应用不链接这些参考库。
 
-[参考图](../bin/ui/verification/m15/reference.png) · [当前 Metal 输出](../bin/ui/verification/m15/actual.png) · [绝对差放大四倍](../bin/ui/verification/m15/delta.png)
+参考图（`reference.png`） · 当前 Metal 输出（`actual.png`） · 绝对差放大四倍（`delta.png`）
 
 每行从左到右对应以下场景。括号内是当前 Metal 相对参考库的 RGB 平均绝对误差，仍按 0–255 计。
 
@@ -119,14 +121,14 @@ main noalloc [state=1] = {
 
 ### 窗口和输入
 
-- macOS ARM64 验证真实 AppKit 控件、三种材质、主题、定时器、播放暂停、重置、缩放及关闭。截图由 GPU 读回与控件层合成。[窄窗焦点](../bin/ui/verification/m15/m15mac-375-66.png)
-- Linux 两个架构在 Xvfb 上验证 GTK 4、GSK Vulkan、帧时钟和 AT-SPI。ARM64 另在 Weston 13 无头 Wayland 会话中验证三个窗口，并通过光谱透镜和明信片的 AT-SPI 操作测试。辅助接口可识别中文按钮、互斥选中状态、模糊上限、播放暂停与重置。[键盘焦点](../bin/ui/verification/m15/gtk-focus.png)
-- Win32 x64 在隔离的 Wine 桌面上调用真实按钮和窗口尺寸接口，检查模糊上限、继续播放、双行布局与退出。最终窗口与离屏回放均禁用 Wine 的 `D3DCompiler_47`。微软 SDK 编译器只用于生成工具链资源，未随包分发。[亚克力](../bin/ui/verification/m15/win32-acrylic.png) · [375×640](../bin/ui/verification/m15/win32-compact.png)
-- Edge 159 离线验证 900×560、375×640、768×540、375×700、708×480、280×480，覆盖 1、1.25、1.5、2 倍像素。每组检查 Canvas 实际提交、Tab、空格、回车、方向键、指针拖动、按钮名称、状态、暂停后停帧、减少动态效果、强制颜色和窗口变化。初始按钮至少 44×44，文字中心采样最低对比度 7.05。该采样仅覆盖这些布局和位置。[浅色](../bin/ui/verification/m15/prism-375-light.png) · [最窄窗口](../bin/ui/verification/m15/prism-280-dark.png) · [强制颜色](../bin/ui/verification/m15/prism-900-contrast.png)
+- macOS ARM64 验证真实 AppKit 控件、三种材质、主题、定时器、播放暂停、重置、缩放及关闭。截图由 GPU 读回与控件层合成。窄窗焦点（`m15mac-375-66.png`）
+- Linux 两个架构在 Xvfb 上验证 GTK 4、GSK Vulkan、帧时钟和 AT-SPI。ARM64 另在 Weston 13 无头 Wayland 会话中验证三个窗口，并通过光谱透镜和明信片的 AT-SPI 操作测试。辅助接口可识别中文按钮、互斥选中状态、模糊上限、播放暂停与重置。键盘焦点（`gtk-focus.png`）
+- Win32 x64 在隔离的 Wine 桌面上调用真实按钮和窗口尺寸接口，检查模糊上限、继续播放、双行布局与退出。最终窗口与离屏回放均禁用 Wine 的 `D3DCompiler_47`。微软 SDK 编译器只用于生成工具链资源，未随包分发。亚克力（`win32-acrylic.png`） · 375×640（`win32-compact.png`）
+- Edge 159 离线验证 900×560、375×640、768×540、375×700、708×480、280×480，覆盖 1、1.25、1.5、2 倍像素。每组检查 Canvas 实际提交、Tab、空格、回车、方向键、指针拖动、按钮名称、状态、暂停后停帧、减少动态效果、强制颜色和窗口变化。初始按钮至少 44×44，文字中心采样最低对比度 7.05。该采样仅覆盖这些布局和位置。浅色（`prism-375-light.png`） · 最窄窗口（`prism-280-dark.png`） · 强制颜色（`prism-900-contrast.png`）
 
 ### 原生材质管线计时
 
-[测试程序](../tests/ui-pipeline.py)对每个宿主启动七个独立进程，回放同一张 900×560 光谱透镜首帧。每个进程只创建一次材质计算管线，局部与全帧两次输出相同。下表计入材质文件读取、着色器加载和管线创建，排除设备初始化、首次派发、窗口与控件创建。资源列只统计该材质着色器。[原始记录](../bin/ui/verification/m15/pipelines.json)含各次计时、资源大小和 SHA-256。
+[测试程序](../tests/ui-pipeline.py)对每个宿主启动七个独立进程，回放同一张 900×560 光谱透镜首帧。每个进程只创建一次材质计算管线，局部与全帧两次输出相同。下表计入材质文件读取、着色器加载和管线创建，排除设备初始化、首次派发、窗口与控件创建。资源列只统计该材质着色器。原始记录（`pipelines.json`）含各次计时、资源大小和 SHA-256。
 
 | 环境 | 材质资源字节 | 七次中位数，毫秒 |
 | --- | ---: | ---: |
@@ -141,7 +143,7 @@ main noalloc [state=1] = {
 
 ### 软件渲染计时
 
-在 Apple M6、macOS ARM64 上，使用无头 Edge 159.0.4402.72，关闭 GPU 并离线打开发布页。先取 20 个空闲 requestAnimationFrame 间隔，中位数 16.7 毫秒。每组预热 10 次后取 96 次时钟事件，仅统计画面变化的帧。计时合计为场景与命令生成、软件光栅和材质合成、像素封装、Canvas 提交。[原始统计](../bin/ui/verification/m15/browser.json)列出各段耗时、提交间隔及首次提交时间。
+在 Apple M6、macOS ARM64 上，使用无头 Edge 159.0.4402.72，关闭 GPU 并离线打开发布页。先取 20 个空闲 requestAnimationFrame 间隔，中位数 16.7 毫秒。每组预热 10 次后取 96 次时钟事件，仅统计画面变化的帧。计时合计为场景与命令生成、软件光栅和材质合成、像素封装、Canvas 提交。原始统计（`browser.json`）列出各段耗时、提交间隔及首次提交时间。
 
 | 逻辑尺寸和倍率 | P50 毫秒 | P95 毫秒 | 超过空闲间隔的变化帧 | 光栅器 Wasm 内存 MiB |
 | --- | ---: | ---: | ---: | ---: |

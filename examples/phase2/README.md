@@ -1,5 +1,7 @@
 # Jalium M17 离线示例
 
+以下路径以解压后的[离线应用包](../../docs/stdlib-m17.md)为起点。在源码仓库中可按[四个程序的运行说明](../../docs/applications.md)操作。要从现有宿主调用 Jalium 函数，请参阅[动态库示例](../../docs/interop.md)。
+
 直接打开 web/release-self.html 或 web/release-system.html。两版各有独立浏览器存储。文档和时间线保存到本机后可用“重新打开”读回。未保存的工作在刷新后丢失。文件来源的浏览器存储可被浏览器禁用，请以保存反馈为准。数据帧页只读取选择的本地文件，最大 64 KiB。库存需 TCP 宿主。
 
 `individual/` 下另有每个程序的独立交付 ZIP。解压单独的 Wasm ZIP 后运行 `node run.mjs 程序名.wasm`。下列命令在完整示例包的解压目录运行。将 release 改为 debug 切换构建，将 macos-arm64 改为相应平台目录，Windows 文件另有 .exe 后缀。Node 版需要支持 JSPI 的环境，本轮用 Node 26.11.1 验证。

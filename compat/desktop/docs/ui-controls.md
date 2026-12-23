@@ -1,10 +1,12 @@
 # Jalium 控件
 
+本文介绍依赖 Jalium.UI 的桌面兼容方案。新项目可查阅[自绘控件](../../../docs/ui-controls.md)。只需从 .NET 调用计算函数时，可直接使用 [P/Invoke](../../../docs/interop.md)。
+
 | 用途 | 模块 | 示例 | 运行条件 |
 | --- | --- | --- | --- |
 | 搜索并试用本机 Jalium.UI 的公开类型 | `Std.UI.Desktop` | [控件目录](../examples/ui/catalogue/main.jal) | .NET 10 SDK、本机 Jalium.UI 程序集和匹配的原生库 |
 | 订阅输入、点击和数值变化 | `Std.UI.Desktop` | [联动表单](../examples/ui/desktop/main.jal) | 同上 |
-| 独立自绘、离线浏览器、Windows 单文件 | `Std.UI.Widgets` | [波形实验室](../examples/ui/controls/main.jal) | Jalium 编译器与 UI 扩展包 |
+| 独立自绘、离线浏览器、Windows 单文件 | `Std.UI.Widgets` | [波形实验室](../../../examples/ui/controls/main.jal) | Jalium 编译器与 UI 扩展包 |
 
 ## 桌面目录
 

@@ -58,6 +58,16 @@ object Clip(start, frames, ticks) {
 [basics.jal](examples/basics.jal) → `21`, `231`<br>
 [clip.jal](examples/clip.jal) → `12 15 128 6 41 112 8 6` (한 줄에 값 하나씩 출력)
 
+## 네이티브 연동
+
+`extern`으로 C 함수를, `extern "C++"`로 C++ 전역 함수를 호출합니다. Node.js와 C/C++ 컴파일러를 설치한 뒤 macOS 또는 Linux에서 다음 명령을 실행하면 C가 구한 합계 21을 C++가 두 배로 늘려 `42`를 출력합니다.
+
+```sh
+./jal run examples/interop/call.jal --link examples/interop/sum.c --link examples/interop/scale.cpp
+```
+
+[exports.jal](examples/interop/exports.jal)에서 `export`로 공개한 함수는 C ABI를 따릅니다. `--shared`로 공유 라이브러리를 만들고 `--header`로 C/C++ 헤더를 생성합니다. [C# 예제](examples/interop/csharp/Program.cs)는 P/Invoke를 사용합니다. [빌드 방법과 타입 대응표(중국어)](docs/interop.md)
+
 ## 플랫폼 지원
 
 | 플랫폼 | 대상 | UI 및 검증 범위 |

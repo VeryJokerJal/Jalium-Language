@@ -1,5 +1,7 @@
 # 从机器码重建 Jalium
 
+原生互调使用自托管的 `bin/jalc`。已有旧版编译器时，先用 `./bootstrap/self --replace` 更新。构建[互调示例](interop.md)时还要准备 Node.js 和目标平台的 C/C++ 工具链，常规自举无需这套链接工具。
+
 ## 可复现路径
 
 1. 在 `bootstrap/` 中选择系统和处理器对应的 `.hex` 文件。macOS、Windows 和 Linux 各有 x64、ARM64 两份。每行开头是文件偏移，冒号后为最终字节。未列出的间隔补零。行尾 `# +偏移 名字` 标注这行内的代码位置。`bootstrap/SHA256SUMS` 记录六份文件的 SHA-256。

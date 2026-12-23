@@ -385,6 +385,12 @@ main = area(Size(7, 6));
 - 导入保留类型、失败传播、只读和 `noalloc` 检查。普通导入不增加包装函数、运行时查找或额外的机器指令。直接写 `Geometry.area` 也有效。
 - [预订入口](../examples/orders/90-main.jal)用 `use Orders;` 导入订单模块。[网络入口](../examples/orders/tcp/90-main.jal)用 `use Orders as Ledger;` 给同一模块起别名。
 
+## 调用原生函数
+
+文件顶层用 `extern c_sum(data:[u8]):u32;` 声明 C 函数，用 `extern "C++" scale(x, gain):u32;` 声明全局 C++ 函数。导出写作 `export add(x,y) = x + y;`，返回类型由函数体推断。C、C++ 和 C# 可以通过 C ABI 调用导出的函数。库允许省略 `main`。
+
+见[互调指南](interop.md)中的构建命令、类型映射、数组借用和失败处理。
+
 ## 泛型模块
 
 ```jalium

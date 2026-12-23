@@ -1,0 +1,86 @@
+// A relocatable block uses the native backends, without the executable
+// entry sequence or process exit. Eight-byte branch slots are filled by
+// the host assembler. Keep the instruction lengths assumed by I/O and
+// checked arithmetic, including all the inline skip displacements.
+cBranchSite(offset) = {
+    base = mem[Layout.cStart:le32];
+    isWindows() => base + offset - 96;
+    base;
+}
+cArmBranch(offset, op) = {
+    do word32(op | (((cBranchSite(offset) -% position()) >> 2) & 0x03ff_ffff));
+    word32(0xd503201f);
+}
+cXBranch(offset, op, bytes) = {
+    do byte8(op);
+    do word32(cBranchSite(offset) -% position() -% 4);
+    each i in 5..bytes { do byte8(0x90); }
+    0;
+}
+cCode(pass, start, arm:bool) = {
+    mem[280] -> pass;
+    mem[296:le32] -> 0;
+    mem[300:le32] -> 0;
+    mem[304:le32] -> 0;
+    mem[308:le32] -> 0;
+    mem[8484:le32] -> 0;
+    mem[8688:le32] -> 0;
+    // The first release "stop" installs a shared exit. Measure and
+    // encode it from the same empty state on both passes.
+    when isRelease() { do setLabel(5, 0); }
+    do chainReset();
+    slots = { isWindows() => 40; 8; };
+    do seek(start + slots);
+    frames [at = codeOrigin() + 10] = {
+        at >= here() => 0;
+        opcode(at) == 70 and at + 5 < here() and opcode(at + 5) == 200 => {
+            do setLabel(at, position());
+            do word64(0);
+            next at + 10;
+        }
+        do nativeInstruction(at, arm);
+        next at + 5;
+    };
+    do ioHelper(73, arm); do ioHelper(79, arm);
+    do ioHelper(114, arm); do ioHelper(119, arm); do ioHelper(113, arm);
+    position();
+}
+cBuild(goal) = {
+    mem[Layout.cAbi] -> 1;
+    mem[196:le32] -> goal;
+    !isLinux() and !isWindows() and !isDarwin() => failCMode();
+    do seek(28);
+    do frontEnd(goal);
+    tcpUsed() != 0 => { do location(); print "system and TCP services require a standalone executable"; stop 65; }
+    // Every exported function is a root. Keep all frames, including
+    // helpers with no callers in main. Do not run executable-only pruning.
+    when isRelease() {
+        each i < 5 { mem[8448 + i * 4:le32] -> 0; }
+        each i in codeOrigin() / 5 + 2..here() / 5 { do noteLive(opcode(i * 5), i * 5); }
+    }
+    do placeTexts();
+    do word32(0);
+    do putTexts();
+    padding = align(position(), 8) - position();
+    each i < padding { do byte8(0); }
+    start = position();
+    mem[Layout.cStart:le32] -> start;
+    do image32(0, le"JFF1");
+    do image32(4, capacity());
+    do image32(8, textBase());
+    do image32(12, textBytes());
+    do image32(16, start);
+    do image32(20, 0);
+    do image32(24, armWordLimit());
+    do nativeTargets();
+    end = cCode(0, start, isArm());
+    cCode(1, start, isArm()) != end => stop 70;
+    when entry() != 0 { do image32(20, label(entry())); }
+    signatures [p = 28] = {
+        nextEntry = read32(p);
+        nextEntry == 0 => 0;
+        do image32(p + 4, label(read32(p + 4)));
+        next nextEntry;
+    };
+    flushImage();
+}

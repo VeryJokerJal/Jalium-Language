@@ -5,6 +5,7 @@ import { createHash } from "node:crypto"
 import { existsSync, readFileSync as read, readdirSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { verifyCore, invalidCore } from "./core.mjs"
+import { verifyCAbi } from "./c-abi.mjs"
 import { verifyRelease } from "./release.mjs"
 import { verifyMachines } from "./machines.mjs"
 import { verifyEach } from "./each.mjs"
@@ -332,6 +333,7 @@ verifyRelations(suite)
 verifyAnswers(suite)
 verifySources(suite)
 verifyCore({...suite,directCompile,seedCompile})
+verifyCAbi({all, directCompile, selfWasm, nativeCompiler, run})
 verifyOverflow({all,directCompile,seedCompile})
 await verifyNumbers({all,directCompile,seedCompile,execute,selfWasm,nativeCompiler})
 verifyArithmetic({all,directCompile,seedCompile,execute})

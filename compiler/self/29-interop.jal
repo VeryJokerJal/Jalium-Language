@@ -1,0 +1,106 @@
+// Contextual at file scope only. Existing functions called export() or
+// extern() remain ordinary Jalium functions.
+cDeclaration(id) = {
+    at = mem[id:le32];
+    prefix = mem[at:le32];
+    prefix != le"exte" and prefix != le"expo" => false;
+    tail = mem[at + 4:le32] & 65535;
+    after = mem[gap(cursor(), false)];
+    (prefix == le"exte" and tail == le"rn" or prefix == le"expo" and tail == le"rt")
+        and !isWord(mem[at + 6]) and (isLetter(after) or after == '"');
+}
+failCType() = { do location(); print "C ABI requires a fixed-width scalar or a [u8] or [u32] parameter"; stop 65; }
+failCMode() = { do location(); print "C ABI declarations require a native build with --ffi, --link, --object or --shared"; stop 65; }
+cType(type) = {
+    type == 1 => 32;
+    type == 2 => 1;
+    type == 0x4000_0000 => 1024;
+    type == 0x4000_0001 => 1025;
+    type == 0x6000_0000 => 1026;
+    type == 0x6000_0001 => 1027;
+    shape = nmHint(type);
+    shape == 0 or shape == 528 or (shape & 255) > 64 => failCType();
+    shape;
+}
+// Save the checked signature before the declaration arena is recycled.
+// The native writer patches JIR frame addresses to byte offsets. Repeated
+// entries describe the physical slots of a wide value or view.
+cSignature(id, direction, result) = {
+    size = flags(id) & 255;
+    start = position();
+    when cAbiMode() {
+        do word32(0); do word32(slot(id));
+        do word16(result); do byte8(direction); do byte8(size);
+    }
+    each i < size {
+        shape = cType(argumentExpected(flags(id) & 0x0fff_ffff, i));
+        when cAbiMode() { do word16(shape); }
+    }
+    !cAbiMode() => 0;
+    name [p = mem[id:le32]] = {
+        !isWord(mem[p]) => 0;
+        do byte8(mem[p]);
+        next p + 1;
+    };
+    image32(start, position());
+}
+cExternal(id, linkage) = {
+    kind(id) != 0 => failDuplicate();
+    beforeStorage = storageOpen();
+    do resetCallState();
+    mem[172:le32] -> id;
+    mem[id + 4:le32] -> 10;
+    mem[id + 8:le32] -> here();
+    mem[160:le32] -> 0;
+    do advance();
+    token() != '(' => failSyntax();
+    count = parameters();
+    mem[id + 12:le32] -> functionShape(count);
+    when target() == 'Q' { do qSignature(id, count); }
+    do popScope(0);
+    do need(':');
+    empty = word4(token(), le"void");
+    type = { empty => { do advance(); 1; } elementName(); };
+    result = { empty => 0; cType(type); };
+    inferred = { type >= 65536 => type / 16; type == 2 => 9; 3; };
+    mem[id + 4:le32] -> inferred;
+    // Native code can access Jalium storage only through its view
+    // parameters. arguments() enforces aliasing and explicit edit access.
+    mem[readSlot(id):le32] -> 0;
+    mem[effectSlot(id):le32] -> 0;
+    do cSignature(id, linkage, result);
+    do emit(70, (wordCount(type) - 1) * 65536 + count * 256);
+    do simple(200);
+    // A declaration does not close the buffer/list declaration region.
+    when beforeStorage { mem[1272:le32] -> here(); }
+    terminator();
+}
+cFunction() = {
+    !cAbiMode() and target() != '?' and target() != 'Q' and target() != 'D' => failCMode();
+    currentModule() != 0 => { do location(); print "declare C ABI functions at file scope"; stop 65; }
+    external = mem[mem[token():le32]:le32] == le"exte";
+    do advance();
+    linkage = {
+        token() != '"' => 0;
+        p = cursor();
+        mem[p] == 'C' and mem[p + 1] == '"' => { do quoted(false); 0; }
+        external and (mem[p:le32] & 0xff_ffff) == le"C++" and mem[p + 3] == '"' => {
+            do quoted(false);
+            3;
+        }
+        do location(); print "use C linkage or import a C++ function with extern"; stop 65;
+    };
+    id = identifier();
+    name = mem[id:le32];
+    mem[name:le32] == le"jal_" and mem[name + 4:le32] == le"last"
+        and mem[name + 8:le32] == le"_sta" and (mem[name + 12:le32] & 0xff_ffff) == le"tus"
+        and !isWord(mem[name + 15]) => {
+        do location(); print "jal_last_status is reserved for the C ABI"; stop 65;
+    }
+    external => cExternal(id, linkage);
+    do placeLists();
+    do parseFunction(id);
+    fallible(id) => { do location(); print "handle ? or catch inside a C export"; stop 65; }
+    mem[Layout.cExport] -> 1;
+    cSignature(id, 1, cType(resultType(id)));
+}

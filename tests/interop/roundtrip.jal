@@ -1,0 +1,39 @@
+extern check_values(a:i8, b:i16, c:i32, d:i64, e:u8, f:u16, g:u32, h:u64, i:f32, j:f64, k:bool):u64;
+extern offset_words(edit values:[u32], n):void;
+extern count_bytes(data:[u8]):u32;
+extern half(x:f64):f64;
+extern invert(flag:bool):bool;
+extern echo_float(x:f32):f32;
+extern reenter():u32;
+
+buffer pad[1];
+buffer samples[3]:u32;
+
+export mixed(a:i8, b:i16, c:i32, d:i64, e:u8, f:u16, g:u32, h:u64, i:f32, j:f64, k:bool) =
+    check_values(a,b,c,d,e,f,g,h,i,j,k);
+
+export words(n) = {
+    samples[1] -> 40;
+    do offset_words(edit samples[1..3], n);
+    samples[1] + samples[2];
+}
+export nested() = {
+    samples[1] -> 10;
+    value = reenter();
+    value + samples[1];
+}
+export literal() = count_bytes("a\x00中");
+export scaled(x:f64) = half(x) + x;
+export opposite(b:bool) = invert(b);
+export float_bits(v:f32) = echo_float(v);
+export div_word(n) = 84 / n;
+export take(values:[u32]) = values.size;
+export alias_check(values:[u8], edit dest:[u8]) = {
+    dest[0] -> values[0];
+    values.size;
+}
+export commit(edit data:[u32], index) = {
+    data[0] -> 55;
+    data[index];
+}
+export stop_code(status) = { stop status; }

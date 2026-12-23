@@ -2063,6 +2063,7 @@ declarations() [seen = 0] = {
         stdImportStart() => { do stdUse(false); next 1; }
         useStart(token()) => { do useLibrary(); next 1; }
         importWord(token()) => failImportWord();
+        cDeclaration(token()) => { do cFunction(); next 1; }
         roleStart(token()) => { do defineRole(); next 1; }
         objectStart(token()) => { do defineObject(); next 1; }
         recordStart(token()) => { do defineRecord(); next 1; }
@@ -2077,6 +2078,7 @@ declarations() [seen = 0] = {
 }
 
 parseSource() = {
+    mem[Layout.cExport] -> 0;
     mem[152:le32] -> codeOrigin();
     do resetTexts();
     mem[1268:le32] -> 0;
@@ -2102,8 +2104,8 @@ parseSource() = {
     target()=='Q' => 0;
     do unresolved();
     do checkTemplates();
-    entry() == 0 => failMissing();
-    do fix(codeOrigin(), entry());
+    entry() == 0 and mem[Layout.cExport] == 0 => failMissing();
+    when entry() != 0 { do fix(codeOrigin(), entry()); }
     do printSupport();
     do comparisonSupport();
     do nmSupport();

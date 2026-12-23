@@ -4,10 +4,31 @@ param(
     [Alias('o')][string]$OutputPath,
     [string]$Target,
     [switch]$Release,
+    [switch]$Ffi,
+    [switch]$Shared,
+    [switch]$Object,
+    [switch]$Cxx,
+    [string[]]$Link,
+    [string]$Header,
     [switch]$UI,
     [string[]]$ProgramArgs = @()
 )
 . "$PSScriptRoot\bootstrap\io.ps1"
+if ($Ffi -or $Shared -or $Object -or $Cxx -or $Link -or $Header) {
+    if ($UI -or $Action -notin @('build','run')) { throw 'Use native interop with build or run' }
+    $options = @('--ffi')
+    if ($Shared) { $options += '--shared' }
+    if ($Object) { $options += '--object' }
+    if ($Cxx) { $options += '--cxx' }
+    if ($Release) { $options += '--release' }
+    if ($Header) { $options += @('--header', $Header) }
+    if ($Target) { $options += @('--target', $Target) }
+    if ($OutputPath) { $options += @('-o', $OutputPath) }
+    foreach ($path in $Link) { $options += @('--link', $path) }
+    if ($Action -eq 'run') { $options += @('--') + $ProgramArgs }
+    & node "$PSScriptRoot\tools\interop.mjs" $Action $File @options
+    exit $LASTEXITCODE
+}
 if ($Action -eq 'package') {
     if (!$UI -or !$OutputPath) { throw 'Use package PROJECT -UI -o NEW_FILE.exe [-Target windows-x64] [-Release]' }
     if (!$Target) { $Target = Get-JaliumWindowsTarget }

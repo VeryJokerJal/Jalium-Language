@@ -11,6 +11,8 @@ compiler="$root/bin/jalc.j0"
 native="$root/bin/jalc"
 usage() {
     printf '%s\n' 'jal ui check|build|package FILE_OR_PROJECT [BUILD_OPTIONS]' 'jal ui desktop PROJECT [--app NEW.app]' 'jal run FILE_OR_PROJECT [--release] [-- ARG ...]' 'jal check FILE_OR_PROJECT' 'jal build FILE_OR_PROJECT -o NEW_FILE [--target TARGET] [--release]' \
+        'jal build FILE_OR_PROJECT [--ffi | --shared | --object] [--link FILE ...] [--cxx] [--header NEW.h] -o NEW_FILE' \
+        'jal run FILE_OR_PROJECT --ffi [--link FILE ...] [--release] [-- ARG ...]' \
         'jal asm FILE -o NEW_FILE' 'jal eval FILE.j0 [INPUT]' \
         'Targets: macos-arm64, macos-x64, linux-x64, linux-arm64, windows-x64, windows-arm64, wasm32, macos-system, macos-arm64-4k-test' >&2
     exit 64
@@ -36,6 +38,16 @@ if [[ ${1-} == ui ]]; then
 fi
 [[ $# -ge 2 ]] || usage
 action=$1; file=$2; shift 2
+if [[ "$packageName" == Std && ( "$action" == build || "$action" == run ) ]]; then
+    for option in "$@"; do
+        case "$option" in
+            --) break ;;
+            --ffi|--shared|--object|--link|--header|--cxx)
+                command -v node >/dev/null || { echo 'Native interop needs Node.js' >&2; exit 69; }
+                exec node "$root/tools/interop.mjs" "$action" "$file" "$@" ;;
+        esac
+    done
+fi
 if [[ "$action" == asm || "$action" == eval ]]; then
     [[ -x "$j0" ]] || { echo "Run $root/bootstrap/build first" >&2; exit 69; }
 elif [[ ! -x "$native" && ( ! -x "$j0" || ! -f "$compiler" ) ]]; then

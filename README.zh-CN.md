@@ -58,6 +58,10 @@ object Clip(start, frames, ticks) {
 [basics.jal](examples/basics.jal) → `21`, `231`<br>
 [clip.jal](examples/clip.jal) → `12 15 128 6 41 112 8 6` (每行一个值)
 
+## 原生互调
+
+用 `extern` 调用 C 函数，用 `extern "C++"` 调用全局 C++ 函数。加上 `export` 的 Jalium 函数可以由 C、C++、C# 调用。见[构建与类型映射](docs/interop.md)和[可运行示例](examples/interop/)。
+
 ## 平台支持
 
 | 平台 | 目标 | 界面与验证范围 |

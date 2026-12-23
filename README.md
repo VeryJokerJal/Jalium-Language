@@ -58,6 +58,10 @@ From the repository root, bootstrap once and run the examples.
 [basics.jal](examples/basics.jal) → `21`, `231`<br>
 [clip.jal](examples/clip.jal) → `12 15 128 6 41 112 8 6` (one value per line)
 
+## Native interop
+
+Use `extern` to call C and `extern "C++"` to call global C++ functions. Mark Jalium functions with `export` to call them from C, C++ or C# via the C ABI. See the [examples](examples/interop/) and [build and type guide (Chinese)](docs/interop.md).
+
 ## Platform support
 
 | Platform | Target | UI and verification scope |

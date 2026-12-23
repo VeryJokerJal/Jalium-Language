@@ -2,11 +2,13 @@
 // x86-64. Stack slots are 8 bytes, with a u32 in the low half.
 // Calls use a RIP-relative displacement. R15 is the optional buffer base.
 xImport(offset) = {
+    cAbiMode() => cXBranch(offset, 0xe8, 6);
     mem[283] == 1 => pendingImport(offset, false);
     do word16(0x15ff);
     word32(importOffset() + offset -% position() -% 4);
 }
 xExitTail() = {
+    cAbiMode() => cXBranch(120, 0xe9, xExitSize() - 7);
     isWindows() => { do word32(0xf0e48348); do word32(0x20ec8348); xImport(120); }
     when isDarwin() { do byte8(0xb8); do word32(0x02000001); }
     when isLinux() { do byte8(0xb8); do word32(60); }

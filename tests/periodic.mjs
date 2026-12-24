@@ -88,13 +88,14 @@ function cycles({all,compile,execute,seedCompile}) {
     const code=blocked(body,mixed)
     const expected=Buffer.concat(requests.map(([x,n])=>packet(advance(x,n,mixed))))
     const sample=packet(0xefac923b,5), reply=packet(advance(0xefac923b,5,mixed))
-    const dev=Buffer.from(compile(code,"wasm32"))
-    check(runner("wasm32",dev,execute),sample,reply)
     const seed=Buffer.from(seedCompile(code,"wasm32",release))
     check(runner("wasm32",seed,execute),sample,reply)
     for(const target of all) {
       const image=Buffer.from(compile(code,target,release))
-      if(target==="wasm32")assert(image.length < dev.length*0.8, "arithmetic remained in "+target)
+      const dev=Buffer.from(compile(code,target))
+      const short=runner(target,dev,execute)
+      check(short,inputs,expected)
+      check(short,Buffer.of(4,3,2),Buffer.alloc(0),65)
       const run=runner(target,image,execute)
       check(run,inputs,expected)
       check(run,Buffer.of(4,3,2),Buffer.alloc(0),65)
@@ -103,9 +104,14 @@ function cycles({all,compile,execute,seedCompile}) {
       const wide=Buffer.from(compile(code+"//"+" ".repeat(1<<20),target))
       const compact=runner(target,wide,execute)
       check(compact,inputs,expected)
-      if(target!=="wasm32"&&!mixed){
-        const trip=n=>check(compact,packet(0xffffffff,n),packet(advance(0xffffffff,n,false)))
-        assert.equal(trip(2).steps,trip(0xffffffff).steps,target+" compact cycle")
+      if(target==="wasm32") {
+        for(const bytes of [dev,wide,image])
+          assert(bytes.length<seed.length*0.8,"arithmetic remained in "+target)
+      } else if(!mixed) {
+        for(const app of [short,compact]) {
+          const trip=n=>check(app,packet(0xffffffff,n),packet(advance(0xffffffff,n,false)))
+          assert.equal(trip(2).steps,trip(0xffffffff).steps,target+" compact cycle")
+        }
       }
       const trial=n=>check(run,packet(0xffffffff,n),packet(advance(0xffffffff,n,mixed)))
       const a=trial(2), b=trial(mixed?4097:0xffffffff)
@@ -919,7 +925,7 @@ function sharedGuardTables({all,compile,execute}) {
 // Each function is shorter than the single-frame cutoff. Together
 // they are a long path. A side effect halfway down still blocks the
 // replacement, including when that effect is reached through a caller.
-function shortChains({all,compile,execute}) {
+function shortChains({all,compile,seedCompile,execute}) {
   const pieces=Array.from({length:30},(_,i)=>scramble(117+i,16+i))
   const functions=pieces.map(({body},i)=>
     `u${i}(x)={v:=${i?"u"+(i-1)+"(x)":"x"}; ${body} v;}`).join("\n")
@@ -933,14 +939,18 @@ function shortChains({all,compile,execute}) {
   const wide="\n//"+" ".repeat(1<<20)
   const words=[0,1,255,256,0x7fffffff,0x80000000,0xfffffffe,0xffffffff]
   const results=words.map(x=>pieces.reduce((v,p)=>p.step(v),x))
-  for(const target of all) {
-    const image=Buffer.from(compile(body+wide,target))
+  // Both layouts now compact a buffered stream. The independent seed
+  // preserves the long call sequence and provides the size reference.
+  const seed=Buffer.from(seedCompile(body,"wasm32"))
+  check(runner("wasm32",seed,execute),packet(...words),packet(...results))
+  for(const target of all)for(const padding of ["",wide]) {
+    const image=Buffer.from(compile(body+padding,target))
     const small=runner(target,image,execute)
     const r=check(small,packet(...words),packet(...results))
-    if(target==="wasm32")assert(image.length*2<compile(body,target).length,"uncompacted call chain")
+    if(target==="wasm32")assert(image.length*2<seed.length,"uncompacted call chain")
     else assert(r.steps<3000,target+" walked every update in a short chain")
     const effect=body.replace("u14(x)={","u14(x)={write 33;")
-    const fallback=runner(target,Buffer.from(compile(effect+wide,target)),execute)
+    const fallback=runner(target,Buffer.from(compile(effect+padding,target)),execute)
     check(fallback,packet(...words),Buffer.concat(results.map(x=>Buffer.concat([Buffer.of(33),packet(x)]))))
   }
 }

@@ -102,8 +102,17 @@ export function verifyEditChains({compile,seedCompile,source,all,execute}){
       // every successful lane and every earlier overflow is represented.
       // The seed keeps local lowering. Check both and require the ELF
       // reduction to pay for its table, including the carry flags.
-      if(!release)assert(image.equals(seed),label+" seed mismatch")
-      if(release&&target==="linux-arm64"&&!image.equals(seed)){
+      if(!release) {
+        if(n<64)assert(image.equals(seed),label+" seed mismatch")
+        else {
+          // These buffered programs reach the small-build proof gate.
+          // Require reduction, then execute the seed and the new image
+          // against the same independent success and overflow cases.
+          assert(!image.equals(seed),label+" did not reduce the full chain")
+          assert(image.equals(Buffer.from(compile(text,target,{release:true}))),label+" release mismatch")
+        }
+      }
+      if(target==="linux-arm64"&&!image.equals(seed)){
         assert(image.length<seed.length,label+" private table increased delivery size")
       }
       const machines=[machine(target,image)]

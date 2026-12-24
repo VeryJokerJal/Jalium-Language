@@ -1129,21 +1129,27 @@ devStandard() = {
 devCompact() = {
     // Leave room above the saved entry for 8 tables (at most 2316
     // bytes each), a 3084-byte cycle table and up to 32 KiB of literals.
-    directory() == 0 or sourceEnd() <= Layout.source + Layout.MiB
-        or Layout.instructions + here() > Preview.backup
+    wide = directory() != 0 and sourceEnd() > Layout.source + Layout.MiB;
+    // A program processing a whole buffer can run a long unary chain
+    // once per item even when its source fits the small single-build
+    // layout. Use the same bounded proof on the original frames.
+    // The directory can compress a function to a delta in a session
+    // but not in a small one-shot build. Size the gate by source bytes.
+    !wide and (bufferCount() == 0 or sourceEnd() < Layout.source + 8192 or cAbiMode()) => false;
+    Layout.instructions + here() > Preview.backup
         or textCursor() < Layout.image - 32*1024 => false;
     start = entry();
     end = frameEnd(start);
     saved = directory();
     old = here();
     session = mem[204];
-    linear = scalarSteps(start,end);
+    linear = wide and scalarSteps(start,end);
     !linear and tcpUsed() != 0 => false;
     !linear and !resShared() => {
         // Keep the original frame stream and names for subsequent
         // edits. Recheck every group before a new compact image. Mark
         // it as unpatchable so edits can also leave this layout safely.
-        textCursor() != Layout.image => false;
+        !wide or textCursor() != Layout.image => false;
         root = byteImagePlan();
         root == 0 => false;
         mem[345] -> 3;

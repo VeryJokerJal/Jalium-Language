@@ -15,6 +15,7 @@ REPORT = BENCH / "benchlang/dispatch.json.gz"
 sys.path.insert(0, str(BENCH))
 import verify
 import compare
+import development
 from community import compute, scale_c
 
 
@@ -40,6 +41,76 @@ class ReportSelection(unittest.TestCase):
             path.read_bytes.return_value = payload
             with self.assertRaises(ValueError):
                 verify.read_report(path)
+
+
+class PairedDevelopment(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.data = verify.read_report(BENCH / "development.json.gz")
+
+    def test_paired_replay(self):
+        self.assertEqual(self.data["previous_revision"], development.REVISION)
+        runs = self.data["runs"]
+        results = development.check(runs)
+        self.assertEqual(len(results), 12)
+        current = verify.read_report(BENCH / "results-native.json.gz")["compiler"]
+        x64 = verify.read_report(BENCH / "wire/x64-batch.json.gz")["builds"]["resident"]
+        hashes = {"macos-arm64": current["native"], "linux-arm64": current["linux"],
+                  "linux-x64": x64["compiler_sha256"]}
+        for run in runs:
+            self.assertEqual(run[0]["compiler_sha256"], hashes[run[0]["target"]])
+        for r in results:
+            self.assertIn("jalium-dev-previous", r["results"])
+            self.assertEqual("cpp-feedback" in r["results"], r["mode"] == "dependent")
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            development.check([])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            development.check([runs[0], runs[0]])
+
+    def test_reject_modified_development_data(self):
+        rows = self.data["runs"][0]
+
+        def change_phase(records):
+            records[1]["feed_ms"] += 1
+            name = records[1]["built"]
+            match = next(r for r in records if r.get("result") == name)
+            match["raw"][0]["feed_ms"] += 1
+
+        with self.assertRaisesRegex(ValueError, "empty"):
+            development.check_run([])
+        for change, message in (
+            (change_phase, "build timing split"),
+            (lambda r: r[0]["flags"].append("-O0"), "toolchain"),
+            (lambda r: r[0].update(table_generation_ms=-1), "table generation"),
+            (lambda r: r[-1]["raw"][-1].update(rss_method="wrong"), "memory counter"),
+            (lambda r: r[0].update(previous_compiler_sha256="a"*64), "previous compiler"),
+            (lambda r: r[0]["source_sha256"].update({"jalium-dev-previous": "b"*64}), "variant sources"),
+            (lambda r: r[1].update(built="unpaired"), "order"),
+            (lambda r: next(a for a in r if "verified_per_variant" in a).update(stream_sha256="c"*64), "inputs"),
+            (lambda r: r[-1]["raw"][-1].update(kernel_ns=0), "invalid kernel_ns"),
+            (lambda r: r[-1]["raw"][-1].update(batch_us=0), "batch units"),
+            (lambda r: r[-1]["kernel_us"].update(median=0), "summary"),
+        ):
+            with self.subTest(message=message):
+                updated = deepcopy(rows)
+                change(updated)
+                with self.assertRaisesRegex(ValueError, message):
+                    development.check_run(updated)
+
+    def test_previous_requires_an_executable_and_a_jalium_variant(self):
+        command = [sys.executable, "-IB", ROOT / "tools/compare_dynamic.py",
+                   "--cxx", ROOT / "tests/no-such-compiler", "--lines", "2000", "--previous"]
+        for path, variant, message in ((ROOT, "jalium-dev", "executable compiler"),
+                                       (sys.executable, "cpp", "Jalium variant")):
+            run = subprocess.run([*command, path, "--variants", variant], text=True, capture_output=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn(message, run.stderr)
+        for key in ("jalium-dev", "jalium-dev-previous"):
+            product = ROOT / "bin" / ("compare-dynamic-reels-" + key)
+            run = subprocess.run([*command, sys.executable, "--variants", "jalium-dev",
+                                  "--compiler", product], text=True, capture_output=True)
+            self.assertEqual(run.returncode, 2)
+            self.assertIn("must be distinct", run.stderr)
 
 
 class CompilationSamples(unittest.TestCase):

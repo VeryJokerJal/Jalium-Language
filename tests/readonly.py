@@ -1,9 +1,11 @@
-"""Check a prebuilt toolchain on macOS under a file-write denial.
+"""Check a prebuilt toolchain under a macOS file-write denial or Linux read-only mounts.
 
 Run after ./bootstrap/self and ./bootstrap/cross. Scripts must be able to
 recheck existing products without rewriting them. All new results here
 travel through pipes. Use --measure followed by tools/measure.py options to
-run a benchmark under the same denial. This does not trace filesystem events.
+run a benchmark under the same denial. On Linux use --mounted in a read-only
+container with a read-only checkout to exercise the community and buffered
+projects. This does not trace filesystem events.
 """
 from hashlib import sha256
 from pathlib import Path
@@ -20,7 +22,11 @@ PROFILE = '(version 1)(allow default)(deny file-write*)(allow file-write* (liter
 
 
 def run(*args, data=b"", status=0):
-    result = subprocess.run([SANDBOX, "-p", PROFILE, *args], cwd=ROOT, input=data,
+    return execute(SANDBOX, "-p", PROFILE, *args, data=data, status=status)
+
+
+def execute(*args, data=b"", status=0):
+    result = subprocess.run(args, cwd=ROOT, input=data,
                             capture_output=True, timeout=120, close_fds=True)
     if result.returncode != status:
         raise RuntimeError((args, result.returncode, result.stderr[:300], result.stdout[:200]))
@@ -32,7 +38,7 @@ def match(actual, expected, path):
         raise ValueError("output mismatch for " + str(path))
 
 
-def compare_sessions(example, old, new, source=None, header=b""):
+def compare_sessions(example, old, new, source=None, header=b"", invoke=run):
     if source is None:
         source = (ROOT / "examples" / (example + ".jal")).read_bytes()
     at = source.index(old)
@@ -40,13 +46,13 @@ def compare_sessions(example, old, new, source=None, header=b""):
     update = b"+" + struct.pack("<III", at, len(old), len(new)) + new
     checked = 0
     for tag in (b"m", b"d", b"a", b"l", b"w", b"v", b"b", b"j"):
-        original = run("./bin/jalc", data=header + tag + source)
-        edited = run("./bin/jalc", data=header + tag + revised)
+        original = invoke("./bin/jalc", data=header + tag + source)
+        edited = invoke("./bin/jalc", data=header + tag + revised)
         if not original or not edited or original == edited:
             raise ValueError("missing or stale object code for " + repr(tag))
         transcript = (b"@" + header + tag + struct.pack("<I", len(source)) + source
                       + header + update + b"=Q")
-        out = run("./bin/jalc", data=transcript)
+        out = invoke("./bin/jalc", data=transcript)
         for number, expected in enumerate((original, edited, edited)):
             marker, size, _, _, mode = struct.unpack_from("<cIIIB", out)
             if marker != b"@" or (mode == 3) != (number == 2):
@@ -59,7 +65,7 @@ def compare_sessions(example, old, new, source=None, header=b""):
     print("ok  initial, edited and repeated", example, "images", checked)
 
 
-def compare_community():
+def compare_community(invoke=run):
     # No compiler output path is granted. Even the final images travel
     # through stdout and the overflow check must fail with exit 65.
     folder = ROOT / "tests" / "community"
@@ -72,13 +78,40 @@ def compare_community():
         source = path.read_bytes()
         for tag in (b"m", b"d", b"a", b"l", b"w", b"v", b"b", b"j"):
             for mode in (b"", b"R"):
-                image = run("./bin/jalc", data=mode + tag + source, status=65 if error else 0)
+                image = invoke("./bin/jalc", data=mode + tag + source, status=65 if error else 0)
                 if error:
                     match(image, b"Jalium line 2: integer overflow\n", path)
                 elif not image:
                     raise ValueError("missing image for " + str(path))
                 count += 1
     print("ok ", count, "read-only community compilations, including expected rejections", flush=True)
+
+
+def compare_buffered(invoke=run):
+    # Change a real check in the entry frame. The optimized object chain
+    # must remain usable after the edit and when the result is requested again.
+    sys.path.insert(0, str(ROOT / "tools"))
+    from compare_dynamic import prepare
+    package = (ROOT / "stdlib/Std.jalpkg").read_bytes()
+    header = b"S%d\n" % len(package) + package
+    for n in (10000, 30000):
+        for dependent in (False, True):
+            source, _ = prepare("reels", n, dependent=dependent, gated=True, recover=True)
+            for prefix, unit in ((b"", source), (header, b"use Std;\n" + source)):
+                title = f"reels {n} dependent={dependent} std={bool(prefix)}"
+                compare_sessions(title, b"count>65536", b"count>65535", unit, prefix, invoke)
+
+
+def mounted():
+    if not sys.platform.startswith("linux"):
+        raise SystemExit("--mounted requires Linux with read-only mounts")
+    for path in (Path("/"), Path("/tmp"), ROOT, ROOT/"bin", ROOT/"tools", ROOT/"examples",
+                 ROOT/"stdlib", ROOT/"tests", ROOT/"benchmarks/community"):
+        if not os.statvfs(path).f_flag & os.ST_RDONLY:
+            raise SystemExit(f"Expected a read-only mount for {path}")
+    print("ok  read-only root, /tmp and project mounts", flush=True)
+    compare_community(execute)
+    compare_buffered(execute)
 
 
 def compare_scale():
@@ -113,6 +146,8 @@ def compare_scale():
 
 
 def main():
+    if sys.argv[1:] == ["--mounted"]:
+        return mounted()
     if sys.platform != "darwin" or not Path(SANDBOX).is_file():
         raise SystemExit("Requires macOS with sandbox-exec")
     measure = sys.argv[1:2] == ["--measure"]
@@ -159,6 +194,7 @@ def main():
     run("./jal", "check", "examples/conflict.invalid.jal", status=65)
     compare_scale()
     compare_community()
+    compare_buffered()
     # A changed import must be re-bound even when the target signatures
     # are identical. The candidate library only exists in the input pipe.
     compare_sessions("use", b"use Prices.net", b"use Prices.tax",

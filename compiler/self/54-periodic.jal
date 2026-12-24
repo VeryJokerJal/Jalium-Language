@@ -877,7 +877,7 @@ resOpen(frame) = {
 resChain(root) [frame = root, link = Residue.calls] = {
     mem[Residue.chain:le32] -> link;
     begin = resOpen(frame);
-    head = { directory() != 0 and isWasm() and opcode(begin + 5) == 78 => begin + 5; begin; };
+    head = { isWasm() and (directory() != 0 or !isRelease()) and opcode(begin + 5) == 78 => begin + 5; begin; };
     link + 12 > Layout.addressSpace or head + 10 >= here() => frame;
     opcode(head + 5) != 103 or operand(head + 5) != 129 or opcode(head + 10) != 99 => frame;
     child = operand(head + 10);
@@ -1209,7 +1209,12 @@ resEvaluate(root) = {
     first = initial + Residue.cell;
     leaf = resChain(root);
     chainTop = mem[Residue.chain:le32];
-    budget = { directory() == 0 => Residue.budget; 2 * Residue.budget; };
+    // Small development builds have the same budget with and without
+    // a session directory, even if some bodies were stored as deltas.
+    budget = {
+        directory() == 0 or !isRelease() and sourceEnd() <= Layout.source + Layout.MiB => Residue.budget;
+        2 * Residue.budget;
+    };
     fuel = budget - (chainTop - Residue.calls) / 6;
     mem[Pieces.enabled] != 0 and maxArg != 0xffff_ffff => {
         do resOpen(0);
@@ -1838,6 +1843,16 @@ resShared() = {
     count == 0 => false;
     liveCount = resCollectFrames(count);
     liveCount == 0 or liveCount + count > 48 => false;
+    // Only a session may encode a small project's helper as a delta.
+    // The compactor cannot move that helper (resCollectFrames rejects
+    // opcode 131). Apply the same limit to a retained full-sized body
+    // in either layout. Selected unary roots are evaluated separately.
+    when !isRelease() and sourceEnd() <= Layout.source + Layout.MiB {
+        each i in 1..liveCount {
+            item = Residue.frames + 8 * i;
+            mem[item + 4:le32] - mem[item:le32] >= 640 => false;
+        }
+    }
     original = here();
     priorText = textCursor();
     limit = mem[8408:le32];

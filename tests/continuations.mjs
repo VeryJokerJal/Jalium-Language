@@ -43,13 +43,67 @@ function model() {
   return {terms,change,program,output}
 }
 
+// Build the smallest single edit that takes one ASCII fixture to the
+// next. Either end can grow or shrink when crossing a layout boundary.
+function update(session,prior,text) {
+  if(prior===null)return session.compile(text)
+  let a=0,k=0
+  const n=Math.min(prior.length,text.length)
+  while(a<n && prior[a]===text[a])++a
+  assert(a<n || text.length!==prior.length)
+  while(a+k<n && prior[prior.length-1-k]===text[text.length-1-k])++k
+  return session.edit(a,prior.length-k-a,text.slice(a,text.length-k))
+}
+
+// A session can compress g against f, though a small full build keeps
+// both bodies. Taking g in and out of the reachable graph must never
+// change the code chosen by an edit relative to a fresh build.
+async function mixedBlocks(t,session,compile) {
+  const steps="x->(x^17)+97;".repeat(45)
+  const aux="(a,b)={x:=a;"+steps+"x+b;}"
+  let prefix="buffer data[4];f"+aux+"g"+aux
+  for(let i=0;i<11;++i) {
+    const start=i?"s"+(i-1)+"(v)?":"v"
+    prefix+="s"+i+"(v)?={x:="+start+";"+steps+"x;}"
+  }
+  prefix+="main={read into data[0..4]!=4=>65;print s10(data[0:le32]) catch error=>error;"
+  let prior=null
+  const cases=[[8191,""],[8192,""],[8193,"g"],[8193,"f"],[8193,""],[8191,"g"],[8192,"g"],[8192,""]]
+  for(const [n,fn] of cases) {
+    const text=(prefix+(fn?"print "+fn+"(4,1);":"")+"0;}//").padEnd(n)
+    assert.equal(text.length,n)
+    const data=Buffer.from((await update(session,prior,text)).bytes)
+    prior=text
+    assert(data.equals(Buffer.from(compile(text,t))),t+" retained helper mismatch at "+n+" "+fn)
+    const input=Buffer.of(9,0,0,0)
+    let x=9,y=4
+    for(let i=0;i<11*45;++i)x=(x^17)+97
+    for(let i=0;i<45;++i)y=(y^17)+97
+    const expected=Buffer.from(x+"\n"+(fn?(y+1)+"\n":""))
+    if(t==="wasm32") {
+      let pos=0
+      const out=[]
+      const app=new WebAssembly.Instance(new WebAssembly.Module(data),{env:{
+        read:()=>input[pos++]??256,write:c=>out.push(c&255)
+      }})
+      assert.equal(app.exports.main(),0)
+      assert.deepEqual(Buffer.from(out),expected)
+    } else {
+      const result=machine(t,data)(input,{maxSteps:1_000_000})
+      assert.equal(result.status,0)
+      assert.deepEqual(result.stdout,expected)
+    }
+  }
+  return cases.length
+}
+
 // Full-domain calls need a different prefix maximum and output for
 // each low byte. Near the last frame the discarded high part of x+65535
 // can overflow even though the final answer itself would have fitted.
 async function checkedBlocks(t,session,compile) {
   const terms=Array.from({length:82},(_,i)=>113+(i*37)%117)
   const masks=terms.map((_,i)=>17+(i*31)%67)
-  let fields="a,b,c",prior=null,builds=0
+  let fields="a,b,c",prior=null,builds=0,padding=MiB
   const adjust=i=>i%17===2
   const watch=i=>i===24||i===80
   function source() {
@@ -65,7 +119,7 @@ async function checkedBlocks(t,session,compile) {
     }
     return src+"main={read into data[0..4096]!=4096=>65;each i<1024 {"+
       "p=i<<2;result=s81(data[p:le32]) catch error=>error;data[p:le32]->result;"+
-      "}write from data[0..4096];0;}//"+" ".repeat(MiB)
+      "}write from data[0..4096];0;}//"+" ".repeat(padding)
   }
   function cases() {
     const input=Buffer.alloc(4096),out=Buffer.alloc(4096)
@@ -94,23 +148,14 @@ async function checkedBlocks(t,session,compile) {
   }
   async function check() {
     const text=source()
-    let image
-    if(prior===null)image=await session.compile(text)
-    else {
-      let a=0,z=text.length
-      assert.equal(prior.length,text.length)
-      while(a<z && prior[a]===text[a])++a
-      assert(a<z)
-      while(z>a && prior[z-1]===text[z-1])--z
-      image=await session.edit(a,z-a,text.slice(a,z))
-    }
+    const image=await update(session,prior,text)
     prior=text
     const data=Buffer.from(image.bytes)
     assert(data.length<20000,t+" unbounded continuation not reduced")
     assert(data.equals(Buffer.from(compile(text,t))),t+" cached guard mismatch")
     const {input,out}=cases()
     if(t!=="wasm32") {
-      const result=machine(t,data)(input)
+      const result=machine(t,data)(input,{maxSteps:1_000_000})
       assert.equal(result.status,0)
       assert.deepEqual(result.stdout,out)
     } else {
@@ -128,6 +173,22 @@ async function checkedBlocks(t,session,compile) {
   await check()
   for(const i of [1,2,8,9,24,80,81]){++terms[i];await check()}
   for(const order of ["b,c,a","c,b,a","a,b,c"]) {fields=order;await check()}
+
+  // Remove all padding and recompile the very same word stream. Small
+  // one-shot builds have no directory. Sessions keep a directory even
+  // below the boundary and must agree after edits on either side.
+  padding=0
+  await check()
+  const boundary=MiB-source().length
+  assert(boundary>0)
+  for(const i of [0,24,80,81]) {++terms[i];await check()}
+  for(const order of ["b,c,a","c,b,a","a,b,c"]) {fields=order;await check()}
+  for(const next of [boundary-1,boundary,boundary+1,boundary,0]) {
+    padding=next
+    await check()
+    ++terms[8]
+    await check()
+  }
   return builds
 }
 
@@ -145,15 +206,7 @@ export async function verifyContinuations({all,nativeCompiler,selfWasm,directCom
       const text=program()
       if(size!==undefined||padding===null)padding=" ".repeat((size??(MiB+4096))-text.length)
       const src=text+padding
-      let record
-      if(prior===null)record=await session.compile(src)
-      else {
-        let a=0,k=0
-        const m=Math.min(prior.length,src.length)
-        while(a<m && prior[a]===src[a])++a
-        while(a+k<m && prior[prior.length-1-k]===src[src.length-1-k])++k
-        record=await session.edit(a,prior.length-k-a,src.slice(a,src.length-k))
-      }
+      const record=await update(session,prior,src)
       prior=src
       const data=Buffer.from(record.bytes)
       const ref=Buffer.from(directCompile(src,t))
@@ -185,6 +238,9 @@ export async function verifyContinuations({all,nativeCompiler,selfWasm,directCom
       ++builds
     }
     try {
+      const mixed=await mixedBlocks(t,session,directCompile)
+      builds+=mixed
+      runs+=mixed
       const guards=await checkedBlocks(t,session,directCompile)
       builds+=guards
       runs+=guards*1024

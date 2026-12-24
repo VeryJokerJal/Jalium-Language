@@ -10,7 +10,8 @@ source in both Jalium modes, ordinary optimized C++ and C++ specializations.
 --isolate times a separate batch of fresh inputs from a one-byte start
 signal through a completion byte, excluding bulk I/O. The default end-to-end
 timings remain available in the same run. --recover uses all 32 input bits
-and returns the actual failure code for each overflowing item.
+and returns the actual failure code for each overflowing item. Use --previous
+to interleave matching builds and runs from an earlier Jalium compiler.
 """
 import argparse
 import hashlib
@@ -28,7 +29,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from compare import (CPP_BEGIN, MASK, ROOT, build, cpp_options, cpp_source, cpp_table_source,
-                     delta_table, finish, project, report, stages, target)
+                     delta_table, finish, measured_process, project, report, rss_method, stages, target)
 
 DEFAULTS = ("jalium", "jalium-dev", "cpp", "cpp-table")
 VARIANTS = DEFAULTS + ("cpp-split", "cpp-byte")
@@ -378,7 +379,9 @@ def exchange(child, case):
 
 def run(path, first, single, batch, checks=(), separate=None):
     start = time.perf_counter_ns()
-    child = subprocess.Popen([path],stdin=subprocess.PIPE,stdout=subprocess.PIPE)
+    # On Linux the Python driver's inherited RSS can exceed the whole
+    # application. Use the same small parent as the build meter.
+    child = measured_process([path], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         exchange(child, first)
         launch = time.perf_counter_ns()-start
@@ -400,7 +403,7 @@ def run(path, first, single, batch, checks=(), separate=None):
         child.stdout.close()
     count = len(batch[1]) // 4
     return {"launch_ms": launch/1e6, "single_us": warm/1000, "batch_us": elapsed/1000,
-            "ns": elapsed/count, "runtime_peak_bytes": rss,
+            "ns": elapsed/count, "runtime_peak_bytes": rss, "rss_method": rss_method(),
             **({"kernel_ns": kernel/(len(separate[1])//4), "kernel_us": kernel/1000}
                if separate is not None else {})}
 
@@ -425,6 +428,18 @@ def verify_truncation(path, gated=False):
                 raise RuntimeError(f"{path} invalid gate {tokens!r} was not rejected")
 
 
+def recover_sources(keys, steps, table, limits, dependent, isolate):
+    """Generate the checked controls for a live run or a later source audit."""
+    programs = {}
+    for name in keys:
+        if name == "cpp-feedback":
+            programs[name] = feedback_cpp(table, limits, isolate)
+        elif name.startswith("cpp"):
+            code = checked_cpp(steps, table, limits, name)
+            programs[name] = cpp_driver(code, dependent, gated=isolate)
+    return programs
+
+
 def main():
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--workload", choices=("reels","objects","proposals","project"), default="reels")
@@ -434,6 +449,7 @@ def main():
     args.add_argument("--builds", type=int, default=3)
     args.add_argument("--seed", type=int, default=20261221)
     args.add_argument("--compiler", type=Path, default=ROOT/"bin/jalc")
+    args.add_argument("--previous", type=Path, help="run selected Jalium variants with this compiler too")
     args.add_argument("--cxx", default=os.environ.get("CXX","clang++"))
     args.add_argument("--add-flag", action="append", default=[])
     args.add_argument("--variants", choices=VARIANTS+("cpp-planes","cpp-carry","cpp-feedback"), nargs="+")
@@ -458,6 +474,21 @@ def main():
         args.error("duplicate variant")
     if not 2000<=opts.lines<=1000000 or not 1<=opts.words<=CAPACITY or min(opts.batches,opts.builds)<1:
         args.error("use 2000..1000000 lines, 1..65536 words and positive run counts")
+    # Validate the pair before generating a large project or looking up C++.
+    previous = None
+    modes = []
+    if opts.previous is not None:
+        previous = opts.previous.resolve()
+        if not previous.is_file() or not os.access(previous, os.X_OK):
+            args.error("--previous requires an executable compiler")
+        modes = [k for k in keys if k.startswith("jalium")]
+        if not modes:
+            args.error("--previous requires a Jalium variant")
+    products = keys + [k+"-previous" for k in modes]
+    paths = {k: ROOT/"bin"/f"compare-dynamic-{opts.workload}-{k}" for k in products}
+    compilers = (opts.compiler.resolve(), previous)
+    if any(p.resolve() in compilers for p in paths.values()):
+        args.error("compiler and benchmark product paths must be distinct")
     src, expected = prepare(opts.workload,opts.lines,opts.dependent,opts.checked,opts.isolate,opts.recover)
     steps = list(stages(opts.workload, opts.lines))
     start = time.perf_counter_ns()
@@ -471,22 +502,30 @@ def main():
         args.error("C++ compiler not found")
     programs = {"jalium":src,"jalium-dev":src}
     if opts.recover:
-        for name in keys:
-            if name == "cpp-feedback":
-                programs[name] = feedback_cpp(table,limits,opts.isolate)
-            elif name.startswith("cpp"):
-                code = checked_cpp(steps,table,limits,name)
-                programs[name] = cpp_driver(code,opts.dependent,gated=opts.isolate)
+        programs.update(recover_sources(keys, steps, table, limits, opts.dependent, opts.isolate))
     elif "cpp" in keys:
         programs["cpp"] = cpp_driver(cpp_source(steps,checked=opts.checked),opts.dependent,checked=opts.checked,gated=opts.isolate)
     for name in ("cpp-table","cpp-split","cpp-byte"):
         if not opts.recover and name in keys:
             programs[name] = cpp_driver(cpp_table_source(table),opts.dependent,
                                         None if name=="cpp-table" else table,name=="cpp-byte",opts.checked,opts.isolate)
-    paths = {k:ROOT/"bin"/f"compare-dynamic-{opts.workload}-{k}" for k in keys}
+    # Keep build()'s mode names intact. Only the product path and the
+    # result key distinguish a previous binary of the same mode.
+    builds = {k: (k, opts.compiler if k.startswith("jalium") else cxx) for k in keys}
+    comparison = {}
+    if previous is not None:
+        builds.update({k+"-previous": (k, previous) for k in modes})
+        keys = list(builds)
+        comparison["previous_compiler_sha256"] = hashlib.sha256(previous.read_bytes()).hexdigest()
+        comparison["source_sha256"] = {k: hashlib.sha256(programs[v]).hexdigest()
+                                       for k, (v, _) in builds.items()}
+        comparison["builds"] = opts.builds
+        comparison["batches"] = opts.batches
+        if any(k.startswith("cpp") for k in keys):
+            comparison["cxx_version"] = subprocess.check_output([cxx, "--version"], text=True).splitlines()[0]
     print(json.dumps({"workload":opts.workload,"mode":"dependent" if opts.dependent else "dynamic","target":target(),
                       "lines":opts.lines,"source_lines":src.count(b"\n"),"words":opts.words,
-                      "compiler_sha256":hashlib.sha256(opts.compiler.read_bytes()).hexdigest(),
+                      "compiler_sha256":hashlib.sha256(opts.compiler.read_bytes()).hexdigest(),**comparison,
                       "sha256":hashlib.sha256(src).hexdigest(),"seed":opts.seed,"cxx":cxx,"flags":flags,
                       "table_generation_ms":table_ms,"isolate":opts.isolate,"arithmetic":"checked-u32-recovery" if opts.recover else "checked-u32-input30" if opts.checked else "wrapping-u32"}),flush=True)
     rows = {k:[] for k in keys}
@@ -494,7 +533,8 @@ def main():
     for _ in range(opts.builds):
         order.shuffle(keys)
         for key in keys:
-            row = build(paths[key],key,programs[key],opts.compiler if key.startswith("jalium") else cxx,flags)
+            variant, compiler = builds[key]
+            row = build(paths[key],variant,programs[variant],compiler,flags)
             rows[key].append(row)
             print(json.dumps({"built":key,**row}),flush=True)
     def case(words,counts=None):
@@ -533,7 +573,7 @@ def main():
                       **({"batch_overflows":counts[0],"kernel_overflows":kernel_counts[0]} if opts.recover else {}),
                       **({"kernel_verified_per_variant":opts.words*opts.batches,
                           "kernel_stream_sha256":kernel_digest.hexdigest()} if opts.isolate else {})}),flush=True)
-    for key in opts.variants:
+    for key in builds:
         stats=report(rows[key])
         stats["single_us"]=distribution([r["single_us"] for r in rows[key] if "single_us" in r])
         if opts.isolate:

@@ -1,0 +1,66 @@
+// Offline specializations. Expand the same public declarations for every
+// width. No templates or code generation are needed when importing Std.
+typeName(kind,width,upper:bool) = {
+    value = { upper => kind-32; kind; };
+    body[used] -> value;
+    used -> used+1;
+    do num(width);
+    0;
+}
+numberTemplate(text:[u8],kind,width) [i=0] = {
+    i==text.size => 0;
+    end [p=i] = { p==text.size or text[p]=='@' => p; next p+1; };
+    do append(text[i..end]);
+    end==text.size => 0;
+    c=text[end+1];
+    frac={ width==16 => 10; width==32 => 23; 52; };
+    bias={ width==16 => 15; width==32 => 127; 1023; };
+    when c=='t' or c=='T' { do typeName(kind,width,c=='T'); }
+    when c=='r' and kind=='i' { do append("_signed"); }
+    when c=='r' and kind=='u' { do append("_unsigned"); }
+    when c=='v' and kind=='i' { do append("Memory._abs128(i128.cast(x))"); }
+    when c=='v' and kind=='u' { do append("u128.cast(x)"); }
+    when c=='n' and kind=='u' { do append("0"); }
+    when c=='n' and kind=='i' {
+        do append("Memory._flag(x<");
+        do typeName(kind,width,false);
+        do append("(0))");
+    }
+    when c=='s' and kind=='i' {
+        do append("x<");
+        do typeName(kind,width,false);
+        do append("(0) => fail 65;");
+    }
+    when c=='h' and width<=32 { do num(1<<(width/2)); }
+    when c=='h' and width==64 { do append("4294967296"); }
+    when c=='h' and width==128 { do append("18446744073709551616"); }
+    when c=='f' { do num(frac); }
+    when c=='b' { do num(bias); }
+    when c=='e' { do num(frac+bias); }
+    when c=='a' {
+        when width==64 { do append("bits(x),bits(x,1),"); }
+        when width!=64 { do append("bits(x),0,"); }
+        do num(frac);
+        do append(",");
+        do num(bias);
+    }
+    next end+2;
+}
+fixed(name:[u8],kind,width) = {
+    name=="Math" => {
+        kind=='u' and width==32 => 0;
+        do numberTemplate("\n    min@T(a:@t,b:@t) noalloc = { a<b => a; b; }\n    max@T(a:@t,b:@t) noalloc = { a>b => a; b; }\n    clamp@T(x:@t,lo:@t,hi:@t)? noalloc = {\n        lo>hi => fail 65;\n        max@T(lo,min@T(x,hi));\n    }\n    pow@T(base:@t,exponent:u32)? noalloc [x=base,n=exponent,y=@t.cast(1)] = {\n        n==0 => y;\n        product = { (n&1)==0 => y; y*x; };\n        n==1 => product;\n        next x*x,n/2,product;\n    }\n",kind,width);
+        kind=='f' => numberTemplate("\n    sqrt@T(x:@t)? = {\n        x==@t.cast(0) => x;\n        key = Memory._binaryDecimal(@a)?;\n        defer Memory._del(key);\n        root = Memory._root(key,40,false)?;\n        defer Memory._del(root);\n        Memory._to@T(root,0)?;\n    }\n",kind,width);
+        numberTemplate("\n    sqrt@T(x:@t)? noalloc [lo=@t(0),hi=@t(@h)] = {\n        @s\n        hi-lo==@t(1) => lo;\n        mid = lo+(hi-lo)/@t(2);\n        mid>x/mid => next lo,mid;\n        next mid,hi;\n    }\n",kind,width);
+    }
+    name=="Convert" => {
+        kind=='f' => numberTemplate("\n    @tToDecimal(x:@t)? = Memory.Decimal(Memory._binaryDecimal(@a)?);\n    decimalTo@T(x:Memory.Decimal)? = Memory._to@T(x.key,Memory._sign(Memory._digits(x.key)))?;\n    bigIntTo@T(x:Memory.BigInt)? = Memory._to@T(x.key,Memory._sign(Memory._digits(x.key)))?;\n    @tToBigInt(x:@t)? = {\n        p = Memory._binaryDigits(@a)?;\n        Memory._scale(p)!=0 => fail 76;\n        Memory.BigInt(Memory._rounded(p,Memory._len(p),Memory._sign(p),0,0,0,false)?);\n    }\n    parse@T(src:[u8])? = {\n        key = Memory._parse(src,true,0,false)?;\n        defer Memory._del(key);\n        Memory._to@T(key,Memory._flag(src[0]=='-'))?;\n    }\n    format@TInto(edit dst:[u8],x:@t)? noalloc = {\n        p = Memory._binaryDigits(@a)?;\n        Memory._emitInto(edit dst,p)?;\n    }\n    format@T(x:@t)? = {\n        p = Memory._binaryDigits(@a)?;\n        Memory._formatDigits(p)?;\n    }\n",kind,width);
+        do numberTemplate("\n    bigIntTo@T(x:Memory.BigInt)? noalloc = @t.cast(Memory.@r(x.key)?);\n    decimalTo@T(x:Memory.Decimal)? noalloc = @t.cast(Memory.@r(x.key)?);\n",kind,width);
+        when kind!='u' or width!=32 {
+            do numberTemplate("\n    @tToBigInt(x:@t)? = Memory.BigInt(Memory._from128(@v,@n)?);\n    @tToDecimal(x:@t)? = Memory.Decimal(Memory._from128(@v,@n)?);\n    parse@T(src:[u8])? = {\n        key = Memory._parse(src,false,0,false)?;\n        defer Memory._del(key);\n        @t.cast(Memory.@r(key)?);\n    }\n    format@TInto(edit dst:[u8],x:@t)? noalloc = Memory._print128(edit dst,@v,@n)?;\n",kind,width);
+        }
+        numberTemplate("\n    format@T(x:@t)? = {\n        key = Memory._from128(@v,@n)?;\n        defer Memory._del(key);\n        Memory._format(key)?;\n    }\n",kind,width);
+    }
+    name=="Memory" and kind=='f' => numberTemplate("\n    _to@T(key,neg)? = {\n        parts = _parts(key,@f,@b)?;\n        coefficient = u64.cast(parts.high)*u64(4294967296)+u64.cast(parts.low);\n        value [v=@t.cast(coefficient),e=parts.exponent] = {\n            e>@e => next v*@t.cast(2),e-1;\n            e<@e => next v/@t.cast(2),e+1;\n            v;\n        };\n        neg!=0 => -value;\n        value;\n    }\n",kind,width);
+    0;
+}

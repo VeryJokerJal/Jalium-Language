@@ -1,0 +1,48 @@
+// POSIX multi-file input pump. Paths are NUL-terminated so spaces and
+// line breaks need no escaping. Batch short reads into one output block.
+// This tool selects no files and knows nothing about the module grammar.
+use Std.IO.File;
+use Std.System;
+
+buffer block[65536];
+buffer paths[8192];
+buffer name[1024];
+
+appendFile(path:[u8], used)? noalloc = {
+    file = File.open(path)?;
+    defer File.dispose(file);
+    end [at=used] = {
+        at == block.size => { write from block[0..block.size]; next 0; }
+        n = File.readInto(file, edit block[at..block.size]) catch error => error;
+        n == System.ended => at;
+        n > block.size => n;
+        next at+n;
+    };
+    end;
+}
+
+main noalloc [start=0, limit=0, length=0, used=0, first=true] = {
+    start == limit => {
+        n = read into paths[0..paths.size];
+        n == 0 => {
+            length != 0 or first => 66;
+            write from block[0..used];
+            0;
+        }
+        next 0,n,length,used,first;
+    }
+    byte = paths[start];
+    byte != 0 => {
+        length == name.size-1 => 66;
+        name[length] -> byte;
+        next start+1,limit,length+1,used,first;
+    }
+    offset = {
+        first => used;
+        block[used] -> 30;
+        used+1;
+    };
+    size = appendFile(name[0..length],offset) catch error => error;
+    size >= block.size => 66;
+    next start+1,limit,0,size,false;
+}

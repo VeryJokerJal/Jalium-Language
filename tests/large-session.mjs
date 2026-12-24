@@ -1,7 +1,7 @@
 // Additional memory-boundary tests. Only in-memory requests and responses.
 import { strict as assert } from "node:assert"
 import { existsSync, readFileSync as read } from "node:fs"
-import { openCompiler, standardHeader } from "../web/compiler.mjs"
+import { joinSources, openCompiler, standardHeader } from "../web/compiler.mjs"
 import { openSession, createSession } from "../web/session.mjs"
 import { machine } from "./isa/host.mjs"
 import { openNativeSession } from "../tools/native-session.mjs"
@@ -37,11 +37,15 @@ async function frames(split) {
   const session = createSession("wasm32",transport,{stdlib})
   try {
     const segment = Buffer.alloc(MiB,32)
-    const initial = session.compile(["St",segment])
+    // This edit intentionally consumes the LF between two text chunks.
+    // A real project edit has to stay within its file.
+    const text = joinSources(["St",segment])
+    const initial = session.compile(text)
     const insert = Buffer.alloc(MiB,32)
     insert[0] = 100
     const change = session.edit(2,MiB,insert)
     segment.fill(65)
+    text.fill(65)
     insert.fill(66)
     await initial
     await change
@@ -51,6 +55,13 @@ async function frames(split) {
     assert.deepEqual(log.shift(),standard(packet("+",[2,MiB,MiB],"d"+" ".repeat(MiB-1))))
     assert.deepEqual(log.shift(),packet("=",[]))
     assert.deepEqual(log.shift(),standard(packet("b",[MiB+3],"Std"+" ".repeat(MiB))))
+    const unit = Buffer.from("main=answer;")
+    const submitted = session.compile([unit,"answer=42;"])
+    unit.fill(65)
+    await submitted
+    const body = "main=answer;\x1eanswer=42;"
+    assert.deepEqual(log.shift(),Buffer.concat([Buffer.from("P2\n"),packet("b",[body.length],body)]))
+    await assert.rejects(session.edit(12,1,""), /outside project file/)
     // Join a spelling over the opposite boundary, and form an integer
     // candidate by deleting a separator without replacing any bytes.
     for (const [source,at,count,add] of [
@@ -301,6 +312,20 @@ for (const [host,create] of factories) {
     // Moving either way over the normal source limit relocates both
     // directories. No body from the displaced directory can be reused.
     const normal = 26*MiB-8
+    // The library is physically last and parsed first. Growing its body
+    // must relocate the project directory as well as the instruction base.
+    const client="use X;main=f();"
+    const library="module X{f()=42;}"
+    huge.write(client+"//")
+    for (const size of [normal,max-1]) {
+      const first=huge.subarray(0,size-library.length-1)
+      const ref=image([client,library])
+      check(await session.compile([first,library]),ref,42)
+      const offset=library.indexOf("42")
+      check(await session.editFile(1,offset,2,"127"),image([client,library.replace("42","127")]),127)
+      if(size===max-1) await assert.rejects(session.editFile(0,0,0," "),RangeError)
+      check(await session.editFile(1,offset,3,"42"),ref,42)
+    }
     const edge = Buffer.alloc(normal,32)
     edge.set(Buffer.from('first(x)=x+1;main=first(41);//'))
     const normalRef = image("first(x)=x+1;main=first(41);")

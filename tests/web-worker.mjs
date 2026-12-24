@@ -20,10 +20,10 @@ function expectResult(bytes, code, expected, label) {
   ensure(new TextDecoder().decode(Uint8Array.from(output))===expected,label+" output")
 }
 
-// A full session message has the @ prefix, target byte and u32 length.
+// A two-file session has the @ prefix, P2 LF, target byte and u32 length.
 // Put the 'u' of use at the last byte of a block after joining two files.
 async function verifyImports(session,target,compile) {
-  const library = "module Cost {net(x)=x*2;tax(x)=x+3;}".padEnd(32768-6-2)
+  const library = "module Cost {net(x)=x*2;tax(x)=x+3;}".padEnd(32768-9-2)
   const entry = "use Cost.net as price;main=price(21);"
   const at = library.length+1+entry.indexOf("net")
   const check = (reply,member,answer) => {

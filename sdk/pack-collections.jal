@@ -1,0 +1,63 @@
+// @p method prefix, @t type, @d parameter, @v payload, @l/@r
+// typed result wrapper, @k layout tag, @c/@b checked owner/view.
+methods(text:[u8],element:[u8],kind:[u8],tag) [i=0] = {
+    i==text.size => 0;
+    end [p=i] = { p==text.size or text[p]=='@' => p; next p+1; };
+    do append(text[i..end]);
+    end==text.size => 0;
+    c=text[end+1];
+    when c=='p' and element.size==0 {
+        body[used] -> kind[0]+32;
+        used -> used+1;
+        do append(kind[1..kind.size]);
+    }
+    when c=='p' and element.size!=0 {
+        body[used] -> element[0]+32;
+        used -> used+1;
+        do append(element[1..element.size]);
+        do append(kind);
+    }
+    when c=='t' { do append(element); do append(kind); }
+    when c=='d' or c=='v' { do append("value"); }
+    when c=='d' and element.size!=0 { do append(":Memory."); do append(element); }
+    when c=='v' and element.size!=0 { do append(".key"); }
+    when c=='l' and element.size!=0 { do append("Memory."); do append(element); do append("("); }
+    when c=='r' and element.size!=0 { do append(")"); }
+    when c=='k' { do num(tag); }
+    when c=='c' { do append("Memory._checkPack(Memory._base(data.key),"); do num(tag); do append(")?"); }
+    when c=='b' { do append("Memory._checkPack(Memory._view(data)?,"); do num(tag); do append(")?"); }
+    when c=='e' { do append("Memory._count(Memory._base(data.key))"); }
+    next end+2;
+}
+family(element:[u8],kind:[u8],tag) = {
+    do methods("    @p(n)? = Memory._pack(@k,0,n)?;\n    fixed@t(n)? = Memory._pack(@k,1,n)?;\n",element,kind,tag);
+    kind=="List" => methods("    @pAppend(data:Memory.Pack,@d)? = Memory._insertPack(data.key,@k,@e,@v)?;\n    @pAppendWithin(data:Memory.Pack,@d)? noalloc = Memory._place(@c,@e,0,@v)?;\n    @pInsert(data:Memory.Pack,i,@d)? = Memory._insertPack(data.key,@k,i,@v)?;\n    @pInsertWithin(data:Memory.Pack,i,@d)? noalloc = Memory._place(@c,i,0,@v)?;\n    @pAt(data:Memory.Lens,i)? noalloc = @lMemory._item(data,@k,i)?@r;\n    @pSet(data:Memory.Pack,i,@d)? noalloc = Memory._overwrite(@c,i,@v)?;\n    @pRemoveAt(data:Memory.Pack,i)? noalloc = @lMemory._erase(@c,i)?@r;\n",element,kind,tag);
+    kind=="Stack" => methods("    @pPush(data:Memory.Pack,@d)? = Memory._insertPack(data.key,@k,@e,@v)?;\n    @pPushWithin(data:Memory.Pack,@d)? noalloc = Memory._place(@c,@e,0,@v)?;\n    @pPeek(data:Memory.Lens)? noalloc = @lMemory._top(data,@k)?@r;\n    @pPop(data:Memory.Pack)? noalloc = @lMemory._popPack(@c)?@r;\n",element,kind,tag);
+    kind=="Queue" => methods("    @pEnqueue(data:Memory.Pack,@d)? = Memory._insertPack(data.key,@k,@e,@v)?;\n    @pEnqueueWithin(data:Memory.Pack,@d)? noalloc = Memory._place(@c,@e,0,@v)?;\n    @pFront(data:Memory.Lens)? noalloc = @lMemory._item(data,@k,0)?@r;\n    @pDequeue(data:Memory.Pack)? noalloc = @lMemory._erase(@c,0)?@r;\n",element,kind,tag);
+    kind=="Dictionary" => methods("    @pPut(data:Memory.Pack,k,@d)? = Memory._putPack(data.key,@k,k,@v,false)?;\n    @pPutWithin(data:Memory.Pack,k,@d)? noalloc = Memory._putWithin(@c,k,@v,false)?;\n    @pAdd(data:Memory.Pack,k,@d)? = Memory._putPack(data.key,@k,k,@v,true)?;\n    @pAddWithin(data:Memory.Pack,k,@d)? noalloc = Memory._putWithin(@c,k,@v,true)?;\n    @pGet(data:Memory.Lens,k)? noalloc = @lMemory._item(data,@k,Memory._lookup(@b,k)?)?@r;\n    @pKeyAt(data:Memory.Lens,i)? noalloc = Memory._keyAt(@b,i)?;\n    @pRemove(data:Memory.Pack,k)? noalloc = @lMemory._erase(@c,Memory._lookup(@c,k)?)?@r;\n",element,kind,tag);
+    methods("    @pAdd(data:Memory.Pack,@d)? = Memory._addPack(data.key,@k,@v)?;\n    @pAddWithin(data:Memory.Pack,@d)? noalloc = Memory._addWithin(@c,@v)?;\n    @pContains(data:Memory.Lens,@d)? noalloc = Memory._findKey(@b,@v)!=0;\n    @pAt(data:Memory.Lens,i)? noalloc = @lMemory._item(data,@k,i)?@r;\n    @pDiscard(data:Memory.Pack,@d)? noalloc = Memory._discardPack(@c,@v)?;\n",element,kind,tag);
+}
+containers(element:[u8],base) = {
+    do family(element,"List",base+1);
+    do family(element,"Stack",base+2);
+    do family(element,"Queue",base+3);
+    do family(element,"Dictionary",base+4);
+    family(element,"Set",base+5);
+}
+specialize(name:[u8]) = {
+    name=="Collections" => {
+        do append("\n");
+        do containers("",0);
+        do containers("Shared",8);
+        do containers("BigInt",16);
+        containers("Decimal",24);
+    }
+    when name=="Math" or name=="Convert" or name=="Memory" {
+        each i < 5 {
+            do fixed(name,'u',8<<i);
+            do fixed(name,'i',8<<i);
+        }
+        each i < 3 { do fixed(name,'f',16<<i); }
+    }
+    0;
+}

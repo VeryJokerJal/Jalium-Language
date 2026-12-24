@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Cross-build the two native Windows SDKs from the host's verified seed.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+[[ $# == 0 || ( $# == 1 && $1 == --replace ) ]] || { echo 'usage: bootstrap/sdk-windows [--replace]' >&2; exit 64; }
+case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) host=macos-arm64; tag=m ;;
+    Darwin/x86_64) host=macos-x64; tag=d ;;
+    Linux/aarch64|Linux/arm64) host=linux-arm64; tag=a ;;
+    Linux/x86_64) host=linux-x64; tag=l ;;
+    *) exit 69 ;;
+esac
+if [[ -n ${MINGW_ROOT:-} ]]; then export PATH="$MINGW_ROOT/bin:$PATH"; fi
+for tool in x86_64-w64-mingw32-clang++ aarch64-w64-mingw32-clang++; do
+    command -v "$tool" >/dev/null || { echo "Missing $tool. Set MINGW_ROOT to the LLVM-MinGW directory." >&2; exit 69; }
+done
+./bootstrap/sdk "$@"
+seed="$PWD/bin/sdk/$host"
+compiler="$seed/bin/jalc"
+work=$(mktemp -d "$PWD/bin/sdk/.win-bootstrap.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT TERM
+compile() {
+    local goal=$1
+    shift
+    { printf 'R%s' "$goal"; cat "$@"; } | "$compiler"
+}
+compile "$tag" sdk/pack-{buffer,numbers,collections}.jal sdk/pack.jal > "$work/pack"
+compile "$tag" sdk/bridge.jal > "$work/bridge"
+chmod +x "$work/pack" "$work/bridge"
+sdk/stdlib "$work/pack" Std Std.IO.Path > "$work/std"
+flags=(-std=c++17 -O2 -Wall -Wextra -Werror -municode -static -s -Wl,--no-insert-timestamp)
+link() {
+    {
+        printf W
+        {
+            printf 'S%d\n' "$(wc -c < "$work/std")"
+            cat "$work/std"
+            printf 'RF%s' "$goal"
+            cat sdk/cli.jal
+        } | "$compiler"
+    } | "$work/bridge" | "$triple-w64-mingw32-clang++" "${flags[@]}" sdk/host.cpp \
+        -x assembler-with-cpp - -lole32 -o "$1"
+}
+for arch in x64 arm64; do
+    case "$arch" in
+        x64) goal=w; triple=x86_64 ;;
+        arm64) goal=v; triple=aarch64 ;;
+    esac
+    kit="$work/windows-$arch"
+    mkdir -p "$kit/bin" "$kit/stdlib"
+    cp sdk/README.md "$kit/"
+    cp "$seed"/stdlib/{Std.jalpkg,Std.UI.jalpkg,UNICODE-LICENSE.txt} "$kit/stdlib/"
+    compile "$goal" compiler/self/*.jal > "$kit/bin/jalc.exe"
+    compile "$goal" compiler/self/*.jal | cmp - "$kit/bin/jalc.exe"
+    link "$kit/bin/jal.exe"
+    link "$work/second.exe"
+    cmp "$kit/bin/jal.exe" "$work/second.exe"
+    (
+        cd "$kit"
+        files=(README.md bin/jal.exe bin/jalc.exe stdlib/Std.jalpkg stdlib/Std.UI.jalpkg stdlib/UNICODE-LICENSE.txt)
+        if command -v sha256sum >/dev/null; then sha256sum "${files[@]}" > SHA256SUMS
+        else shasum -a 256 "${files[@]}" > SHA256SUMS; fi
+    )
+    echo "windows-$arch: compiler and CLI match on both passes"
+done
+# The PATH utility only runs inside the x64 NSIS engine. It is not installed.
+mkdir "$work/windows-installer"
+x86_64-w64-mingw32-clang++ "${flags[@]}" -Os -mwindows sdk/install/path.cpp -lshell32 -ladvapi32 \
+    -o "$work/windows-installer/path.exe"
+for dir in windows-{x64,arm64,installer}; do
+    dest="$PWD/bin/sdk/$dir"
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        [[ -d "$dest" && ! -L "$dest" ]] || exit 73
+        if diff -qr "$dest" "$work/$dir" >/dev/null; then continue; fi
+        [[ ${1:-} == --replace ]] || { echo "$dest exists, use --replace" >&2; exit 73; }
+        backup=$(mktemp -d "$PWD/bin/sdk/previous-$dir.XXXXXXXX")
+        mv "$dest" "$backup/sdk"
+        echo "Kept previous installation at $backup/sdk"
+    fi
+    mv "$work/$dir" "$dest"
+done

@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# Package a verified SDK from an explicit list of files, never the source tree.
+set -euo pipefail
+export LC_ALL=C TZ=UTC COPYFILE_DISABLE=1
+[[ $# == 1 ]] || { echo 'usage: tools/release-sdk bin/sdk/HOST' >&2; exit 64; }
+kit=$(cd "$1" && pwd -P)
+host=${kit##*/}
+arch=${host#*-}
+cd "$(dirname "$0")/.."
+root=$PWD
+version=0.1.0-preview.1
+name="Jalium-SDK-$version-$host"
+dest="$root/bin/releases/Jalium-SDK-$version-installers"
+mkdir -p "$dest"
+work=$(mktemp -d "$dest/.package.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT TERM
+checksum() {
+    if command -v sha256sum >/dev/null; then sha256sum "$@"
+    else shasum -a 256 "$@"; fi
+}
+case "$host" in
+    windows-x64|windows-arm64) ext=.exe; file="$name.exe" ;;
+    linux-x64|linux-arm64) ext=; file="$name.deb" ;;
+    macos-arm64|macos-x64) ext=; file="$name.pkg" ;;
+    *) echo "Unsupported SDK directory $host" >&2; exit 64 ;;
+esac
+cd "$work"
+mkdir -p kit/{bin,stdlib}
+files=(README.md "bin/jal$ext" "bin/jalc$ext" stdlib/Std.jalpkg stdlib/Std.UI.jalpkg stdlib/UNICODE-LICENSE.txt)
+for f in "${files[@]}" SHA256SUMS; do
+    [[ -f "$kit/$f" && ! -L "$kit/$f" ]] || { echo "Missing or linked SDK file $f" >&2; exit 66; }
+    cp "$kit/$f" "kit/$f"
+done
+(
+    cd kit
+    checksum "${files[@]}" | cmp - SHA256SUMS
+    grep -qF "$version" README.md
+    chmod 644 README.md SHA256SUMS stdlib/*
+    chmod 755 bin/*
+)
+case "$host" in
+    windows-*)
+        cp "$root/sdk/install/windows.nsi" .
+        cp "$kit/../windows-installer/path.exe" .
+        rsvg-convert -w 256 "$root/docs/assets/jalium.svg" -o logo.png
+        convert logo.png -define icon:auto-resize=256,64,48,32,24,16 jalium.ico
+        convert logo.png -resize 115x115 -background '#F0FBF6' -gravity center \
+            -extent 164x314 -alpha remove -alpha off BMP3:banner.bmp
+        # The NSIS preprocessor needs additional stack on ARM64 Linux.
+        (ulimit -s 65536 2>/dev/null || true
+         makensis -V2 -WX -INPUTCHARSET UTF8 "-DARCH=$arch" "-DVERSION=$version" "-DOUTPUT=$file" windows.nsi)
+        ;;
+    linux-*)
+        debarch=$arch
+        if [[ $arch == x64 ]]; then debarch=amd64; fi
+        mkdir -p payload/{DEBIAN,usr/bin,usr/lib}
+        mv kit payload/usr/lib/jalium
+        ln -s ../lib/jalium/bin/jal payload/usr/bin/jal
+        ln -s ../lib/jalium/bin/jalc payload/usr/bin/jalc
+        cat >payload/DEBIAN/control <<CONTROL
+Package: jalium-sdk
+Version: 0.1.0~preview.1
+Architecture: $debarch
+Maintainer: Jalium Language <VeryJokerJal@users.noreply.github.com>
+Section: devel
+Priority: optional
+Installed-Size: $(du -sk payload/usr | awk '{print $1}')
+Depends: libc6 (>= 2.31), libgcc-s1, libstdc++6 (>= 9)
+Homepage: https://github.com/VeryJokerJal/Jalium-Language
+Description: Jalium command line SDK
+ Native compiler, command line tools and standard libraries.
+CONTROL
+        chmod 755 payload payload/DEBIAN
+        chmod 644 payload/DEBIAN/control
+        dpkg-deb --root-owner-group -Zxz --build payload "$file"
+        dpkg-deb --info "$file" >/dev/null
+        ;;
+    macos-*)
+        cpu=arm64
+        if [[ $arch == x64 ]]; then cpu=x86_64; fi
+        mkdir -p payload/{private/etc/paths.d,usr/local/share}
+        mv kit payload/usr/local/share/jalium
+        printf '%s\n' /usr/local/share/jalium/bin >payload/private/etc/paths.d/jalium
+        chmod 644 payload/private/etc/paths.d/jalium
+        pkgbuild --root payload --identifier com.jalium.language.sdk --version 0.1.0.1 \
+            --ownership recommended --install-location / sdk.pkg
+        cat >requirements.plist <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>arch</key><array><string>$cpu</string></array>
+<key>os</key><array><string>11.0</string></array>
+</dict></plist>
+PLIST
+        productbuild --product requirements.plist --package sdk.pkg "$file"
+        pkgutil --expand-full "$file" verify
+        ;;
+esac
+[[ -s "$file" && ! -L "$dest/$file" && ! -d "$dest/$file" ]] || exit 73
+mv -f "$file" "$dest/$file"
+(cd "$dest" && checksum "$file")

@@ -1,0 +1,197 @@
+// Native SDK entry. Only the platform adapter handles OS resources.
+// All indices into argv include the program name. User arguments after
+// "--" are forwarded untouched and never enter the command parser.
+extern sdk(op,index,edit bytes:[u8]):u32;
+use Std.IO.Path;
+module Host {
+    info=0;
+    argument=1;
+    directory=2;
+    manifest=3;
+    entry=4;
+    source=5;
+    compile=6;
+    save=7;
+    run=8;
+    error=9;
+    failed=0x80000000;
+}
+buffer arg[65536];
+buffer root[65536];
+buffer path[65536];
+buffer manifest[4194304];
+buffer header[32];
+buffer message[1024];
+units := 0;
+call(op,n,edit data:[u8]) = {
+    result=sdk(op,n,edit data);
+    result>=Host.failed => stop result & 255;
+    result;
+}
+error(reason:[u8],status) = {
+    copy reason into message[0];
+    do call(Host.error,0,edit message[0..reason.size]);
+    stop status;
+}
+usage() = error("usage: jal [ui] check INPUT\n       jal run INPUT [--release] [-- ARG ...]\n       jal [ui] build INPUT -o FILE [--target TARGET] [--release] [--replace]\n       jal targets | --version",64);
+argument(i) = call(Host.argument,i,edit arg);
+target(t:[u8]) = {
+    t=="macos-arm64" => 'm';
+    t=="macos-x64" => 'd';
+    t=="linux-arm64" => 'a';
+    t=="linux-x64" => 'l';
+    t=="windows-arm64" => 'v';
+    t=="windows-x64" => 'w';
+    t=="wasm32" => 'b';
+    t=="macos-system" => 'j';
+    t=="macos-arm64-4k-test" => 's';
+    0;
+}
+portable(text:[u8]) = {
+    n=text.size;
+    n<5 or text[n-4..n]!=".jal" => false;
+    first:=0;
+    each i < n {
+        c=text[i];
+        when c=='/' {
+            i==first => false;
+            first -> i+1;
+        }
+        when c!='/' {
+            c=='.' and i==first => false;
+            c!='-' and c!='_' and c!='.' and (c|32)-%'a'>=26 and c-%'0'>9 => false;
+        }
+    }
+    first<n-4;
+}
+add(length) = {
+    units>=16384 => error("too many source files (maximum 16384)",65);
+    do call(Host.source,units,edit path[0..length]);
+    units -> units+1;
+    0;
+}
+readManifest(input,folder) = {
+    size=call(Host.manifest,input,edit manifest);
+    start={ size>=3 and (manifest[0:le32]&0xffffff)==0xbfbbef => 3; 0; };
+    copy root[0..folder] into path[0];
+    row:=start;
+    each i in start..size+1 {
+        when i==size or manifest[i]==10 {
+            end={ i>row and manifest[i-1]==13 => i-1; i; };
+            when end>row {
+                !portable(manifest[row..end]) => error("Invalid project entry",65);
+                length=end-row;
+                length>path.size-folder => error("source path is too long",66);
+                copy manifest[row..end] into path[folder];
+                do add(folder+length);
+            }
+            row -> i+1;
+        }
+    }
+    0;
+}
+project(input) = {
+    n=call(Host.argument,input,edit root);
+    n==0 => usage();
+    // Directories return 1 + the number of immediate .jal children.
+    items=call(Host.directory,input,edit arg);
+    items!=0 => {
+        each i < items-1 {
+            length=call(Host.entry,i,edit path);
+            do add(length);
+        }
+        0;
+    }
+    n>=8 and root[n-8..n]==".jalproj" => {
+        folder=Path.fileNameStart(root[0..n]) catch e => error("invalid project path",66);
+        readManifest(input,folder);
+    }
+    copy root[0..n] into path[0];
+    add(n);
+}
+digits(n,at) = {
+    pos={ n>=10 => digits(n/10,at); at; };
+    header[pos] -> '0'+n%10;
+    pos+1;
+}
+compile(goal,release,ui) = {
+    units==0 => error("No .jal files in project",66);
+    first={
+        units==1 => 0;
+        header[0] -> 'P';
+        end=digits(units,1);
+        header[end] -> 10;
+        end+1;
+    };
+    when release==1 { header[first] -> 'R'; }
+    header[first+release] -> goal;
+    call(Host.compile,ui,edit header[0..first+release+1]);
+}
+main = {
+    argc=call(Host.info,0,edit arg);
+    argc<2 => usage();
+    n=argument(1);
+    argc==2 and arg[0..n]=="--version" => { print "Jalium SDK 0.1.0-preview.1"; 0; }
+    argc==2 and arg[0..n]=="targets" => {
+        print "macos-arm64 macos-x64 linux-arm64 linux-x64 windows-arm64 windows-x64 wasm32 macos-system macos-arm64-4k-test";
+        0;
+    }
+    argc==2 and arg[0..n]=="--help" => {
+        print "jal check INPUT\njal run INPUT [--release] [-- ARG ...]\njal build INPUT -o FILE [--target TARGET] [--release] [--replace]\njal ui check|build INPUT ...\njal targets";
+        0;
+    }
+    ui={ arg[0..n]=="ui" => 1; 0; };
+    input=2+ui;
+    argc<=input => usage();
+    len=argument(1+ui);
+    check=arg[0..len]=="check";
+    run=arg[0..len]=="run";
+    build=arg[0..len]=="build";
+    !check and !run and !build or ui==1 and run => usage();
+    release:=0;
+    dest:=0;
+    tag:=0;
+    replace:=0;
+    args [i=input+1] = {
+        i==argc => i;
+        check => usage();
+        length=argument(i);
+        run and arg[0..length]=="--" => i+1;
+        arg[0..length]=="--release" and release==0 => {
+            release -> 1;
+            next i+1;
+        }
+        !build => usage();
+        arg[0..length]=="--replace" and replace==0 => {
+            replace -> 1;
+            next i+1;
+        }
+        i+1>=argc => usage();
+        arg[0..length]=="-o" and dest==0 => {
+            dest -> i+1;
+            next i+2;
+        }
+        arg[0..length]=="--target" and tag==0 => {
+            count=argument(i+1);
+            chosen=target(arg[0..count]);
+            tag -> chosen;
+            tag==0 => error("unknown target, see jal targets",64);
+            next i+2;
+        }
+        usage();
+    };
+    build and dest==0 => usage();
+    goal={
+        check => '?';
+        run => call(Host.info,2,edit arg);
+        tag!=0 => tag;
+        call(Host.info,1,edit arg);
+    };
+    do project(input);
+    do compile(goal,release,ui);
+    check => 0;
+    run => call(Host.run,args,edit arg);
+    header[0] -> goal;
+    header[1] -> replace;
+    call(Host.save,dest,edit header[0..2]);
+}

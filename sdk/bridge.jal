@@ -1,0 +1,65 @@
+// Bootstrap the single SDK host import, without the optional JS FFI
+// generator. Accept only jalc's JFF1, one exact import and a main entry.
+// Emit assembly on the pipe to the platform linker, never a project file.
+buffer image[4194304];
+decimal(n) = {
+    when n>=10 { do decimal(n/10); }
+    write '0'+n%10;
+    0;
+}
+bytes(start,end) [at=start] = {
+    at>=end => 0;
+    n={ end-at>64 => 64; end-at; };
+    write ".byte ";
+    each i < n {
+        when i!=0 { write ','; }
+        do decimal(image[at+i]);
+    }
+    write 10;
+    next at+n;
+}
+main = {
+    // An optional W selects the Win32 I/O slots before the JFF1 image.
+    marker=read;
+    first={ marker=='W' => 0; 1; };
+    image[0] -> marker;
+    n=first+read into image[first..image.size];
+    n<64 or n==image.size or image[0:le32]!=le"JFF1" => 65;
+    size=image[4:le32];
+    base=image[8:le32];
+    length=image[12:le32];
+    start=image[16:le32];
+    entry=image[20:le32];
+    limit=image[24:le32];
+    // extern sdk(op,index,edit buf:[u8]):u32
+    image[28:le32]!=51 or image[51:le32]!=0 or image[48..51]!="sdk" => 65;
+    image[36:le32]!=0x04000020 or image[40:le32]!=0x00200020 or image[44:le32]!=0x04020402 => 65;
+    size>67108864 or base>size or length>size-base => 65;
+    start<55+length or start>n-16 or entry>=n or entry<start+16 => 65;
+    slot=image[32:le32];
+    slots={ first==0 => 40; 8; };
+    slot<start+slots or slot>entry-8 => 65;
+    write "#define LIMIT_LO ";
+    print limit&65535;
+    write "#define LIMIT_HI ";
+    print limit>>16;
+    print "#include \"sdk/entry.S\"";
+    do bytes(start+slots,slot);
+    print "#ifdef __aarch64__";
+    print "SLOT(import)";
+    print "nop";
+    print "#else";
+    print ".byte 233";
+    print "SLOT(import)";
+    print ".byte 144,144,144";
+    print "#endif";
+    do bytes(slot+8,entry);
+    print "LOCAL(main):";
+    do bytes(entry,n);
+    print ".p2align 2";
+    print ".globl CSYM(jal_layout)";
+    print "CSYM(jal_layout):";
+    do bytes(4,16);
+    do bytes(55,55+length);
+    0;
+}

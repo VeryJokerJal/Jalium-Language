@@ -1,0 +1,81 @@
+// Standalone Std2 encoder. This program is compiled BEFORE Std exists.
+// Input consists of size/LF/data records. The first three hold Memory
+// fragments. Then come the modules, followed by optional Std.Name roots.
+buffer src[2097152];
+buffer body[2097152];
+buffer package[262144];
+buffer names[512]:u32;
+buffer lengths[512]:u32;
+buffer starts[512]:u32;
+buffer ends[512]:u32;
+buffer state[512];
+count := 0;
+roots := 0;
+used := 0;
+size := 0;
+
+invalid(reason:[u8]) = {
+    write "jal-pack: ";
+    print reason;
+    stop 65;
+}
+append(text:[u8]) = {
+    text.size > body.size-used => invalid("source limit");
+    copy text into body[used];
+    used -> used + text.size;
+    0;
+}
+num(n) = {
+    when n >= 10 { do num(n/10); }
+    body[used] -> '0' + n%10;
+    used -> used+1;
+    0;
+}
+emit(text:[u8]) = {
+    text.size > package.size-size => invalid("Std2 exceeds 256 KiB");
+    copy text into package[size];
+    size -> size + text.size;
+    0;
+}
+decimal(n) = {
+    when n>=10 { do decimal(n/10); }
+    size==package.size => invalid("Std2 exceeds 256 KiB");
+    package[size] -> '0'+n%10;
+    size -> size+1;
+    0;
+}
+letter(c) = c=='_' or (c|32)-%'a'<26;
+valid(name:[u8]) = {
+    width := 0;
+    each c in name {
+        when c=='.' {
+            width==0 => false;
+            width -> 0;
+        }
+        when c!='.' {
+            !letter(c) and (width==0 or c-%'0'>9) => false;
+            width -> width+1;
+            width>127 => false;
+        }
+    }
+    width!=0;
+}
+lookup(name:[u8]) = {
+    each i < count {
+        src[names[i]..lengths[i]]==name => i;
+    }
+    count;
+}
+// Retain newlines when compacting the UI modules, including comment lines.
+compact(a,b) [at=a] = {
+    at>=b => 0;
+    left [i=at] = { i>=b or src[i]!=' ' => i; next i+1; };
+    end [i=left] = { i>=b or src[i]=='\n' => i; next i+1; };
+    first = {
+        left!=at and left+1<end and src[left]=='/' and src[left+1]=='/' => end;
+        left>=at+8 => left;
+        at;
+    };
+    do append(src[first..end+1]);
+    next end+1;
+}

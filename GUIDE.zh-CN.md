@@ -250,13 +250,16 @@ printf '\003\006\005' | ./jal run examples/reserve_batch.jal
 | [多文档](examples/documents.jal) | 选区替换、原文匹配、整批提交、撤销与重做 |
 | [多轨时间线](examples/timeline.jal) | 片段对象的分割、跨轨吸附、撤销与重开 |
 | [跨块恢复](examples/resync.jal) | 范围读取、校验和、截断和损坏数据的重同步 |
+| [拆分几何模块](examples/geometry/) | 记录、计算和入口分开编写，清单可把入口放在最前 |
 | [库存预订工程](examples/orders/) | 多文件、记录、幂等重试、撤销和库存守恒 |
 | [二进制复制](examples/copy.jal) | 批量读写和短块 |
 | [关系求解](docs/relations.md) | 一条公式的四种计算方向 |
 
 ## 在这台 Mac 上运行
 
-`jal check`、`jal build` 和 `jal run` 优先使用 Jalium 写的 `bin/jalc`。只有种子工具时，三条命令也能通过 J0 编译同样的源码。`jal run` 把自研编译器生成的 WebAssembly 交给 Node 的 WebAssembly 引擎，字节只经内存传递。
+使用[独立 SDK](docs/sdk-phase1.md) 可以在没有 Node.js、Python 和旧版 Jalium 的机器上运行程序。安装[对应平台的发行包](sdk/README.md)，重开终端后执行 `jal --version`。从源码构建时运行 `./bootstrap/sdk`，此后仓库根目录的 `./jal` 优先使用本机 SDK 处理 `check`、`run` 和 `build`。修改编译器或标准库源码后，运行 `./bootstrap/sdk --replace` 更新这份独立安装。
+
+在 macOS 上，SDK 使用系统 JavaScriptCore 在内存中运行 Wasm。未构建 SDK 的源码目录仍兼容原启动脚本和 J0 引导流程，该路径的 `run` 使用 Node.js。仓库中的旧版互调和应用打包命令保留各自的开发依赖。
 
 ```sh
 ./jal run examples/hello.jal
@@ -266,7 +269,7 @@ printf '100\n' | ./jal run examples/sum.jal
 printf '\005+A\003+B\004+A\003-A-A+C\005' | ./jal run examples/orders
 ```
 
-前两条分别输出 `Jalium` 和 `5050`。最后一条运行[多文件预订程序](docs/projects.md)，输出六个操作结果和最终库存。没有 Node 也能直接构建和运行原生程序。`build` 只接受尚不存在的输出路径，以免误覆盖已有文件。
+前两条分别输出 `Jalium` 和 `5050`。最后一条运行[多文件预订程序](docs/projects.md)，输出六个操作结果和最终库存。独立 SDK 的 `build` 允许复用内容相同的产物。更新不同的产物时请核对路径并显式传入 `--replace`。旧启动脚本只接受尚不存在的输出路径。
 
 ```sh
 ./jal build examples/hello.jal -o my-hello
@@ -344,7 +347,7 @@ main = {
 
 用 [`use` 导入库](docs/language.md#用-use-导入库)。[六模块示例](examples/standard/core.jalproj)只写一行 `use Std;`，再按需调用 `Math.max`、`Convert.parseU32`、`Console.writeLine` 等。也可用 `use Std.IO;` 引入一组模块，或用 `use Std.Math.*;` 直接调用 `max` 和 `min`。
 
-项目内的 `use Orders;` 导入整库，`use Orders as Ledger;` 取模块别名，`use Orders.reserve as book;` 只导入一个成员。库源码由[工程](docs/projects.md)提供，按声明顺序解析。
+项目内的 `use Orders;` 导入整库，`use Orders as Ledger;` 取模块别名，`use Orders.reserve as book;` 只导入一个成员。把源码放入同一目录或用 `.jalproj` 清单列出文件。不同文件可以给同一普通模块添加成员，编译器按依赖解析。运行 `./jal run examples/geometry` 会打印 `42`，详见[多文件工程](docs/projects.md)。
 
 [泛型模块](docs/language.md#泛型模块)允许把同一份算法用于不同类型。`use Series[u8] as Bytes;` 和 `use Series[Pair] as Pairs;` 分别生成字节和记录版本。[按列筛选](examples/select.jal)演示如何保留选中的行和原始下标。
 

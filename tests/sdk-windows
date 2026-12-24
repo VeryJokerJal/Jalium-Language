@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# Run in a disposable x64 Wine prefix with a display (Xvfb is sufficient).
+set -euo pipefail
+[[ $# == 1 ]] || { echo 'usage: tests/sdk-windows PATH_TO_X64_INSTALLER' >&2; exit 64; }
+export LC_ALL=C.UTF-8 WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
+wine=${WINE:-wine64}
+server=${WINESERVER:-wineserver}
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+exe=$(realpath "$1")
+work=$(mktemp -d)
+export WINEPREFIX="$work/prefix"
+mkdir "$WINEPREFIX"
+cleanup() {
+    "$server" -k || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+cd "$work"
+"$server" -p180
+"$wine" cmd /c ver
+appdata=$("$wine" cmd /c 'echo %LOCALAPPDATA%' | tr -d '\r')
+path="$appdata\\Programs\\Jalium\\SDK\\bin"
+base="$WINEPREFIX/drive_c/${appdata:3}/Programs/Jalium/SDK"
+base=${base//\\//}
+key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\JaliumSDK'
+readpath() {
+    "$wine" reg query 'HKCU\Environment' /v Path | tr -d '\r' | sed -n 's/^.*REG_EXPAND_SZ    //p'
+}
+setpath() {
+    "$wine" reg add 'HKCU\Environment' /v Path /t REG_EXPAND_SZ /d "$1" /f
+}
+remove() {
+    "$wine" "$base/uninstall.exe" /S
+    for ((i=0;i<120;i++)); do
+        if [[ ! -e "$base/uninstall.exe" ]] && ! "$wine" reg query "$key" >/dev/null 2>&1; then break; fi
+        sleep .2
+    done
+    [[ ! -e "$base/bin/jal.exe" && ! -e "$base/uninstall.exe" && ! -e "$base/stdlib/Std.jalpkg" ]]
+    if "$wine" reg query "$key" >/dev/null 2>&1; then exit 1; fi
+}
+jal() { "$wine" "$base/bin/jal.exe" "$@"; }
+expect() {
+    local wanted=$1 rc=0
+    shift
+    jal "$@" >out.log 2>err.log || rc=$?
+    [[ $rc == "$wanted" ]] || { cat out.log err.log; exit 1; }
+}
+initial="%LOCALAPPDATA%\\Other;$(printf 'C:\\Other Tool %03d;' {1..128})C:\\Development"
+setpath "$initial"
+[[ $(readpath) == "$initial" ]]
+"$wine" "$exe" /S
+[[ $(readpath) == "$path;$initial" ]]
+[[ $("$wine" cmd /c "jal --version" | tr -d '\r') == "Jalium SDK 0.1.0-preview.1" ]]
+"$wine" reg query "$key" /v QuietUninstallString | grep -q 'uninstall.exe'
+echo keep > "$base/keep.txt"
+"$wine" "$exe" /S
+[[ $(readpath) == "$path;$initial" ]]
+(cd "$base" && sha256sum -c SHA256SUMS)
+echo 'ok  silent install, registry, 2K+ user PATH, command lookup and reinstall'
+cp -R "$root/examples/geometry" '几何 工程'
+project='几何 工程\app.jalproj'
+jal check "$project"
+[[ $(jal run "$project") == 42 ]]
+jal build "$project" --release -o 'my program.exe'
+[[ $("$wine" 'my program.exe') == 42 ]]
+jal build "$project" --release -o 'my program.exe'
+expect 73 build "$project" -o 'my program.exe'
+expect 73 build "$project" --replace -o '几何 工程\area.jal'
+cp '几何 工程/area.jal' good
+printf 'module Geometry {\r\n area(s:Size)=missing; }\r\n' > '几何 工程/area.jal'
+expect 65 build "$project" --replace -o 'my program.exe'
+grep -q 'area.jal:2:' err.log
+[[ $("$wine" 'my program.exe') == 42 ]]
+cp good '几何 工程/area.jal'
+jal build "$project" --replace -o 'my program.exe'
+[[ $("$wine" 'my program.exe') == 42 ]]
+diff -r '几何 工程' "$root/examples/geometry"
+printf 'main=42;' > return.jal
+expect 42 run return.jal
+expect 66 check missing.jal
+expect 64 check return.jal --release
+printf '\0\1\377abc\n' > bytes
+jal run "$root/examples/copy.jal" <bytes >copy
+cmp bytes copy
+[[ $(printf '12\n42\n\n' | jal run "$root/examples/standard/core.jalproj") == 42 ]]
+jal ui check "$root/examples/ui/controls"
+echo 'ok  CLI, UTF-8 paths, project, diagnostics, output safety, exit, stdin and libraries'
+for target in $(jal targets); do
+    jal build "$project" --target "$target" --release -o "$target"
+    [[ -s "$target" ]]
+    jal build '几何 工程' --target "$target" --release -o "$target"
+done
+jal build "$root/compiler/self" --release -o rebuilt.exe
+cmp "$base/bin/jalc.exe" rebuilt.exe
+echo 'ok  target generation and self-hosted compiler'
+remove
+[[ $(readpath) == "$initial" && $(cat "$base/keep.txt") == keep ]]
+setpath 'C:\Other;%LOCALAPPDATA%\Programs\Jalium\SDK\bin'
+before=$(readpath)
+"$wine" "$exe" /S
+[[ $(readpath) == "$before" ]]
+remove
+[[ $(readpath) == "$before" && $(cat "$base/keep.txt") == keep ]]
+echo 'ok  uninstall, preservation of user files and pre-existing PATH entry'

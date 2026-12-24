@@ -33,8 +33,10 @@ try {
   jal(["build",call,...links,"-o",app],73)
   assert.equal(run(app,[]),"42")
   const manifest=join(dir,"library.jalproj")
-  fs.writeFileSync(manifest,"exports.jal\n")
-  fs.copyFileSync(exports,join(dir,"exports.jal"))
+  fs.writeFileSync(manifest,"exports.jal\nlib.jal\n")
+  fs.writeFileSync(join(dir,"exports.jal"),"use Arithmetic;\n"+
+    fs.readFileSync(exports,"utf8").replace("left + right","total(left, right)"))
+  fs.writeFileSync(join(dir,"lib.jal"),"module Arithmetic { total(x,y)=x+y; }")
   const library=join(dir,lib), object=join(dir,"exports.o")
   jal(["build",manifest,"--shared","--release","--header",join(dir,"jal.h"),"-o",library])
   jal(["build",exports,"--object","-o",object])

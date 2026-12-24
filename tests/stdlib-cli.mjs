@@ -52,9 +52,9 @@ try {
   for (const compiler of ["seed","self"]) {
     if (compiler === "self") copy("bin/jalc"+suffix)
     if (!win && compiler==="self") {
-      const separator=join(install,"bootstrap/line-feed")
-      copy("bootstrap/line-feed")
-      assert.deepEqual(readFileSync(separator),Buffer.of(10))
+      const separator=join(install,"bootstrap/unit-separator")
+      copy("bootstrap/unit-separator")
+      assert.deepEqual(readFileSync(separator),Buffer.of(30))
       const modules=join(tmp,"more files")
       mkdirSync(modules)
       const alpha=join(modules,"-a start.jal")
@@ -93,12 +93,12 @@ try {
       writeFileSync(bad,"program/../standalone.jal")
       assert.match(cli(["build",bad,"-o",wasm],false).stderr.toString(),/Invalid project entry/)
       assert(!existsSync(wasm))
-      // A copied minimal toolchain may not include the optional LF file.
+      // A copied minimal toolchain may not include the optional separator.
       rmSync(separator)
       assert.deepEqual(image(),reference)
-      writeFileSync(separator,"\nextra")
+      writeFileSync(separator,"\x1eextra")
       assert.deepEqual(image(),reference)
-      copy("bootstrap/line-feed")
+      copy("bootstrap/unit-separator")
       writeFileSync(gamma,"main=answer;\x00")
       assert.match(cli(["build",modules,"-o",wasm],false).stderr.toString(),/invalid source byte/)
       assert(!existsSync(wasm))

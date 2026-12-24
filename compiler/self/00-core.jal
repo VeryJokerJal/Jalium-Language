@@ -15,6 +15,12 @@ module Layout {
     cAbi = 41220;
     cExport = 41221;
     cStart = 41224;
+    // Project parser state. File numbers are one-based, zero is flat input.
+    units = 41228;
+    unit = 41232;
+    planEnd = 41236;
+    planned = 41240;
+    reusePlan = 41244;
     pureEffects = 41248;
     // Last 4 KiB below the symbol table. Parse only, released before
     // the image writer can reuse the base64 output window.
@@ -104,6 +110,7 @@ location() = {
     write "Jalium line ";
     do decimal(lineNumber());
     write ": ";
+    when mem[Layout.units:le32] != 0 { do projectLocation(); }
     0;
 }
 failSyntax() = { do location(); print "unexpected token"; stop 65; }
@@ -164,7 +171,11 @@ failBadDigit() = { do location(); print "invalid digit or separator in integer l
 
 failRangeBuffer() = { do location(); print "expected buffer before byte range"; stop 65; }
 failGeneric() = { do location(); print "expected a generic module, write use Source[Type] as Name;"; stop 65; }
-failLibrary() = { do location(); print "use needs a previously declared library module"; stop 65; }
+failLibrary() = {
+    do location();
+    mem[Layout.units:le32] != 0 => { print "unknown or invalid project library module"; stop 65; }
+    print "use needs a previously declared library module"; stop 65;
+}
 failImportMember() = { do location(); print "unknown or private library member"; stop 65; }
 failUseAlias() = { do location(); print "expected as and a name after the type arguments"; stop 65; }
 failImportWord() = { do location(); print "import a library with use Name;"; stop 65; }

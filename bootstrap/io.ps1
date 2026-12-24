@@ -79,17 +79,17 @@ function Set-JaliumProduct([string]$Path, [byte[]]$Bytes, [bool]$Replace) {
     }
 }
 
-function Get-JaliumProjectSource([string]$Directory) {
+function Get-JaliumProjectFiles([string]$Directory) {
     [string[]]$pieces = @([IO.Directory]::GetFiles($Directory) | Where-Object {
         $name = [IO.Path]::GetFileName($_)
         !$name.StartsWith('.') -and $name.EndsWith('.jal', [StringComparison]::Ordinal)
     })
     if (!$pieces.Length) { throw "No .jal files in $Directory" }
     [Array]::Sort($pieces, [StringComparer]::Ordinal)
-    return ,(Join-JaliumSourceFiles $pieces)
+    return ,$pieces
 }
 
-function Get-JaliumManifestSource([string]$Path) {
+function Get-JaliumManifestFiles([string]$Path) {
     $directory = [IO.Path]::GetDirectoryName($Path)
     [string[]]$pieces = @(foreach ($name in [IO.File]::ReadAllLines($Path)) {
         if (!$name.Length) { continue }
@@ -99,15 +99,15 @@ function Get-JaliumManifestSource([string]$Path) {
         Join-Path $directory $name
     })
     if (!$pieces.Length) { throw "No .jal files in $Path" }
-    return ,(Join-JaliumSourceFiles $pieces)
+    return ,$pieces
 }
 
-function Join-JaliumSourceFiles([string[]]$Pieces) {
+function Join-JaliumSourceFiles([string[]]$Pieces, [byte]$Separator = 10) {
     $stream = [IO.MemoryStream]::new()
     try {
         $first = $true
         foreach ($path in $pieces) {
-            if (!$first) { $stream.WriteByte(10) }
+            if (!$first) { $stream.WriteByte($Separator) }
             $first = $false
             $bytes = [IO.File]::ReadAllBytes($path)
             $stream.Write($bytes, 0, $bytes.Length)
@@ -119,7 +119,7 @@ function Join-JaliumSourceFiles([string[]]$Pieces) {
 }
 
 function Get-JaliumCompilerSource {
-    return ,(Get-JaliumProjectSource (Join-Path $Root 'compiler\self'))
+    return ,(Join-JaliumSourceFiles (Get-JaliumProjectFiles (Join-Path $Root 'compiler\self')))
 }
 
 function Get-JaliumCompilerListing {

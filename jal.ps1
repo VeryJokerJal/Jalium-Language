@@ -59,10 +59,17 @@ if ($Release) {
 if ($Action -eq 'check') { $tag = '?' }
 if ($Action -eq 'asm') { $Compiler = Join-Path $Root 'bootstrap\assembler.j0'; $tag = '' }
 $inputPath = (Resolve-Path -LiteralPath $File).ProviderPath
+$pieces = @()
 if ($Action -ne 'asm' -and [IO.Directory]::Exists($inputPath)) {
-    $source = Get-JaliumProjectSource $inputPath
+    $pieces = Get-JaliumProjectFiles $inputPath
 } elseif ($Action -ne 'asm' -and $inputPath.EndsWith('.jalproj', [StringComparison]::Ordinal)) {
-    $source = Get-JaliumManifestSource $inputPath
+    $pieces = Get-JaliumManifestFiles $inputPath
+}
+if ($pieces.Length -gt 1 -and [IO.File]::Exists($DirectCompiler)) {
+    $tag = "P$($pieces.Length)`n$tag"
+    $source = Join-JaliumSourceFiles $pieces 30
+} elseif ($pieces.Length) {
+    $source = Join-JaliumSourceFiles $pieces
 } else {
     $source = [IO.File]::ReadAllBytes($inputPath)
 }
@@ -89,7 +96,12 @@ try {
 } catch {
     $detail = $_.Exception.Data
     if (!$detail.Contains('JaliumExitCode')) { throw }
-    [Console]::Error.Write([string]$detail['JaliumDiagnostic'])
+    $message = [string]$detail['JaliumDiagnostic']
+    if ($message -cmatch '^(Jalium line [0-9]+: )unit ([0-9]+):([0-9]+): ') {
+        $path = $pieces[([int]$Matches[2]) - 1]
+        $message = "${path}:$($Matches[3]): $($Matches[1])" + $message.Substring($Matches[0].Length)
+    }
+    [Console]::Error.Write($message)
     exit ([int]$detail['JaliumExitCode'])
 }
 if ($Action -ne 'check') {

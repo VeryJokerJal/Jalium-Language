@@ -4,22 +4,22 @@
 // Windows resolves both sets of imports before entering the normal host CRT.
 import {execFile} from "node:child_process"
 import {existsSync,readFileSync} from "node:fs"
-import {standardHeader,targets} from "../web/compiler.mjs"
+import {projectDiagnostic,standardHeader,targets} from "../web/compiler.mjs"
 
 async function compile(file,source,target,release){
   const binary=name=>file("bin/"+name+(process.platform==="win32"?".exe":""))
   const direct=existsSync(binary("jalc")),seed=existsSync(binary("j0"))?"j0":"j0-self"
   const header=direct?[]:[readFileSync(file("bin/jalc.j0")),Buffer.of(0)]
   header.push(standardHeader(readFileSync(file("stdlib/Std.UI.jalpkg"))),
-    Buffer.from((release?"R":"")+targets[target]))
+    source.header,Buffer.from((release?"R":"")+targets[target]))
   // Drain both output pipes while submitting large Std2 packages. A single
   // synchronous input write can stall at the socket buffer limit on macOS.
-  const bytes=Buffer.concat([...header,source])
+  const bytes=Buffer.concat([...header,source.bytes])
   return new Promise((resolve,reject)=>{
     const child=execFile(binary(direct?"jalc":seed),[],{
       encoding:"buffer",maxBuffer:32*1024*1024,windowsHide:true
     },(error,stdout,stderr)=>{
-      if(error)reject(Error("Jalium 场景编译失败\n"+error.message+"\n"+stderr+stdout))
+      if(error)reject(Error("Jalium 场景编译失败\n"+error.message+"\n"+stderr+projectDiagnostic(stdout.toString(),source)))
       else resolve(stdout)
     })
     // The driver may exit early after reporting a source error.

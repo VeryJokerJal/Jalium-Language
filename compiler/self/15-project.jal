@@ -1,0 +1,577 @@
+// P<count> LF precedes a normal target (or session operation). A single
+// record separator between inputs occupies exactly the byte formerly used
+// for LF. Resolve whole files by jumping the parser, never moving source.
+// The graph borrows the last four MiB of the future image during parsing.
+module Project {
+    base = Layout.addressSpace - 4 * Layout.MiB;
+    buckets = base;
+    classes = base + 16384;
+    stars = classes + 256;
+    files = stars + 4;
+    limit = 16384;
+    // The low 25 bits are a byte offset relative to this file.
+    scoped = 1 << 25;
+    opens = 1 << 26;
+    declares = 1 << 27;
+    namespace = 1 << 28;
+    alias = 1 << 29;
+    // Tail of each rotating directory, after the Std body order.
+    cache = Layout.MiB - 40960;
+}
+projectCount() = mem[Layout.units:le32];
+projectFile(i) = Project.files + (i << 5);
+projectError() = { do location(); print "invalid project file boundaries"; stop 65; }
+projectHeader() [count = 0, digits = 0] = {
+    c = read;
+    c == 10 and count != 0 => count;
+    digits == 5 or !isDigit(c) or count * 10 + c - '0' > Project.limit => projectError();
+    next count * 10 + c - '0', digits + 1;
+}
+// File rows are kept in input order. Look up the original file even for
+// diagnostics deferred to the end of a parse or emitted by a template.
+projectLocation() = {
+    line = lineNumber();
+    high = mem[Layout.planned:le32];
+    high == 0 or line == 0 => 0;
+    i [lo = 0, hi = high] = {
+        lo + 1 >= hi => lo;
+        mid = (lo + hi) >> 1;
+        mem[projectFile(mid) + 20:le32] <= line => next mid, hi;
+        next lo, mid;
+    };
+    write "unit "; do decimal(i + 1); write ':';
+    do decimal(line - mem[projectFile(i) + 20:le32] + 1);
+    write ": ";
+    0;
+}
+projectAlloc(bytes) = {
+    p = mem[Layout.planEnd:le32];
+    p + bytes > Layout.addressSpace => failTooLarge();
+    mem[Layout.planEnd:le32] -> p + bytes;
+    p;
+}
+// Both file and name nodes use the same adjacency list. A module split
+// into N parts and opened by M clients takes N+M links, not N*M links.
+// +0 first edge, +4 tail, +8 DFS parent, +12 visit state.
+projectNode(p) = {
+    mem[p:le32] -> 0;
+    mem[p + 4:le32] -> 0;
+    mem[p + 8:le32] -> 0;
+    mem[p + 12:le32] -> 0;
+    p;
+}
+projectEdge(from, to, line) = {
+    edge = projectAlloc(16);
+    mem[edge:le32] -> to;
+    mem[edge + 4:le32] -> 0;
+    mem[edge + 8:le32] -> line;
+    mem[edge + 12:le32] -> from;
+    tail = mem[from + 4:le32];
+    when tail == 0 { mem[from:le32] -> edge; }
+    when tail != 0 { mem[tail + 4:le32] -> edge; }
+    mem[from + 4:le32] -> edge;
+    0;
+}
+// Keep the planning vocabulary separate from the language's intern table.
+// Hash hits require the same scope, spelling and delimiter.
+projectKey(at, end, scope) = {
+    size = end - at;
+    size > 127 => failNoname();
+    h := scope >> 2;
+    each i < size { h -> h *% 31 +% mem[at +% i]; }
+    bucket = Project.buckets + (((h *% 0x9e37_79b1) >> 20) << 2);
+    first = mem[bucket:le32];
+    id [p = first] = {
+        p == 0 => {
+            node = projectNode(projectAlloc(36));
+            mem[node + 16:le32] -> at;
+            mem[node + 20:le32] -> first;
+            mem[node + 24:le32] -> scope;
+            mem[node + 28:le32] -> 0;
+            mem[node + 32:le32] -> 0;
+            mem[bucket:le32] -> node;
+            node;
+        }
+        mem[p + 24:le32] == scope and sameName(at, mem[p + 16:le32], size) => p;
+        next mem[p + 20:le32];
+    };
+    id;
+}
+// Store compact lexical facts, never resolved bindings. Replaying them
+// rebuilds edges against the new producer set, even after a module rename.
+// During collection Layout.unit is the current directory write pointer.
+projectSave(file, pos, scope, form, line) = {
+    dst = mem[Layout.unit:le32];
+    dst == 0 => 0;
+    dst + 8 > directory() + Layout.MiB => { mem[Layout.unit:le32] -> 0; 0; }
+    local = { scope == 0 => 0; Project.scoped; };
+    mem[dst:le32] -> (pos - mem[file+16:le32]) | local | form;
+    when line != 0 { mem[dst+4:le32] -> line - mem[file+20:le32]; }
+    width = { line == 0 => 4; 8; };
+    mem[Layout.unit:le32] -> dst + width;
+    0;
+}
+// Link the names actually declared in this namespace, excluding imports.
+// The same word is the list head in owners and the next link in members.
+projectDeclare(file, p, end, scope, form) = {
+    key = projectKey(p,end,scope);
+    when scope != 0 and form == Project.declares and mem[key:le32] == 0 {
+        mem[key+32:le32] -> mem[scope+32:le32];
+        mem[scope+32:le32] -> key;
+    }
+    do projectEdge(key,file,0);
+    do projectSave(file,p,scope,form,0);
+    key;
+}
+// Dependencies on imported names point to the file doing the binding.
+// Defer whole-library opens until every part has contributed its exports.
+// An explicit "as" is handled like a declaration by projectScan.
+projectOpen(file, scope, key, end) = {
+    nextToken = gap(end,false);
+    when mem[nextToken] == '.' {
+        member = gap(nextToken+1,false);
+        when isLetter(mem[member]) {
+            finish = projectNameEnd(member);
+            when mem[gap(finish,false)] == ';' {
+                do projectEdge(projectKey(member,finish,scope),file,0);
+            }
+            true => 0;
+        }
+        mem[member] != '*' => 0;
+    }
+    mem[nextToken] != '.' and mem[nextToken] != ';' => 0;
+    // Group identical opens by the receiving scope. A thousand files
+    // opening the same thousand members need just one set of bindings.
+    // Scope pointers are aligned. Tag 1 belongs to the planning pass.
+    name = mem[key+16:le32];
+    group = projectKey(name,projectNameEnd(name),scope+1);
+    prior = mem[group+28:le32];
+    when prior != 0 {
+        // Prefer a library file to an entry point as the binding site.
+        when mem[mem[prior+4:le32]+28:le32] == 2 { mem[prior+4:le32] -> file; }
+        true => 0;
+    }
+    item = projectAlloc(16);
+    mem[group+28:le32] -> item;
+    mem[item:le32] -> mem[Project.stars:le32];
+    mem[item+4:le32] -> file;
+    mem[item+8:le32] -> scope;
+    mem[item+12:le32] -> key;
+    mem[Project.stars:le32] -> item;
+    0;
+}
+projectBindings() [item=mem[Project.stars:le32]] = {
+    item == 0 => 0;
+    file = mem[item+4:le32];
+    scope = mem[item+8:le32];
+    owner = mem[item+12:le32];
+    done [key=mem[owner+32:le32]] = {
+        key == 0 => 0;
+        pos = mem[key+16:le32];
+        local = projectKey(pos,projectNameEnd(pos),scope);
+        do projectEdge(local,file,0);
+        next mem[key+32:le32];
+    };
+    next mem[item:le32];
+}
+// Tag 2 uses canonical compiler scopes during parsing. The exported list
+// is immutable until the owner gains a new member. Keep the last file of
+// both bulk and individual binds to diagnose duplicates within one file.
+projectImportSlot(owner) = {
+    name = mem[owner:le32];
+    projectKey(name,projectNameEnd(name),currentModule()+2);
+}
+projectRef(file, p, end, scope, line) = {
+    key = { line != 0 => projectKey(p,end,0); projectKey(p,end,scope); };
+    when line != 0 {
+        do projectOpen(file,scope,key,end);
+        do projectSave(file,p,scope,Project.opens,line);
+    }
+    // One link per file and spelling. Explicit opens take precedence over
+    // ordinary references, which can still use Jalium's forward call ABI.
+    prior = mem[key + 28:le32];
+    prior != 0 and mem[prior + 12:le32] == file => {
+        when line != 0 and mem[prior + 8:le32] == 0 {
+            mem[prior + 8:le32] -> line;
+        }
+        0;
+    }
+    do projectEdge(file, key, line);
+    mem[key + 28:le32] -> mem[file + 4:le32];
+    line != 0 => 0;
+    projectSave(file,p,scope,0,0);
+}
+projectQuoted(p, quote) = {
+    c = mem[p];
+    c == quote => p + 1;
+    c == 0 or c == 10 or c == 13 => { quote == '\'' => failByteLiteral(); failBadString(); }
+    c == '\\' and mem[p + 1] != 0 and mem[p + 1] != 10 => next p + 2, quote;
+    next p + 1, quote;
+}
+// Only look at declaration heads and identifier uses. The real parser
+// retains responsibility for types, private names, signatures and effects.
+// Head states: 1 declaration, 2 namespace, 3 data/type, 4 use owner,
+// 5 use tail, 6 alias. The enclosing namespace is zero at file scope.
+projectHead(at, size) = {
+    word = mem[at:le32];
+    size == 3 and (word & 0xffffff) == le"use" => 4;
+    size == 6 and word == le"modu" and (mem[at+4:le32] & 65535) == le"le" => 2;
+    size == 4 and (word == le"rule" or word == le"role" or word == le"list") => 3;
+    size == 6 and (word == le"reco" and (mem[at+4:le32] & 65535) == le"rd"
+        or word == le"obje" and (mem[at+4:le32] & 65535) == le"ct"
+        or word == le"buff" and (mem[at+4:le32] & 65535) == le"er") => 3;
+    size == 8 and word == le"snap" and mem[at+4:le32] == le"shot" => 3;
+    0;
+}
+projectNameEnd(p) [i = p +% 1] = {
+    mem[40960 +% mem[i]] > 1 => next i +% 1;
+    i;
+}
+// A forward call cannot infer the layout of an annotated parameter.
+projectTyped(p) = {
+    c = mem[p];
+    c == 0 or c == ')' or c == '{' or c == ';' => false;
+    c == ':' => true;
+    c == '/' and mem[p+1] == '/' => next gap(p,false);
+    next p+1;
+}
+// Expressions contain no declarations of modules. Skip operators, numbers
+// and whitespace in a tight loop. Only the root of a qualified name can
+// denote a dependency. A repeated short spelling needs no new lookup.
+projectBody(file,start,scope) [p=start,level=1,last=0] = {
+    pos [i=p] = {
+        mem[Project.classes +% mem[i]] == 0 => next i +% 1;
+        i;
+    };
+    c = mem[pos];
+    mem[Project.classes+c] == 1 => {
+        end = projectNameEnd(pos);
+        when end-pos <= 4 {
+            key = mem[pos:le32] << ((4 - (end-pos)) << 3);
+            key == last => next end, level, last;
+            do projectRef(file,pos,end,scope,0);
+            true => next end, level, key;
+        }
+        do projectRef(file,pos,end,scope,0);
+        next end,level,last;
+    }
+    c == 10 => { mem[136:le32] -> lineNumber()+1; next pos+1,level,last; }
+    c == '.' => {
+        mem[pos+1] == '.' => next pos+2,level,last;
+        field = gap(pos+1,true);
+        isLetter(mem[field]) => next projectNameEnd(field),level,last;
+        next field,level,last;
+    }
+    c == '/' and mem[pos+1] == '/' => next gap(pos,true),level,last;
+    c == '/' => next pos+1,level,last;
+    c == '"' or c == '\'' => next projectQuoted(pos+1,c),level,last;
+    c == '{' => next pos+1,level+1,last;
+    c == '}' => { level == 1 => pos+1; next pos+1,level-1,last; }
+    failCloseBrace();
+}
+projectScan(file, p, depth, scope, head, prev) = {
+    c = mem[p];
+    c == 0 => { depth != 0 => failCloseBrace(); 0; }
+    c <= 32 or c == '/' and mem[p + 1] == '/' => next file, gap(p,true), depth, scope, head, prev;
+    c == '"' or c == '\'' => next file, projectQuoted(p+1,c), depth, scope, 0, c;
+    c == '{' => {
+        depth == 0 and scope != 0 => next file, p+1, 1, scope, 1, c;
+        next file, projectBody(file,p+1,scope), depth, scope, 1, c;
+    }
+    c == '}' => {
+        depth == 0 => failSyntax();
+        next file, p+1, 0, 0, 1, c;
+    }
+    c == ';' and (depth == 0 or depth == 1 and scope != 0) => next file, p+1, depth, scope, 1, c;
+    !isLetter(c) => next file, p+%1, depth, scope, head, c;
+    end = projectNameEnd(p);
+    size = end - p;
+    head == 1 => {
+        tail = gap(end,false);
+        after = mem[tail];
+        form = { isLetter(after) => projectHead(p,size); 0; };
+        when form == 3 and (mem[p:le32] == le"buff" or mem[p:le32] == le"list" or mem[p:le32] == le"snap") {
+            mem[file+28:le32] -> 0;
+        }
+        form != 0 => next file, end, depth, scope, form, c;
+        when size == 4 and mem[p:le32] == le"main" { mem[file+28:le32] -> 2; }
+        when after == ':' { mem[file+28:le32] -> 0; }
+        // Ordinary unqualified top-level functions keep their existing
+        // forward call rules. Module members can depend on other parts.
+        when scope != 0 or after == '=' or after == ':' or after == '(' and projectTyped(tail+1) {
+            do projectDeclare(file,p,end,scope,Project.declares);
+        }
+        next file, end, depth, scope, 0, c;
+    }
+    head == 2 => {
+        key = projectDeclare(file,p,end,0,Project.namespace);
+        next file, end, depth, key, 0, c;
+    }
+    head == 3 or head == 6 => {
+        form = { head == 6 => Project.alias; Project.declares; };
+        do projectDeclare(file,p,end,scope,form);
+        next file, end, depth, scope, 0, c;
+    }
+    head == 4 => {
+        do projectRef(file,p,end,scope,lineNumber());
+        next file, end, depth, scope, 5, c;
+    }
+    head == 5 and size == 2 and (mem[p:le32] & 65535) == le"as" => next file, end, depth, scope, 6, c;
+    when prev != '.' { do projectRef(file,p,end,scope,0); }
+    next file, end, depth, scope, head, c;
+}
+projectReplay(file, from, limit) [at=from, current=0] = {
+    at == limit => 0;
+    entryWord = mem[at:le32];
+    pos = mem[file+16:le32] + (entryWord & (Project.scoped-1));
+    end = projectNameEnd(pos);
+    scope = { (entryWord & Project.scoped) != 0 => current; 0; };
+    (entryWord & Project.namespace) != 0 => {
+        key = projectDeclare(file,pos,end,0,Project.namespace);
+        next at+4,key;
+    }
+    (entryWord & (Project.declares | Project.alias)) != 0 => {
+        do projectDeclare(file,pos,end,scope,entryWord & (Project.declares | Project.alias));
+        next at+4,current;
+    }
+    (entryWord & Project.opens) != 0 => {
+        do projectRef(file,pos,end,scope,mem[file+20:le32] + mem[at+4:le32]);
+        next at+8,current;
+    }
+    do projectRef(file,pos,end,scope,0);
+    next at+4,current;
+}
+// A use requires a completed namespace. An ordinary call can instead
+// be patched forward. In a mixed cycle drop one such ordering hint and
+// resume there, regardless of which file happened to come first.
+projectCycle(node, child, fileLimit) = {
+    weak [p=node] = {
+        p < fileLimit and mem[mem[p+4:le32]+8:le32] == 0 => p;
+        p == child => 0;
+        next mem[p+8:le32];
+    };
+    weak == 0 => {
+        client = { node < fileLimit => node; mem[node+8:le32]; };
+        edge = mem[client+4:le32];
+        mem[136:le32] -> mem[edge+8:le32];
+        do location(); write "cyclic module import: ";
+        do writeName(mem[edge:le32]+16);
+        write 10;
+        stop 65;
+    }
+    // Leave completed subtrees alone and discard just the pending frames.
+    resume [p=node] = {
+        p == weak => {
+            link = mem[p+4:le32];
+            mem[link:le32] -> 0;
+            mem[p+4:le32] -> mem[link+4:le32];
+            p;
+        }
+        mem[p+12:le32] -> 0;
+        next mem[p+8:le32];
+    };
+    resume;
+}
+// Iterative postorder. The adjacency tail becomes a traversal cursor.
+// Each frame keeps its parent, so even a deep chain needs no host stack.
+projectVisit(start, count) [node = start, n = count] = {
+    limit = projectFile(projectCount());
+    when mem[node + 12:le32] == 0 {
+        mem[node + 12:le32] -> 1;
+        // Local members and aliases take precedence over file-scope
+        // types, storage and module qualifiers of the same spelling.
+        when node >= limit and mem[node:le32] == 0 and mem[node+24:le32] > 1 {
+            p = mem[node+16:le32];
+            global = projectKey(p,projectNameEnd(p),0);
+            when mem[global:le32] != 0 { do projectEdge(node,global,0); }
+        }
+        mem[node+4:le32] -> mem[node:le32];
+    }
+    edge = mem[node+4:le32];
+    edge != 0 => {
+        child = mem[edge:le32];
+        when child != 0 and child != mem[node+8:le32] {
+            state = mem[child+12:le32];
+            state == 0 => {
+                mem[child+8:le32] -> node;
+                next child,n;
+            }
+            state == 1 => next projectCycle(node,child,limit),n;
+        }
+        mem[node+4:le32] -> mem[edge+4:le32];
+        next node,n;
+    }
+    mem[node+12:le32] -> 2;
+    parent = mem[node+8:le32];
+    total = {
+        node >= projectFile(projectCount()) => n;
+        mem[projectFile(n)+24:le32] -> node;
+        n+1;
+    };
+    parent == 0 => total;
+    next parent, total;
+}
+
+// A zero sentinel stops both the declaration parser and // comments.
+// During the Std prepass the same byte is LF, so it sees the entire
+// entry and records the original joined line numbers.
+projectSplit() [pos = Layout.source, n = 1] = {
+    pos >= sourceEnd() => { n != projectCount() => projectError(); 0; }
+    word = mem[pos:le32] ^ 0x1e1e_1e1e;
+    ((word -% 0x0101_0101) & (word ^ 0x8080_8080) & 0x8080_8080) == 0 => next pos +% 4, n;
+    mem[pos] != 30 => next pos + 1, n;
+    n >= projectCount() => projectError();
+    mem[projectFile(n)+16:le32] -> pos + 1;
+    mem[pos] -> 0;
+    next pos + 1, n + 1;
+}
+projectBoundaries(c) = {
+    each i in 1..projectCount() { mem[mem[projectFile(i)+16:le32]-1] -> c; }
+    0;
+}
+// The directory header is (count, final line, bytes used). Each row
+// contains start, first line, traversal order and end of its event list.
+// The low two bits of the aligned end offset store the traversal priority.
+projectIndex(old, dest, rows) = {
+    count = projectCount();
+    mem[Project.stars:le32] -> 0;
+    when dest != 0 { mem[Layout.unit:le32] -> dest + rows; }
+    each i < 4096 { mem[Project.buckets + i * 4:le32] -> 0; }
+    each c < 256 {
+        byteClass = {
+            isLetter(c) => 1;
+            c == 0 or c == 10 or c == '{' or c == '}' or c == '"' or c == '\'' or c == '/' or c == '.' => 2;
+            0;
+        };
+        mem[Project.classes+c] -> byteClass;
+    }
+    previous := rows;
+    each i < count {
+        file = projectNode(projectFile(i));
+        mem[file+20:le32] -> lineNumber();
+        mem[Layout.planned:le32] -> i+1;
+        row = 12+i*16;
+        saved = { old != 0 => mem[old+row+12:le32]; 0; };
+        limit = saved & 0xffff_fffc;
+        when limit != 0 {
+            before = mem[old+row:le32];
+            after = { i+1 == count => 0xffff_ffff; mem[old+row+16:le32]; };
+            when mem[244:le32] < before or mem[244:le32] >= after {
+                mem[file+28:le32] -> saved & 3;
+                do projectReplay(file,old+previous,old+limit);
+                last = { i+1 == count => mem[old+4:le32]+1; mem[old+row+20:le32]; };
+                mem[136:le32] -> lineNumber() + last - mem[old+row+4:le32];
+            }
+        }
+        // Even an empty, unchanged file contributes its separator line.
+        when lineNumber() == mem[file+20:le32] {
+            mem[file+28:le32] -> 1;
+            do projectScan(file,mem[file+16:le32],0,0,1,0);
+            mem[136:le32] -> lineNumber()+1;
+        }
+        previous -> limit;
+        when mem[Layout.unit:le32] != 0 {
+            mem[dest+row+12:le32] -> (mem[Layout.unit:le32] - dest) | mem[file+28:le32];
+        }
+    }
+    mem[projectFile(count)+20:le32] -> lineNumber()-1;
+    do projectBindings();
+    n := 0;
+    each rank < 3 {
+        each i < count {
+            file = projectFile(i);
+            when mem[file+28:le32] == rank and mem[file+12:le32] == 0 {
+                mem[file+8:le32] -> 0;
+                visited = projectVisit(file,n); n -> visited;
+            }
+        }
+    }
+    n != count => projectError();
+    0;
+}
+projectPlan() = {
+    mem[Layout.planned:le32] -> 0;
+    mem[Layout.unit:le32] -> 0;
+    count = projectCount();
+    mem[Layout.planEnd:le32] -> projectFile(count+1);
+    when mem[204] != 0 and mem[328:le32] > Project.base - Layout.image {
+        mem[332:le32] -> 0;
+        mem[346] -> 0;
+    }
+    rows = 12+count*16;
+    cache = mem[204] != 0 and Project.cache + rows <= Layout.MiB;
+    dest = { cache => directory()+Project.cache; 0; };
+    old = { cache and mem[Layout.reusePlan] != 0 => oldDirectory()+Project.cache; 0; };
+    valid = old != 0 and mem[old:le32] == count;
+    // Equal-width changes to numbers inside a known body cannot change
+    // its identifiers, line count, delimiters or the dependency order.
+    reuse = valid and mem[Layout.reusePlan] == 1;
+    when valid {
+        each i < count {
+            item = projectFile(i);
+            row = 12+i*16;
+            pos = mem[old+row:le32];
+            delta = { pos > mem[244:le32] => mem[240:le32]; 0; };
+            mem[item+16:le32] -> pos +% delta;
+            when reuse {
+                mem[item+20:le32] -> mem[old+row+4:le32];
+                mem[item+24:le32] -> mem[old+row+8:le32];
+            }
+        }
+        do projectBoundaries(0);
+    }
+    when !valid {
+        mem[Project.files+16:le32] -> Layout.source;
+        do projectSplit();
+        when mem[204] != 0 { do invalidateTail(); }
+    }
+    when reuse {
+        mem[projectFile(count)+20:le32] -> mem[old+4:le32];
+        copy mem[old..old+mem[old+8:le32]] into mem[dest];
+    }
+    when !reuse {
+        prior = { valid and mem[old+8:le32] > rows => old; 0; };
+        do projectIndex(prior,dest,rows);
+        when cache {
+            mem[dest:le32] -> count;
+            mem[dest+4:le32] -> mem[projectFile(count)+20:le32];
+            used = { mem[Layout.unit:le32] == 0 => rows; mem[Layout.unit:le32]-dest; };
+            mem[dest+8:le32] -> used;
+            each i < count {
+                item = projectFile(i);
+                row = 12+i*16;
+                when valid and mem[item+24:le32] != mem[old+row+8:le32] { do invalidateTail(); }
+                mem[dest+row:le32] -> mem[item+16:le32];
+                mem[dest+row+4:le32] -> mem[item+20:le32];
+                mem[dest+row+8:le32] -> mem[item+24:le32];
+            }
+        }
+    }
+    mem[Layout.planned:le32] -> count;
+    mem[Layout.unit:le32] -> 0;
+    mem[136:le32] -> 1;
+    when mem[8556] != 0 { do projectBoundaries(10); }
+    0;
+}
+projectDeclarations() = {
+    when mem[8556] != 0 { do projectBoundaries(0); }
+    each i < projectCount() {
+        file = mem[projectFile(i)+24:le32];
+        mem[Layout.unit:le32] -> ((file-Project.files)>>5)+1;
+        mem[128:le32] -> mem[file+16:le32];
+        mem[136:le32] -> mem[file+20:le32];
+        do advance();
+        do declarations();
+    }
+    mem[Layout.unit:le32] -> 0;
+    mem[136:le32] -> mem[projectFile(projectCount())+20:le32];
+    when mem[204] != 0 { do projectBoundaries(30); }
+    0;
+}
+projectDone() = {
+    projectCount() == 0 => 0;
+    // Do not let scratch appear in padding of a very large target image.
+    each i < (mem[Layout.planEnd:le32] - Project.base) >> 2 { mem[Project.base + (i << 2):le32] -> 0; }
+    mem[Layout.units:le32] -> 0;
+    0;
+}

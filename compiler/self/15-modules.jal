@@ -52,16 +52,21 @@ useTarget(raw) = {
 // Retain the canonical symbol, including its effects, type identity,
 // record layout, private methods and fallibility. No copy of its code.
 bindImport(raw, targetId) = {
-    kind(raw) != 0 => failDuplicate();
+    currentModule() != 0 and kind(raw) != 0 => failDuplicate();
     id = {
         currentModule() == 0 => raw;
         mem[currentModule() + 12:le32] -> flags(currentModule()) | 2;
         moduleMember(currentModule(), raw);
     };
+    unit = mem[Layout.unit:le32];
+    when unit != 0 and kind(id) == 20 and slot(id) == targetId and flags(id) != 0 and flags(id) != unit {
+        mem[id + 12:le32] -> unit;
+        true => 0;
+    }
     kind(id) != 0 => failDuplicate();
     mem[id + 4:le32] -> 20;
     mem[id + 8:le32] -> targetId;
-    mem[id + 12:le32] -> 0;
+    mem[id + 12:le32] -> unit;
     0;
 }
 importAll(owner) [node = slot(owner)] = {
@@ -69,6 +74,17 @@ importAll(owner) [node = slot(owner)] = {
     raw = mem[node:le32];
     do bindImport(raw, moduleMember(owner, raw));
     next mem[node + 4:le32];
+}
+openLibrary(owner) = {
+    unit = mem[Layout.unit:le32];
+    when unit != 0 and slot(owner) != 0 {
+        group = projectImportSlot(owner);
+        mem[group+8:le32] == unit or mem[group+12:le32] == unit => failDuplicate();
+        mem[group+12:le32] -> unit;
+        mem[group+28:le32] == slot(owner) => 0;
+        mem[group+28:le32] -> slot(owner);
+    }
+    importAll(owner);
 }
 declareNamespace(id) = {
     kind(id) != 0 and (kind(id) != 12 or flags(id) != 0) => failDuplicate();
@@ -205,7 +221,7 @@ useLibrary() = {
         token() == '*' => {
             do advance();
             token() != ';' => failSemi();
-            do importAll(owner);
+            do openLibrary(owner);
             advance();
         }
         raw = identifier();
@@ -213,6 +229,11 @@ useLibrary() = {
         kind(targetId) == 0 or kind(targetId) == 11 or kind(targetId) == 20 => failImportMember();
         do advance();
         name = { word2(token(), le"as") => { do advance(); takeName(); } raw; };
+        when name == raw and mem[Layout.unit:le32] != 0 {
+            group = projectImportSlot(owner);
+            mem[group+12:le32] == mem[Layout.unit:le32] => failDuplicate();
+            mem[group+8:le32] -> mem[Layout.unit:le32];
+        }
         do bindImport(name, targetId);
         terminator();
     }
@@ -223,7 +244,7 @@ useLibrary() = {
         terminator();
     }
     token() != ';' => failSemi();
-    do importAll(owner);
+    do openLibrary(owner);
     advance();
 }
 // Every template in an executable must pass the ordinary parser and
@@ -243,11 +264,16 @@ openModule() = {
     currentModule() != 0 => failModuleInside();
     do advance();
     id = identifier();
-    kind(id) != 0 and (kind(id) != 12 or flags(id) != 0) => failDuplicate();
+    // Only ordinary project declarations carry a source unit. A generic
+    // instance, Std owner or second declaration in one file cannot reopen.
+    unit = mem[Layout.unit:le32];
+    part = unit != 0 and kind(id) == 12 and flags(id) >> 8 != 0 and flags(id) >> 8 != unit;
+    !part and kind(id) != 0 and (kind(id) != 12 or flags(id) != 0) => failDuplicate();
     do advance();
     token() == '[' => genericModule(id);
     token() == '=' => failGeneric();
-    do declareNamespace(id);
+    when !part { do declareNamespace(id); }
+    mem[id+12:le32] -> (flags(id) & 255) | (unit << 8);
     mem[348:le32] -> id;
     token() != '{' => failOpenBrace();
     advance();

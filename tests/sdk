@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# SDK-only acceptance. The harness may use OS utilities, but jal and all
+# of its children have an empty PATH and no access to the checkout on Mac.
+set -euo pipefail
+export LC_ALL=C
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+[[ $# == 1 ]] || { echo 'usage: tests/sdk PATH_TO_EXTRACTED_SDK' >&2; exit 64; }
+kit=$(cd "$1" && pwd -P)
+temp=$(mktemp -d "${TMPDIR:-/tmp}/Jalium SDK.XXXXXXXX")
+trap 'rm -rf "$temp"' EXIT
+cd "$temp"
+here=$(pwd -P)
+cp -R "$kit" "tool chain"
+sdk="$here/tool chain"
+jal="$sdk/bin/jal"
+cp -R "$root/examples/geometry" '几何 工程'
+cp -R "$root/examples/standard" standard
+cp -R "$root/examples/ui/controls" controls
+cp "$root"/tests/{data-file,directory}.jal .
+cp "$root/examples/copy.jal" .
+if [[ -d "$root/compiler/self" ]]; then cp -R "$root/compiler/self" compiler; fi
+(
+    cd "$sdk"
+    if command -v sha256sum >/dev/null; then sha256sum -c SHA256SUMS
+    else shasum -a 256 -c SHA256SUMS; fi
+    [[ -z $(find . -type l -print) ]]
+    [[ $(find . -type f | sort) == "$(printf '%s\n' ./README.md ./SHA256SUMS ./bin/{jal,jalc} ./stdlib/{Std.UI.jalpkg,Std.jalpkg,UNICODE-LICENSE.txt} | sort)" ]]
+)
+run=(/usr/bin/env -i "HOME=$here" "PATH=$here/no-tools")
+if [[ $(uname -s) == Darwin && -x /usr/bin/sandbox-exec ]]; then
+    # Escape paths before inserting them into the sandbox strings.
+    literal() { printf %s "$1" | sed 's/[\\"]/\\&/g'; }
+    cat > profile <<PROFILE
+(version 1)
+(allow default)
+(deny file-read* (subpath "$(literal "$root")"))
+(deny network*)
+(deny process-exec)
+(allow process-exec (literal "$(literal "$jal")") (literal "$(literal "$sdk/bin/jalc")"))
+PROFILE
+    run+=(/usr/bin/sandbox-exec -f profile)
+    echo 'sandbox: checkout denied, execution limited to installed jal and jalc'
+fi
+run+=("$jal")
+invoke() { "${run[@]}" "$@"; }
+expect() {
+    local status=0 wanted=$1
+    shift
+    invoke "$@" > stdout 2> stderr || status=$?
+    if [[ $status != "$wanted" ]]; then
+        echo "expected $wanted, got $status: $*" >&2
+        cat stderr >&2
+        exit 1
+    fi
+}
+demo='几何 工程'
+project="$demo/app.jalproj"
+invoke --version
+if [[ -d compiler ]]; then
+    invoke build compiler --release -o rebuilt
+    cmp "$sdk/bin/jalc" rebuilt
+    echo 'ok  reproduced the installed compiler from sources'
+fi
+invoke check "$project"
+[[ $(invoke run "$project") == 42 ]]
+[[ $(invoke run "$demo" --release) == 42 ]]
+invoke build "$project" -o result
+[[ $(./result) == 42 ]]
+cp result original
+invoke build "$project" -o result
+cmp result original
+expect 65 check "$demo/main.jal"
+cp "$demo/area.jal" good
+printf 'module Geometry {\r\n area(s:Size)=missing; }\r\n' > "$demo/area.jal"
+for cmd in check run build; do
+    if [[ $cmd == build ]]; then expect 65 build "$project" -o result --replace
+    else expect 65 "$cmd" "$project"; fi
+    grep -q 'area.jal:2: .*unknown name' stderr
+    [[ ! -s stdout ]]
+done
+cmp original result
+expect 65 build "$project" -o failed
+[[ ! -e failed ]]
+printf 'module Geometry {\n area(s:Size)=s.width*s.height+1; }\n' > "$demo/area.jal"
+[[ $(invoke run "$project") == 43 ]]
+expect 73 build "$project" -o result
+cmp original result
+invoke build "$project" -o result --replace
+[[ $(./result) == 43 ]]
+ln -s result link
+expect 73 build "$project" -o link --replace
+expect 73 build "$project" -o "$demo/area.jal" --replace
+[[ $(./result) == 43 ]]
+cp good "$demo/area.jal"
+invoke build "$project" -o result --replace
+cmp original result
+diff -r "$demo" "$root/examples/geometry"
+echo 'ok  four files, diagnostic, edit, rebuild, output safety and recovery'
+
+mkdir inputs
+printf 'main=price;' > inputs/main.jal
+printf 'price=42; // no final newline' > inputs/price.jal
+printf '\357\273\277inputs/main.jal\r\n\r\ninputs/price.jal' > bom.jalproj
+expect 42 run bom.jalproj
+printf '../escape.jal\n' > broken.jalproj
+expect 65 check broken.jalproj
+printf 'missing.jal\n' > broken.jalproj
+expect 66 check broken.jalproj
+printf '\036' > inputs/boundary.jal
+expect 65 check inputs
+rm inputs/boundary.jal
+printf '//%65534s' '' > inputs/block.jal
+for ((i=0;i<100;i++)); do printf '// %s' "$i" > "inputs/数据 $i.jal"; done
+expect 42 run inputs
+expect 64 build inputs --target unknown -o bad
+expect 64 run inputs --target wasm32
+expect 64 check inputs --release
+[[ ! -e bad ]]
+for target in $(invoke targets); do
+    invoke build "$project" --target "$target" --release -o "$target"
+    [[ -s "$target" ]]
+    invoke build "$demo" --target "$target" --release -o "$target"
+done
+echo 'ok  manifest, UTF-8 paths, boundaries, sorting and all advertised target formats'
+
+printf 'use Std.System;\nbuffer arg[128];\nmain={ n=System.argumentInto(0,edit arg)?; write arg[0..n]; 0; }\n' > argv.jal
+[[ $(invoke run argv.jal --release -- '参数 --ffi') == '参数 --ffi' ]]
+printf '\0\1\377abc\n' > bytes
+invoke run copy.jal < bytes > echoed
+cmp bytes echoed
+[[ $(printf '12\n42\n\n' | invoke run standard/core.jalproj) == 42 ]]
+[[ $(invoke run data-file.jal) == abXYef ]]
+[[ $(cat 文件.txt) == done && $(cat 副本.txt) == abXYef ]]
+invoke run directory.jal > entries
+grep -q 'argv.jal' entries
+invoke ui check controls
+invoke ui build controls -o ui.wasm --target wasm32
+std="$sdk/stdlib/Std.jalpkg"
+mv "$std" std-backup
+expect 65 check standard/core.jalproj
+grep -q 'missing Std package' stderr
+invoke check "$project"
+head -c 250 std-backup > "$std"
+expect 65 check standard/core.jalproj
+grep -q 'damaged Std package' stderr
+mv std-backup "$std"
+invoke check standard/core.jalproj
+echo 'ok  argv, binary input, exit code, files, directory, standard library recovery and UI package'
+
+printf 'main [i=0] = { i==0 => { print 1; next 1; } i==2 => 0; next 1; }\n' > loop.jal
+"${run[@]}" run loop.jal > ready &
+pid=$!
+for ((i=0;i<100;i++)); do
+    [[ -s ready ]] && break
+    kill -0 "$pid" 2>/dev/null || { wait "$pid"; exit 1; }
+    sleep .05
+done
+kill -TERM "$pid"
+wait "$pid" 2>/dev/null || [[ $? == 143 ]]
+[[ -s ready && $(invoke run "$project") == 42 ]]
+echo 'ok  interrupted in-memory application and ran again'

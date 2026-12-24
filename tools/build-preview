@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# Build the self-contained browser SDK and the private mobile worker host.
+# No bundler or JS runtime is required to build or use either artifact.
+set -euo pipefail
+export LC_ALL=C
+edition=${3:-offline}
+[[ $# == 2 || $# == 3 ]] || { echo "usage: tools/build-preview SDK_DIRECTORY NEW_OUTPUT [standard|offline|android-host]" >&2; exit 64; }
+kit=$(cd "$1" && pwd -P)
+mkdir "$2"
+out=$(cd "$2" && pwd -P)
+cd "$(dirname "$0")/.."
+src=sdk/preview
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+{ printf b; cat compiler/self/*.jal; } | "$kit/bin/jalc" > "$work/compiler"
+{ printf Rb; cat "$src/reader.jal" sdk/manifest.jal; } | "$kit/bin/jalc" > "$work/reader"
+tools/build-signing "$work/sign" "${WASI_SDK_PATH:?Set WASI_SDK_PATH to the WASI SDK root}/bin/clang"
+"$WASI_SDK_PATH/bin/clang++" "$work/sign"/*.o \
+    -std=c++17 -fno-exceptions -Os -mexec-model=reactor -Wl,--strip-all \
+    -Wl,--export=malloc -Wl,--export=free -Wl,--max-memory=201326592 -Wl,-z,stack-size=524288 \
+    "$src/packages.cpp" -o "$work/packages"
+cp "$kit/stdlib/Std.jalpkg" "$work/stdlib"
+cp "$kit/stdlib/Std.UI.jalpkg" "$work/ui"
+tools/sdk-layout prepare "$work/packs"
+cat "$work"/packs/{core,android,ios}.jalpack | cmp - "$kit/stdlib/Publish.jalpack"
+mkdir "$work/layout"
+tools/sdk-layout layout "$work/packs" "$work/layout" preview "$edition"
+cp "$work/layout"/{SDK.json,LICENSES.txt} "$out/"
+cp "$work/layout/stdlib/Publish.jalpack" "$work/publisher"
+encode() { base64 < "$1" | tr -d '\r\n'; }
+{
+    echo '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+    echo '<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">'
+    echo '<meta name="color-scheme" content="dark">'
+    echo "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; worker-src blob:; frame-src 'self' blob:; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'\">"
+    echo '<title>Jalium SDK · 开发与预览</title>'
+} >"$work/start"
+{
+    echo '<script type="text/plain" id="engine">'
+    echo '"use strict"'
+    sed -e '/^import /d' -e 's/^export //' web/wasm-transport.mjs web/compiler.mjs "$src/project.mjs" "$src/worker.mjs"
+    echo 'const assets={'
+    for name in compiler reader packages stdlib publisher ui; do
+        printf '%s:"' "$name"; encode "$work/$name"; echo '",'
+    done
+    echo '}; self.onmessage=e=>task(e.data,assets,m=>postMessage(m,m.image?[m.image.buffer]:[]))'
+    echo '</script><script>'
+    printf 'const distribution='
+    cat "$out/SDK.json"
+    echo ';'
+    cat "$src/host.js"
+} >"$work/engine"
+{
+    cat "$work/start"; echo '</head><body>'; cat "$work/engine" "$src/bridge.js"
+    echo '</script></body></html>'
+} >"$out/engine.html"
+{
+    cat "$work/start"
+    echo '<style>'; cat "$src/editor.css"; echo '</style></head><body>'
+    sed -e "/^<!-- logo -->/r docs/assets/jalium.svg" "$src/editor.html"
+    cat "$work/engine"
+    echo 'const sample={project:"Geometry.jalproj",files:{'
+    for f in Geometry.jalproj src/main.jal src/area.jal; do
+        printf '"%s":new TextDecoder().decode(Uint8Array.from(atob("' "$f"
+        encode "examples/preview/$f"; echo '"),c=>c.charCodeAt(0))),'
+    done
+    echo '}}'
+    cat "$src/editor.js"
+    echo '</script><details id="license"><summary>Third-party licenses</summary><pre>'
+    sed 's/&/\&amp;/g;s/</\&lt;/g' "$kit/stdlib/UNICODE-LICENSE.txt" sdk/publish/vendor/bearssl/LICENSE.txt sdk/publish/runtime/mobile/Wasm3-LICENSE.txt
+    echo '</pre></details></body></html>'
+} >"$out/Jalium.html"
+cp "$kit/stdlib/UNICODE-LICENSE.txt" "$out/"
+cp -R examples/preview "$out/Geometry"
+cp -R examples/ui/catalogue "$out/Catalogue"
+cp -R examples/ui/bay "$out/Bay"

@@ -65,6 +65,11 @@ static UIColor* color(U c){
     gpu.framebufferOnly=NO;
     queue=[gpu.device newCommandQueue];
     folder=NSBundle.mainBundle.resourcePath;
+#ifdef JALIUM_PACKAGED_SCENE
+    if(!scene.app.open([[folder stringByAppendingPathComponent:@"scene.wasm"] fileSystemRepresentation])){
+        [self error];return;
+    }
+#endif
     if(!queue||!systemGlyphs(scene)){
         [self error];return;
     }
@@ -177,6 +182,8 @@ static UIColor* color(U c){
             if(c.role==5){
                 UITextField* field=[UITextField new];field.delegate=self;
                 field.leftView=[[UIView alloc]initWithFrame:CGRectMake(0,0,10,1)];
+                // Padding must not consume edge taps or the accessibility activation point.
+                field.leftView.userInteractionEnabled=NO;
                 field.leftViewMode=UITextFieldViewModeAlways;
                 [field addTarget:self action:@selector(edited:) forControlEvents:UIControlEventEditingChanged];v=field;
             }else if(c.interactive()||c.role>=14){

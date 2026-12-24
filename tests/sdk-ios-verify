@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Inspect a locally generated export independently of the packaging helper.
+set -euo pipefail
+usage() {
+    echo 'usage: tests/sdk-ios-verify simulator APP ID VERSION BUILD' >&2
+    echo '       tests/sdk-ios-verify development|ipa IPA ID VERSION BUILD EXPECTED_PROFILE CERT_SHA1' >&2
+    exit 64
+}
+[[ $# == 5 || $# == 7 ]] || usage
+mode=$1
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+case $mode in
+    simulator) [[ $# == 5 && -d "$2" ]] || usage; app=$2; platform=iPhoneSimulator ;;
+    development|ipa)
+        [[ $# == 7 && -f "$2" && -f "$6" ]] || usage
+        ditto -x -k "$2" "$tmp/export"
+        app="$tmp/export/Payload/Jalium.app"; platform=iPhoneOS ;;
+    *) usage ;;
+esac
+codesign --verify --deep --strict "$app"
+[[ -s "$app/scene.wasm" && -s "$app/Assets.car" && -x "$app/Jalium" ]]
+information() { plutil -extract "$1" raw -o - "$app/Info.plist"; }
+[[ $(information CFBundleIdentifier) == "$3" && $(information CFBundleShortVersionString) == "$4" &&
+   $(information CFBundleVersion) == "$5" && $(information CFBundleSupportedPlatforms.0) == "$platform" ]] ||
+    { echo "Unexpected application metadata" >&2; exit 65; }
+if [[ $mode == simulator ]]; then
+    [[ ! -e "$app/embedded.mobileprovision" ]]
+    codesign -dv "$app" 2>&1 | grep -F 'Signature=adhoc'
+else
+    cmp "$app/embedded.mobileprovision" "$6"
+    security cms -D -i "$app/embedded.mobileprovision" -o "$tmp/profile"
+    codesign --display --entitlements - "$app" > "$tmp/rights"
+    codesign --display --extract-certificates "$tmp/cert" "$app"
+    actual=$(shasum -a 1 "$tmp/cert0" | awk '{print toupper($1)}')
+    [[ "$actual" == "$(echo "$7" | tr '[:lower:]' '[:upper:]')" ]] ||
+        { echo 'Unexpected certificate fingerprint' >&2; exit 65; }
+    openssl x509 -inform DER -in "$tmp/cert0" -checkend 0 -noout
+    xcrun swift - "$tmp" "$mode" "$3" <<'SWIFT'
+import Foundation
+let args=CommandLine.arguments, dev=args[2]=="development"
+let root=URL(fileURLWithPath:args[1])
+func data(_ file:String) throws -> Data { try Data(contentsOf:root.appendingPathComponent(file)) }
+typealias Dict = [String:Any]
+func read(_ file:String) throws -> Dict {
+    try PropertyListSerialization.propertyList(from:data(file),format:nil) as? Dict ?? [:]
+}
+let profile=try read("profile"), rights=try read("rights"), leaf=try data("cert0")
+let allowed:Set<String>=["application-identifier","com.apple.developer.team-identifier","get-task-allow","beta-reports-active"]
+guard let team=(profile["TeamIdentifier"] as? [String])?.first,
+      let prefix=(profile["ApplicationIdentifierPrefix"] as? [String])?.first,
+      let permitted=profile["Entitlements"] as? Dict,
+      let pattern=permitted["application-identifier"] as? String,
+      let id=rights["application-identifier"] as? String, id==prefix+"."+args[3],
+      pattern==id || (dev && pattern.hasSuffix(".*") && id.hasPrefix(pattern.dropLast())),
+      let from=profile["CreationDate"] as? Date, let until=profile["ExpirationDate"] as? Date,
+      from<=Date(), until>Date(), (profile["Platform"] as? [String])?.contains("iOS")==true,
+      (profile["DeveloperCertificates"] as? [Data])?.contains(leaf)==true,
+      profile["ProvisionsAllDevices"] as? Bool != true,
+      dev ? (profile["ProvisionedDevices"] as? [String])?.isEmpty==false : profile["ProvisionedDevices"]==nil,
+      Set(rights.keys).isSubset(of:allowed),
+      [rights,permitted].allSatisfy({ item in
+          item["com.apple.developer.team-identifier"] as? String==team &&
+          item["get-task-allow"] as? Bool==dev &&
+          (dev || item["beta-reports-active"] as? Bool==true)
+      }) else {
+    FileHandle.standardError.write(Data("Unexpected profile, certificate or signing entitlements\n".utf8))
+    exit(65)
+}
+SWIFT
+fi
+echo "ok  $mode $3 $4 ($5) signature and metadata"

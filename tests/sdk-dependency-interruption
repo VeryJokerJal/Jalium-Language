@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Stop an ordinary installed SDK immediately after the new manifest becomes
+# visible. Require an observed mixed pair before checking rollback.
+set -euo pipefail
+[[ $# == 1 ]] || { echo 'usage: tests/sdk-dependency-interruption PATH_TO_SDK' >&2; exit 64; }
+cli=$(cd "$1" && pwd -P)/bin/jal
+work=$(mktemp -d)
+trap 'cd /; rm -r "$work"' EXIT
+cd "$work"
+export LC_ALL=C JALIUM_SDK_STATE="$work/profile"
+"${CC:-cc}" -O2 -x c -o interrupt - <<'C'
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc,char **argv) {
+    struct stat old,now;
+    if (argc!=3 || stat("Client.jalproj",&old)) return 64;
+    pid_t pid=fork();
+    if (pid<0) return 71;
+    if (!pid) {
+        setenv("PATH","/no-tools",1);
+        execl(argv[1],"jal","add","package","Client.jalproj",argv[2],(char *)0);
+        _exit(69);
+    }
+    for (;;) {
+        int status;
+        if (!stat("Client.jalproj",&now) && old.st_ino!=now.st_ino) {
+            if (kill(pid,SIGKILL) || waitpid(pid,&status,0)!=pid) return 1;
+            return WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL ? 0 : 1;
+        }
+        if (waitpid(pid,&status,WNOHANG)) return 1;
+    }
+}
+C
+for name in Base Extra; do
+    "$cli" new library "$name"
+    "$cli" pack "$name/$name.jalproj" --id "Test.$name" --version 1.0.0 --kind portable -o "$name.jalpkg"
+done
+for mode in first existing; do
+    caught=0
+    for n in {1..12}; do
+        mkdir "$mode$n"
+        cd "$mode$n"
+        printf 'main={print 42;0;}\n' > main.jal
+        printf '\357\273\277main.jal\r\n' > Client.jalproj
+        if [[ $mode == existing ]]; then
+            "$cli" add package Client.jalproj ../Base.jalpkg
+            cp Client.jal.lock saved
+        fi
+        cp Client.jalproj original
+        if ../interrupt "$cli" ../Extra.jalpkg && ! cmp -s Client.jalproj original &&
+           { [[ $mode == first && ! -e Client.jal.lock ]] || { [[ $mode == existing ]] && cmp -s Client.jal.lock saved; }; }; then
+            caught=1
+            break
+        fi
+        cd ..
+    done
+    [[ $caught == 1 ]] || { echo "missed interval for $mode" >&2; exit 1; }
+    grep -q Test.Extra Client.jalproj
+    if [[ $mode == existing ]]; then
+        cp Client.jalproj interrupted
+        echo '// external edit' >>Client.jalproj
+        cp Client.jalproj foreign
+        rc=0
+        "$cli" check Client.jalproj 2>err || rc=$?
+        [[ $rc == 73 ]]
+        cmp Client.jalproj foreign
+        cmp Client.jal.lock saved
+        cp interrupted Client.jalproj
+    fi
+    "$cli" check Client.jalproj 2>err
+    grep -q 'recovered interrupted dependency edit' err
+    cmp original Client.jalproj
+    if [[ $mode == first ]]; then [[ ! -e Client.jal.lock ]]; else cmp Client.jal.lock saved; fi
+    [[ -z $(find . -name '.jalium-*') ]]
+    "$cli" add package Client.jalproj ../Extra.jalpkg
+    [[ $(grep -c Test.Extra Client.jalproj) == 1 && $(grep -c Test.Extra Client.jal.lock) == 1 ]]
+    [[ $("$cli" run Client.jalproj) == 42 ]]
+    echo "ok  $mode lock, observed manifest-only commit, SIGKILL, recovery and retry"
+    cd ..
+done

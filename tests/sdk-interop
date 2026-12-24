@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Use a Clang toolchain with the ARM64 and x86-64 backends, no target SDK
+# needed for freestanding objects. Execution here is for the host only.
+set -euo pipefail
+[[ $# == 1 ]] || exit 64
+kit=$(cd "$1" && pwd -P)
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp "$root"/examples/interop/{call.jal,sum.c,scale.cpp,exports.jal} "$tmp"
+cd "$tmp"
+export HOME=$tmp JALIUM_SDK_STATE="$tmp/state" JALIUM_OFFLINE=1
+cli=$kit/bin/jal
+for target in macos-arm64 macos-x64 linux-arm64 linux-x64 windows-arm64 windows-x64; do
+    for source in call exports;do
+        out=$target-$source
+        CC=clang CXX=clang++ "$cli" build "$source.jal" --target "$target" --object --release --header "$out.h" -o "$out.o"
+        [[ -s $out.h && -s $out.o ]]
+        cmp "$out.h" "macos-arm64-$source.h"
+        file "$out.o"
+    done
+done
+if CXX="$tmp/missing-tool" "$cli" build call.jal --link sum.c --link scale.cpp -o app --header app.h; then exit 1;fi
+[[ ! -e app && ! -e app.h ]]
+if "$cli" build call.jal --ffi --header app -o app; then exit 1;fi
+[[ ! -e app ]]
+"$cli" build call.jal --link sum.c --link scale.cpp -o app --header app.h
+[[ $(./app) == 42 ]]
+[[ $("$cli" run call.jal --link sum.c --link scale.cpp --release) == 42 ]]
+echo 'ok  twelve target objects and headers, missing driver, output conflict, clean retry and native execution'

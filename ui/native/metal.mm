@@ -173,6 +173,8 @@ static void fail(NSString *reason) {
 -(BOOL)acceptsFirstResponder{return YES;}
 -(BOOL)acceptsFirstMouse:(NSEvent*)event{return YES;}
 -(BOOL)prepare:(NSString*)folder {
+    if(![NSFileManager.defaultManager fileExistsAtPath:[folder stringByAppendingPathComponent:@"bay.metal"]])
+        folder=NSBundle.mainBundle.resourcePath;
     resources=folder;
     id<MTLDevice> device=MTLCreateSystemDefaultDevice();
     if(!device){fail(@"未找到 Metal 设备，请检查图形设备和系统权限。");return NO;}
@@ -382,6 +384,27 @@ static void openWindow(){
     dispatch_async(dispatch_get_main_queue(),^{
         [view redraw];
         if(!capture)return;
+        if([view->nodes[@5].accessibilityLabel isEqualToString:@"搜索控件"]){
+            NSTextField* field=(NSTextField*)view->nodes[@5];
+            [window makeFirstResponder:field];
+            NSTextView* editor=(NSTextView*)field.currentEditor;
+            if(!editor||![field.accessibilityRole isEqual:NSAccessibilityTextFieldRole])exitCode=20;
+            [editor selectAll:nil];
+            [editor setMarkedText:@"Cal" selectedRange:NSMakeRange(3,0) replacementRange:NSMakeRange(NSNotFound,0)];
+            if(!editor.hasMarkedText)exitCode=21;
+            [editor insertText:@"Calendar" replacementRange:NSMakeRange(NSNotFound,0)];
+            [editor doCommandBySelector:@selector(insertTab:)];
+            NSButton* result=(NSButton*)view->nodes[@30];
+            if(![result.title isEqualToString:@"Calendar"]||![result.accessibilityRole isEqual:NSAccessibilityButtonRole])
+                exitCode=22;
+            if(window.firstResponder!=view->nodes[@6])exitCode=23;
+            [result accessibilityPerformPress];
+            if(![view->nodes[@9].accessibilityLabel isEqualToString:@"Calendar"])exitCode=24;
+            [window setContentSize:NSMakeSize(375,640+titleHeight)];[view redraw];
+            if(!view->nodes[@3]||!view->nodes[@9])exitCode=25;
+            fprintf(stderr,"Catalogue input, Tab, AX press, resize: %d\n",exitCode);
+            [window performClose:nil];return;
+        }
         if(view->nodes[@32]&&view->nodes[@22]){
             auto press=[&](int i){[(NSButton*)view->nodes[@(i)] accessibilityPerformPress];};
             if(view->scene.app.state!=66)exitCode=10;
@@ -451,12 +474,14 @@ static void openWindow(){
 }
 int main(int argc,char** argv){@autoreleasepool {
     if(argc==4&&!strcmp(argv[1],"--replay"))return offscreen(NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent,argv[2],argv[3]);
-    if(argc<2){fprintf(stderr,"Usage: metal SCENE [--verify OUTPUT_PREFIX]\n");return 64;}
+    // Finder starts a packaged application without a scene argument.
+    NSString *bundled=[NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"scene"];
+    if(argc<2 && ![NSFileManager.defaultManager isExecutableFileAtPath:bundled]){fprintf(stderr,"Usage: metal SCENE [--verify OUTPUT_PREFIX]\n");return 64;}
     if(argc==4&&!strcmp(argv[2],"--verify"))capture=@(argv[3]);
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:capture?NSApplicationActivationPolicyAccessory:NSApplicationActivationPolicyRegular];
     windows=[NSMutableArray array];
-    scenePath=@(argv[1]);
+    scenePath=argc<2?bundled:@(argv[1]);
     NSMenu* bar=[NSMenu new];
     NSMenu* app=[NSMenu new];
     NSMenu* edit=[NSMenu new];

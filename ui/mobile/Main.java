@@ -73,7 +73,7 @@ public class Main extends Activity implements SurfaceHolder.Callback, Choreograp
         super.onCreate(saved);
         try{
             for(String file:getAssets().list("")){
-                if(!file.endsWith(".spv"))continue;
+                if(!file.endsWith(".spv")&&!file.equals("scene.wasm"))continue;
                 try(InputStream in=getAssets().open(file);OutputStream out=openFileOutput(file,MODE_PRIVATE)){
                     byte[] buf=new byte[16384];
                     for(int n;(n=in.read(buf))!=-1;)out.write(buf,0,n);

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Mac uses the local project directly. Every other host crosses via .jalios.
+set -euo pipefail
+[[ $# == 4 ]] || { echo 'usage: tests/sdk-matrix-mac STANDARD_SDK IOS_PACK MATRIX_DIR NEW_RESULTS' >&2;exit 64; }
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cli=$(cd "$1" && pwd -P)/bin/jal
+mkdir "$4"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export JALIUM_SDK_STATE="$work/state" JALIUM_OFFLINE=1
+"$cli" sdk verify
+"$cli" sdk install ios "$2" --offline
+for host in macos windows linux-x64 linux-arm64 android ios browser; do
+    input=$3/$host/ios-arm64.jalios
+    if [[ $host == macos ]]; then input=$root/examples/ui/catalogue/Catalogue.jalproj; fi
+    dest=$4/$host.app
+    "$cli" ui package "$input" --target ios-simulator-arm64 --format simulator --release --offline -o "$dest"
+    "$root/tests/sdk-ios-verify" simulator "$dest" org.jalium.catalogue 1.0.0 1
+    for f in scene.wasm Assets.car; do
+        cmp "$dest/$f" "$4/macos.app/$f"
+    done
+    echo "ok  $host -> Mac simulator, same scene and icons"
+done

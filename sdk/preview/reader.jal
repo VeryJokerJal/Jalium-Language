@@ -1,0 +1,29 @@
+// Feed the desktop manifest parser through the compiler's scalar console ABI.
+// Each record is a field, a byte offset, a length and the original UTF-8.
+module Host { emit=14; syntax=15; }
+buffer manifest[4194304];
+buffer message[2048];
+cursor := 0;
+limit := 0;
+number(n) = {
+    each i < 4 { write (n>>(8*i))&255; }
+    0;
+}
+call(op,n,edit data:[u8]) = {
+    when op==Host.syntax {
+        write 255;
+        do number(n);
+    }
+    when op!=Host.syntax {
+        write n;
+        do number(cursor-data.size);
+    }
+    do number(data.size);
+    write data;
+    0;
+}
+main = {
+    size=read into manifest[0..manifest.size];
+    do parseManifest(size);
+    0;
+}

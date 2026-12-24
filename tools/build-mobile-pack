@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Maintainer-only. Cross-compile the reusable launchers and resource templates.
+# A consumer SDK never invokes these tools. See docs/sdk-phase8.md for pins.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+root=$PWD
+out=$root/sdk/publish/runtime/mobile
+mkdir -p "$out"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+src=$root/ui/mobile
+wasm=${WASM3_ROOT:?set WASM3_ROOT to wasm3 sources}
+cp "$wasm/LICENSE" "$out/Wasm3-LICENSE.txt"
+cd "$tmp"
+compile() {
+    local flags=(-Os -I"$wasm/source" -DJALIUM_MOBILE -DJALIUM_PACKAGED_SCENE -fvisibility=hidden -fPIC "$@")
+    rm -f ./*.o
+    "${cc[@]}" "${flags[@]}" -std=gnu11 -c "$wasm"/source/m3_{bind,code,compile,core,deterministic,env,exec,function,info,module,parse,snapshot,validate,xxh64}.c
+    args=("${flags[@]}" -std=c++17 ./*.o)
+}
+if [[ ${1:-all} != android ]]; then
+    for sdk in iphoneos iphonesimulator; do
+        cc=(xcrun --sdk "$sdk" clang)
+        triple=arm64-apple-ios16.0
+        if [[ $sdk == iphonesimulator ]]; then triple+=-simulator; fi
+        compile -target "$triple"
+        xcrun --sdk "$sdk" clang++ "${args[@]}" -fobjc-arc "$src/apple.mm" \
+            -framework UIKit -framework CoreGraphics -framework Metal -framework QuartzCore \
+            -framework UniformTypeIdentifiers -Wl,-dead_strip -o "$out/$sdk"
+    done
+fi
+[[ ${1:-all} != ios ]] || exit 0
+ndk=("$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin)
+for abi in arm64-v8a x86_64; do
+    arch=$abi
+    if [[ $arch == arm64-v8a ]]; then arch=aarch64; fi
+    cc=("$ndk/$arch-linux-android26-clang")
+    compile
+    "$ndk/$arch-linux-android26-clang++" "${args[@]}" "$src/android.cpp" -shared -static-libstdc++ \
+        -Wl,--no-undefined,-z,max-page-size=16384,--gc-sections -s -landroid -lvulkan -llog -o "$out/$abi.so"
+done
+bt=$ANDROID_HOME/build-tools/36.0.0
+jar=$ANDROID_HOME/platforms/android-36/android.jar
+mkdir -p classes res/drawable-nodpi
+javac --release 11 -encoding UTF-8 -classpath "$jar" -d classes "$src/Main.java"
+"$bt/d8" --min-api 26 --lib "$jar" --output "$out" classes/org/jalium/mobile/*.class
+cp "$root/sdk/publish/runtime/icon.png" res/drawable-nodpi/icon.png
+"$bt/aapt2" compile --dir res -o res.zip
+for bits in 0 1 2 3; do
+    {
+        echo '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.jalium.template" android:versionCode="1122334455" android:versionName="98.76.54">'
+        echo '<uses-sdk android:minSdkVersion="26" android:targetSdkVersion="36"/>'
+        if ((bits&1)); then echo '<uses-permission android:name="android.permission.INTERNET"/>'; fi
+        if ((bits&2)); then echo '<uses-permission android:name="android.permission.VIBRATE"/>'; fi
+        sed -n '/<uses-feature/,$p' "$src/AndroidManifest.xml" | sed 's/@TITLE@/JaliumLabel/g;s/<application /<application android:icon="@drawable\/icon" /'
+    } > AndroidManifest.xml
+    "$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml -o binary.apk res.zip
+    "$bt/aapt2" link -I "$jar" --manifest AndroidManifest.xml --proto-format -o proto.apk res.zip
+    unzip -p binary.apk AndroidManifest.xml > "$out/binary-$bits.xml"
+    unzip -p proto.apk AndroidManifest.xml > "$out/proto-$bits.xml"
+done
+unzip -p binary.apk resources.arsc > "$out/resources.arsc"
+unzip -p proto.apk resources.pb > "$out/resources.pb"
+# Let bundletool generate the ABI targeting metadata, with no application code.
+mkdir -p base/{dex,manifest,assets}
+cp "$out/classes.dex" base/dex/
+cp "$out/proto-0.xml" base/manifest/AndroidManifest.xml
+cp "$out/resources.pb" base/
+unzip -q proto.apk 'res/*' -d base
+echo data >base/assets/scene.wasm
+for arch in arm64 x64 universal; do
+    rm -rf base/lib base.zip stub.aab
+    for abi in arm64-v8a x86_64; do
+        [[ $arch == arm64 && $abi == x86_64 ]] && continue
+        [[ $arch == x64 && $abi == arm64-v8a ]] && continue
+        mkdir -p "base/lib/$abi"
+        cp "$out/$abi.so" "base/lib/$abi/libjalium.so"
+    done
+    (cd base && zip -qr ../base.zip .)
+    java -jar "${BUNDLETOOL:?set BUNDLETOOL to the bundletool jar}" build-bundle --modules=base.zip --output=stub.aab
+    unzip -p stub.aab base/native.pb > "$out/native-$arch.pb"
+done
+unzip -p stub.aab BundleConfig.pb > "$out/BundleConfig.pb"
+unzip -p stub.aab base/assets.pb > "$out/assets.pb"

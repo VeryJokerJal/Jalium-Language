@@ -62,7 +62,7 @@ object Clip(start, frames, ticks) {
 
 用 `extern` 调用 C 函数，用 `extern "C++"` 调用全局 C++ 函数。加上 `export` 的 Jalium 函数可以由 C、C++、C# 调用。见[构建与类型映射](docs/interop.md)和[可运行示例](examples/interop/)。
 
-安装 Node.js 和 C/C++ 编译器后，在 macOS 或 Linux 仓库根目录执行下列命令。C 对三个字节求和得到 21，C++ 将结果翻倍，最终输出 `42`。
+在 macOS 或 Linux 上准备 C/C++ 编译器，首次使用先在仓库根目录执行 `./bootstrap/sdk`，然后运行下列命令。C 对三个字节求和得到 21，C++ 将结果翻倍，最终输出 `42`。
 
 ```sh
 ./jal run examples/interop/call.jal --link examples/interop/sum.c --link examples/interop/scale.cpp

@@ -1,11 +1,12 @@
 // Assemble an offline application from the requested target only. Toolchain
 // maintenance (native hosts and shaders) is separate from app builds.
-import {openSync,closeSync,statSync,readdirSync,chmodSync,copyFileSync,existsSync,mkdirSync,readFileSync,writeFileSync,unlinkSync,rmdirSync} from "node:fs"
-import {dirname,join,resolve} from "node:path"
+import {openSync,closeSync,chmodSync,copyFileSync,existsSync,mkdirSync,readFileSync,writeFileSync,unlinkSync,rmdirSync} from "node:fs"
+import {join,resolve} from "node:path"
 import {spawnSync} from "node:child_process"
 import {fileURLToPath} from "node:url"
 import {windowsApplication} from "./ui-windows.mjs"
-import {joinSources,projectPaths,targets} from "../web/compiler.mjs"
+import {readProject} from "./project.mjs"
+import {targets} from "../web/compiler.mjs"
 
 const root=fileURLToPath(new URL("../",import.meta.url))
 const file=name=>join(root,name)
@@ -26,13 +27,6 @@ function compile(input,target,release,out) {
 function usesMaterials(source){
   const text=Buffer.from(source).toString()
   return /\b(draw|mesh|surface|command|write|le32|JUI1)\b/.test(text)||!/\bbeginFrame\b/.test(text)
-}
-function sources(input){
-  const files=statSync(input).isDirectory()
-    ? readdirSync(input).filter(n=>!n.startsWith(".")&&n.endsWith(".jal"))
-      .sort((a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b))).map(n=>join(input,n))
-    : input.endsWith(".jalproj")?projectPaths(readFileSync(input)).map(n=>join(dirname(input),n)):[input]
-  return files.map(name=>readFileSync(name))
 }
 function html(scene,effects) {
   const files={"scene.wasm":scene,"software.wasm":read(effects?"ui/web/software.wasm":"ui/web/software-basic.wasm")}
@@ -67,8 +61,8 @@ async function build(){
   const dest=resolve(out), files=[]
   const web=target==="wasm32",win=target.startsWith("windows-"),mac=target.startsWith("macos-")
   if(win){
-    const source=joinSources(sources(input))
-    const exe=await windowsApplication(file,source,target,release,usesMaterials(source))
+    const source=readProject(input,existsSync(file("bin/jalc"+(windows?".exe":""))))
+    const exe=await windowsApplication(file,source,target,release,usesMaterials(source.bytes))
     const directory=!/\.exe$/i.test(dest)
     const output=directory?join(dest,"Jalium.exe"):dest
     if(directory)mkdirSync(dest)
@@ -92,7 +86,7 @@ async function build(){
   try{
     const scene=path(web?"scene.wasm":"scene")
     compile(input,target,release,scene)
-    const effects=usesMaterials(joinSources(sources(input)))
+    const effects=usesMaterials(readProject(input).bytes)
     if(!web&&effects)assets.push(mac?"materials.inc":"materials.spv")
     for(const name of assets)if(!existsSync(file("bin/ui/"+target+"/"+name)))
       throw Error("缺少 "+target+" 的 "+name+"。请安装对应 UI 宿主，详见 docs/stdlib-m15.md")

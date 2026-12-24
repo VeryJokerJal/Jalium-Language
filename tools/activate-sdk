@@ -1,0 +1,82 @@
+#!/usr/bin/env perl
+# Private side-by-side installation on macOS and Linux. The caller checks
+# the installer against a trusted release digest before extracting it.
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use Digest::SHA;
+use Fcntl qw(:flock);
+use File::Copy qw(copy);
+use File::Path qw(make_path);
+use File::Temp qw(tempdir);
+
+die "usage: activate-sdk EXTRACTED_SDK|--rollback PRIVATE_DIRECTORY\n" unless @ARGV == 2;
+my ($source,$dest) = @ARGV;
+my $rollback = $source eq '--rollback';
+umask 0077;
+my @files = qw(README.md SDK.json LICENSES.txt bin/jal bin/jalc stdlib/Std.jalpkg
+    stdlib/Std.UI.jalpkg stdlib/Publish.jalpack stdlib/UNICODE-LICENSE.txt);
+push @files, 'bin/jal-ios' if $^O eq 'darwin';
+sub sha { return Digest::SHA->new(256)->addfile($_[0],'b')->hexdigest }
+sub regular {
+    die "Missing or linked SDK file $_[0]\n" unless -f $_[0] && !-l $_[0];
+}
+sub validate {
+    my ($root,$id) = @_;
+    for my $dir ($root,"$root/bin","$root/stdlib") {
+        die "Invalid directory $dir\n" if -l $dir || !-d $dir;
+    }
+    regular("$root/$_") for ('SHA256SUMS', @files);
+    die "Unexpected version in $root\n" unless sha("$root/SHA256SUMS") eq $id;
+    open my $in,'<',"$root/SHA256SUMS" or die "$!\n";
+    my $manifest = do { local $/; <$in> };
+    die "SDK checksums failed\n" unless $manifest eq join('',map {sha("$root/$_")."  $_\n"} @files);
+    system("$root/bin/jal","sdk","verify")==0 or die "SDK verification failed\n";
+}
+die "Use a private directory, not a symlink\n" if -l $dest;
+make_path($dest) unless -d $dest;
+$dest = abs_path($dest) or die "$!\n";
+die "Choose a directory owned by the current user\n" unless -O $dest;
+# A process crash releases this lock. Only this tool writes the two links.
+die "Linked lock\n" if -l "$dest/.activate.lock";
+open my $lock, '>>', "$dest/.activate.lock" or die "$!\n";
+flock($lock, LOCK_EX) or die "$!\n";
+my $versions = "$dest/versions";
+die "Linked version store\n" if -l $versions;
+mkdir($versions) or die "$!\n" unless -d $versions;
+sub selection {
+    my $file = "$dest/$_[0]";
+    return undef unless -e $file || -l $file;
+    my $link = readlink $file;
+    die "Refusing to replace $file\n" unless defined($link) && $link =~ m{\Aversions/([a-f0-9]{64})\z};
+    return $1;
+}
+my $current=selection('current');
+my $previous=selection('previous');
+die "No previous SDK\n" if $rollback && !defined $previous;
+my $id = $rollback ? $previous : sha("$source/SHA256SUMS");
+my $target = "$versions/$id";
+my $work = tempdir('.incoming-XXXXXXXX',DIR=>$versions,CLEANUP=>1);
+if (!$rollback && !-e $target && !-l $target) {
+    my $stage = "$work/sdk";
+    make_path("$stage/bin","$stage/stdlib");
+    for my $file ('SHA256SUMS', @files) {
+        regular("$source/$file");
+        copy("$source/$file","$stage/$file") or die "copy $file: $!\n";
+        chmod 0700,"$stage/$file" or die "$!\n" if $file =~ m{^bin/};
+    }
+    validate($stage,$id);
+    rename($stage,$target) or die "Cannot commit SDK: $!\n";
+} else {
+    validate($target,$id);
+}
+sub select_version {
+    my ($name,$digest)=@_;
+    symlink("versions/$digest","$work/$name") or die "$!\n";
+    rename("$work/$name","$dest/$name") or die "Cannot switch $name: $!\n";
+}
+if (!defined($current) || $current ne $id) {
+    select_version('previous',$current) if defined $current;
+    select_version('current',$id);
+}
+print "$dest/current/bin/jal\n";

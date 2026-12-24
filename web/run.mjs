@@ -1,33 +1,28 @@
 // Optional local host for the emitted Wasm. stdin belongs to the application.
 import fs from "node:fs"
 import {createConsole, ConsoleError} from "./console.mjs"
-import { dirname, join } from "node:path"
-import { joinSources, projectPaths, mayUseStandard, standardHeader } from "./compiler.mjs"
+import { readProject } from "../tools/project.mjs"
+import { projectDiagnostic, mayUseStandard, standardHeader } from "./compiler.mjs"
 import { runImage } from "../tools/pipe.mjs"
 import { fileURLToPath } from "node:url"
 
 const root = fileURLToPath(new URL("../", import.meta.url))
 const file = process.argv[2]
-const source = fs.statSync(file).isDirectory()
-  ? joinSources(fs.readdirSync(file).filter(name => !name.startsWith(".") && name.endsWith(".jal"))
-    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
-    .map(name => fs.readFileSync(join(file, name))))
-  : file.endsWith(".jalproj")
-    ? joinSources(projectPaths(fs.readFileSync(file)).map(name => fs.readFileSync(join(dirname(file), name))))
-    : fs.readFileSync(file)
 const suffix = process.platform === "win32" ? ".exe" : ""
 const direct = fs.existsSync(root + "bin/jalc" + suffix)
+const project = readProject(file, direct)
+const source = project.bytes
 const seed = fs.existsSync(root + "bin/j0" + suffix) ? "bin/j0" : "bin/j0-self"
 const selector = Buffer.from(process.argv[3] === "--release" ? "Rb" : "b")
-const header = direct ? [selector] : [fs.readFileSync(root + "bin/jalc.j0"), Buffer.of(0), selector]
+const header = direct ? [project.header, selector] : [fs.readFileSync(root + "bin/jalc.j0"), Buffer.of(0), selector]
 if (mayUseStandard(source)) {
   const path = root + "stdlib/Std.jalpkg"
-  header.splice(-1, 0, standardHeader(fs.existsSync(path) ? fs.readFileSync(path) : undefined))
+  header.splice(direct ? 0 : 2, 0, standardHeader(fs.existsSync(path) ? fs.readFileSync(path) : undefined))
 }
 const compiled = await runImage(root + (direct ? "bin/jalc" : seed) + suffix, [],
   Buffer.concat([...header, source]), {maxBuffer:24 * 1024 * 1024})
 if (compiled.status !== 0) {
-  if (direct && compiled.stdout.length) process.stderr.write(compiled.stdout)
+  if (direct && compiled.stdout.length) process.stderr.write(projectDiagnostic(compiled.stdout.toString(), project))
   process.stderr.write(compiled.stderr)
   process.exitCode = compiled.status ?? 70
 } else {

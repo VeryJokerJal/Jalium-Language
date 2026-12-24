@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Exact, portable target payload for the native CLI and Wasm reactor.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+append() {
+    local file=$1 hash n
+    [[ -s "$file" && ! -L "$file" ]] || { echo "Missing publish asset $file" >&2; exit 66; }
+    if command -v sha256sum >/dev/null; then hash=$(sha256sum "$file")
+    else hash=$(shasum -a 256 "$file"); fi
+    n=$(wc -c < "$file")
+    printf '%s %s %d\n' "${hash%% *}" "${2:-${file##*/}}" "$n"
+    cat "$file"
+}
+case ${1:-offline} in
+    core|android|ios|offline|android-host) ;;
+    *) echo 'usage: tools/build-publish-pack [core|android|ios|offline|android-host]' >&2; exit 64 ;;
+esac
+if [[ ${1:-offline} != android && ${1:-offline} != ios ]]; then
+for f in sdk/publish/runtime/{icon.png,setup.msi,application.bom,{appimage,metal,vulkan}-{arm64,x64},controls-{arm64,x64}.so,d3d12-{arm64,x64}.exe} \
+    ui/shaders/{bay.metal,materials.inc,bay.vert.dxbc,bay.frag.dxbc,materials.dxbc,bay.vert.spv,bay.frag.spv,materials.spv} \
+    ui/web/{index.html,bay.mjs,controls.mjs,runtime.mjs,assets.mjs,software.wasm,software-basic.wasm} \
+    web/system.mjs sdk/publish/{service-worker.js,AppImage-LICENSE.txt} ui/resources/FontLicense.txt; do
+    append "$f"
+done
+append stdlib/unicode/LICENSE.txt UNICODE-LICENSE.txt
+append examples/ui/bay/main.jal starter.jal
+append sdk/publish/vendor/bearssl/LICENSE.txt BearSSL-LICENSE.txt
+append sdk/publish/runtime/mobile/Wasm3-LICENSE.txt
+fi
+version=$(cat sdk/VERSION)
+if [[ ${1:-offline} != core && ${1:-offline} != ios ]]; then
+append sdk/VERSION "android-$version"
+for f in sdk/publish/runtime/mobile/{classes.dex,arm64-v8a.so,x86_64.so,binary-[0-3].xml,proto-[0-3].xml,resources.arsc,resources.pb,native-{arm64,x64,universal}.pb,assets.pb,BundleConfig.pb}; do
+    append "$f"
+done
+fi
+if [[ ${1:-offline} == offline || ${1:-offline} == ios ]]; then
+    append sdk/VERSION "ios-$version"
+    append sdk/publish/runtime/mobile/iphoneos
+    append sdk/publish/runtime/mobile/iphonesimulator
+fi

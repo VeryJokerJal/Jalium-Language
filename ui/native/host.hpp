@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <chrono>
 #include <cstdlib>
-#ifdef JALIUM_MOBILE
+#if defined(JALIUM_PACKAGED_SCENE)
+#include "../mobile/packaged.hpp"
+#elif defined(JALIUM_MOBILE)
 #include "../mobile/embedded.hpp"
 #elif defined(_WIN32)
 #define NOMINMAX

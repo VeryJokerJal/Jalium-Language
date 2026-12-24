@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 3 ]] || { echo 'usage: tools/build-preview-ios PREVIEW_DIR iphonesimulator|iphoneos NEW.app' >&2; exit 64; }
+input=$(cd "$1" && pwd -P)
+sdk=$2
+out=$3
+src=$(cd "$(dirname "$0")/../sdk/preview" && pwd -P)
+case "$sdk" in
+  iphonesimulator) triple=arm64-apple-ios16.0-simulator;;
+  iphoneos) triple=arm64-apple-ios16.0;;
+  *) exit 64;;
+esac
+mkdir "$out"
+cp -R "$src/Info.plist" "$input/engine.html" "$input/SDK.json" "$input/LICENSES.txt" "$input/Geometry" "$input/UNICODE-LICENSE.txt" "$out/"
+xcrun --sdk "$sdk" swiftc -swift-version 5 -O -parse-as-library -module-name Jalium \
+  -target "$triple" -sdk "$(xcrun --sdk "$sdk" --show-sdk-path)" \
+  "$src/Editor.swift" -o "$out/Jalium"
+if [[ "$sdk" == iphonesimulator ]]; then
+  codesign --force -s - "$out"
+elif [[ -n ${JALIUM_SIGN_IDENTITY:-} ]]; then
+  cp "$JALIUM_PROFILE" "$out/embedded.mobileprovision"
+  codesign --force -s "$JALIUM_SIGN_IDENTITY" --entitlements "$JALIUM_ENTITLEMENTS" "$out"
+else
+  echo "Unsigned device build. Sign with your Apple development identity and matching profile before installation."
+  exit 0
+fi
+codesign --verify --strict "$out"

@@ -9,6 +9,26 @@ j0="$root/bin/j0"
 [[ -x "$j0" ]] || j0="$root/bin/j0-self"
 compiler="$root/bin/jalc.j0"
 native="$root/bin/jalc"
+# A source checkout can also contain a self-contained SDK. Only forward
+# commands the SDK implements. Bootstrap and legacy packaging
+# stay usable without installing the SDK or changing their input paths.
+sdk=
+case "${BASH_VERSINFO[5]-}" in
+    arm64-apple-darwin*|aarch64-apple-darwin*) sdk=macos-arm64 ;;
+    x86_64-apple-darwin*) sdk=macos-x64 ;;
+    x86_64-*-linux*) sdk=linux-x64 ;;
+    aarch64-*-linux*|arm64-*-linux*) sdk=linux-arm64 ;;
+esac
+sdk="$root/bin/sdk/$sdk/bin/jal"
+if [[ -x "$sdk" ]]; then
+    case "${1-}" in
+        --help|--version|sdk|targets|check|new|add|workspace|test|sources|graph|restore|pack|inspect|extract|assets|source|resolve|upgrade|update|remove|registry|register|login|verify|logout|publish|search) exec "$sdk" "$@" ;;
+        ui)
+            if [[ -z "${JALIUM_COMPAT_PACKAGE:-}" && ( ${2-} == build || ${2-} == check || ${2-} == package || ${2-} == targets || ${2-} == desktop ) ]]; then
+                exec "$sdk" "$@"
+            fi ;;
+    esac
+fi
 usage() {
     printf '%s\n' 'jal ui check|build|package FILE_OR_PROJECT [BUILD_OPTIONS]' 'jal ui desktop PROJECT [--app NEW.app]' 'jal run FILE_OR_PROJECT [--release] [-- ARG ...]' 'jal check FILE_OR_PROJECT' 'jal build FILE_OR_PROJECT -o NEW_FILE [--target TARGET] [--release]' \
         'jal build FILE_OR_PROJECT [--ffi | --shared | --object] [--link FILE ...] [--cxx] [--header NEW.h] -o NEW_FILE' \
@@ -39,12 +59,12 @@ fi
 [[ $# -ge 2 ]] || usage
 action=$1; file=$2; shift 2
 if [[ "$packageName" == Std && ( "$action" == build || "$action" == run ) ]]; then
+    if [[ -x "$sdk" ]]; then exec "$sdk" "$action" "$file" "$@"; fi
     for option in "$@"; do
         case "$option" in
             --) break ;;
             --ffi|--shared|--object|--link|--header|--cxx)
-                command -v node >/dev/null || { echo 'Native interop needs Node.js' >&2; exit 69; }
-                exec node "$root/tools/interop.mjs" "$action" "$file" "$@" ;;
+                echo 'Run bootstrap/sdk to enable native interop.' >&2; exit 69 ;;
         esac
     done
 fi
@@ -74,15 +94,52 @@ elif [[ "$file" == *.jalproj && ( "$action" = check || "$action" = run || "$acti
     done < "$file"
     [[ ${#inputs[@]} -gt 0 ]] || { echo "No .jal files in $file" >&2; exit 66; }
 fi
+reader=
+if [[ ( "$action" == check || "$action" == build ) && -x "$native" &&
+      ${#inputs[@]} -ge 16 && -x "$root/bin/jal-input" ]]; then
+    reader="$root/bin/jal-input"
+fi
 for part in "${inputs[@]}"; do
-    [[ -f "$part" && -r "$part" ]] || { echo "Cannot read $part" >&2; exit 66; }
+    if [[ -n "$reader" && ${#part} -gt 1023 ]]; then reader=; fi
+    # The native reader checks access on open. Still exclude FIFOs and
+    # devices before starting the pipeline.
+    [[ -f "$part" && ( -n "$reader" || -r "$part" ) ]] || { echo "Cannot read $part" >&2; exit 66; }
 done
+project=
+separator=$'\n'
+sep="$root/bootstrap/line-feed"
+if [[ -x "$native" && ${#inputs[@]} -gt 1 ]]; then
+    project="P${#inputs[@]}"$'\n'
+    separator=$'\036'
+    sep="$root/bootstrap/unit-separator"
+fi
+valid_separator() {
+    local first extra
+    if [[ -n "$project" ]]; then
+        IFS= read -rn1 first && [[ "$first" == "$separator" ]] && ! IFS= read -rn1 extra
+    else
+        IFS= read -r first && [[ -z "$first" ]] && ! IFS= read -rn1 extra
+    fi
+}
 source_bytes() {
-    local part sep="$root/bootstrap/line-feed" boundary= first used=0
+    local part boundary= used=0
+    # The optional native reader opens each source once and batches small
+    # files into 64 KiB writes. An invalid final byte cancels a short read.
+    if [[ -n "$reader" ]]; then
+        printf '%s\0' "${inputs[@]}" | "$reader" || {
+            printf '\0'
+            for part in "${inputs[@]}"; do
+                [[ -r "$part" ]] || { echo "Cannot read $part" >&2; return 66; }
+            done
+            echo 'Could not read all project sources' >&2
+            return 66
+        }
+        return 0
+    fi
     # The one-byte input is reused between units. Keep the streaming
     # fallback for minimal installations and very long argument lists.
     if [[ ${#inputs[@]} -gt 1 && -f "$sep" && -r "$sep" ]] &&
-       { IFS= read -r first && [[ -z "$first" ]] && ! IFS= read -rn1 first; } < "$sep"; then
+       valid_separator < "$sep"; then
         local -a batch=()
         for part in "${inputs[@]}"; do
             [[ "$part" != -* ]] || part="./$part"
@@ -102,7 +159,7 @@ source_bytes() {
     for part in "${inputs[@]}"; do
         printf '%s' "$boundary"
         cat < "$part" || { printf '\0'; return 66; }
-        boundary=$'\n'
+        boundary=$separator
     done
 }
 # The self-hosted compiler checks for possible Std references in memory.
@@ -130,8 +187,22 @@ if [[ "$action" == asm || ! -x "$native" ]]; then driver="$j0"; fi
 request() {
     if [[ "$driver" == "$j0" ]]; then cat < "$compiler"; printf '\0'; fi
     standard_header
-    printf '%s' "$1"
+    printf '%s%s' "$project" "$1"
     source_bytes
+}
+# Keep the joined line for protocol consumers and add the physical path.
+# No second read of the source files, even on a deferred error.
+diagnostic() {
+    local line pattern='^(Jalium line [0-9]+: )unit ([0-9]+):([0-9]+): (.*)$'
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line=${1-}$line
+        if [[ -n "$project" && "$line" =~ $pattern ]]; then
+            printf '%s:%s: %s%s\n' "${inputs[BASH_REMATCH[2]-1]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[1]}" "${BASH_REMATCH[4]}" >&2
+        else
+            printf '%s\n' "$line" >&2
+        fi
+        set --
+    done
 }
 case "$action" in
     run) if [[ ${1-} == --release ]]; then
@@ -141,7 +212,10 @@ case "$action" in
          fi
          command -v node >/dev/null || { echo 'jal run needs a Node Wasm host' >&2; exit 69; }
          exec node "$root/web/run.mjs" "$file" "$@" ;;
-    check) [[ $# -eq 0 ]] || usage; request '?' | "$driver" >&2; exit ;;
+    check) [[ $# -eq 0 ]] || usage
+           if [[ -n "$project" ]]; then request '?' | "$driver" | diagnostic
+           else request '?' | "$driver" >&2; fi
+           exit ;;
     eval) [[ $# -le 1 ]] || usage
           if [[ $# -eq 1 ]]; then
               { cat < "$file"; printf '\0'; cat < "$1"; } | "$j0"
@@ -222,7 +296,8 @@ save() {
     if [[ "$action" == build ]]; then
         case "$tag/$first" in
             l/$'\x7f'|a/$'\x7f'|w/M|v/M|m/$'\xcf'|d/$'\xcf'|s/$'\xcf'|b/|j/'#') ;;
-            *) copy_output "$first" >&2; return 65 ;;
+            *) if [[ -n "$project" ]]; then diagnostic "$first"; else copy_output "$first" >&2; fi
+               return 65 ;;
         esac
     fi
     copy_output "$first" final > "$dest"

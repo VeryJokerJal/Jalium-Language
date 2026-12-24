@@ -16,8 +16,8 @@ targets = [t for t in shared["TARGETS"] if t != "macos-system"]
 def library():
     patterns = [
         "stdlib/Std.UI.jalpkg", "stdlib/Std.UI.index.json", "stdlib/ui/*.jal",
-        "stdlib/unicode/LICENSE.txt", "jal", "jal.ps1", "bootstrap/io.ps1", "bootstrap/line-feed", "tools/pack-ui.mjs",
-        "tools/ui-package.mjs", "tools/ui-windows.mjs", "docs/stdlib-m17-windows.md", "tools/standard-package.mjs", "web/compiler.mjs",
+        "stdlib/unicode/LICENSE.txt", "jal", "jal.ps1", "bootstrap/io.ps1", "bootstrap/line-feed", "bootstrap/unit-separator", "tools/pack-ui.mjs",
+        "tools/ui-package.mjs", "tools/ui-windows.mjs", "tools/project.mjs", "docs/stdlib-m17-windows.md", "tools/standard-package.mjs", "web/compiler.mjs",
         "web/wasm-transport.mjs", "web/system.mjs", "docs/stdlib-m11.md", "docs/stdlib-m14.md", "bin/ui/verification/m14/edited-900.png",
         "examples/ui/postcard/main.jal", "tests/ui-controls.jal", "tests/ui-postcard.mjs", "tests/ui-atspi.py",
         "ui/layers.hpp", "docs/stdlib-m15.md", "examples/ui/prism/main.jal", "tests/ui-animation.jal",

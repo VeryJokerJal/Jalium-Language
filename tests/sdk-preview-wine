@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Exercise the native Windows binaries in a private Wine prefix. taskkill
+# targets only run.exe in this dedicated test prefix, not a desktop session.
+set -euo pipefail
+[[ $# == 1 ]] || { echo 'usage: tests/sdk-preview-wine SDK_DIRECTORY' >&2; exit 64; }
+kit=$(cd "$1" && pwd -P)
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+tmp=$(mktemp -d)
+wine=${WINE:-wine64}
+server=${WINESERVER:-wineserver}
+export WINEPREFIX="$tmp/prefix" WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
+cleanup() {
+    "$server" -k || true
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+cd "$tmp"
+mkdir "$WINEPREFIX"
+"$server" -p160
+"$wine" cmd /c ver
+jalium() { "$wine" "$kit/bin/jal.exe" "$@"; }
+cp -R "$root/examples/preview" Geometry
+file=Geometry/Geometry.jalproj
+src=Geometry/src/main.jal
+jalium check "$file"
+[[ $(jalium run "$file") == 42 ]]
+sed 's/height = 7/height = 9/' "$src" >edited
+sed 's/height = 9/height = missing/' edited >"$src"
+if jalium check "$file" 2>diag; then exit 1; fi
+grep 'main.jal:6:' diag
+cp edited "$src"
+[[ $(jalium run "$file") == 54 ]]
+jalium build "$file" --target wasm32 -o result.wasm
+echo 'main [i=0] = { i==0 => {print 1; next 1;} i==2 => 0; next 1; }' > "$src"
+timeout 40 "$wine" "$kit/bin/jal.exe" run "$file" >ready &
+pid=$!
+for i in $(seq 1 100); do
+    [[ -s ready ]] && break
+    sleep .1
+done
+[[ $(cat ready) == 1 ]]
+"$wine" taskkill /F /IM run.exe
+rc=0
+wait "$pid" || rc=$?
+[[ $rc != 124 ]]
+cp edited "$src"
+[[ $(jalium run "$file") == 54 ]]
+jalium build "$file" --target wasm32 -o reopened.wasm
+cmp result.wasm reopened.wasm
+sha256sum reopened.wasm
+echo 'ok  Wine x64, 42, diagnostic, 54, stop, rerun 54, matching output'

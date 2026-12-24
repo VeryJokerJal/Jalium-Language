@@ -1,0 +1,80 @@
+// IDs denote canonical manifest paths. Iterative DFS makes deep reference
+// chains independent of the host stack. Each project is scheduled once.
+order() [depth=0] = {
+    id=stack[depth];
+    when color[id]==0 {
+        do call(Host.enter,id,edit arg);
+        color[id] -> 1;
+    }
+    ref=call(Host.edge,(id<<16)|edge[depth],edit arg);
+    ref==0 => {
+        color[id] -> 2;
+        do call(Host.leave,id,edit arg);
+        depth==0 => 0;
+        next depth-1;
+    }
+    edge[depth] -> edge[depth]+1;
+    child=ref-1;
+    color[child]==2 => next depth;
+    color[child]==1 => call(Host.enter,child,edit arg);
+    stack[depth+1] -> child;
+    next depth+1;
+}
+loadProjects() [id=0] = {
+    id==call(Host.count,0,edit arg) => 0;
+    n=call(Host.readFile,id,edit manifest);
+    do parseManifest(n);
+    // A proposed migration is parsed by this exact same grammar.
+    call(Host.finish,id,edit arg)!=0 => next id;
+    next id+1;
+}
+jobs() [i=0] = {
+    units=call(Host.prepare,i,edit header);
+    units==0 => call(Host.commit,0,edit arg);
+    when header[0]!=0 {
+        do compile(units,header[0]);
+        options[0]==Command.run => call(Host.run,options[16:le32],edit arg);
+        do call(Host.complete,i,edit arg);
+    }
+    next i+1;
+}
+main = {
+    argc=call(Host.info,0,edit arg);
+    argc<2 => usage();
+    n=argument(1);
+    arg[0..n]=="sdk" => { do call(Host.components,0,edit arg); 0; }
+    argc==2 and arg[0..n]=="--version" => { print "Jalium SDK 0.9.0-rc.1"; 0; }
+    argc==2 and arg[0..n]=="targets" => {
+        print "macos-arm64 macos-x64 linux-arm64 linux-x64 windows-arm64 windows-x64 wasm32 macos-system macos-arm64-4k-test";
+        0;
+    }
+    argc==3 and arg[0..n]=="ui" and arg[0..argument(2)]=="targets" => {
+        print "macos-arm64 macos-x64 linux-arm64 linux-x64 windows-arm64 windows-x64 wasm32 android-arm64 android-x64 android-universal ios-arm64 ios-simulator-arm64";
+        0;
+    }
+    argc==2 and arg[0..n]=="--help" => {
+        print "jal new console|ui|library|test|workspace NAME [-o DIR]\njal add reference PROJECT LIBRARY [--type TYPE]\njal add package PROJECT FILE.jalpkg [--type TYPE]\njal add package PROJECT ID RANGE [--type TYPE]\njal remove package PROJECT ID\njal resolve PROJECT | jal upgrade PROJECT [ID [RANGE]]\njal source index DIR | jal source add NAME DIR_OR_HTTPS\njal source bind PROJECT PREFIX NAME | jal source unbind PROJECT PREFIX\njal restore PROJECT [--offline]\njal pack LIBRARY --id NAME --version X.Y.Z --kind source|portable|native [-o FILE.jalpkg]\njal inspect FILE.jalpkg [--target TARGET]\njal extract FILE.jalpkg -o DIR [--target TARGET]\njal assets PROJECT -o DIR --target TARGET\njal workspace add WORKSPACE PROJECT\njal check|sources|graph|restore INPUT\njal test INPUT [--release]\njal run INPUT [--release] [-- ARG ...]\njal build INPUT [-o OUTPUT] [--target TARGET] [--release] [--replace] [--watch]\njal ui check|build INPUT ...\njal ui package PROJECT --target TARGET --format FORMAT -o NEW_OUTPUT [--sign IDENTITY] [--release]\n  Windows: exe zip msi msix | macOS: app zip dmg pkg | Linux: appimage tar.gz deb rpm | Web: html site pwa\n  Android: apk aab --sign KEY.pem | iOS: jalios simulator development ipa [--profile FILE --sign IDENTITY]\njal ui targets\njal ui desktop PROJECT [--app NEW.app]\njal registry connect NAME HTTPS | jal registry sync [--source NAME]\njal register EMAIL PREFIX | jal login EMAIL | jal verify EMAIL | jal logout\njal publish FILE.jalpkg | jal search [TERM] | jal registry help\njal sdk list|verify|remove android|ios\njal sdk install android|ios FILE_OR_HTTPS [--offline]\njal targets";
+        0;
+    }
+    arg[0..n]=="registry" or arg[0..n]=="publish" or arg[0..n]=="search" or
+        arg[0..n]=="register" or arg[0..n]=="login" or arg[0..n]=="logout" or arg[0..n]=="verify" => {
+        do call(Host.registry,0,edit arg);
+        0;
+    }
+    management=arg[0..n]=="add" or arg[0..n]=="remove" or arg[0..n]=="source" or
+        arg[0..n]=="upgrade" or arg[0..n]=="update";
+    count={
+        management and argc>3 and arg[0..argument(argc-1)]=="--offline" => {
+            options[15] -> 1;
+            argc-1;
+        }
+        argc;
+    };
+    input=command(count);
+    when call(Host.open,input,edit options)!=0 {
+        do loadProjects();
+        do order();
+    }
+    do call(Host.plan,0,edit arg);
+    jobs();
+}

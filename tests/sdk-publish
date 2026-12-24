@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Use only the installed CLI in an empty PATH. OS inspection tools below
+# belong to the harness. No registry, signing credentials or user state.
+set -euo pipefail
+export LC_ALL=C
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+kit=$(cd "$1" && pwd -P)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+cp -R "$kit" sdk
+cp -R "$root/examples/ui/catalogue" "控件 目录"
+app="控件 目录/Catalogue.jalproj"
+jal() { /usr/bin/env -i HOME="$tmp" JALIUM_OFFLINE=1 PATH="$tmp/no-tools" "$tmp/sdk/bin/jal" "$@"; }
+expectFailure() {
+    if jal ui package "$@" >out 2>err; then echo "unexpected success $*"; exit 1; fi
+    [[ -s err ]]
+}
+test "$(jal sources "$app" |wc -l |tr -d ' ')" = 19
+jal new ui Demo
+jal check Demo/Demo.jalproj
+jal build Demo/Demo.jalproj --target wasm32 -o demo.wasm
+jal ui package Demo/Demo.jalproj --target wasm32 -o demo.html
+test -s demo.html
+for target in windows-x64 windows-arm64 macos-arm64 macos-x64 linux-arm64 linux-x64 wasm32; do
+    case "$target" in
+        windows-*) formats="exe zip msi msix" ;;
+        macos-*) formats="app zip pkg dmg" ;;
+        linux-*) formats="appimage tar.gz deb rpm" ;;
+        wasm32) formats="html site pwa" ;;
+    esac
+    mkdir "$target"
+    for format in $formats; do
+        out="$target/Catalogue.$format"
+        jal ui package "$app" --release --target "$target" --format "$format" -o "$out" >log
+        [[ -s "$out" || -d "$out" ]]
+        case "$format" in
+            app) test -x "$out/Contents/MacOS/metal"; test -x "$out/Contents/MacOS/scene" ;;
+            exe) [[ $(head -c 2 "$out") == MZ ]] ;;
+            appimage) test -x "$out"; [[ $(dd if="$out" bs=1 skip=8 count=2 2>/dev/null) == AI ]] ;;
+            tar.gz) tar tzf "$out" |grep 'Catalogue/controls.so' >/dev/null ;;
+            rpm) [[ $(od -An -tx1 -N4 "$out"|tr -d ' ') == edabeedb ]] ;;
+            dmg) [[ $(tail -c 512 "$out" |head -c 4) == koly ]] ;;
+            pkg) [[ $(head -c 4 "$out") == xar! ]] ;;
+            msi) [[ $(od -An -tx1 -N4 "$out"|tr -d ' ') == d0cf11e0 ]] ;;
+            deb) [[ $(head -c 7 "$out") == '!<arch>' ]] ;;
+            msix|zip) [[ $(head -c 2 "$out") == PK ]] ;;
+            html) grep -q 'const assets=' "$out"; ! grep -q 'fetch(' "$out" ;;
+            site) test -s "$out/scene.wasm"; test ! -e "$out/sw.js" ;;
+            pwa) test -s "$out/sw.js"; test -s "$out/app.webmanifest"; test -s "$out/icon-192.png" ;;
+        esac
+    done
+    echo "ok  $target $formats"
+done
+cp wasm32/Catalogue.html saved
+expectFailure "$app" --target wasm32 -o wasm32/Catalogue.html
+cmp saved wasm32/Catalogue.html
+expectFailure "$app" --target wasm32 --format msi -o wrong
+test ! -e wrong
+expectFailure "$app" --target windows-x64 --format msix --sign unknown -o unsigned.msix
+test ! -e unsigned.msix
+cp "$app" before
+sed 's/version "1.0.0"/version "bad"/' before >"$app"
+expectFailure "$app" --target windows-x64 -o version.exe
+test ! -e version.exe
+sed 's/version "1.0.0"/icon "..\/icon.png"/' before >"$app"
+expectFailure "$app" --target wasm32 -o unsafe.html
+test ! -e unsafe.html
+sed 's/version "1.0.0"/icon "icon.png"/' before >"$app"
+cp "$root/sdk/publish/runtime/icon.png" "控件 目录/icon.png"
+jal ui package "$app" --target wasm32 --release -o custom.html
+cmp saved custom.html
+echo damaged >"控件 目录/icon.png"
+expectFailure "$app" --target wasm32 -o damaged.html
+test ! -e damaged.html
+cp before "$app"
+jal new library Support
+jal pack Support/Support.jalproj --id Demo.Support --kind portable --version 1.0.0 -o library.jalpkg
+jal add package "$app" library.jalpkg
+cp '控件 目录/Catalogue.jal.lock' frozen
+jal ui package "$app" --target wasm32 -o locked.html
+cmp frozen '控件 目录/Catalogue.jal.lock'
+sed 's/1.0.0/2.0.0/g' frozen >'控件 目录/Catalogue.jal.lock'
+expectFailure "$app" --target wasm32 -o stale.html
+test ! -e stale.html
+cp frozen '控件 目录/Catalogue.jal.lock'
+printf X | dd of=sdk/stdlib/Publish.jalpack bs=1 seek=0 conv=notrunc 2>/dev/null
+expectFailure "$app" --target wasm32 -o corrupt.html
+grep -Eq 'icon.png|damaged core' err
+test ! -e corrupt.html
+test -z "$(find . -name '.jal-publish-*')"
+echo "ok  new ui, metadata, no overwrite, signing failure, target checks, icons, frozen lock and component integrity"

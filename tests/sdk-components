@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Disposable SDK home. A temporary Android test credential must be supplied.
+set -euo pipefail
+[[ $# == 4 ]] || { echo 'usage: tests/sdk-components STANDARD OFFLINE COMPONENTS TEST_ONLY.pem' >&2; exit 64; }
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+std=$(cd "$1" && pwd -P)
+full=$(cd "$2" && pwd -P)
+packs=$(cd "$3" && pwd -P)
+t=$(mktemp -d)
+trap 'rm -rf "$t"' EXIT
+cp "$4" "$t/key.pem"
+cp -R "$root/examples/ui/catalogue" "$t/Catalogue"
+cd "$t"
+export HOME=$t JALIUM_SDK_STATE="$t/state" JALIUM_OFFLINE=1
+run() { PATH=$t/no-tools "$std/bin/jal" "$@"; }
+other() { PATH=$t/no-tools "$full/bin/jal" "$@"; }
+reject() {
+    if "$@" >error 2>&1;then echo "expected refusal: $*" >&2;exit 1;fi
+    [[ -s error && ! -e blocked.apk ]]
+    head -1 error
+}
+run sdk verify
+other sdk verify
+run sdk list | grep '^android available '
+other sdk list | grep '^android included '
+run new console Demo
+run new library Utils
+mkdir feed
+run pack Utils/Utils.jalproj --kind source --id Acme.Utils --version 1.0.0 -o feed/Acme.Utils-1.0.0.jalpkg
+run source index feed
+run source add official feed
+run add package Demo/Demo.jalproj Acme.Utils 1.x
+snapshot(){ cksum key.pem Catalogue/*.* Demo/Demo.jalproj Demo/Demo.jal.lock; }
+snapshot >original
+args=(ui package Catalogue/Catalogue.jalproj --target android-universal --release --offline --format apk)
+reject run "${args[@]}" --sign key.pem -o blocked.apk
+reject run sdk install android "$packs/ios.jalpack"
+reject run sdk install android https://localhost:1/unused
+for name in ios android; do
+    run sdk install "$name" "$packs/$name.jalpack" --offline
+    run sdk install "$name" "$packs/$name.jalpack" --offline
+    [[ $(find state -name "$name.jalpack" | wc -l) -eq 1 ]]
+done
+run sdk list | grep '^android installed '
+cache=$(find state -name android.jalpack)
+head -c 250 "$packs/android.jalpack" >partial
+reject run sdk install android partial
+cmp "$cache" "$packs/android.jalpack"
+reject run "${args[@]}" --sign missing.pem -o blocked.apk
+printf 'bad!' | dd of="$cache" conv=notrunc 2>/dev/null
+run sdk list | grep '^android damaged '
+reject run "${args[@]}" --sign key.pem -o blocked.apk
+run sdk install android "$packs/android.jalpack" --offline
+run "${args[@]}" --sign key.pem -o repaired.apk
+other "${args[@]}" --sign key.pem -o complete.apk
+cmp repaired.apk complete.apk
+for name in android ios; do
+    run sdk remove "$name"
+    run sdk remove "$name"
+    run sdk list | grep "^$name available "
+done
+reject run "${args[@]}" --sign key.pem -o blocked.apk
+run ui package Catalogue/Catalogue.jalproj --target ios-arm64 --format jalios --release --offline -o export.jalios
+other ui package Catalogue/Catalogue.jalproj --target ios-arm64 --format jalios --release --offline -o full.jalios
+cmp export.jalios full.jalios
+run sdk verify
+snapshot | cmp - original
+echo 'ok  duplicate install/remove, corruption and repair, missing key, same APK and handoff, preserved project, lock and key'

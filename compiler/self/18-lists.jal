@@ -16,7 +16,7 @@ defineList() = {
     };
     type = { token() == ':' => parameterKind(); 0; };
     index = bufferCount();
-    index >= 32 or capacity() > 67108860 => failTooLarge();
+    index >= 32 or capacity() > Layout.dataLimit-4 => failTooLarge();
     mem[1140:le32] -> mem[1140:le32] | (1 << index);
     mem[1920 + 4 * index:le32] -> capacity();
     head = capacity() + 4;
@@ -35,7 +35,14 @@ placeLists() = {
     mem[1148:le32] -> capacity();
     count := 0;
     each i < bufferCount() { when automatic(i) { count -> count + 1; } }
-    budget = (Layout.addressSpace - capacity()) / count;
+    // Preserve existing .limit values. A large explicit arena can still
+    // contain automatic lists without reserving the full native limit.
+    available = {
+        capacity() < Layout.addressSpace => Layout.addressSpace - capacity();
+        Layout.dataLimit - capacity() < Layout.addressSpace => Layout.dataLimit - capacity();
+        Layout.addressSpace;
+    };
+    budget = available / count;
     each i < bufferCount() {
         when automatic(i) {
             width = stride(i);

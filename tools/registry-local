@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Isolated loopback host. Never imports a CA, opens a public port or sends mail.
+set -euo pipefail
+umask 077
+[[ $# -le 3 ]] || { echo "usage: tools/registry-local [PRIVATE_DIRECTORY [PORT [REVIEWER_EMAIL]]]" >&2; exit 64; }
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+lab=${1:-$(mktemp -d "${TMPDIR:-/tmp}/jal-registry.XXXXXXXX")}
+port=${2:-7443}
+reviewer=${3:-review@test.invalid}
+case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) kit=macos-arm64 ;;
+    Darwin/x86_64) kit=macos-x64 ;;
+    Linux/aarch64|Linux/arm64) kit=linux-arm64 ;;
+    Linux/x86_64) kit=linux-x64 ;;
+    *) echo "Use a macOS or Linux development host." >&2; exit 69 ;;
+esac
+cli=${JALIUM_REGISTRY_CLI:-$root/bin/sdk/$kit/bin/jal}
+[[ -x "$cli" ]] || { echo "Set JALIUM_REGISTRY_CLI to the native jal executable." >&2; exit 69; }
+host=${JALIUM_REGISTRY_HOST:-$root/bin/releases/Jalium-SDK-0.5.0-preview.1-registry/$kit/Jalium.Registry}
+if [[ -x "$host" ]]; then
+    command=("$host")
+else
+    dll="$root/registry/bin/Release/net10.0/Jalium.Registry.dll"
+    [[ -f "$dll" ]] || { echo "Run dotnet build registry -c Release or set JALIUM_REGISTRY_HOST." >&2; exit 69; }
+    command=(dotnet "$dll")
+fi
+mkdir -p "$lab"
+if [[ -L "$lab" || ! -O "$lab" || -z $(find "$lab" -prune -perm 0700 -print) ]]; then
+    echo "Use a private directory owned by your account with permissions 0700." >&2
+    exit 73
+fi
+lab=$(cd "$lab" && pwd -P)
+if [[ ! -e "$lab/cert.pem" && ! -e "$lab/key.pem" ]]; then
+    cat >"$lab/openssl.cnf" <<'EOF'
+[req]
+prompt=no
+distinguished_name=dn
+x509_extensions=ext
+[dn]
+CN=localhost
+[ext]
+subjectAltName=DNS:localhost,IP:127.0.0.1
+basicConstraints=critical,CA:TRUE
+EOF
+    openssl req -x509 -newkey rsa:2048 -nodes -days 7 -config "$lab/openssl.cnf" \
+        -keyout "$lab/key.pem" -out "$lab/cert.pem" 2>"$lab/openssl.log" || { cat "$lab/openssl.log" >&2; exit 1; }
+fi
+openssl x509 -in "$lab/cert.pem" -checkend 0 -noout >/dev/null || { echo "Expired test certificate. Use a new test directory." >&2; exit 65; }
+printf 'Isolated registry directory: %s\nTest mailbox: %s/data/mail\n' "$lab" "$lab" >&2
+exec "${command[@]}" "$port" "$lab/data" "$lab/cert.pem" "$lab/key.pem" "$cli" "$reviewer"

@@ -1,0 +1,268 @@
+// Commands and the project language run in the same native Jalium image.
+// Only the platform adapter has access to the file system and processes.
+extern sdk(op,index,edit bytes:[u8]):u32;
+module Host {
+    info=0; argument=1; compile=6; run=8; error=9;
+    create=10; open=11; count=12; readFile=13; emit=14; syntax=15;
+    finish=16; edge=17; enter=18; leave=19; plan=20; prepare=21;
+    complete=22; commit=23; registry=24; components=25; interop=26;
+    failed=0x80000000;
+}
+module Command {
+    check=1; build=2; run=3; test=4; sources=5; restore=6;
+    reference=7; member=8; graph=9;
+    pack=10; inspect=11; extract=12; assets=13; package=14;
+    resolve=15; upgrade=16; remove=17; bind=18; unbind=19; register=20; index=21; distribute=22; desktop=23;
+}
+buffer arg[65536];
+buffer manifest[4194304];
+buffer header[32];
+buffer options[32];
+buffer message[2048];
+buffer color[4096];
+buffer stack[4096]:u32;
+buffer edge[4096]:u32;
+cursor := 0;
+limit := 0;
+call(op,n,edit data:[u8]) = {
+    result=sdk(op,n,edit data);
+    result>=Host.failed => stop result & 255;
+    result;
+}
+error(reason:[u8],status) = {
+    copy reason into message[0];
+    do call(Host.error,0,edit message[0..reason.size]);
+    stop status;
+}
+usage() = error("usage: jal build PROJECT [--ffi|--object|--shared] [--link FILE] [--header FILE] [--cxx] -o NEW_FILE\n       jal run PROJECT --ffi [--link FILE] [--release] [-- ARGS]\n       jal new console|ui|library|test|workspace NAME [-o DIR]\n       jal add reference PROJECT LIBRARY [--type console|library|test]\n       jal add package PROJECT FILE.jalpkg [--type TYPE]\n       jal add package PROJECT ID RANGE [--type TYPE]\n       jal remove package PROJECT ID\n       jal resolve PROJECT | jal upgrade PROJECT [ID [RANGE]]\n       jal source index DIR | jal source add NAME DIR_OR_HTTPS\n       jal source bind PROJECT PREFIX NAME | jal source unbind PROJECT PREFIX\n       jal restore PROJECT [--offline]\n       jal pack LIBRARY --id NAME --version X.Y.Z --kind source|portable|native [-o FILE.jalpkg]\n       jal inspect FILE.jalpkg [--target TARGET]\n       jal extract FILE.jalpkg -o DIR [--target TARGET]\n       jal assets PROJECT -o DIR --target TARGET\n       jal workspace add WORKSPACE PROJECT\n       jal [ui] check|build INPUT [-o OUTPUT] [--target TARGET] [--release] [--replace] [--watch]\n       jal ui package PROJECT --target TARGET [--format FORMAT] -o NEW_OUTPUT [--sign IDENTITY]\n       jal ui desktop PROJECT [--app NEW.app]\n       jal run INPUT [--release] [-- ARG ...]\n       jal test|sources|graph|restore INPUT\n       jal registry help | jal register EMAIL PREFIX | jal login EMAIL | jal verify EMAIL\n       jal publish FILE.jalpkg | jal search [TERM] | jal logout | jal targets | --version",64);
+argument(i) = call(Host.argument,i,edit arg);
+target(t:[u8]) = {
+    t=="macos-arm64" => 'm';
+    t=="macos-x64" => 'd';
+    t=="linux-arm64" => 'a';
+    t=="linux-x64" => 'l';
+    t=="windows-arm64" => 'v';
+    t=="windows-x64" => 'w';
+    t=="wasm32" => 'b';
+    t=="macos-system" => 'j';
+    t=="macos-arm64-4k-test" => 's';
+    0;
+}
+digits(n,at) = {
+    pos={ n>=10 => digits(n/10,at); at; };
+    header[pos] -> '0'+n%10;
+    pos+1;
+}
+
+templateKind(i) = {
+    n=argument(i);
+    arg[0..n]=="console" => 1;
+    arg[0..n]=="library" => 2;
+    arg[0..n]=="test" => 3;
+    arg[0..n]=="workspace" => 4;
+    arg[0..n]=="ui" => 5;
+    usage();
+}
+command(argc) = {
+    n=argument(1);
+    arg[0..n]=="new" => {
+        argc!=4 and argc!=6 => usage();
+        options[0] -> templateKind(2);
+        when argc==6 {
+            arg[0..argument(4)]!="-o" => usage();
+            options[4:le32] -> 5;
+        }
+        do call(Host.create,3,edit options);
+        stop 0;
+    }
+    arg[0..n]=="workspace" => {
+        argc!=5 or arg[0..argument(2)]!="add" => usage();
+        options[0] -> Command.member;
+        options[8:le32] -> 4;
+        3;
+    }
+    arg[0..n]=="source" => {
+        argc<4 => usage();
+        sub=argument(2);
+        action={
+            arg[0..sub]=="add" and argc==5 => Command.register;
+            arg[0..sub]=="index" and argc==4 => Command.index;
+            arg[0..sub]=="bind" and argc==6 => Command.bind;
+            arg[0..sub]=="unbind" and argc==5 => Command.unbind;
+            usage();
+        };
+        options[0] -> action;
+        when argc>=5 { options[8:le32] -> 4; }
+        when argc==6 { options[24:le32] -> 5; }
+        3;
+    }
+    arg[0..n]=="remove" => {
+        argc!=5 or arg[0..argument(2)]!="package" => usage();
+        options[0] -> Command.remove;
+        options[8:le32] -> 4;
+        3;
+    }
+    arg[0..n]=="upgrade" or arg[0..n]=="update" => {
+        argc<3 or argc>5 => usage();
+        options[0] -> Command.upgrade;
+        when argc>=4 { options[20:le32] -> 3; }
+        when argc==5 { options[24:le32] -> 4; options[8:le32] -> 3; }
+        2;
+    }
+    arg[0..n]=="add" => {
+        argc<5 => usage();
+        len=argument(2);
+        modeFirst=arg[0..len]=="reference" or arg[0..len]=="package";
+        mode={ modeFirst => 2; 3; };
+        count=argument(mode);
+        pkg=arg[0..count]=="package";
+        ranged=pkg and (argc==6 or argc==8);
+        !pkg and arg[0..count]!="reference" or !ranged and argc!=5 and argc!=7 => usage();
+        when ranged { options[24:le32] -> 5; }
+        when argc>=7 {
+            arg[0..argument(argc-2)]!="--type" => usage();
+            choice=templateKind(argc-1);
+            choice==4 => usage();
+            options[12] -> choice;
+        }
+        adding={ pkg => Command.package; Command.reference; };
+        options[0] -> adding;
+        options[8:le32] -> 4;
+        5-mode;
+    }
+    ui={ arg[0..n]=="ui" => 1; 0; };
+    input=2+ui;
+    argc<=input => usage();
+    len=argument(1+ui);
+    op={
+        arg[0..len]=="check" => Command.check;
+        arg[0..len]=="build" => Command.build;
+        ui!=0 and arg[0..len]=="package" => Command.distribute;
+        ui!=0 and arg[0..len]=="desktop" => Command.desktop;
+        ui!=0 => usage();
+        arg[0..len]=="run" => Command.run;
+        arg[0..len]=="test" => Command.test;
+        arg[0..len]=="sources" => Command.sources;
+        arg[0..len]=="graph" => Command.graph;
+        arg[0..len]=="restore" => Command.restore;
+        arg[0..len]=="resolve" => Command.resolve;
+        arg[0..len]=="pack" => Command.pack;
+        arg[0..len]=="inspect" => Command.inspect;
+        arg[0..len]=="extract" => Command.extract;
+        arg[0..len]=="assets" => Command.assets;
+        usage();
+    };
+    options[0] -> op;
+    options[1] -> ui;
+    packaging=op==Command.distribute or op==Command.desktop;
+    when op==Command.desktop { options[2] -> 1; }
+    args [i=input+1] = {
+        i==argc => i;
+        length=argument(i);
+        op==Command.run and arg[0..length]=="--" => i+1;
+        ui==0 and (op==Command.build or op==Command.run) and
+            (arg[0..length]=="--ffi" or arg[0..length]=="--cxx" or arg[0..length]=="--link" or
+            (op==Command.build and (arg[0..length]=="--object" or arg[0..length]=="--shared" or arg[0..length]=="--header"))) => {
+            used=call(Host.interop,i,edit arg);
+            next i+used;
+        }
+        arg[0..length]=="--offline" and options[15]==0 => {
+            options[15] -> 1;
+            next i+1;
+        }
+        op==Command.build and arg[0..length]=="--watch" and options[13]==0 => {
+            options[13] -> 1;
+            next i+1;
+        }
+        (op==Command.build or op==Command.run or op==Command.test or op==Command.distribute) and arg[0..length]=="--release" and options[2]==0 => {
+            options[2] -> 1;
+            next i+1;
+        }
+        op==Command.build and arg[0..length]=="--replace" and options[3]==0 => {
+            options[3] -> 1;
+            next i+1;
+        }
+        i+1>=argc => usage();
+        op==Command.pack and arg[0..length]=="--id" and options[20:le32]==0 => {
+            options[20:le32] -> i+1;
+            next i+2;
+        }
+        op==Command.pack and arg[0..length]=="--version" and options[24:le32]==0 => {
+            options[24:le32] -> i+1;
+            next i+2;
+        }
+        op==Command.pack and arg[0..length]=="--kind" and options[28:le32]==0 => {
+            options[28:le32] -> i+1;
+            next i+2;
+        }
+        (op==Command.inspect or op==Command.extract or op==Command.assets) and arg[0..length]=="--target" and options[20:le32]==0 => {
+            options[20:le32] -> i+1;
+            next i+2;
+        }
+        op==Command.distribute and arg[0..length]=="--format" and options[20:le32]==0 => {
+            options[20:le32] -> i+1;
+            next i+2;
+        }
+        op==Command.distribute and arg[0..length]=="--profile" and options[24:le32]==0 => {
+            options[24:le32] -> i+1;
+            next i+2;
+        }
+        packaging and arg[0..length]=="--sign" and options[28:le32]==0 => {
+            options[28:le32] -> i+1;
+            next i+2;
+        }
+        op==Command.desktop and arg[0..length]=="--app" and options[4:le32]==0 => {
+            options[4:le32] -> i+1;
+            next i+2;
+        }
+        op!=Command.distribute and op!=Command.build and op!=Command.extract and op!=Command.assets and op!=Command.pack => usage();
+        arg[0..length]=="-o" and options[4:le32]==0 => {
+            options[4:le32] -> i+1;
+            next i+2;
+        }
+        (op==Command.build or op==Command.distribute) and arg[0..length]=="--target" and options[14]==0 => {
+            count=argument(i+1);
+            chosen={
+                op==Command.distribute and arg[0..count]=="android-arm64" => 'A';
+                op==Command.distribute and arg[0..count]=="android-x64" => 'X';
+                op==Command.distribute and arg[0..count]=="android-universal" => 'U';
+                op==Command.distribute and arg[0..count]=="ios-arm64" => 'I';
+                op==Command.distribute and arg[0..count]=="ios-simulator-arm64" => 'S';
+                target(arg[0..count]);
+            };
+            chosen==0 => error("unknown target, see jal targets",64);
+            options[14] -> chosen;
+            next i+2;
+        }
+        usage();
+    };
+    options[2]!=0 and options[13]!=0 => error("--watch requires a development build",64);
+    options[16:le32] -> args;
+    goal={
+        op==Command.run or op==Command.test => call(Host.info,2,edit arg);
+        !packaging and op!=Command.build => '?';
+        options[14]!=0 => options[14];
+        call(Host.info,1,edit arg);
+    };
+    when goal=='A' or goal=='X' or goal=='U' or goal=='I' or goal=='S' { options[2] -> 1; }
+    options[14] -> goal;
+    input;
+}
+compile(units,goal) = {
+    first={
+        units==1 => 0;
+        header[0] -> 'P';
+        end=digits(units,1);
+        header[end] -> 10;
+        own=header[16:le32];
+        own==0 or own==units => end+1;
+        header[0] -> 'K';
+        last=digits(own,end+1);
+        header[last] -> 10;
+        last+1;
+    };
+    release={ goal=='?' or goal=='L' => 0; options[2]; };
+    when release==1 { header[first] -> 'R'; }
+    header[first+release] -> goal;
+    call(Host.compile,header[20],edit header[0..first+release+1]);
+}

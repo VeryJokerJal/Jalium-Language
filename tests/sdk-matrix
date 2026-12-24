@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Clean per-run home, project, package state and output. On Windows use
+# the installed EXE in a disposable Wine prefix prepared by sdk-windows.
+set -euo pipefail
+[[ $# == 3 ]] || { echo "usage: tests/sdk-matrix CLI QA.pem NEW_FOLDER" >&2;exit 64; }
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+cli=$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")
+key=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
+mkdir "$3"
+out=$(cd "$3" && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cp -R "$root/examples/ui/catalogue" "$work/Catalogue"
+cd "$work"
+export HOME="$work" JALIUM_SDK_STATE="$work/state" JALIUM_OFFLINE=1
+run() { PATH="$work/no-tools" "$cli" "$@"; }
+if [[ $cli == *.exe ]]; then
+    run() { "$WINE" "$cli" "$@"; }
+    key="Z:$key"
+fi
+run --version
+run sdk verify
+run sdk list
+mkdir output
+while IFS=/ read -r target format; do
+    result="output/$target.$format"
+    args=(ui package Catalogue/Catalogue.jalproj --target "$target" --format "$format" --release --offline -o "$result")
+    if [[ $target == android-* ]]; then args+=(--sign "$key"); fi
+    run "${args[@]}"
+    [[ -s "$result" || -s "$result/scene.wasm" ]]
+done < "$root/tests/sdk-matrix.txt"
+cp -R output/. "$out/"
+echo 'ok  32 exports from installed SDK'

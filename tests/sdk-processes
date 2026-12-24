@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# macOS negative permission test. Run on a disposable copy of the sources.
+# Platform tools and the compiler run normally. Forbid interpreter launch
+# even by absolute path, including paths picked by system packaging tools.
+set -euo pipefail
+[[ $# == 2 ]] || { echo 'usage: tests/sdk-processes SDK_DIRECTORY QA_ONLY.pem' >&2;exit 64; }
+[[ $(uname -s) == Darwin && -x /usr/bin/sandbox-exec ]] || exit 69
+kit=$(cd "$1" && pwd -P)
+key=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+cd "$repo"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+export JALIUM_SDK_STATE=$tmp/state JALIUM_OFFLINE=1
+cat >"$tmp/profile" <<'END'
+(version 1)
+(allow default)
+(deny process-exec (regex #"(?i)/(node(js)?|python(w)?[0-9.]*)$"))
+END
+guard(){ /usr/bin/sandbox-exec -f "$tmp/profile" "$@"; }
+for probe in node python3;do
+    cp /usr/bin/true "$tmp/$probe"
+    if guard "$tmp/$probe";then echo "missing restriction for $probe" >&2;exit 1;fi
+done
+echo 'ok  both executable-name probes refused'
+cli(){ guard "$kit/bin/jal" "$@"; }
+cli sdk verify
+cli check examples/geometry/app.jalproj
+[[ $(cli run examples/geometry/app.jalproj) == 42 ]]
+cli build examples/geometry/app.jalproj --target wasm32 -o "$tmp/geometry.wasm"
+[[ $(cli run examples/interop/call.jal --ffi --link examples/interop/sum.c --link examples/interop/scale.cpp) == 42 ]]
+cli ui package examples/ui/catalogue/Catalogue.jalproj --target android-arm64 --format apk --sign "$key" --offline -o "$tmp/test.apk"
+cli ui package examples/ui/catalogue/Catalogue.jalproj --target macos-arm64 --format zip --offline -o "$tmp/test.zip"
+echo 'ok  CLI, check, build, run, FFI, Android signing and Mac packaging'
+# Release from an isolated copy to avoid replacing release media.
+mkdir "$tmp/tree"
+cp -R bootstrap compiler tools sdk stdlib runtime examples ui web docs "$tmp/tree/"
+cd "$tmp/tree"
+guard ./bootstrap/sdk
+guard tools/release-sdk bin/sdk/macos-arm64
+for e in standard offline; do
+    cmp bin/sdk/macos-arm64/bin/jal "$kit/bin/jal"
+    guard /usr/sbin/pkgutil --expand-full bin/releases/*-installers/*-$e-macos-arm64.pkg "$tmp/$e"
+    guard "$tmp/$e/sdk.pkg/Payload/usr/local/share/jalium/bin/jal" sdk verify
+done
+echo 'ok  fresh bootstrap, both PKGs, extracted payloads, no Node or Python execution allowed'

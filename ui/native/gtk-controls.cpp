@@ -261,6 +261,8 @@ void Session::update(U kind,U id,U y,const std::string& text){
                 g_signal_connect(w,"clicked",G_CALLBACK(activate),this);
             }else{
                 w=gtk_label_new("");
+                // Decorative labels may overlap a text field (e.g. a placeholder).
+                gtk_widget_set_can_target(w,FALSE);
                 gtk_label_set_ellipsize(GTK_LABEL(w),PANGO_ELLIPSIZE_END);
                 gtk_label_set_xalign(GTK_LABEL(w),c.flags&8?.5f:0.f);
             }
@@ -401,6 +403,21 @@ extern "C" int jalControls(ui::Scene* scene,bool verify,const char* folder){
             if(s.scene->app.state!=1)s.result=1;
             s.update(3);
             if(s.scene->app.state)s.result=1;
+        }else if(s.items.count(5)&&s.previous.at(5).name=="搜索控件"){
+            auto field=s.items.at(5);
+            if(!GTK_IS_EDITABLE(field)||gtk_accessible_get_accessible_role(GTK_ACCESSIBLE(field))!=GTK_ACCESSIBLE_ROLE_TEXT_BOX)
+                s.result=1;
+            else{
+                gtk_widget_grab_focus(field);
+                gtk_editable_set_text(GTK_EDITABLE(field),"Calendar");
+                if(!s.items.count(30)||s.previous.at(30).name!="Calendar"||!GTK_IS_BUTTON(s.items.at(30)))s.result=1;
+                else{
+                    gtk_widget_child_focus(s.window,GTK_DIR_TAB_FORWARD);
+                    if(!gtk_window_get_focus(GTK_WINDOW(s.window)))s.result=1;
+                    g_signal_emit_by_name(s.items.at(30),"clicked");
+                    if(!s.items.count(9)||s.previous.at(9).name!="Calendar")s.result=1;
+                }
+            }
         }else if(s.items.count(32)&&s.items.count(22)){
             g_signal_emit_by_name(s.items.at(21),"clicked");
             if(!s.texture||s.scene->app.state!=65)s.result=1;

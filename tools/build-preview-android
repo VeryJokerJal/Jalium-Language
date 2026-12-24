@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Compile the Android editor. An ephemeral debug certificate is used by
+# default. For repeatable upgrades supply a private JALIUM_KEYSTORE.
+set -euo pipefail
+[[ $# == 2 ]] || { echo "usage: tools/build-preview-android PREVIEW_DIR NEW_APK" >&2; exit 64; }
+input=$(cd "$1" && pwd -P)
+out=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
+[[ ! -e "$out" ]] || exit 73
+src=$(cd "$(dirname "$0")/../sdk/preview" && pwd -P)
+tools="${JALIUM_BUILD_TOOLS:-$ANDROID_HOME/build-tools/36.0.0}"
+jar="$ANDROID_HOME/platforms/${JALIUM_ANDROID_PLATFORM:-android-36}/android.jar"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+mkdir assets classes
+cp -R "$input/engine.html" "$input/SDK.json" "$input/LICENSES.txt" "$input/Geometry" "$input/UNICODE-LICENSE.txt" assets/
+"$tools/aapt2" link -I "$jar" --manifest "$src/AndroidManifest.xml" -A assets -o base.apk
+javac -encoding UTF-8 --release 11 -classpath "$jar" -d classes "$src/Editor.java"
+"$tools/d8" --min-api 26 --lib "$jar" --output . classes/org/jalium/preview/*.class
+jar uf base.apk classes.dex
+"$tools/zipalign" -f 4 base.apk aligned.apk
+if [[ -z ${JALIUM_KEYSTORE:-} ]]; then
+    export JALIUM_STORE_PASS=android JALIUM_KEYSTORE=test.p12 JALIUM_KEY_ALIAS=jalium
+    keytool -genkeypair -keyalg RSA -keysize 2048 -storepass:env JALIUM_STORE_PASS \
+      -alias jalium -keystore test.p12 -validity 365 -dname "CN=Jalium local preview"
+fi
+"$tools/apksigner" sign --v4-signing-enabled false --ks "$JALIUM_KEYSTORE" \
+  --ks-key-alias "${JALIUM_KEY_ALIAS:-jalium}" --ks-pass env:JALIUM_STORE_PASS --out "$out" aligned.apk
+"$tools/apksigner" verify "$out"

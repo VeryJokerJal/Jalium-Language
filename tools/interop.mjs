@@ -5,7 +5,8 @@ import {tmpdir} from "node:os"
 import {basename,dirname,join,resolve} from "node:path"
 import {fileURLToPath} from "node:url"
 import {spawnSync} from "node:child_process"
-import {joinSources,mayUseStandard,projectPaths,standardHeader,targets} from "../web/compiler.mjs"
+import {mayUseStandard,projectDiagnostic,standardHeader,targets} from "../web/compiler.mjs"
+import {readProject} from "./project.mjs"
 import {runImage} from "./pipe.mjs"
 import {adapter,header,readModule} from "./c-abi.mjs"
 
@@ -20,26 +21,14 @@ const triples = {
 function fail(message,status=64) {
   throw Object.assign(Error(message),{status})
 }
-function source(file) {
-  if (fs.statSync(file).isDirectory()) {
-    const names = fs.readdirSync(file).filter(name=>!name.startsWith(".") && name.endsWith(".jal"))
-      .sort((a,b)=>Buffer.compare(Buffer.from(a),Buffer.from(b)))
-    return joinSources(names.map(name=>fs.readFileSync(join(file,name))))
-  }
-  if (file.endsWith(".jalproj")) {
-    return joinSources(projectPaths(fs.readFileSync(file)).map(name=>fs.readFileSync(join(dirname(file),name))))
-  }
-  return fs.readFileSync(file)
-}
-
 async function compile(file,target,release) {
   const compiler = join(root,"bin",process.platform==="win32"?"jalc.exe":"jalc")
   if (!fs.existsSync(compiler)) fail("C ABI builds require the self-hosted compiler. Run bootstrap/self.",69)
-  const input = source(file), std = join(root,"stdlib/Std.jalpkg")
-  const request = [Buffer.from((release?"RF":"F")+targets[target]),input]
+  const project = readProject(file), input = project.bytes, std = join(root,"stdlib/Std.jalpkg")
+  const request = [project.header,Buffer.from((release?"RF":"F")+targets[target]),input]
   if (mayUseStandard(input)) request.unshift(standardHeader(fs.existsSync(std)?fs.readFileSync(std):undefined))
   const result = await runImage(compiler,[],Buffer.concat(request),{maxBuffer:24*1024*1024})
-  if (result.status) fail((result.stdout.toString()+result.stderr).trim() ||
+  if (result.status) fail(projectDiagnostic((result.stdout.toString()+result.stderr).trim(), project) ||
     "bin/jalc exited with status "+result.status+" while compiling the C ABI module",result.status)
   return readModule(result.stdout,target)
 }

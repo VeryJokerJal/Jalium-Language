@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# Optional POSIX fault-injection test for a normal installed SDK.
+# Compile a watcher in an isolated directory. No hooks in the shipping CLI.
+set -euo pipefail
+[[ $# == 1 ]] || { echo 'usage: tests/sdk-interruption PATH_TO_SDK' >&2; exit 64; }
+cli=$(cd "$1" && pwd -P)/bin/jal
+[[ -x "$cli" ]]
+temp=$(mktemp -d)
+trap 'cd /; rm -rf "$temp"' EXIT
+cd "$temp"
+export JALIUM_SDK_STATE="$temp/state"
+"${CC:-cc}" -x c -o interrupt - <<'C'
+#include <dirent.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+int main(int argc,char **argv) {
+    if (argc!=2) return 64;
+    DIR *directory=opendir("App");
+    if (!directory) return 66;
+    pid_t pid=fork();
+    if (pid<0) return 71;
+    if (!pid) {
+        execl(argv[1],"jal","add","reference","App/App.jalproj","Lib/Lib.jalproj",(char *)0);
+        _exit(69);
+    }
+    for (;;) {
+        int status;
+        rewinddir(directory);
+        struct dirent *entry;
+        while ((entry=readdir(directory))) {
+            if (!strstr(entry->d_name,".pending")) continue;
+            if (kill(pid,SIGKILL) || waitpid(pid,&status,0)!=pid) return 1;
+            return WIFSIGNALED(status) && WTERMSIG(status)==SIGKILL ? 0 : 1;
+        }
+        pid_t finished=waitpid(pid,&status,WNOHANG);
+        if (finished) return 1;
+        usleep(50);
+    }
+}
+C
+"$cli" new console App
+"$cli" new library Lib
+{
+    printf '//'
+    head -c 3500000 /dev/zero | LC_ALL=C tr '\0' a
+    printf '\n'
+    cat App/App.jalproj
+} > original
+printf 'keep lock\n' >App/App.jal.lock
+cp App/App.jal.lock saved-lock
+
+# Use a large candidate to catch the short interval before atomic replacement.
+# A missed interval is not proof of recovery. Retry with an untouched original.
+pending=(App/no-stage)
+for ((attempt=0;attempt<8;attempt++)); do
+    cp original App/App.jalproj
+    if ./interrupt "$cli"; then
+        pending=(App/.jalium-*.pending)
+        if [[ -f "${pending[0]}" ]]; then break; fi
+    fi
+done
+[[ ${#pending[@]} == 1 && -f "${pending[0]}" ]] || { echo 'missed staging interval' >&2; exit 1; }
+cmp original App/App.jalproj
+stage=${pending[0]}
+cp "$stage" interrupted
+printf 'foreign file\n' >foreign
+cp foreign "$stage"
+rc=0
+"$cli" check App/App.jalproj 2>error || rc=$?
+[[ $rc == 73 ]]
+grep -q 'unrecognized pending file' error
+cmp foreign "$stage"
+cmp original App/App.jalproj
+head -c 2048 interrupted >"$stage"
+"$cli" check App/App.jalproj
+[[ ! -e "$stage" ]]
+cmp original App/App.jalproj
+cmp saved-lock App/App.jal.lock
+"$cli" add reference App/App.jalproj Lib/Lib.jalproj
+[[ $("$cli" run App/App.jalproj) == 42 ]]
+cmp saved-lock App/App.jal.lock
+echo 'ok  process termination, unrecognized file preservation, partial write recovery and retry'

@@ -390,8 +390,10 @@ sessionFunction(id) = {
     pendingBefore = mem[180:le32];
     printedBefore = mem[200:le32];
     layout = editIndex() == 0xffff_fffe;
+    // Dependency order can differ from physical file order. Relocate
+    // spelling offsets only if this function follows the edit in memory.
     shift = {
-        index > editIndex() or layout and mem[prior:le32] >= mem[244:le32] => mem[240:le32];
+        index < mem[232:le32] and mem[prior:le32] >= mem[244:le32] => mem[240:le32];
         0;
     };
 
@@ -634,6 +636,12 @@ fieldSeparators(start, n) = {
     each i < n { when mem[start + i] == ',' { count -> count + 1; } }
     count;
 }
+projectDigits(at, n) = {
+    n == 0 => false;
+    each i < n { !isDigit(mem[at+i]) => false; }
+    start [p=at] = { p > Layout.source and isDigit(mem[p-1]) => next p-1; p; };
+    start == Layout.source or !isLetter(mem[start-1]);
+}
 sessionEdit() = {
     mem[204] == 0 => sessionInvalid();
     offset = frameNumber();
@@ -644,10 +652,21 @@ sessionEdit() = {
     n > Layout.sessionMax - sourceEnd() + removed => failTooLarge();
     at = Layout.source + offset;
     edit = editedFunction(at, removed);
+    when projectCount() != 0 {
+        each i < removed { mem[at+i] == 30 => projectError(); }
+    }
+    numeric = projectCount() != 0 and edit < cacheIndex() and projectDigits(at,removed);
     commas = { edit == 0xffff_fffe => fieldSeparators(at, removed); 0; };
     when n != removed { copy mem[at + removed..sourceEnd()] into mem[at + n]; }
     mem[136:le32] -> 1;
     do readSourcePart(at, n);
+    when projectCount() != 0 {
+        each i < n { mem[at+i] == 30 => projectError(); }
+        when sourceOrigin(size - removed + n) == codeOrigin() {
+            mem[Layout.reusePlan] -> 2;
+            when numeric and n == removed and projectDigits(at,n) { mem[Layout.reusePlan] -> 1; }
+        }
+    }
     // Changing the field count also changes the element stride and the
     // bases of later owners, even when no instruction operands change.
     selected = {
@@ -1078,8 +1097,8 @@ releaseSteps() = { scalarSteps(entry(),frameEnd(entry())) => 1; 0; }
 // instructions. Patching just that caller is unsafe when the surviving
 // package frames differ. Append their exact offsets and a zero sentinel
 // after the ordered package records, in the existing session directory.
-devLibrarySite(offset,at) = {
-    offset == 0 or offset+4 > Layout.MiB => offset;
+devLibrarySite(offset,at,capacityBytes) = {
+    offset == 0 or offset+4 > capacityBytes => offset;
     when mem[332:le32] != 0 and mem[oldDirectory()+offset:le32] != at {
         mem[332:le32] -> 0;
     }
@@ -1110,17 +1129,20 @@ devStandard() = {
     do markFrames(tail,end);
     // No user frame can begin or jump inside any of these gaps.
     start = { mem[204] == 0 => 0; stdOrder+4+mem[directory()+stdOrder:le32]; };
+    // The plan scratch has been released, but its file count remains
+    // valid until the next request. The reply area still holds strides.
+    capacityBytes = { mem[204] != 0 and mem[Layout.planned:le32] != 0 => Project.cache; Layout.MiB; };
     limit [at = origin+10,offset = start] = {
         at >= cutoff => offset;
         after = frameEnd(at);
-        label(at) != 0 => next after,devLibrarySite(offset,at);
+        label(at) != 0 => next after,devLibrarySite(offset,at,capacityBytes);
         do clearLabels(Layout.instructions+at,after-at);
         next after,offset;
     };
-    when limit+4 <= Layout.MiB { do devLibrarySite(limit,0); }
-    when limit+4 > Layout.MiB {
+    when limit+4 <= capacityBytes { do devLibrarySite(limit,0,capacityBytes); }
+    when limit+4 > capacityBytes {
         // No room for a complete map. Reject patches in both directions.
-        when start+4 <= Layout.MiB { mem[directory()+start:le32] -> 0xffff_ffff; }
+        when start+4 <= capacityBytes { mem[directory()+start:le32] -> 0xffff_ffff; }
         mem[332:le32] -> 0;
     }
     mem[504:le32] -> saved;
@@ -1235,7 +1257,8 @@ sessionStdLoad(node,owner) = {
     state = directory() + stdOrder;
     size = mem[state:le32];
     offset = stdOrder + 4 + size;
-    offset + 8 > Layout.MiB => invalidateTail();
+    limit = { projectCount() != 0 => Project.cache; Layout.MiB; };
+    offset + 8 > limit => invalidateTail();
     old = oldDirectory() + offset;
     start = slot(node);
     when mem[232:le32] != 0 and (mem[old:le32] != start or mem[old+4:le32] != owner) {
@@ -1289,7 +1312,14 @@ sessionLoop() [prior = mem[1808:le32]] = {
         prior != marker => { do standardBody(packageSize); false; }
         sameStandard(packageSize);
     };
-    action = { cmd == 'S' => read; cmd; };
+    op = { cmd == 'S' => read; cmd; };
+    mem[Layout.planned:le32] -> 0;
+    mem[Layout.reusePlan] -> 0;
+    project = op == 'P' or op == 'K';
+    units = { project => projectHeaderFor(op); op == '+' => mem[1812:le32]; 0; };
+    mem[Layout.units:le32] -> units;
+    action = { project => read; op; };
+    project and action == '+' => sessionInvalid();
     changedEnd = sessionSource(action);
     when !same { do invalidateTail(); }
     when cmd == 'S' {
@@ -1300,7 +1330,9 @@ sessionLoop() [prior = mem[1808:le32]] = {
     do parseSource();
     when target() != 63 { mem[504:le32] -> sessionLabels(); }
     do sessionImage();
+    // 1792..1919 holds buffer element widths during code generation.
     mem[1808:le32] -> marker;
+    mem[1812:le32] -> units;
     do sessionReply(mem[320:le32], mem[344]);
     next marker;
 }

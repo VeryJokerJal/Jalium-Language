@@ -151,10 +151,17 @@ machHeader(code, size, signature) = {
     when target() == 100 { do image32(4, 0x01000007); do image32(8, 3); }
     do image32(136, size); do image32(152, size);
     do image32(216, code); do image32(280, size);
-    do image32(288, align(signature + 16, pageSize())); do image32(296, size);
-    do image32(304, signature + 16);
-    do image32(384, size); do image32(392, size);
-    do image32(648, size + 16); do image32(652, signature);
+    extra = { mem[Layout.dispatchSlot:le32] != 0 => 32; 0; };
+    when extra != 0 {
+        // LC_DYLD_INFO_ONLY, regular non-lazy pointer bindings.
+        do image32(344,size); do image32(348,extra);
+        do seek(size);
+        do armHistogramBind();
+    }
+    do image32(288, align(signature + 16 + extra, pageSize())); do image32(296, size);
+    do image32(304, signature + 16 + extra);
+    do image32(384, size + extra); do image32(392, size + extra);
+    do image32(648, size + extra + 16); do image32(652, signature);
     when capacity() != 0 { do machData(size); }
     0;
 }
@@ -166,7 +173,9 @@ signPages(first, last, sparse) = {
     size = read32(136);
     code = read32(216);
     pages = size / 4096 + 1;
-    table = size + 132;
+    // Incremental signing reads the existing LINKEDIT layout.
+    base = { read32(16) == 13 => read32(800); read32(648); };
+    table = base + 116;
     do shaConstants();
     // A session patch does not rebuild private runtime pages. Read the
     // actual segment layout from the image before updating LC_UUID.
@@ -175,7 +184,7 @@ signPages(first, last, sparse) = {
     when size >= 65536 { each i < 4 { do image32(uuid + i * 4, 0); } }
     each page in first..last + 1 {
         when sparse == 0 or page == 0 or mem[49152 + page] != 0 {
-            length = { page + 1 == pages => 16; 4096; };
+            length = { page + 1 == pages => base - size; 4096; };
             do hashRegion(page * 4096, length, table + page * 32, 8);
         }
     }
@@ -191,11 +200,11 @@ machImage() = {
     size = align(position(), pageSize());
     pages = size / 4096 + 1;
     signature = pages * 32 + 116;
-    base = size + 16;
+    base = { mem[Layout.dispatchSlot:le32] != 0 => size + 48; size + 16; };
     base + signature > Layout.imageBytes => failTooLarge();
     // Large images can reuse the symbolic evaluator's pages. Only
     // alignment, empty LINKEDIT slots and sparse fields need clearing.
-    do clearLabels(Layout.image + position(), size + 132 - position());
+    do clearLabels(Layout.image + position(), base + 116 - position());
     do machHeader(code, size, signature);
 
     // Embedded SuperBlob and ad-hoc CodeDirectory version 0x20400.
@@ -208,7 +217,7 @@ machImage() = {
     do image32(base + 4, reverseBytes(signature));
     do image32(base + 24, reverseBytes(signature - 20));
     do image32(base + 48, reverseBytes(pages));
-    do image32(base + 52, reverseBytes(size + 16));
+    do image32(base + 52, reverseBytes(base));
     do image32(base + 96, reverseBytes(size));
     do signPages(0, pages - 1, 0);
     seek(base + signature);

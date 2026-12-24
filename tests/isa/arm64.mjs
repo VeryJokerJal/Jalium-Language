@@ -771,11 +771,13 @@ export function runArm(m) {
       }
     } else if((w&0xffe0fc00)===0x6ea01c00 || (w&0xffe0fc00)===0x6ee01c00 ||
               (w&0xffe0fc00)===0x4ee01c00 || (w&0xffe0fc00)===0x4e208400 ||
-              (w&0xffe08000)>>>0===0xce000000) { // BIT, BIF, ORN, ADD .16B, EOR3
+              (w&0xffe0fc00)===0x4e209c00 || (w&0xffe0fc00)===0x4e209400 ||
+              (w&0xffe08000)>>>0===0xce000000) { // BIT, BIF, ORN, ADD/MUL/MLA .16B, EOR3
       const op=w&0xffe0fc00
       for(let j=0;j<16;j++){
         const x=vectors[16*a+j],y=vectors[16*b+j],d=vectors[16*dst+j]
         vectors[16*dst+j]=top===0xce?x^y^vectors[16*c+j]:op===0x4e208400?x+y:
+          op===0x4e209c00?x*y:op===0x4e209400?d+x*y:
           op===0x4ee01c00?x|~y:op===0x6ea01c00?d^((d^x)&y):d^((d^x)&~y)
       }
     } else if((w&0xbfe0fc00)===0x0ee0e000) { // 64-bit polynomial multiply, PMULL / PMULL2

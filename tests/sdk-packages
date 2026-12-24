@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# Phase 03. The kit and its children run with no tools on PATH.
+# The optional independent Wasm observer and C/C++ fixture run outside it.
+set -euo pipefail
+export LC_ALL=C
+[[ $# == 1 ]] || { echo 'usage: tests/sdk-packages PATH_TO_SDK' >&2; exit 64; }
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+kit=$(cd "$1" && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/Jalium SDK packages.XXXXXXXX")
+trap 'cd /; rm -r "$work"' EXIT
+trap 'exit 130' INT TERM
+cd "$work"
+home=$(pwd -P)
+mkdir client
+cp -R "$repo/examples/packages/Charts" .
+cp -R "$repo/examples/packages/Plot" client/
+run=(/usr/bin/env -i "HOME=$home" "JALIUM_SDK_STATE=$home/.state" "PATH=$home/no-tools" "$kit/bin/jal")
+jal() { "${run[@]}" "$@"; }
+expect() {
+    local code=$1 actual=0
+    shift
+    jal "$@" >out 2>err || actual=$?
+    if [[ "$actual" != "$code" ]]; then cat out err >&2; echo "$*: got $actual, expected $code" >&2; exit 1; fi
+}
+sha() {
+    if command -v sha256sum >/dev/null; then sha256sum "$@"
+    else shasum -a 256 "$@"; fi
+}
+lib=Charts/Charts.jalproj
+pack=Acme.Charts-1.0.0.jalpkg
+app=Plot/Plot.jalproj
+jal check "$lib"
+jal pack "$lib" --kind portable --id Acme.Charts --version 1.0.0 -o "client/$pack"
+jal pack "$lib" --kind source --id Acme.Charts --version 1.0.0 -o client/source.jalpkg
+jal extract client/source.jalpkg -o published
+diff -r Charts/src published/source/src
+cmp Charts/assets/palette.txt published/resource/assets/palette.txt
+mv Charts 'source removed'
+cd client
+jal inspect "$pack" > info
+grep -Fq 'record Point(x,y)' info
+grep -Fq 'module Curve[T]' info
+grep -Fq 'reverse(edit arg0:[T]) noalloc' info
+grep -Fq 'ir/library.jir' info
+if grep -aEq 'savedSample|values|temporary sample|module Series|Charts\.jal|\.jalproj' "$pack"; then exit 1; fi
+size=$(wc -c < "$pack")
+sum=$(dd if="$pack" bs=1 count=$((size-32)) 2>/dev/null | sha | cut -d' ' -f1)
+grep -Fq "SHA256 $sum" info
+sha "$pack" > before.sha
+jal extract "$pack" -o binary
+[[ $(find binary -type f | wc -l) -eq 2 ]]
+[[ $(head -c4 binary/ir/library.jir) == JIR1 ]]
+cmp ../published/resource/assets/palette.txt binary/resource/assets/palette.txt
+expect 73 extract "$pack" -o binary
+echo "ok  source and resource bytes, JIR1 signatures without source, SHA-256 $sum"
+
+jal restore "$app"
+jal check "$app"
+jal build "$app" --release -o plot.out
+[[ $(./plot.out) == 42 && $(jal run "$app") == 42 ]]
+for t in macos-arm64 macos-x64 windows-x64 windows-arm64 linux-x64 linux-arm64 wasm32; do
+    jal build "$app" --target "$t" --release -o "$t"
+    [[ -s $t ]]
+done
+if command -v node >/dev/null; then
+    node -e '
+      const fs = require("node:fs")
+      const m = new WebAssembly.Module(fs.readFileSync("wasm32"))
+      const bytes = []
+      const vm = new WebAssembly.Instance(m,{env:{write:b=>bytes.push(b)}})
+      if (vm.exports.main() !== 0 || Buffer.from(bytes).toString() !== "42\n") process.exit(1)
+      console.log("ok  independent Wasm execution = 42")
+    '
+fi
+sha -c before.sha
+cp "$app" prior
+cp Plot/Plot.jal.lock prior.lock
+sed 's/Acme.Charts-1.0.0.jalpkg/source.jalpkg/' prior > "$app"
+expect 69 run "$app"
+cmp prior.lock Plot/Plot.jal.lock
+jal resolve "$app"
+[[ $(jal run "$app") == 42 ]]
+for t in macos-arm64 macos-x64 windows-x64 windows-arm64 linux-x64 linux-arm64 wasm32; do
+    jal build "$app" --target "$t" --release -o "$t.from-source"
+    cmp "$t" "$t.from-source"
+done
+echo 'ok  source and portable consumer images byte-identical for all seven targets'
+cp prior "$app"
+jal resolve "$app"
+cmp prior.lock Plot/Plot.jal.lock
+[[ -z $(find Plot -name '*.jir') ]]
+echo 'ok  same archive, seven output targets, desktop = 42, source = 42'
+
+# Use the API before and after adding a package. Check the stricter
+# executable rule still applies to generics in an application's own files.
+printf 'main=0;\n' > legacy.jal
+printf '\357\273\277legacy.jal\r\n' > Legacy.jalproj
+cp Legacy.jalproj old
+printf 'untouched\n' > Legacy.jal.lock
+cp "$pack" broken.jalpkg
+printf X | dd of=broken.jalpkg bs=1 seek=47 conv=notrunc 2>/dev/null
+expect 65 add package Legacy.jalproj broken.jalpkg
+cmp old Legacy.jalproj
+expect 69 add package Legacy.jalproj "$pack"
+cmp old Legacy.jalproj
+[[ $(cat Legacy.jal.lock) == untouched ]]
+mv Legacy.jal.lock foreign.lock
+jal add package Legacy.jalproj "$pack"
+cp Legacy.jal.lock migrated.lock
+grep -Fq "from \"$pack\"" Legacy.jalproj
+cp Legacy.jalproj migrated
+expect 65 add package Legacy.jalproj "$pack"
+cmp migrated Legacy.jalproj
+cmp migrated.lock Legacy.jal.lock
+printf 'module Unused[T]{id(x:T)=x;}main=0;\n' > legacy.jal
+expect 65 check Legacy.jalproj
+grep -q 'concrete instance' err
+printf 'use Curve[u32] as Invalid;\nmain=0;\n' > legacy.jal
+expect 65 check Legacy.jalproj
+grep -Fq 'Acme.Charts@1.0.0' err
+cp Plot/src/main.jal legacy.jal
+[[ $(jal run Legacy.jalproj) == 42 ]]
+echo 'ok  legacy migration and rollback, unused and ill-typed generic instances'
+
+# The same transitive and direct dependency must be emitted once. Its
+# transitive location is relative to the archive, not the shell directory.
+jal new library Reports
+jal add package Reports/Reports.jalproj "$pack"
+cat > Reports/src/Reports.jal <<'EOF'
+use Curve[Charts.Point] as ReportCurve;
+module Reports {
+    value() = ReportCurve.sample(Charts.Point(1, 40), Charts.Point(2, 44));
+}
+EOF
+jal pack Reports/Reports.jalproj --kind portable --id Demo.Reports --version 2.0.0 -o reports.jalpkg
+jal new console Dashboard
+dashboard=Dashboard/Dashboard.jalproj
+jal add package "$dashboard" reports.jalpkg
+printf 'use Reports;\nmain={print Reports.value();0;}\n' > Dashboard/src/main.jal
+[[ $(jal run "$dashboard") == 42 ]]
+cp Plot/src/main.jal Dashboard/src/main.jal
+jal build "$dashboard"
+jal build "$dashboard" 2> cached
+grep -q unchanged cached
+cp "$pack" good
+cp broken.jalpkg "$pack"
+expect 65 build "$dashboard"
+grep -q 'Dashboard.jalproj -> Demo.Reports@2.0.0 -> Acme.Charts@1.0.0: .*SHA-256' err
+cp good "$pack"
+printf '\002' | dd of="$pack" bs=1 seek=4 conv=notrunc 2>/dev/null
+expect 65 restore "$dashboard"
+grep -q 'Demo.Reports@2.0.0 -> Acme.Charts@1.0.0: incompatible package format' err
+cp good "$pack"
+printf '\177' | dd of="$pack" bs=1 seek=8 conv=notrunc 2>/dev/null
+expect 65 check "$dashboard"
+grep -q 'Acme.Charts@1.0.0: incompatible SDK package ABI' err
+mv "$pack" future
+expect 66 check "$dashboard"
+grep -q 'Demo.Reports@2.0.0 -> Acme.Charts@1.0.0: missing' err
+cp reports.jalpkg "$pack"
+expect 65 check "$dashboard"
+grep -q 'identity mismatch' err
+cp good "$pack"
+jal add package "$dashboard" "$pack"
+[[ $(jal run "$dashboard") == 42 ]]
+jal restore "$dashboard"
+expect 65 add package "$dashboard" source.jalpkg
+sed 's/Acme.Charts-1.0.0.jalpkg/source.jalpkg/' "$dashboard" > changed
+cp changed "$dashboard"
+expect 69 restore "$dashboard"
+grep -q 'source changed' err
+expect 65 resolve "$dashboard"
+grep -q 'conflicting package' err
+echo 'ok  diamond, missing, tamper, wrong format, ABI and identity, cache revalidation'
+
+jal new library Invalid
+bad=Invalid/Invalid.jalproj
+printf 'module Invalid { broken()=missing; }\n' > Invalid/src/Invalid.jal
+expect 65 pack "$bad" --kind portable --id Test.Bad --version 1.0.0 -o invalid.jalpkg
+printf 'module Invalid { f()={print "no source fallback";0;} }\n' > Invalid/src/Invalid.jal
+expect 65 pack "$bad" --kind portable --id Test.Bad --version 1.0.0 -o invalid.jalpkg
+grep -q 'portable IR' err
+[[ ! -e invalid.jalpkg ]]
+printf 'project Invalid { type=library; resource "../legacy.jal"; }\n' > "$bad"
+expect 65 pack "$bad" --kind source --id Test.Bad --version 1.0.0
+printf 'project Invalid { type=library; resource "assets.txt"; }\n' > "$bad"
+ln -s ../legacy.jal Invalid/assets.txt
+expect 65 pack "$bad" --kind source --id Test.Bad --version 1.0.0
+expect 65 pack "$bad" --kind source --id Bad --version 1.0.0
+expect 65 pack "$bad" --kind source --id Test.Bad --version 1.x
+echo 'ok  invalid bodies, no fallback, path, symlink, name and version validation'
+
+case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) host=macos-arm64; ext=dylib ;;
+    Darwin/x86_64) host=macos-x64; ext=dylib ;;
+    Linux/aarch64|Linux/arm64) host=linux-arm64; ext=so ;;
+    Linux/x86_64) host=linux-x64; ext=so ;;
+esac
+mkdir Native
+native="Native/libcalc.$ext"
+selected="chosen/Acme.Calc@1.0.0/native/$host/libcalc.$ext"
+"${CC:-cc}" -fPIC -c "$repo/examples/interop/sum.c" -o sum.o
+opts=(-shared)
+if [[ $ext == dylib ]]; then opts=(-dynamiclib -install_name "$home/client/$selected"); fi
+"${CXX:-c++}" -fPIC "${opts[@]}" sum.o "$repo/examples/interop/scale.cpp" -o "$native"
+cp wasm32 Native/demo.wasm
+cat > Native/N.jalproj <<EOF
+project N {
+    type = library;
+    native "$host" = "libcalc.$ext";
+    native "wasm32" = "demo.wasm";
+}
+EOF
+jal pack Native/N.jalproj --kind native --id Acme.Calc --version 1.0.0 -o calc.jalpkg
+cp "$repo/examples/interop/call.jal" call.jal
+printf 'project Call { type=console; source "call.jal"; }\n' > Call.jalproj
+jal add package Call.jalproj calc.jalpkg
+jal check Call.jalproj
+jal assets Call.jalproj --target "$host" -o chosen
+cmp "$selected" "$native"
+[[ $(find chosen -type f | wc -l) -eq 1 ]]
+jal assets Call.jalproj --target wasm32 -o wasm
+cmp wasm32 wasm/Acme.Calc@1.0.0/native/wasm32/demo.wasm
+[[ $(find wasm -type f | wc -l) -eq 1 ]]
+expect 65 build Call.jalproj --target windows-arm64 -o missing.exe
+grep -q 'Call.jalproj -> Acme.Calc@1.0.0: missing native implementation for windows-arm64' err
+expect 65 assets Call.jalproj --target android-arm64 -o missing
+[[ ! -e missing.exe && ! -e missing ]]
+mv "$native" original
+cp wasm32 "$native"
+expect 65 pack Native/N.jalproj --kind native --id Acme.Calc --version 1.0.0 -o mismatch.jalpkg
+grep -q 'architecture mismatch' err
+# Linking explicitly requires the system C/C++ toolchain. It never loads
+# a native dependency implicitly during check, restore or package inspection.
+env -i HOME="$home" JALIUM_SDK_STATE="$home/.state" PATH=/usr/bin:/bin \
+    CC="${CC:-cc}" CXX="${CXX:-c++}" "$kit/bin/jal" build Call.jalproj --ffi --link "$selected" -o interop
+[[ $(./interop) == 42 ]]
+echo 'ok  selected C and C++ dependency linked and executed = 42'
+echo "ok  interop project, selected $host and wasm32, missing target, mismatched binary"

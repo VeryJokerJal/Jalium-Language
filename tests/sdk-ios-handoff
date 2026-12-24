@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Mac with Xcode. No device or real signing identity is touched.
+set -euo pipefail
+[[ $# == 1 ]] || { echo 'usage: tests/sdk-ios-handoff SDK_DIR' >&2; exit 64; }
+kit=$(cd "$1" && pwd -P)
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+export JALIUM_SDK_STATE="$work/state"
+jal() { "$kit/bin/jal" "$@"; }
+cd "$work"
+mkdir root feed
+cd root
+cp -R "$repo/examples/ui/bay" Bay
+cp "$repo/sdk/publish/runtime/icon.png" Bay/Icon.png
+printf 'hello\n' >Bay/message.txt
+sed -i '' '/type = ui;/a\
+    icon "Icon.png";\
+    resource "message.txt";
+' Bay/Bay.jalproj
+jal new library Shared
+jal new library Local
+jal new library Linked
+jal pack Local/Local.jalproj --id Examples.Local --kind portable --version 1.0.0 -o Local.jalpkg
+jal pack Linked/Linked.jalproj --id Public.Linked --kind source --version 1.0.0 -o ../feed/Public.Linked-1.0.0.jalpkg
+jal source index ../feed
+jal source add official ../feed
+jal add reference Bay/Bay.jalproj Shared/Shared.jalproj
+jal add package Bay/Bay.jalproj Local.jalpkg
+jal add package Bay/Bay.jalproj Public.Linked 1.x
+cp Bay/Bay.jal.lock ../frozen
+echo '-----BEGIN PRIVATE KEY-----' >Bay/ignored.pem
+jal ui package Bay/Bay.jalproj --target ios-arm64 --offline -o ../app.jalios
+cmp Bay/Bay.jal.lock ../frozen
+if grep -aFq 'PRIVATE KEY' ../app.jalios;then exit 1;fi
+cp Bay/Bay.jalproj before
+sed -i '' 's/message.txt/ignored.pem/' Bay/Bay.jalproj
+if jal ui package Bay/Bay.jalproj --target ios-arm64 --offline -o ../unsafe.jalios; then exit 1;fi
+mv before Bay/Bay.jalproj
+printf X >>Local.jalpkg
+if jal ui package Bay/Bay.jalproj --target ios-arm64 --offline -o ../corrupt.jalios; then exit 1;fi
+cd ..
+mv root removed
+mv feed removed-feed
+mv state old-state
+export JALIUM_OFFLINE=1
+jal ui package app.jalios --target ios-simulator-arm64 --format simulator -o Verified.app
+"$repo/tests/sdk-ios-verify" simulator Verified.app org.jalium.bay 1.2.0 12
+if "$repo/tests/sdk-ios-verify" simulator Verified.app org.jalium.bay 1.2.0 13; then exit 1;fi
+cmp removed/Bay/message.txt Verified.app/JaliumAssets/local.Bay/message.txt
+[[ "$(plutil -extract CFBundleVersion raw Verified.app/Info.plist)" == 12 ]]
+for mode in ipa development; do
+    if jal ui package app.jalios --target ios-arm64 --format "$mode" --profile frozen --sign unavailable -o bad.ipa;then exit 1;fi
+    [[ ! -e bad.ipa ]]
+done
+echo 'ok  isolated SDK, project reference, locked local and feed packages, icon, resource, exclusions and invalid profiles'

@@ -1,0 +1,322 @@
+#!/usr/bin/env bash
+# End-to-end phase 02 acceptance. Only the test harness needs shell tools.
+set -euo pipefail
+export LC_ALL=C
+[[ $# == 1 ]] || { echo 'usage: tests/sdk-projects PATH_TO_SDK' >&2; exit 64; }
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+kit=$(cd "$1" && pwd -P)
+target=${kit##*/}
+work=$(mktemp -d "${TMPDIR:-/tmp}/Jalium SDK projects.XXXXXXXX")
+cd "$work"
+here=$(pwd -P)
+server= watch=
+cleanup() {
+    if [[ -n "$watch" ]]; then kill "$watch" 2>/dev/null || true; wait "$watch" 2>/dev/null || true; fi
+    if [[ -n "$server" ]]; then kill "$server" 2>/dev/null || true; wait "$server" 2>/dev/null || true; fi
+    cd /
+    rm -r "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+run=(/usr/bin/env -i "HOME=$here" "JALIUM_SDK_STATE=$here/.state" "PATH=$here/no-tools" "$kit/bin/jal")
+jal() { "${run[@]}" "$@"; }
+expect() {
+    local wanted=$1 rc=0
+    shift
+    jal "$@" > out 2>err || rc=$?
+    if [[ "$wanted" != "$rc" ]]; then
+        echo "$*: expected $wanted, got $rc"; cat out err; exit 1
+    fi
+}
+waitFor() {
+    local i
+    for ((i=0;i<240;i++)); do
+        if "$@"; then return 0; fi
+        sleep .05
+    done
+    echo "timed out waiting for $*"
+    if [[ -e watch.log ]]; then tail -20 watch.log; fi
+    exit 1
+}
+
+jal new console App
+jal new library Shared
+jal new test Smoke
+jal new workspace Suite
+expect 73 new console App
+jal add reference App/App.jalproj Shared/Shared.jalproj
+jal workspace add Suite.jalwork App/App.jalproj
+jal workspace add Suite.jalwork Smoke/Smoke.jalproj
+printf 'use Shared;\nmain={print Shared.answer();0;}\n' >App/src/main.jal
+[[ $(jal run App/App.jalproj) == 42 ]]
+jal restore Suite.jalwork
+jal test Suite.jalwork
+expect 66 test App/App.jalproj
+grep -q 'no tests' err
+echo 'main=7;' > Smoke/src/main.jal
+expect 7 test Suite.jalwork
+grep -q Smoke.jalproj err
+echo 'main=0;' > Smoke/src/main.jal
+cp Suite.jalwork before
+expect 65 workspace add Suite.jalwork App/App.jalproj
+cmp Suite.jalwork before
+cp App/App.jalproj before
+expect 65 add reference App/App.jalproj Shared/Shared.jalproj
+cmp App/App.jalproj before
+expect 65 add reference App/App.jalproj Smoke/Smoke.jalproj
+cmp App/App.jalproj before
+echo 'ok  templates, project references, workspace membership and failing tests'
+
+# Resolve a diamond by canonical project identity. References belong to
+# projects, so leaving the workspace must not change a project's inputs.
+jal new library Base
+jal new library Left
+jal new library Right
+jal new console Diamond
+jal add reference Left/Left.jalproj Base/Base.jalproj
+jal add reference Right/Right.jalproj Base/Base.jalproj
+jal add reference Diamond/Diamond.jalproj Left/Left.jalproj
+jal add reference Diamond/Diamond.jalproj Right/Right.jalproj
+printf 'use Base;\nmain={print Base.answer();0;}\n' >Diamond/src/main.jal
+[[ $(jal run Diamond/Diamond.jalproj) == 42 ]]
+jal sources Diamond/Diamond.jalproj >paths
+[[ $(wc -l <paths) -eq 4 && $(grep -c '/Base.jal$' paths) == 1 ]]
+cp Base/Base.jalproj before
+expect 65 add reference Base/Base.jalproj Right/Right.jalproj
+cmp Base/Base.jalproj before
+jal new console App -o Second
+printf 'workspace Conflict { project "App/App.jalproj"; project "Second/App.jalproj"; }\n' >Conflict.jalwork
+expect 73 build Conflict.jalwork -o collision
+grep -q 'duplicate output' err
+[[ ! -e collision ]]
+echo 'ok  diamond references, rollback on cycle and output collision before writing'
+
+# Recursive selection is deterministic. Do not walk links or nested projects.
+mkdir -p 'App/src/deep/更深' 'App/src/nested/src'
+printf 'twice(n)=n*2;\n' >'App/src/deep/更深/double.jal'
+printf 'main=1;\n' >App/src/nested/src/main.jal
+touch App/src/nested/Inner.jalproj
+ln -s .. App/src/deep/cycle
+jal sources App/App.jalproj > paths
+[[ $(wc -l <paths) -eq 3 && $(head -1 paths) == 'App/src/deep/更深/double.jal' ]]
+mv 'App/src/deep/更深/double.jal' App/src/z.jal
+jal sources App/App.jalproj | grep -q 'src/z.jal'
+echo 'main=2;' > App/src/z.jal
+expect 65 check App/App.jalproj
+grep -q 'duplicate main' err
+grep -q 'z.jal:1' err
+rm App/src/z.jal
+jal check App/App.jalproj
+ln -s src App/linked
+printf 'project Linked { type=console; source "linked/main.jal"; }\n' >App/Linked.jalproj
+expect 65 check App/Linked.jalproj
+grep -q 'linked source' err
+touch App/src/Inner.jalproj
+expect 66 check App/App.jalproj
+rm App/src/Inner.jalproj
+mkdir project
+echo 'main=0;' >project/file.jal
+echo 'project/file.jal' >Folder.jalproj
+jal check Folder.jalproj
+mkdir -p 'App/tools'
+printf 'main={print 81;0;}\n' >App/tools/entry.jal
+printf '// default src must not leak in\nproject Exact { type = console; source "tools"; source "tools/entry.jal"; }\n' >App/Exact.jalproj
+[[ $(jal run App/Exact.jalproj 2>duplicates) == 81 ]]
+grep -q 'duplicate source' duplicates
+printf 'project Broken {\n type = console;\n source "unknown.jal";\n}\n' >App/Broken.jalproj
+expect 66 check App/Broken.jalproj
+grep -q 'Broken.jalproj:3:' err
+printf 'project Broken {\n type = console;\n execute("no");\n}\n' >App/Broken.jalproj
+expect 65 check App/Broken.jalproj
+grep -q 'Broken.jalproj:3:' err
+printf 'project Left { type=library; reference "Right.jalproj"; }\n' >Shared/Left.jalproj
+printf 'project Right { type=library; reference "Left.jalproj"; }\n' >Shared/Right.jalproj
+expect 65 check Shared/Left.jalproj
+grep -q 'cycle: .*Left.*Right.*Left' err
+printf 'project P { type=console; package "Acme.Json" = "1.x"; }\n' >App/P.jalproj
+expect 69 build App/P.jalproj
+grep -q 'Acme.Json 1.x' err
+[[ ! -e App/P.jal.lock ]]
+echo 'ok  nested sources, links, explicit selection, diagnostic locations, cycles and unresolved packages'
+
+cp -R "$repo/examples/geometry" geo
+cp -R "$repo/examples/standard" std
+mkdir legacy
+cp -R "$repo/examples/orders/"{standard,tcp,00-stock.jal,10-orders.jal,standard.jalproj,server.jalproj} legacy/
+cp "$repo/examples/orders/Orders.jalproj" legacy/
+cp -R "$repo/examples/orders/tests" legacy/
+cp legacy/standard.jalproj untouched
+jal new library Extra
+for name in geo/app legacy/server legacy/standard std/core std/path; do
+    f="$name.jalproj"
+    cp "$f" before
+    jal check "$f"
+    jal build "$f" -o before.wasm --target wasm32 --replace
+    jal sources "$f" > old-paths
+    cmp "$f" before
+    library=Extra/Extra.jalproj
+    if [[ $name == legacy/* ]]; then library=legacy/Orders.jalproj; fi
+    jal add reference "$f" "$library"
+    [[ $name != legacy/server ]] || cmp legacy/standard.jalproj untouched
+    jal check "$f"
+    jal sources "$f" >all-paths
+    head -n "$(wc -l <old-paths | tr -d ' ')" all-paths > migrated
+    cmp old-paths migrated
+    [[ ! -e "$name.jal.lock" ]]
+    if [[ $name == legacy/* ]]; then
+        cmp old-paths all-paths
+        jal build "$f" --target wasm32 -o migrated.wasm --replace
+        cmp before.wasm migrated.wasm
+    fi
+    jal build "$f" --target wasm32 --release -o after.wasm --replace
+done
+[[ $(jal run geo/app.jalproj) == 42 ]]
+[[ $(printf '12\n42\n\n' | jal run std/core.jalproj) == 42 ]]
+[[ $(jal run std/path.jalproj) == '说明.txt' ]]
+[[ $(printf '?\n' | jal run legacy/standard.jalproj) == '200,10,0' ]]
+expect 65 run legacy/server.jalproj </dev/null
+cp "$repo/examples/interop/exports.jal" exports.jal
+printf 'exports.jal\n' > Lib.jalproj
+jal add reference Lib.jalproj Extra/Extra.jalproj
+grep -q 'type = library;' Lib.jalproj
+jal check Lib.jalproj
+printf 'module Legacy { a=1; }\n' > old.jal
+printf 'old.jal\n' >Old.jalproj
+expect 65 add reference Old.jalproj Extra/Extra.jalproj
+grep -q -- '--type' err
+jal add reference Old.jalproj Extra/Extra.jalproj --type library
+echo 'ok  five legacy manifests, preserved order, exported and ambiguous libraries'
+
+printf '\357\273\277main.jal\r\n\r\nvalue.jal' > Legacy.jalproj
+printf 'main={print answer;0;}\n' >main.jal
+printf '// second line\nanswer=42;\n' >value.jal
+printf 'opaque lock\n' >Legacy.jal.lock
+cp Legacy.jalproj original
+cp Legacy.jal.lock lock
+chmod a-w Legacy.jalproj
+expect 73 add reference Legacy.jalproj Extra/Extra.jalproj
+chmod u+w Legacy.jalproj
+cmp original Legacy.jalproj
+expect 66 add reference Legacy.jalproj Missing.jalproj
+expect 69 add package Legacy.jalproj Acme.Json 1.x
+cp Extra/src/Extra.jal ok
+echo 'module Extra { failCheck()=missing; }' > Extra/src/Extra.jal
+expect 65 add reference Legacy.jalproj Extra/Extra.jalproj
+cmp original Legacy.jalproj
+cmp lock Legacy.jal.lock
+cp ok Extra/src/Extra.jal
+touch bad-state
+if /usr/bin/env JALIUM_SDK_STATE="$here/bad-state" "$kit/bin/jal" add reference Legacy.jalproj Extra/Extra.jalproj >out 2>err; then exit 1; fi
+cmp original Legacy.jalproj
+cmp lock Legacy.jal.lock
+printf '// second line\nanswer=missing;\n' >value.jal
+expect 65 check Legacy.jalproj
+grep -q 'value.jal:2:' err
+printf '// second line\nanswer=42;\n' >value.jal
+jal add reference Legacy.jalproj Extra/Extra.jalproj
+printf '\357\273\277project Legacy {\r\n' >bom
+head -1 Legacy.jalproj | cmp - bom
+[[ $(jal run Legacy.jalproj) == 42 ]]
+printf '// second line\nanswer=missing;\n' >value.jal
+expect 65 check Legacy.jalproj
+grep -q 'value.jal:2:' err
+cmp lock Legacy.jal.lock
+[[ -z $(find . -name '*.pending') ]]
+echo 'ok  BOM, CRLF, type and write failures, unchanged locks, rollback and line mapping'
+
+mkdir orders
+cp -R "$repo/examples/orders/"{standard,tcp,tests,00-stock.jal,10-orders.jal,Console.jalproj,Inventory.jalproj,Orders.jalproj,Orders.jalwork} orders/
+workspace=orders/Orders.jalwork
+console=orders/bin/$target/debug/Console
+inventory=orders/bin/$target/debug/Inventory
+mv "$workspace" hidden
+for name in Console Inventory; do
+    jal build "orders/$name.jalproj"
+    jal test "orders/$name.jalproj"
+    jal sources "orders/$name.jalproj" > "$name.list"
+done
+mv hidden "$workspace"
+jal build "$here/$workspace" 2> group
+[[ $(grep -c '^unchanged ' group) == 3 ]]
+jal graph "$workspace" >graph
+[[ $(grep -c '^library ' graph) == 1 && $(grep -c ' -> .*Orders.jalproj' graph) == 2 ]]
+jal sources "$workspace" > all
+grep -v '^\[' all | cmp - <(cat Console.list Inventory.list)
+jal test "$workspace"
+inventoryRequest() {
+    local expected=$1 port
+    printf '\012\177\000\000\001\000\000' >config
+    : >port
+    "$inventory" <config >port &
+    server=$!
+    waitFor test -s port
+    read -r port <port
+    exec 3<>"/dev/tcp/127.0.0.1/$port"
+    printf '+\001\003' >&3
+    dd bs=1 count=4 <&3 >reply 2>/dev/null
+    exec 3>&-
+    kill "$server"
+    wait "$server" 2>/dev/null || true
+    server=
+    printf "\\000\\$expected\\001\\003" | cmp - reply
+}
+[[ $(printf '+,1,3\n' | "$console") == '201,7,3' ]]
+inventoryRequest 311
+sed 's/201;/202;/g' orders/10-orders.jal >new
+mv new orders/10-orders.jal
+jal build "$workspace" 2> group
+[[ $(grep -c '^built ' group) == 2 ]]
+[[ $(printf '+,1,3\n' | "$console") == '202,7,3' ]]
+inventoryRequest 312
+cp "$inventory" saved
+sed 's/Stock(10, 0)/Stock(11, 0)/' orders/standard/entry.jal >new
+mv new orders/standard/entry.jal
+jal build "$workspace" 2> group
+grep -q '^unchanged orders/Inventory.jalproj' group
+[[ $(grep -c '^built ' group) == 1 ]]
+cmp "$inventory" saved
+[[ $(printf '?\n' | "$console") == '200,11,0' ]]
+echo 'ok  independent and workspace builds, real TCP, shared changes and isolated entry changes'
+echo 'main=missing;' >orders/standard/entry.jal
+expect 65 test orders/Console.jalproj
+expect 65 build "$workspace"
+[[ $(printf '?\n' | "$console") == '200,11,0' ]]
+cp "$repo/examples/orders/standard/entry.jal" orders/standard/entry.jal
+echo 'user file' > "$console"
+expect 73 build "$workspace"
+[[ $(cat "$console") == 'user file' ]]
+jal build "$workspace" --replace
+jal build "$workspace" --target wasm32 -o web
+[[ -s web/Inventory.wasm && -s web/Console.wasm ]]
+expect 73 build orders/Console.jalproj -o "$workspace" --replace
+expect 73 build orders/Console.jalproj -o Legacy.jal.lock --replace
+cmp lock Legacy.jal.lock
+echo 'ok  preserved last good output, foreign output and cross-build directory'
+
+"${run[@]}" build Suite.jalwork --watch >watch.log 2>&1 &
+watch=$!
+waitFor grep -q '^built Smoke/' watch.log
+printf 'use Shared;\nmain={print Shared.answer()+1;0;}\n' >App/src/main.jal
+waitFor grep -q '^editFile ' watch.log
+actual="$here/App/bin/$target/debug/App"
+prints43() { [[ $("$actual") == 43 ]]; }
+waitFor prints43
+echo 'newValue=3;' >App/src/extra.jal
+waitFor grep -q '^full 3 files' watch.log
+mv App/src/extra.jal App/src/renamed.jal
+twoFull() { [[ $(grep -c '^full 3 files' watch.log) -ge 2 ]]; }
+waitFor twoFull
+rm App/src/renamed.jal
+removed() { [[ $(grep -c '^full 2 files' watch.log) -ge 2 ]]; }
+waitFor removed
+echo 'main=missing;' >App/src/main.jal
+waitFor grep -q 'src/main.jal:1:' watch.log
+prints43
+printf 'use Shared;\nmain={print Shared.answer()+2;0;}\n' >App/src/main.jal
+prints44() { [[ $("$actual") == 44 ]]; }
+waitFor prints44
+[[ $(grep -c '^built Smoke/' watch.log) == 1 ]]
+kill "$watch"
+wait "$watch" 2>/dev/null || true
+watch=
+echo 'ok  live editFile, full reload on add, rename and delete, untouched sibling'

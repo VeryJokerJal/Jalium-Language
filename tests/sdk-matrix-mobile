@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# Test instrumentation is applied only to temporary copies of the editor.
+# Same bundled engine, project loader, native start and result handlers.
+# Replace repeated taps/file pickers with a test queue and private outputs.
+set -euo pipefail
+[[ $# == 4 && ( $1 == android || $1 == ios ) ]] || { echo 'usage: tests/sdk-matrix-mobile android|ios PREVIEW_FOLDER TEST_ONLY.pem NEW_OUTPUT' >&2;exit 64; }
+platform=$1
+dist=$(cd "$2" && pwd -P)
+key=$(cd "$(dirname "$3")" && pwd -P)/$(basename "$3")
+mkdir "$4"
+out=$(cd "$4" && pwd -P)
+cd "$(dirname "$0")/.."
+w=$(mktemp -d)
+sim=
+cleanup(){
+    if [[ $sim ]]; then xcrun simctl shutdown "$sim" || true; xcrun simctl delete "$sim";fi
+    rm -rf "$w"
+}
+trap cleanup EXIT
+mkdir -p "$w/sdk/preview" "$w/tools"
+cp tools/build-preview-{ios,android} "$w/tools"
+cp sdk/preview/{Info.plist,AndroidManifest.xml} "$w/sdk/preview/"
+if [[ $platform == android ]];then
+    [[ ${ANDROID_SERIAL:-} == emulator-* && $(adb shell cmd connectivity airplane-mode) == enabled ]] || exit 64
+    id=org.jalium.matrix
+    if adb shell pm path "$id"|grep -q package;then echo "Use a disposable emulator without $id"; exit 64;fi
+    sed -i '' 's/org.jalium.preview/org.jalium.matrix/;s/<application /<application android:debuggable="true" /' "$w/sdk/preview/AndroidManifest.xml"
+    sed -i '' 's/classes\/org\/jalium\/preview/classes\/org\/jalium\/matrix/g' "$w/tools/build-preview-android"
+    sed -e 's/^package org.jalium.preview;/package org.jalium.matrix;/' \
+        -e 's/{ready=true;return;}/{ready=true;advance();return;}/' \
+        -e '/image=Base64.decode/a\
+                try(FileOutputStream output=new FileOutputStream(new File(getFilesDir(),target.replace("/",".")))){output.write(image);} main.post(this::advance);
+' -e '$d' sdk/preview/Editor.java > "$w/sdk/preview/Editor.java"
+    cat >>"$w/sdk/preview/Editor.java" <<'JAVA'
+    int step;
+    String input(String path) throws IOException {
+        return new String(bytes(new FileInputStream(new File(getFilesDir(),path)),4<<20),UTF_8);
+    }
+    void advance(){
+        try {
+            if(step==0){
+                JSONObject tree=new JSONObject();
+                for(File f:new File(getFilesDir(),"Catalogue").listFiles()) {
+                    String name=f.getName();
+                    if(name.endsWith(".jalproj")||name.endsWith(".jal"))tree.put(name,input("Catalogue/"+name));
+                }
+                load(tree,"Catalogue.jalproj","main.jal",false);
+            }
+            String[] queue=input("targets").trim().split("\n");
+            if(step==queue.length)return;
+            target=queue[step++];
+            start("build",target.startsWith("android-")?input("QA.pem"):"");
+        }catch(Exception ex){alert(ex);}
+    }
+}
+JAVA
+    "$w/tools/build-preview-android" "$dist" "$w/check.apk"
+    unzip -p "$w/check.apk" assets/engine.html |cmp - "$dist/engine.html"
+    adb install "$w/check.apk"
+    trap 'adb uninstall org.jalium.matrix >/dev/null || true; cleanup' EXIT
+    adb shell run-as "$id" mkdir -p files/Catalogue
+    adb shell -T run-as "$id" sh -c "'cat > files/QA.pem'" <"$key"
+    adb shell -T run-as "$id" sh -c "'cat > files/targets'" <tests/sdk-matrix.txt
+    for file in examples/ui/catalogue/*.{jal,jalproj};do
+        adb shell -T run-as "$id" sh -c "'cat > files/Catalogue/${file##*/}'" <"$file"
+    done
+    adb shell am start -W -n "$id/.Editor"
+    for ((i=0;i<300;i++)); do
+        if adb shell run-as "$id" test -s files/ios-arm64.jalios; then break;fi
+        sleep 2
+    done
+    while read -r target;do
+        name=${target/\//.}
+        adb exec-out run-as "$id" cat "files/$name" </dev/null > "$out/$name"
+        test -s "$out/$name"
+    done <tests/sdk-matrix.txt
+else
+    grep -q '"android":{"included":true' "$dist/SDK.json" || { echo 'use offline edition';exit 64; }
+    sed -e '/^            ready=true$/a\
+            advance()
+' -e '/^            image=bytes$/a\
+            try! bytes.write(to:URL.documentsDirectory.appendingPathComponent(target.replacingOccurrences(of:"/",with:".")),options:.atomic)\
+            DispatchQueue.main.async {self.advance()}
+' -e '$d' sdk/preview/Editor.swift >"$w/sdk/preview/Editor.swift"
+    cat >> "$w/sdk/preview/Editor.swift" <<'SWIFT'
+    private var step=0
+    private func advance() {
+        let root=URL.documentsDirectory
+        if step==0 {load(try! Workspace.read(root.appendingPathComponent("Catalogue")),false)}
+        let queue=try! String(contentsOf:root.appendingPathComponent("targets"),encoding:.utf8).split(separator:"\n")
+        guard step<queue.count else {return}
+        target=String(queue[step])
+        step+=1
+        let key=target.hasPrefix("android-") ? try! String(contentsOf:root.appendingPathComponent("QA.pem"),encoding:.utf8) : ""
+        start("build",pem:key)
+    }
+}
+SWIFT
+    "$w/tools/build-preview-ios" "$dist" iphonesimulator "$w/Test.app"
+    cmp "$w/Test.app/engine.html" "$dist/engine.html"
+    sim=$(xcrun simctl create JaliumMatrix "${JALIUM_SIM_DEVICE:-com.apple.CoreSimulator.SimDeviceType.iPhone-17}" \
+        "${JALIUM_SIM_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-27-3}")
+    xcrun simctl boot "$sim"
+    xcrun simctl bootstatus "$sim" -b >"$w/boot.log"
+    xcrun simctl install "$sim" "$w/Test.app"
+    docs=$(xcrun simctl get_app_container "$sim" org.jalium.preview data)/Documents
+    cp -R examples/ui/catalogue "$docs/Catalogue"
+    cp tests/sdk-matrix.txt "$docs/targets"
+    cp "$key" "$docs/QA.pem"
+    xcrun simctl launch "$sim" org.jalium.preview
+    for ((i=0;i<180;i++));do [[ -s "$docs/ios-arm64.jalios" ]] && break; sleep 2;done
+    while read -r target;do
+        name=${target/\//.}
+        cp "$docs/$name" "$out/"
+    done <tests/sdk-matrix.txt
+fi
+(cd "$out";shasum -a 256 *)

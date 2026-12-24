@@ -15,7 +15,7 @@ Jalium 可用 `extern` 调用 C 函数，用 `extern "C++"` 调用全局 C++ 函
 
 ## 跑通五个调用方向
 
-在仓库根目录运行。首次使用先执行 `./bootstrap/self`，更新已有编译器用 `./bootstrap/self --replace`。互操作构建需要 Node.js 和目标平台的 Clang 或 GCC 工具链。直接导入 C++ 函数还需要匹配的 C++ 编译器及运行库。下面的 C# 示例使用 .NET 10 SDK。
+在仓库根目录运行。首次使用先执行 `./bootstrap/sdk`，更新已有 SDK 用 `./bootstrap/sdk --replace`。如果已安装发行版，可把下文的 `./jal` 改为 `jal`。互操作由原生 SDK 和目标平台的 Clang 或 GCC 完成。直接导入 C++ 函数还需要匹配的 C++ 编译器及运行库。下面的 C# 示例使用 .NET 10 SDK。
 
 ### 从 Jalium 调用 C 和 C++
 
@@ -90,15 +90,15 @@ cc -I"$out" "$src/from-c.c" "$out/jal.o" -o "$out/static-host"
 
 ### Windows PowerShell
 
-在能运行 Clang、链接 Windows SDK 和 C++ 运行库的环境中执行。已有编译器可用 `.\bootstrap\self.ps1 -Replace` 更新。
+在能运行 Clang、链接 Windows SDK 和 C++ 运行库的环境中执行。先安装 [Windows SDK 的 EXE 安装器](../sdk/README.md)，重开 PowerShell。
 
 ```powershell
 $src = "examples/interop"
 $out = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ([guid]::NewGuid().ToString()))
-.\jal.ps1 run "$src/call.jal" -Link @("$src/sum.c", "$src/scale.cpp")
-.\jal.ps1 build "$src/exports.jal" -Shared -Release -Header "$out/jal.h" -o "$out/jal.dll"
+jal run "$src/call.jal" --link "$src/sum.c" --link "$src/scale.cpp"
+jal build "$src/exports.jal" --shared --release --header "$out/jal.h" -o "$out/jal.dll"
 dotnet run --project "$src/csharp" -- "$out/jal.dll"
-.\jal.ps1 build "$src/exports.jal" -Object -o "$out/jal.obj"
+jal build "$src/exports.jal" --object -o "$out/jal.obj"
 clang "-I$out" "$src/from-c.c" "$out/jal.obj" -o "$out/from-c.exe"
 clang++ "-I$out" "$src/from-cpp.cpp" "$out/jal.obj" -o "$out/from-cpp.exe"
 & "$out/from-c.exe"
@@ -128,7 +128,7 @@ clang++ "-I$out" "$src/from-cpp.cpp" "$out/jal.obj" -o "$out/from-cpp.exe"
 
 每次进入导出函数都获得独立、清零的 Jalium 存储。函数返回即释放，包括嵌套调用。需要跨调用保存的数据可通过 `edit` 参数交还宿主。导入函数在当前调用期间借用视图，不得保存、释放或越界访问该指针。未对齐的 32 位视图会自动对齐，修改在正常返回时写回。
 
-宿主传入的视图按长度复制进 Jalium 存储。长度为零时允许空指针。非空区间必须有效，包含可写视图的两个参数不能重叠。导出函数成功返回才会把 `edit` 内容复制回去。固定存储和宿主视图共享 64 MiB 的 Jalium 数据空间，自动扩容的列表可能已占满这个空间。
+宿主传入的视图按长度复制进 Jalium 存储。长度为零时允许空指针。非空区间必须有效，包含可写视图的两个参数不能重叠。导出函数成功返回才会把 `edit` 内容复制回去。固定存储、列表容量、对齐填充和宿主视图合计最多 1,536 MiB。长度先按元素宽度换算成字节，超出上限时在复制之前返回状态 71。
 
 导出调用失败时返回零，并在当前线程设置 `uint32_t jal_last_status(void)`。在下次调用前读取它，区分合法的零和失败。检查正常返回后状态为 0。以下是常见状态。
 

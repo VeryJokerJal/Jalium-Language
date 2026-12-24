@@ -1,0 +1,175 @@
+// Parse declarations only. Byte offsets refer to the original manifest,
+// including the BOM and CRLF, so diagnostics and edits use the same text.
+module Field {
+    legacy=0; project=1; workspace=2; type=3; source=4;
+    reference=5; member=6; package=7; version=8; closing=9; test=10;
+    from=11; resource=12; nativeTarget=13; nativeFile=14;
+    publisher=15; feed=16; begin=17; end=18;
+    display=19; identity=20; appVersion=21; icon=22; publisherName=23; install=24; buildNumber=25; permissions=26;
+}
+syntax(reason:[u8]) = {
+    copy reason into message[0];
+    do call(Host.syntax,cursor,edit message[0..reason.size]);
+    stop 65;
+}
+skip() [p=cursor] = {
+    when p>=limit { cursor -> p; }
+    p>=limit => 0;
+    c=manifest[p];
+    c==32 or c==9 or c==10 or c==13 => next p+1;
+    c=='/' and p+1<limit and manifest[p+1]=='/' => {
+        end [i=p+2] = { i==limit or manifest[i]==10 => i; next i+1; };
+        next end;
+    }
+    cursor -> p;
+    c;
+}
+symbol(c) = {
+    skip()!=c => syntax("unexpected punctuation or missing delimiter");
+    cursor -> cursor+1;
+    0;
+}
+letter(c) = (c|32)-%'a'<26 or c=='_';
+word() = {
+    !letter(skip()) => syntax("expected identifier");
+    start=cursor;
+    end [i=start+1] = {
+        i>=limit => i;
+        c=manifest[i];
+        letter(c) or c-%'0'<10 => next i+1;
+        i;
+    };
+    cursor -> end;
+    start;
+}
+emit(kind,start) = call(Host.emit,kind,edit manifest[start..cursor]);
+quoted(kind) = {
+    skip()!='"' => syntax("expected a double-quoted value");
+    start=cursor+1;
+    end [i=start] = {
+        i>=limit or manifest[i]<32 or manifest[i]==92 => syntax("invalid string, use / in paths");
+        manifest[i]=='"' => i;
+        next i+1;
+    };
+    end==start => syntax("empty value");
+    cursor -> end;
+    do emit(kind,start);
+    cursor -> end+1;
+    0;
+}
+portable(text:[u8]) = {
+    n=text.size;
+    n<5 or text[n-4..n]!=".jal" => false;
+    first:=0;
+    each i < n {
+        c=text[i];
+        when c=='/' {
+            i==first => false;
+            first -> i+1;
+        }
+        when c!='/' {
+            c=='.' and i==first => false;
+            c!='-' and c!='_' and c!='.' and (c|32)-%'a'>=26 and c-%'0'>9 => false;
+        }
+    }
+    first<n-4;
+}
+
+legacy() = {
+    do emit(Field.legacy,cursor);
+    row:=cursor;
+    each i in cursor..limit+1 {
+        when i==limit or manifest[i]==10 {
+            end={ i>row and manifest[i-1]==13 => i-1; i; };
+            when end>row {
+                cursor -> row;
+                !portable(manifest[row..end]) => syntax("Invalid project entry");
+                cursor -> end;
+                do emit(Field.source,row);
+            }
+            row -> i+1;
+        }
+    }
+    0;
+}
+field(workspace:bool) = {
+    start=word();
+    do emit(Field.begin,start);
+    workspace => {
+        manifest[start..cursor]=="project" or manifest[start..cursor]=="member" => quoted(Field.member);
+        syntax("expected project in workspace");
+    }
+    manifest[start..cursor]=="type" => {
+        do symbol('=');
+        at=word();
+        do emit(Field.type,at);
+        0;
+    }
+    manifest[start..cursor]=="display" => quoted(Field.display);
+    manifest[start..cursor]=="identity" => quoted(Field.identity);
+    manifest[start..cursor]=="version" => quoted(Field.appVersion);
+    manifest[start..cursor]=="icon" => quoted(Field.icon);
+    manifest[start..cursor]=="publisher" => quoted(Field.publisherName);
+    manifest[start..cursor]=="build" => quoted(Field.buildNumber);
+    manifest[start..cursor]=="permissions" => quoted(Field.permissions);
+    manifest[start..cursor]=="install" => quoted(Field.install);
+    manifest[start..cursor]=="source" => quoted(Field.source);
+    manifest[start..cursor]=="reference" => quoted(Field.reference);
+    manifest[start..cursor]=="test" => quoted(Field.test);
+    manifest[start..cursor]=="resource" => quoted(Field.resource);
+    manifest[start..cursor]=="native" => {
+        do quoted(Field.nativeTarget);
+        do symbol('=');
+        quoted(Field.nativeFile);
+    }
+    manifest[start..cursor]=="bind" => {
+        do quoted(Field.publisher);
+        do symbol('=');
+        quoted(Field.feed);
+    }
+    manifest[start..cursor]=="package" => {
+        do quoted(Field.package);
+        do symbol('=');
+        do quoted(Field.version);
+        skip()==';' => 0;
+        at=word();
+        manifest[at..cursor]!="from" => syntax("expected from or ;");
+        quoted(Field.from);
+    }
+    syntax("unknown project declaration");
+}
+parseManifest(size) = {
+    limit -> size;
+    start={ size>=3 and (manifest[0:le32]&0xffffff)==0xbfbbef => 3; 0; };
+    cursor -> start;
+    do skip();
+    project=cursor+7<=size and manifest[cursor..cursor+7]=="project";
+    workspace=cursor+9<=size and manifest[cursor..cursor+9]=="workspace";
+    width={ workspace => 9; 7; };
+    after=cursor+width;
+    comment=after+1<size and manifest[after]=='/' and manifest[after+1]=='/';
+    !project and !workspace or after<size and manifest[after]>32 and !comment => {
+        cursor -> start;
+        legacy();
+    }
+    cursor -> after;
+    at=word();
+    category={workspace => Field.workspace; Field.project;};
+    do emit(category,at);
+    do symbol('{');
+    fields [i=0] = {
+        skip()=='}' => i;
+        cursor>=size => syntax("missing closing brace");
+        do field(workspace);
+        skip()!=';' => syntax("expected ; after declaration");
+        cursor -> cursor+1;
+        do emit(Field.end,cursor);
+        next i+1;
+    };
+    do emit(Field.closing,cursor);
+    cursor -> cursor+1;
+    do skip();
+    cursor!=size => syntax("unexpected text after closing brace");
+    fields;
+}
+

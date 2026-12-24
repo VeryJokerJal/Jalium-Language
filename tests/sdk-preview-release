@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Run in the matching source snapshot. Check the native compiler first:
+# a changed self-host source can silently produce a different embedded compiler.
+set -euo pipefail
+export LC_ALL=C
+[[ $# == 2 || $# == 3 ]] || { echo 'usage: tests/sdk-preview-release NATIVE_SDK HOSTS_DIRECTORY [standard|offline]' >&2; exit 64; }
+edition=${3:-offline}
+[[ $edition == standard || $edition == offline ]] || exit 64
+kit=$(cd "$1" && pwd -P)
+hosts=$(cd "$2" && pwd -P)
+cd "$(dirname "$0")/.."
+case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) tag=m ;;
+    Darwin/x86_64) tag=d ;;
+    Linux/aarch64|Linux/arm64) tag=a ;;
+    Linux/x86_64) tag=l ;;
+    *) exit 69 ;;
+esac
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+{ printf 'R%s' "$tag"; cat compiler/self/*.jal; } | "$kit/bin/jalc" > "$tmp/jalc"
+cmp "$tmp/jalc" "$kit/bin/jalc" || {
+    echo "The native SDK and compiler sources are from different snapshots." >&2
+    exit 1
+}
+tools/build-publish-pack | cmp - "$kit/stdlib/Publish.jalpack"
+echo "ok  native compiler fixed point and publishing resources"
+tools/build-preview "$kit" "$tmp/preview" "$edition"
+for f in LICENSES.txt UNICODE-LICENSE.txt SDK.json; do cmp "$tmp/preview/$f" "$hosts/$f";done
+cmp "$tmp/preview/Jalium.html" "$hosts/Jalium.html"
+cmp "$tmp/preview/engine.html" "$hosts/Jalium-iOS-Simulator.app/engine.html"
+cmp "$tmp/preview/engine.html" "$hosts/Jalium-iOS-Device-Unsigned.app/engine.html"
+android=$tmp/preview
+if [[ $edition == standard ]]; then
+    android=$tmp/android
+    tools/build-preview "$kit" "$android" android-host
+fi
+if [[ -e "$hosts/Android-SDK.json" ]];then cmp "$android/SDK.json" "$hosts/Android-SDK.json";fi
+unzip -p "$hosts/Jalium-Android.apk" assets/engine.html | cmp - "$android/engine.html"
+echo "ok  browser and all three mobile engines reproduced byte for byte"

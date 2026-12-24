@@ -2194,17 +2194,24 @@ parseSource() = {
     mem[23148:le32] -> 0;
     mem[23152:le32] -> 0;
     do ownershipReset();
+    when projectCount() != 0 { do projectPlan(); }
     do prepareStandard();
-    do advance();
-    do declarations();
+    when projectCount() == 0 { do advance(); do declarations(); }
+    when projectCount() != 0 { do projectDeclarations(); }
     target()=='Q' => 0;
     do unresolved();
-    do checkTemplates();
-    entry() == 0 and mem[Layout.cExport] == 0 => failMissing();
+    // A consumer binds each type parameter. Executable checks still
+    // require a real instantiation and type-check every bound body.
+    when target() != 'L' {
+        do checkTemplates();
+        entry() == 0 and mem[Layout.cExport] == 0 => failMissing();
+    }
+    target() == 'L' and entry() != 0 => failModuleMain();
     when entry() != 0 { do fix(codeOrigin(), entry()); }
     do printSupport();
     do nmPrintSupport(isWasm());
     do comparisonSupport();
     do nmSupport();
-    checkAllocation();
+    do checkAllocation();
+    projectDone();
 }

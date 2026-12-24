@@ -35,7 +35,10 @@ def source_kit(ui):
             files[name.as_posix()] = f.read_bytes()
             if f.stat().st_mode & 0o111:
                 executable.add(name.as_posix())
-    for part in ("jalc","jalc.j0","jalc.wasm","j0","j0-self","jas","j0.wasm"):
+    products = ["jalc","jalc.j0","jalc.wasm","j0","j0-self","jas","j0.wasm"]
+    if (root/"bin/jal-input").is_file():
+        products.append("jal-input")
+    for part in products:
         name = "bin/"+part
         files[name]=(root/name).read_bytes()
         if "." not in part:

@@ -250,13 +250,32 @@ printf '\003\006\005' | ./jal run examples/reserve_batch.jal
 | [多文档](examples/documents.jal) | 选区替换、原文匹配、整批提交、撤销与重做 |
 | [多轨时间线](examples/timeline.jal) | 片段对象的分割、跨轨吸附、撤销与重开 |
 | [跨块恢复](examples/resync.jal) | 范围读取、校验和、截断和损坏数据的重同步 |
+| [拆分几何模块](examples/geometry/) | 记录、计算和入口分开编写，清单可把入口放在最前 |
 | [库存预订工程](examples/orders/) | 多文件、记录、幂等重试、撤销和库存守恒 |
 | [二进制复制](examples/copy.jal) | 批量读写和短块 |
 | [关系求解](docs/relations.md) | 一条公式的四种计算方向 |
 
 ## 在这台 Mac 上运行
 
-`jal check`、`jal build` 和 `jal run` 优先使用 Jalium 写的 `bin/jalc`。只有种子工具时，三条命令也能通过 J0 编译同样的源码。`jal run` 把自研编译器生成的 WebAssembly 交给 Node 的 WebAssembly 引擎，字节只经内存传递。
+[第二阶段的项目和工作区](docs/sdk-phase2.md) 支持递归扫描 `src/`、引用类库、测试和持续构建。可从 `./jal build examples/orders/Orders.jalwork` 开始，再执行 `./jal test examples/orders/Orders.jalwork`。
+
+使用[独立 SDK](docs/sdk-phase1.md) 可以在没有 Node.js、Python 和旧版 Jalium 的机器上运行程序。安装[对应平台的发行包](sdk/README.md)，重开终端后执行 `jal --version`。从源码构建时运行 `./bootstrap/sdk`，此后仓库根目录的 `./jal` 优先使用本机 SDK 处理 `check`、`run` 和 `build`。修改编译器或标准库源码后，运行 `./bootstrap/sdk --replace` 更新这份独立安装。
+
+SDK 0.9 候选版提供[标准版与完整离线版](docs/sdk-phase9.md)。用 `./jal sdk verify` 检查发行文件，`./jal sdk list` 检查可选组件，`./jal sdk install android android.jalpack --offline` 离线补装 Android 发布能力。C/C++ 互操作改由独立 SDK 调用系统工具链。
+
+SDK 0.8 增加[移动应用发布](docs/sdk-phase8.md)。用 `./jal ui targets` 查看应用发布目标。用 `./jal ui package examples/ui/bay/Bay.jalproj --target ios-arm64 --offline -o Bay.jalios` 导出离线工程，交给同版 Mac SDK 编译和签名。Android 可在桌面、浏览器或手机直接生成签名 APK 和 AAB，需单独提供项目目录外的签名文件。
+
+SDK 0.7 增加[桌面与 Web 发布](docs/sdk-phase7.md)。运行 `./jal ui package examples/ui/catalogue/Catalogue.jalproj --release --target wasm32 --format html -o Catalogue.html`，即可离线查看 19 文件的控件目录。运行 `./jal new ui Horizon` 可新建自己的应用。
+
+SDK 0.6 增加[六端开发与预览](docs/sdk-phase6.md)。可以在浏览器、Android 和 iOS 打开 `examples/preview` 目录，修改代码、检查错误、停止运行和导出。桌面执行 `./jal run examples/preview/Geometry.jalproj` 应得到 `42`。
+
+SDK 0.5 增加[官方包仓库隔离预览](docs/sdk-phase5.md)。可以运行 `./tools/registry-local` 启动测试仓库，用 `jal registry help` 查看注册、发布、复核和授权命令。
+
+SDK 0.4 支持[按应用锁定依赖和离线还原](docs/sdk-phase4.md)。用 `jal add package App.jalproj Acme.Json 1.x` 添加包，`jal resolve App.jalproj` 处理手改的依赖，`jal upgrade App.jalproj Acme.Json` 主动升级。工作区不共享版本。日常 `jal build` 和 `jal restore` 保留应用自己的 `.jal.lock`。
+
+SDK 0.3 可[分发类库](docs/sdk-phase3.md)。`jal pack` 生成源码、跨目标预编译或原生包，`jal add package` 将本地包添加到项目，`jal inspect` 查看接口和文件。
+
+在 macOS 上，SDK 使用系统 JavaScriptCore 在内存中运行 Wasm。未构建 SDK 的源码目录仍兼容原启动脚本和 J0 引导流程，该路径的 `run` 使用 Node.js。仓库中的旧版互调和应用打包命令保留各自的开发依赖。
 
 ```sh
 ./jal run examples/hello.jal
@@ -266,7 +285,7 @@ printf '100\n' | ./jal run examples/sum.jal
 printf '\005+A\003+B\004+A\003-A-A+C\005' | ./jal run examples/orders
 ```
 
-前两条分别输出 `Jalium` 和 `5050`。最后一条运行[多文件预订程序](docs/projects.md)，输出六个操作结果和最终库存。没有 Node 也能直接构建和运行原生程序。`build` 只接受尚不存在的输出路径，以免误覆盖已有文件。
+前两条分别输出 `Jalium` 和 `5050`。最后一条运行[多文件预订程序](docs/projects.md)，输出六个操作结果和最终库存。独立 SDK 的 `build` 允许复用内容相同的产物。更新不同的产物时请核对路径并显式传入 `--replace`。旧启动脚本只接受尚不存在的输出路径。
 
 ```sh
 ./jal build examples/hello.jal -o my-hello
@@ -290,7 +309,7 @@ echo "$?"
 
 ## 在 Jalium 与原生程序之间传值
 
-自举后，安装 Node.js 和 C/C++ 工具链，在仓库根目录运行以下命令。
+在 macOS 或 Linux 准备系统 C/C++ 工具链，首次使用时执行 `./bootstrap/sdk`，然后在仓库根目录运行以下命令。
 
 ```sh
 ./jal run examples/interop/call.jal --link examples/interop/sum.c --link examples/interop/scale.cpp
@@ -344,7 +363,7 @@ main = {
 
 用 [`use` 导入库](docs/language.md#用-use-导入库)。[六模块示例](examples/standard/core.jalproj)只写一行 `use Std;`，再按需调用 `Math.max`、`Convert.parseU32`、`Console.writeLine` 等。也可用 `use Std.IO;` 引入一组模块，或用 `use Std.Math.*;` 直接调用 `max` 和 `min`。
 
-项目内的 `use Orders;` 导入整库，`use Orders as Ledger;` 取模块别名，`use Orders.reserve as book;` 只导入一个成员。库源码由[工程](docs/projects.md)提供，按声明顺序解析。
+项目内的 `use Orders;` 导入整库，`use Orders as Ledger;` 取模块别名，`use Orders.reserve as book;` 只导入一个成员。把源码放入同一目录或用 `.jalproj` 清单列出文件。不同文件可以给同一普通模块添加成员，编译器按依赖解析。运行 `./jal run examples/geometry` 会打印 `42`，详见[多文件工程](docs/projects.md)。
 
 [泛型模块](docs/language.md#泛型模块)允许把同一份算法用于不同类型。`use Series[u8] as Bytes;` 和 `use Series[Pair] as Pairs;` 分别生成字节和记录版本。[按列筛选](examples/select.jal)演示如何保留选中的行和原始下标。
 

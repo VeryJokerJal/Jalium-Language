@@ -60,7 +60,7 @@ object Clip(start, frames, ticks) {
 
 ## 네이티브 연동
 
-`extern`으로 C 함수를, `extern "C++"`로 C++ 전역 함수를 호출합니다. Node.js와 C/C++ 컴파일러를 설치한 뒤 macOS 또는 Linux에서 다음 명령을 실행하면 C가 구한 합계 21을 C++가 두 배로 늘려 `42`를 출력합니다.
+`extern`으로 C 함수를, `extern "C++"`로 C++ 전역 함수를 호출합니다. macOS 또는 Linux에서 C/C++ 컴파일러를 준비하고 처음에는 저장소 루트에서 `./bootstrap/sdk`를 실행합니다. 다음 명령을 실행하면 C가 구한 합계 21을 C++가 두 배로 늘려 `42`를 출력합니다.
 
 ```sh
 ./jal run examples/interop/call.jal --link examples/interop/sum.c --link examples/interop/scale.cpp

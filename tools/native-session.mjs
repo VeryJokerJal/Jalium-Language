@@ -7,10 +7,10 @@ import { createSession } from "../web/session.mjs"
 const binary = fileURLToPath(new URL(process.platform === "win32"
   ? "../bin/jalc.exe" : "../bin/jalc", import.meta.url))
 
-export function openNativeSession(target = "wasm32", options) {
+export function openNativeSession(target = "wasm32", options, compiler = binary) {
   let child, chunks, done
   function start() {
-    child = spawn(binary, [], { stdio: ["pipe", "pipe", "inherit"] })
+    child = spawn(compiler, [], { stdio: ["pipe", "pipe", "inherit"] })
     done = new Promise(resolve => {
       child.once("error", error => resolve({ error }))
       child.once("close", (code, signal) => resolve({ code, signal }))

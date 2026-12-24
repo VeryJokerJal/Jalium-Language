@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Use a disposable certificate, never a developer release key.
+set -euo pipefail
+[[ $# == 3 ]] || { echo 'usage: tests/sdk-mobile SDK_DIR QA.pem NEW_OUTPUT' >&2;exit 64; }
+cli=$(cd "$1" && pwd -P)/bin/jal
+key=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
+mkdir "$3"
+out=$(cd "$3" && pwd -P)
+cd "$(dirname "$0")/.."
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+package() { PATH="$temp/no-tools" "$cli" ui package "$@" --offline; }
+reject() {
+    local name=$1;shift
+    if package "$@" -o "$out/$name" >"$temp/error" 2>&1; then echo "Unexpected success $name";exit 1;fi
+    [[ ! -e "$out/$name" && -s "$temp/error" ]]
+    head -1 "$temp/error"
+}
+for name in Bay Catalogue; do
+    dir=$(echo "$name" | tr 'A-Z' 'a-z')
+    file="examples/ui/$dir/$name.jalproj"
+    for arch in arm64 x64 universal; do
+        for ext in apk aab; do
+            package "$file" --target "android-$arch" --sign "$key" -o "$out/$name-android-$arch.$ext"
+        done
+    done
+    package "$file" --target ios-arm64 -o "$out/$name-ios-arm64.jalios"
+done
+if cmp -s "$out/Bay-android-arm64.apk" "$out/Catalogue-android-arm64.apk";then exit 1;fi
+reject missing.apk "$file" --target android-arm64
+reject bad.aab "$file" --target android-arm64 --sign "$file"
+reject profile.jalios "$file" --target ios-arm64 --sign "$key"
+reject missing.ipa "$out/Catalogue-ios-arm64.jalios" --target ios-arm64
+cp "$out/Catalogue-ios-arm64.jalios" "$temp/bad.jalios"
+printf X | dd of="$temp/bad.jalios" bs=1 seek=81 conv=notrunc 2>/dev/null
+reject tampered.ipa "$temp/bad.jalios" --target ios-arm64
+cp -R examples/ui/bay "$temp/Bay"
+for change in 's/build "12"/build "0"/' '/identity/d' '/version/d' 's/vibrate/unknown/';do
+    sed "$change" examples/ui/bay/Bay.jalproj > "$temp/Bay/Bay.jalproj"
+    reject settings.apk "$temp/Bay/Bay.jalproj" --target android-x64 --sign "$key"
+done
+echo "ok  local APK, AAB and JIOS, two distinct scenes, three ABI options, invalid inputs rejected"

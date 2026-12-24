@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Only byte transport. The native encoder owns module boundaries and Std2.
+set -euo pipefail
+export LC_ALL=C
+case "${2-}" in Std|Std.UI) ;; *) exit 64 ;; esac
+files=(stdlib/{numbers,collections,text}.jal stdlib/src/*.jal)
+if [[ $2 == Std.UI ]]; then files+=(stdlib/ui/*.jal); fi
+{
+    for file in "${files[@]}"; do
+        printf '%d\n' "$(wc -c < "$file")"
+        cat "$file"
+    done
+    shift 2
+    for root in "$@"; do
+        [[ $root == Std.* ]] || exit 64
+        printf '%d\n%s' "${#root}" "$root"
+    done
+} | "$1"

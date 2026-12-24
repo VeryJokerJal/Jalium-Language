@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Run inside a fresh iPhone simulator. Never operate on existing device data.
+set -euo pipefail
+[[ $# == 4 ]] || { echo 'usage: tests/sdk-mobile-simulator Editor.app SDK_DIR QA-ONLY.pem NEW_RESULTS' >&2; exit 64; }
+editor=$(cd "$1" && pwd -P)
+cli=$(cd "$2" && pwd -P)/bin/jal
+key=$(cd "$(dirname "$3")" && pwd -P)/$(basename "$3")
+mkdir "$4"
+out=$(cd "$4" && pwd -P)
+cd "$(dirname "$0")/.."
+sim=$(xcrun simctl create JaliumMobile "${JALIUM_SIM_DEVICE:-com.apple.CoreSimulator.SimDeviceType.iPhone-17}" \
+    "${JALIUM_SIM_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-27-3}")
+cleanup() {
+    xcrun simctl shutdown "$sim" || true
+    xcrun simctl delete "$sim"
+}
+trap cleanup EXIT
+xcrun simctl boot "$sim"
+xcrun simctl bootstatus "$sim" -b > "$out/boot.log"
+xcrun simctl install "$sim" "$editor"
+container=$(xcrun simctl get_app_container "$sim" org.jalium.preview data)
+cp -R examples/ui/catalogue "$container/Documents/Catalogue"
+cp -R examples/ui/bay "$container/Documents/Bay"
+cp "$key" "$container/Documents/QA-Signing.pem"
+if [[ -n ${JALIUM_ANDROID_COMPONENT:-} ]];then
+    cp "$JALIUM_ANDROID_COMPONENT" "$container/Documents/android.jalpack"
+fi
+edit="$container/Documents/Edited"
+mkdir -p "$edit"
+sed 's/project Bay/project Edited/;s/org.jalium.bay/org.jalium.edited/;s/source "main.jal";/source "main.jal"; source "mode.jal";/' \
+    examples/ui/bay/Bay.jalproj > "$edit/Edited.jalproj"
+sed 's/day=state==1;/day=state==1 or editedMode()==1;/' examples/ui/bay/main.jal > "$edit/main.jal"
+echo 'editedMode()=0;' >"$edit/mode.jal"
+cp -R tests/ui-ios "$out/"
+ui_test() {
+    cat "tests/sdk-$1.swift" tests/sdk-ios-frame.swift > "$out/ui-ios/Probe.swift"
+    xcodebuild -project "$out/ui-ios/Probe.xcodeproj" -scheme Probe -destination "platform=iOS Simulator,id=$sim" \
+        -derivedDataPath "$out/build" -parallel-testing-enabled NO test >"$out/$1.log" 2>&1 || {
+        tail -22 "$out/$1.log"; exit 1;
+    }
+}
+# Check provider copies only. Exclude the SDK's temporary export file.
+base="$HOME/Library/Developer/CoreSimulator/Devices/$sim/data/Containers"
+collect() {
+    local path
+    while IFS= read -r -d '' path; do
+        case "$path" in
+            */tmp/*|*/Caches/*) continue ;;
+            */File\ Provider\ Storage/*|*/Documents/*|*/Shared/AppGroup/*)
+                cp "$path" "$out/$1"
+                return 0 ;;
+        esac
+    done < <(find "$base/Shared/AppGroup" "$base/Data/Application" -type f -name "$1" -print0)
+    echo "Missing saved document $1" >&2;exit 1
+}
+ui_test mobile-ios
+for app in Bay Catalogue; do
+    for format in apk aab;do
+        name=$app-android-universal.$format
+        collect "$name"
+        "$cli" ui package "$container/Documents/$app/$app.jalproj" --target android-universal \
+            --sign "$key" --offline --format "$format" -o "$out/reference-$name"
+        cmp "$out/$name" "$out/reference-$name"
+    done
+    collect "$app-ios-arm64.jalios"
+    "$cli" ui package "$container/Documents/$app/$app.jalproj" --target ios-arm64 --offline \
+        -o "$out/reference-$app-ios-arm64.jalios"
+    cmp "$out/$app-ios-arm64.jalios" "$out/reference-$app-ios-arm64.jalios"
+done
+ui_test ios-edit
+collect Edited-ios-arm64.jalios
+grep -aFq 'editedMode()=1;' "$out/Edited-ios-arm64.jalios"
+for app in Bay Catalogue Edited; do
+    "$cli" ui package "$out/$app-ios-arm64.jalios" --target ios-simulator-arm64 --format simulator -o "$out/$app.app"
+    xcrun simctl install "$sim" "$out/$app.app"
+done
+ui_test ios-launch
+echo 'ok  provider exports, signing, offline edit, rebuilt iOS apps, rotation, input and resume'

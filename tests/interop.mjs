@@ -1,4 +1,4 @@
-// Host integration. ./bootstrap/self is the only Jalium prerequisite.
+// Host integration. Build the SDK with ./bootstrap/sdk first.
 // With --dotnet run the managed consumer against the same shared library.
 import {strict as assert} from "node:assert"
 import fs from "node:fs"
@@ -19,8 +19,9 @@ function run(command,args,code=0) {
   assert.equal(result.status,code,[command,...args,result.signal,result.stdout,result.stderr].join(" "))
   return result.stdout.trim()
 }
+const sdk=process.env.JALIUM_TEST_CLI||join("bin/sdk",(win?"windows":mac?"macos":"linux")+"-"+process.arch,"bin",win?"jal.exe":"jal")
 function jal(args,code) {
-  return win ? run(process.execPath,["tools/interop.mjs",...args],code) : run("./jal",args,code)
+  return run(sdk,args,code)
 }
 
 try {
@@ -33,8 +34,10 @@ try {
   jal(["build",call,...links,"-o",app],73)
   assert.equal(run(app,[]),"42")
   const manifest=join(dir,"library.jalproj")
-  fs.writeFileSync(manifest,"exports.jal\n")
-  fs.copyFileSync(exports,join(dir,"exports.jal"))
+  fs.writeFileSync(manifest,"exports.jal\nlib.jal\n")
+  fs.writeFileSync(join(dir,"exports.jal"),"use Arithmetic;\n"+
+    fs.readFileSync(exports,"utf8").replace("left + right","total(left, right)"))
+  fs.writeFileSync(join(dir,"lib.jal"),"module Arithmetic { total(x,y)=x+y; }")
   const library=join(dir,lib), object=join(dir,"exports.o")
   jal(["build",manifest,"--shared","--release","--header",join(dir,"jal.h"),"-o",library])
   jal(["build",exports,"--object","-o",object])
@@ -44,6 +47,27 @@ try {
     assert.equal(run(host,[]),"42")
   }
   console.log("ok  Jalium to C and C++ and back, executable, shared library, header and manifest")
+
+  // The installed SDK links the transitive body selected by the project graph.
+  if (fs.existsSync(sdk) && !run(sdk,["--version"]).includes("SDK 0.1.")) {
+    const math=join(dir,"Math.jalproj")
+    fs.writeFileSync(math,'project Math { type=library; source "lib.jal"; }')
+    const before=run(sdk,["sources",manifest])
+    run(sdk,["add","reference",manifest,math])
+    assert.equal(run(sdk,["sources",manifest]),before)
+    assert.match(fs.readFileSync(manifest,"utf8"),/type = library;/)
+    for (const variant of ["migrated","project"]) {
+      if (variant==="project")
+        fs.writeFileSync(manifest,'\ufeff// native project\r\nproject Lib { type=library; source "exports.jal"; reference "Math.jalproj"; }')
+      const output=join(dir,variant+"-"+lib), host=exe(variant+".host")
+      jal(["build",manifest,"--shared","--release","-o",output])
+      if (!win) {
+        run(cc,["-I",dir,example+"from-c.c",output,"-o",host])
+        assert.equal(run(host,[]),"42")
+      }
+    }
+    console.log("ok  declarative shared library with a local project reference")
+  }
 
   for (const [name,flags] of [["debug",[]],["release",["--release"]]]) {
     const folder=join(dir,name)
@@ -71,7 +95,7 @@ try {
 
   const bad=join(dir,"bad.jal"), dest=join(dir,"failed")
   fs.writeFileSync(bad,"extern missing():u32; main=missing();")
-  const failure=spawnSync(process.execPath,["tools/interop.mjs","build",bad,"--ffi","-o",dest],{encoding:"utf8"})
+  const failure=spawnSync(sdk,["build",bad,"--ffi","-o",dest],{encoding:"utf8"})
   assert.ok(failure.status>0)
   assert.match(failure.stderr,/missing/)
   assert.ok(!fs.existsSync(dest))

@@ -41,6 +41,9 @@ JNI(create) jlong JNICALL Java_org_jalium_mobile_Main_create(JNIEnv* env,jclass,
     if(!p)return 0;
     app->base=std::string(p)+"/";
     env->ReleaseStringUTFChars(path,p);
+#ifdef JALIUM_PACKAGED_SCENE
+    if(!app->scene.app.open(app->base+"scene.wasm")){fail(env,"Invalid Jalium scene");return 0;}
+#endif
     if(!glyphs||env->GetArrayLength(glyphs)!=ui::atlasBytes){fail(env,"Invalid system glyphs");return 0;}
     app->scene.atlas.resize(ui::atlasBytes);
     env->GetByteArrayRegion(glyphs,0,ui::atlasBytes,reinterpret_cast<jbyte*>(app->scene.atlas.data()));

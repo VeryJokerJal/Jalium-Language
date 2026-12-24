@@ -2,6 +2,7 @@
 #include <assert.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 uint64_t check_values(int8_t a, int16_t b, int32_t c, int64_t d,
@@ -50,6 +51,12 @@ int main(void) {
     assert(take(data, UINT32_MAX) == 0 && jal_last_status() == 71);
     assert(commit(data, 2, 2) == 0 && jal_last_status() == 71 && data[0] == 42);
     assert(commit(data, 2, 1) == 21 && jal_last_status() == 0 && data[0] == 55);
+    const uint32_t n = (1u<<26)+1;
+    uint8_t *large = calloc(n,1);
+    assert(large);
+    large[n-1] = 42;
+    assert(last_byte(large,n) == 42 && jal_last_status() == 0);
+    free(large);
     uint8_t bytes[] = {1,2,3,4};
     assert(alias_check(bytes,2,bytes+1,2) == 0 && jal_last_status() == 22);
     assert(alias_check(bytes,2,bytes+2,2) == 2 && jal_last_status() == 0 && bytes[2] == 1);

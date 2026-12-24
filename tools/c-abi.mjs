@@ -273,7 +273,7 @@ function exportWrapper(mod, fn, label, symbol) {
         uint64_t length${i} = (uint64_t)n${i} * ${unit};
         w[${i}] = (uint32_t)size;
         size += length${i};
-        if (size > ${67108864+mod.text.length}) ${fail(71)}
+        if (size > ${1610612736+mod.text.length}) ${fail(71)}
         w[${i+1}] = (uint32_t)size;`)
       for (const prev of views) {
         const j = prev.i

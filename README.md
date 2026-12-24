@@ -62,7 +62,7 @@ From the repository root, bootstrap once and run the examples.
 
 Use `extern` to call C and `extern "C++"` to call global C++ functions. Mark Jalium functions with `export` to call them from C, C++ or C# via the C ABI. See the [examples](examples/interop/) and [build and type guide (Chinese)](docs/interop.md).
 
-With Node.js and C/C++ compilers installed, run this from the repository root on macOS or Linux. C sums three bytes to 21 and C++ doubles the result to print `42`.
+On macOS or Linux, prepare the system C/C++ toolchain and run `./bootstrap/sdk` once from the repository root. Then run the command below. C sums three bytes to 21 and C++ doubles the result to print `42`.
 
 ```sh
 ./jal run examples/interop/call.jal --link examples/interop/sum.c --link examples/interop/scale.cpp

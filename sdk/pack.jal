@@ -1,0 +1,91 @@
+moduleRecord(a,b,kernel) = {
+    count==names.size => invalid("module limit");
+    b-a<13 or src[a..a+7]!="module " or src[b-2..b]!="}\n" => invalid("module declaration");
+    start=a+7;
+    end [i=start] = {
+        i+5>b => invalid("module header");
+        src[i]==' ' => i;
+        next i+1;
+    };
+    !valid(src[start..end]) or src[end+1..end+3]!="{\n" => invalid("module name");
+    lookup(src[start..end])!=count => invalid("duplicate module");
+    names[count] -> start;
+    lengths[count] -> end;
+    starts[count] -> used;
+    ui=src[start..end]=="UI" or end>=start+3 and src[start..start+3]=="UI.";
+    when ui { do compact(end+1,b-2); }
+    when !ui { do append(src[end+1..b-2]); }
+    when src[start..end]=="Memory" { do append(src[0..kernel]); do specialize("Memory"); }
+    when src[start..end]=="Convert" { do specialize("Convert"); }
+    when src[start..end]=="Math" { do specialize("Math"); }
+    when src[start..end]=="Collections" { do specialize("Collections"); }
+    do append("}\n");
+    ends[count] -> used;
+    count -> count+1;
+    0;
+}
+selectModule(i) = {
+    i==count => invalid("missing module");
+    state[i]==2 => 0;
+    state[i]==1 => invalid("dependency cycle");
+    state[i] -> 1;
+    end=ends[i];
+    each at in starts[i]..end {
+        when body[at]=='\n' and at+9<end and body[at+1..at+9]=="    use " {
+            last [j=at+9] = {
+                j>=end => invalid("invalid import");
+                body[j]==';' => j;
+                next j+1;
+            };
+            do selectModule(lookup(body[at+9..last]));
+        }
+    }
+    state[i] -> 2;
+    0;
+}
+produce() = {
+    count==0 => invalid("empty package");
+    when roots==0 {
+        each i < count { do selectModule(i); }
+    }
+    each i < count {
+        when state[i]==2 {
+            do emit("module ");
+            do emit(src[names[i]..lengths[i]]);
+            do emit(" ");
+            do decimal(ends[i]-starts[i]);
+            do emit(body[starts[i]..ends[i]]);
+        }
+    }
+    sum := 0;
+    each i < size { sum -> sum *% 31 +% package[i]; }
+    digits [n=sum,d=1] = { n<10 => d; next n/10,d+1; };
+    size+6+digits>package.size => invalid("Std2 exceeds 256 KiB");
+    write "Std2\n";
+    print sum;
+    write from package[0..size];
+    0;
+}
+main [at=0,index=0,kernel=0] = {
+    first=read;
+    first==256 => produce();
+    first-%'0'>9 => invalid("expected record size");
+    n [v=first-'0'] = {
+        v>src.size-at => invalid("source limit");
+        c=read;
+        c==10 => v;
+        c-%'0'>9 => invalid("invalid record size");
+        next v*10+c-'0';
+    };
+    n==0 or read into src[at..at+n]!=n => invalid("truncated record");
+    each i in at..at+n { src[i]==0 => invalid("NUL in source"); }
+    index<3 => next at+n,index+1,at+n;
+    n>4 and src[at..at+4]=="Std." => {
+        do selectModule(lookup(src[at+4..at+n]));
+        roots -> roots+1;
+        next at+n,index+1,kernel;
+    }
+    roots!=0 => invalid("module after selection");
+    do moduleRecord(at,at+n,kernel);
+    next at+n,index+1,kernel;
+}

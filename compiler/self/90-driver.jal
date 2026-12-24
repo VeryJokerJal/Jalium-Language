@@ -106,14 +106,23 @@ makeImage() = {
 
 main = {
     first = read;
-    selector = {
+    request = {
         first != 'S' => first;
         mem[136:le32] -> 1;
         mem[8552:le32] -> readStandard();
         mem[8556] -> 1;
         read;
     };
+    selector = {
+        request != 'P' and request != 'K' => request;
+        mem[136:le32] -> 1;
+        count = projectHeaderFor(request);
+        mem[Layout.units:le32] -> count;
+        read;
+    };
     selector == 'D' => {do frontEnd('D');stop 0;}
+    // Library checks do not select a machine backend or require a main.
+    selector == 'L' => {do frontEnd('L');stop 0;}
     selector == 'Q' => completionQuery();
     selector == '@' => sessionLoop();
     goal = { selector == 'R' => read; selector; };

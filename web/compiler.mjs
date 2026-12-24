@@ -24,9 +24,31 @@ export function projectPaths(manifest) {
 // Input order is explicit. A newline prevents a trailing line comment or
 // identifier in one source from consuming the next source's first token.
 export function joinSources(units) {
+  return packSources(units, false).bytes
+}
+
+// A project keeps the flat UTF-8 offsets, including one byte between files.
+// File names stay in the host. The compiler sees only ordinals and bytes.
+export function projectSource(units, direct = true) {
+  return packSources(units, direct && units.length > 1, true)
+}
+
+function packSources(units, project, named = false) {
   const encoder = new TextEncoder()
   if (!Array.isArray(units) || !units.length) throw new TypeError("Expected one or more source files")
-  const bytes = units.map(value => {
+  if (project && units.length > 16384) throw new RangeError("Project exceeds 16384 files")
+  const files = [], byPath = new Map()
+  const bytes = units.map((value, index) => {
+    if (named) {
+      let path = index
+      if (value && typeof value === "object" && "path" in value) {
+        path = value.path
+        if (typeof path !== "string" || !path || byPath.has(path)) throw new TypeError("Invalid or duplicate project path")
+        value = value.source
+      }
+      byPath.set(path, index)
+      files.push({path, start:0, length:0})
+    }
     if (typeof value === "string") return encoder.encode(value)
     if (!(value instanceof Uint8Array)) throw new TypeError("Expected a string or bytes")
     return value
@@ -36,11 +58,28 @@ export function joinSources(units) {
   const output = new Uint8Array(total)
   let at = 0
   for (const [index, part] of bytes.entries()) {
-    if (index) output[at++] = 10
+    if (index) output[at++] = project ? 30 : 10
+    if (named) {
+      files[index].start = at
+      files[index].length = part.length
+    }
     output.set(part, at)
     at += part.length
   }
-  return output
+  const header = project ? encoder.encode("P" + files.length + "\n") : new Uint8Array()
+  return {bytes:output, files, byPath, header}
+}
+
+export function projectDiagnostic(message, project) {
+  if (!project) return message
+  if (project.files.length === 1 && typeof project.files[0].path === "string") {
+    return message.replace(/^Jalium line (\d+): /, (prefix, line) =>
+      project.files[0].path + ":" + line + ": " + prefix)
+  }
+  return message.replace(/^(Jalium line \d+: )unit (\d+):(\d+): /, (all, prefix, n, line) => {
+    const path = project.files[n - 1]?.path
+    return typeof path === "string" ? path + ":" + line + ": " + prefix : all
+  })
 }
 
 // No I/O in the web adapter. A session retains a private copy of the
@@ -110,7 +149,8 @@ export async function openCompiler(machine, program) {
   return function compile(source, target = "wasm32", { release = false, stdlib } = {}) {
     if (typeof release !== "boolean") throw new TypeError("Expected a boolean release option")
     if (!Object.prototype.hasOwnProperty.call(targets, target)) throw new RangeError("Unknown target")
-    const text = Array.isArray(source) ? joinSources(source)
+    const project = Array.isArray(source) ? projectSource(source, direct) : null
+    const text = project ? project.bytes
       : typeof source === "string" ? encoder.encode(source) : source
     if (!(text instanceof Uint8Array)) throw new TypeError("Expected a string or bytes")
     if (direct && text.length > maxSource) throw new RangeError("Source exceeds the 32 MiB compiler window")
@@ -118,8 +158,9 @@ export async function openCompiler(machine, program) {
     if (!direct && text.length + prefix.length + code.length + 2 + Number(release) >= 8388608) throw new RangeError("J0 input exceeds 8 MiB")
     const selector = targets[target].charCodeAt(0)
     const tag = release ? Uint8Array.of(82, selector) : Uint8Array.of(selector)
-    const { status, bytes } = runner.run(direct ? [prefix, tag, text] : [code, Uint8Array.of(0), prefix, tag, text])
-    if (status !== 0) throw new SyntaxError(decoder.decode(bytes).trim() || "Compiler exited " + status)
+    const { status, bytes } = runner.run(direct ? project ? [prefix, project.header, tag, text] : [prefix, tag, text]
+      : [code, Uint8Array.of(0), prefix, tag, text])
+    if (status !== 0) throw new SyntaxError(projectDiagnostic(decoder.decode(bytes).trim(), project) || "Compiler exited " + status)
     return bytes
   }
 }

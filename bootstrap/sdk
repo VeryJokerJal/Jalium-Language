@@ -1,0 +1,121 @@
+#!/usr/bin/env bash
+# Rebuild in an empty tree. In particular, never consume bin/, *.jalpkg,
+# the old CLI, or a machine-wide SDK. The C++ toolchain only links the host.
+set -euo pipefail
+export LC_ALL=C
+cd "$(dirname "$0")/.."
+case "$(uname -s)/$(uname -m)" in
+    Darwin/arm64) host=macos-arm64; tag=m ;;
+    Darwin/x86_64) host=macos-x64; tag=d ;;
+    Linux/aarch64|Linux/arm64) host=linux-arm64; tag=a ;;
+    Linux/x86_64) host=linux-x64; tag=l ;;
+    *) echo 'The SDK bootstrap needs a macOS or Linux host' >&2; exit 69 ;;
+esac
+replace=
+if [[ $# == 1 && $1 == --replace ]]; then replace=1
+elif [[ $# != 0 ]]; then echo 'usage: bootstrap/sdk [--replace]' >&2; exit 64; fi
+dest="$PWD/bin/sdk/$host"
+mkdir -p bin/sdk
+work=$(mktemp -d "$PWD/bin/sdk/.bootstrap.XXXXXXXX")
+backup=
+cleanup() {
+    if [[ -n "$backup" && -d "$backup/sdk" && ! -e "$dest" ]]; then mv "$backup/sdk" "$dest"; fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+tree="$work/seed"
+mkdir -p "$tree/bootstrap" "$tree/compiler/self" "$tree/runtime"
+cp bootstrap/{seed.sh,build,products.sh,self,SHA256SUMS,previous-seeds,assembler.j0} "bootstrap/$host.hex" "$tree/bootstrap/"
+cp compiler/*.jas compiler/assembler.jal "$tree/compiler/"
+cp compiler/self/*.jal "$tree/compiler/self/"
+cp runtime/j0.jal "$tree/runtime/"
+"$tree/bootstrap/self"
+compiler="$tree/bin/jalc"
+
+compile() {
+    { printf 'R%s' "$tag"; cat "$@"; } | "$compiler"
+}
+packer() {
+    compile sdk/pack-{buffer,numbers,collections}.jal sdk/pack.jal
+}
+bridge() {
+    compile sdk/bridge.jal
+}
+packer > "$work/jal-pack"
+bridge > "$work/jal-bridge"
+chmod +x "$work/jal-pack" "$work/jal-bridge"
+packer | cmp - "$work/jal-pack"
+bridge | cmp - "$work/jal-bridge"
+
+kit="$work/kit"
+mkdir -p "$kit/bin" "$kit/stdlib"
+cp "$compiler" "$kit/bin/jalc"
+for package in Std Std.UI; do
+    file="$kit/stdlib/$package.jalpkg"
+    sdk/stdlib "$work/jal-pack" "$package" > "$file"
+    sdk/stdlib "$work/jal-pack" "$package" | cmp - "$file"
+    echo "$package: $(wc -c < "$file") bytes"
+done
+cp stdlib/unicode/LICENSE.txt "$kit/stdlib/UNICODE-LICENSE.txt"
+tools/sdk-layout prepare "$work/packs"
+cp sdk/README.md "$kit/README.md"
+
+# Compile the CLI against only its transitive Std dependencies. The
+# distribution keeps both full packages for use by application projects.
+sdk/stdlib "$work/jal-pack" Std Std.IO.Path > "$work/cli.jalpkg"
+cli() {
+    local std="$work/cli.jalpkg"
+    {
+        printf 'S%d\n' "$(wc -c < "$std")"
+        cat "$std"
+        printf 'RF%s' "$tag"
+        cat sdk/cli.jal sdk/manifest.jal sdk/project.jal
+    } | "$compiler" | "$work/jal-bridge"
+}
+if [[ $host == macos-* ]]; then
+    export MACOSX_DEPLOYMENT_TARGET=${MACOSX_DEPLOYMENT_TARGET:-11.0}
+fi
+tools/build-signing "$work/sign" "${CC:-cc}"
+if [[ $host == macos-* ]]; then
+    xcrun swiftc -O sdk/publish/ios.swift -o "$kit/bin/jal-ios"
+fi
+link() {
+    local -a options=(-std=c++17 -O2 -Wall -Wextra -Werror -I"$work/packs" sdk/host.cpp "$work/sign"/*.o)
+    if [[ "$host" == macos-* ]]; then
+        options+=("-mmacosx-version-min=${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+            sdk/wasm-macos.cpp -framework JavaScriptCore -framework Security -framework CoreFoundation)
+    else
+        # GNU as embeds a per-invocation temporary object name as a local
+        # file symbol. Do not ship that non-reproducible symbol table.
+        options+=(-Wl,--strip-all)
+    fi
+    local -a libs=(-lcurl)
+    if [[ "$host" == linux-* ]]; then libs+=(-ldl); fi
+    cli | "${CXX:-c++}" "${options[@]}" -x assembler-with-cpp - "${libs[@]}" -o "$1/jal"
+}
+mkdir "$work/pass2"
+link "$kit/bin"
+link "$work/pass2"
+cmp "$kit/bin/jal" "$work/pass2/jal"
+echo "SDK pass 2: packer, ABI adapter, standard packages and native CLI match"
+"$kit/bin/jal" --version
+tools/sdk-layout layout "$work/packs" "$kit" "$host" offline
+"$kit/bin/jal" sdk verify
+if [[ -e "$dest" || -L "$dest" ]]; then
+    if [[ -L "$dest" || ! -d "$dest" || ! -f "$dest/SHA256SUMS" ]]; then
+        echo "Refusing to replace unrecognized SDK directory $dest" >&2; exit 73
+    fi
+    if diff -qr "$dest" "$kit" >/dev/null && [[ -x "$dest/bin/jal" && -x "$dest/bin/jalc" ]]; then
+        echo "$dest is up to date"; exit 0
+    fi
+    if [[ -z "$replace" ]]; then echo "Different $dest exists. Use --replace to update." >&2; exit 73; fi
+    # Keep any previous tree, including user-added files, on replacement.
+    backup=$(mktemp -d "$PWD/bin/sdk/previous-$host.XXXXXXXX")
+    mv "$dest" "$backup/sdk"
+fi
+mv "$kit" "$dest"
+if [[ -n "$backup" ]]; then
+    echo "Kept previous installation at $backup/sdk"
+fi
+echo "$dest/bin/jal"

@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+# A new simulator only. No sign-in, personal device, or existing data.
+set -euo pipefail
+[[ $# == 3 || ( $# == 4 && ${4-} == pwa ) ]] || { echo 'usage: tests/sdk-preview-ios SIMULATOR.app CLI NEW_CHECKS [pwa]' >&2; exit 64; }
+mode=${4:-editor}
+bundle=$(cd "$1" && pwd -P)
+cli=$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")
+mkdir "$3"
+checks=$(cd "$3" && pwd -P)
+cd "$(dirname "$0")/.."
+cp -R tests/ui-ios "$checks/"
+if [[ $mode == pwa ]]; then
+    cp tests/sdk-preview-ios-pwa.swift "$checks/ui-ios/Probe.swift"
+else
+    cp tests/sdk-preview-ios.swift "$checks/ui-ios/Probe.swift"
+fi
+sim=$(xcrun simctl create JaliumPreview "${JALIUM_SIM_DEVICE:-com.apple.CoreSimulator.SimDeviceType.iPhone-17}" \
+  "${JALIUM_SIM_RUNTIME:-com.apple.CoreSimulator.SimRuntime.iOS-27-3}")
+cleanup() {
+    xcrun simctl shutdown "$sim" || true
+    xcrun simctl delete "$sim"
+}
+trap cleanup EXIT
+xcrun simctl boot "$sim"
+xcrun simctl bootstatus "$sim" -b >"$checks/boot.log"
+xcrun simctl install "$sim" "$bundle"
+container=$(xcrun simctl get_app_container "$sim" org.jalium.preview data)
+cp -R examples/ui/catalogue "$container/Documents/Catalogue"
+if [[ $mode == pwa ]]; then
+    "$cli" ui package examples/ui/catalogue/Catalogue.jalproj --target wasm32 --format pwa --release --offline -o "$checks/reference"
+else
+    packages="$container/Documents/Packages"
+    mkdir -p "$packages"
+    cp -R examples/packages/{Charts,Plot} "$packages/"
+    "$cli" pack "$packages/Charts/Charts.jalproj" --id Acme.Charts --version 1.0.0 --kind portable \
+        -o "$packages/Acme.Charts-1.0.0.jalpkg"
+    "$cli" build "$packages/Plot/Plot.jalproj" --target wasm32 -o "$checks/reference.wasm"
+fi
+xcodebuild -project "$checks/ui-ios/Probe.xcodeproj" -scheme Probe -destination "platform=iOS Simulator,id=$sim" \
+    -derivedDataPath "$checks/build" -parallel-testing-enabled NO test >"$checks/xcuitest.log" 2>&1 || {
+        tail -24 "$checks/xcuitest.log"
+        exit 1
+    }
+xcrun simctl io "$sim" screenshot "$checks/editor.png"
+# Files can default to On My iPhone or to an app's Documents folder.
+# Only count a provider or Documents copy, never the export staging file.
+base="$HOME/Library/Developer/CoreSimulator/Devices/$sim/data/Containers"
+if [[ $mode == pwa ]]; then
+    for ((i=0;i<20;i++)); do
+        while IFS= read -r -d '' candidate; do
+            case "$candidate" in
+                */tmp/*|*/Caches/*) continue ;;
+                */File\ Provider\ Storage/*|*/Documents/*|*/Shared/AppGroup/*)
+                    unzip -tq "$candidate" >/dev/null || continue
+                    for file in "$checks"/reference/*; do
+                        unzip -p "$candidate" "${file##*/}" | cmp - "$file"
+                    done
+                    cp "$candidate" "$checks/Catalogue-wasm32.pwa.zip"
+                    echo "ok  iOS Simulator system export matches every desktop PWA file"
+                    exit 0 ;;
+            esac
+        done < <(find "$base/Shared/AppGroup" "$base/Data/Application" -type f -iname '*Catalogue*.zip' -print0)
+        sleep .5
+    done
+    echo "No PWA in provider storage" >&2
+    exit 1
+fi
+for ((i=0;i<20;i++)); do
+    while IFS= read -r -d '' candidate; do
+        case "$candidate" in
+            */tmp/*|*/Caches/*) continue ;;
+            */File\ Provider\ Storage/*|*/Documents/*|*/Shared/AppGroup/*)
+                if cmp -s "$candidate" "$checks/reference.wasm"; then
+                    cp "$candidate" "$checks/Plot-wasm32.wasm"
+                    break 2
+                fi ;;
+        esac
+    done < <(find "$base/Shared/AppGroup" "$base/Data/Application" -type f -iname '*Plot*wasm*' -print0)
+    sleep .5
+done
+if [[ ! -e "$checks/Plot-wasm32.wasm" ]]; then
+    find "$base" -type f -iname '*Plot*wasm*' -print >&2
+    echo 'No exported copy matching desktop CLI' >&2
+    exit 1
+fi
+cmp "$checks/Plot-wasm32.wasm" "$checks/reference.wasm"
+echo "ok  iOS Simulator editor, stop, reopen and system export matches CLI"

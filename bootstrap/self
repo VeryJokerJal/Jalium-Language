@@ -98,3 +98,15 @@ for pass in 1 2; do
     direct_compile b runtime/j0.jal | cmp - bin/j0.wasm
     echo "Jalium pass $pass: J0, assembler, seed compiler and both self-hosted compilers match"
 done
+
+# Optional POSIX host adapter. Build it only after the compiler has
+# reproduced itself. Minimal bootstrap kits do not need the Std package.
+if [[ -r tools/project-input.jal && -r stdlib/Std.jalpkg ]]; then
+    input_reader() {
+        local size
+        size=$(wc -c < stdlib/Std.jalpkg)
+        { printf 'S%d\n' "$size"; cat stdlib/Std.jalpkg
+          printf 'R%s' "$tag"; cat tools/project-input.jal; } | bin/jalc
+    }
+    write_product bin/jal-input executable input_reader
+fi

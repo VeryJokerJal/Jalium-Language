@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Independent Android QA, run outside the SDK. Supply only a test keystore.
+set -euo pipefail
+[[ $# == 2 ]] || { echo 'usage: tests/sdk-android-verify SDK_MOBILE_RESULTS NEW_OUTPUT' >&2; exit 64; }
+src=$(cd "$1" && pwd -P)
+mkdir "$2"
+out=$(cd "$2" && pwd -P)
+bt=${JALIUM_BUILD_TOOLS:-$ANDROID_HOME/build-tools/36.0.0}
+bundle() { java -jar "${BUNDLETOOL:?set BUNDLETOOL}" "$@"; }
+for project in Bay Catalogue; do
+    identity=org.jalium.$(echo "$project"|tr A-Z a-z)
+    version=1
+    [[ $project != Bay ]] || version=12
+    for abi in universal arm64 x64; do
+        base=$src/$project-android-$abi
+        name=$project-$abi
+        "$bt/apksigner" verify --verbose --print-certs "$base.apk" >"$out/$name.apk.txt"
+        grep -Fq "Verified using v2 scheme (APK Signature Scheme v2): true" "$out/$name.apk.txt"
+        "$bt/zipalign" -c -P 16 4 "$base.apk"
+        "$bt/aapt2" dump badging "$base.apk" >"$out/$name.badging"
+        grep -Fq "name='$identity' versionCode='$version'" "$out/$name.badging"
+        if [[ $project == Bay ]];then grep -q android.permission.VIBRATE "$out/$name.badging";fi
+        jarsigner -J-Duser.language=en -verify "$base.aab" >"$out/$name.jar.txt"
+        grep -Fq 'jar verified.' "$out/$name.jar.txt"
+        bundle validate --bundle="$base.aab" >"$out/$name.aab.txt"
+        bundle dump manifest --bundle="$base.aab" --module=base >"$out/$name.xml"
+        grep -q "package=\"$identity\"" "$out/$name.xml"
+        grep -q "versionCode=\"$version\"" "$out/$name.xml"
+        if [[ $project == Bay ]];then grep -q android.permission.VIBRATE "$out/$name.xml";fi
+        unzip -p "$base.apk" assets/scene.wasm >"$out/$name.wasm"
+        unzip -p "$base.aab" base/assets/scene.wasm |cmp - "$out/$name.wasm"
+        for arch in arm64-v8a x86_64; do
+            file=lib/$arch/libjalium.so
+            if [[ $abi:$arch == arm64:x86_64 || $abi:$arch == x64:arm64-v8a ]]; then
+                if unzip -Z1 "$base.apk" |grep -Fxq "$file"; then exit 1;fi
+                if unzip -Z1 "$base.aab" |grep -Fxq "base/$file"; then exit 1;fi
+            else
+                unzip -p "$base.apk" "$file" >"$out/runtime.so"
+                unzip -p "$base.aab" "base/$file" |cmp - "$out/runtime.so"
+            fi
+        done
+        echo "ok  $project $abi APK v2, 16 KiB, JAR, bundletool, manifests, native components and scene"
+    done
+    if [[ -n ${JALIUM_KEYSTORE:-} ]]; then
+        bundle build-apks --aapt2="$bt/aapt2" --bundle="$src/$project-android-universal.aab" \
+            --output="$out/$project.apks" --ks="$JALIUM_KEYSTORE" --ks-key-alias="$JALIUM_KEY_ALIAS" \
+            --ks-pass="file:$JALIUM_TEST_PASSWORD_FILE" --key-pass="file:$JALIUM_TEST_PASSWORD_FILE"
+    fi
+done
+if cmp -s "$out/Catalogue-universal.wasm" "$out/Bay-universal.wasm";then exit 1;fi
+rm -f "$out/runtime.so"

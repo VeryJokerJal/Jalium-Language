@@ -60,7 +60,7 @@ object Clip(start, frames, ticks) {
 
 ## ネイティブ連携
 
-`extern` で C 関数を、`extern "C++"` で C++ のグローバル関数を呼び出せます。Node.js と C/C++ コンパイラを用意し、macOS または Linux で次のコマンドを実行すると、C が求めた合計 21 を C++ が 2 倍し、`42` が表示されます。
+`extern` で C 関数を、`extern "C++"` で C++ のグローバル関数を呼び出せます。macOS または Linux で C/C++ コンパイラを用意し、初回にリポジトリのルートで `./bootstrap/sdk` を実行します。次のコマンドを実行すると、C が求めた合計 21 を C++ が 2 倍し、`42` が表示されます。
 
 ```sh
 ./jal run examples/interop/call.jal --link examples/interop/sum.c --link examples/interop/scale.cpp

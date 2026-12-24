@@ -1,0 +1,221 @@
+#!/usr/bin/env bash
+# Local feeds, two independent applications, shared project and package graphs.
+set -euo pipefail
+export LC_ALL=C
+[[ $# == 1 ]] || { echo 'usage: tests/sdk-dependencies PATH_TO_SDK' >&2; exit 64; }
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+kit=$(cd "$1" && pwd -P)
+work=$(mktemp -d "${TMPDIR:-/tmp}/Jalium dependencies.XXXXXXXX")
+trap 'cd /; rm -r "$work"' EXIT
+trap 'exit 130' INT TERM
+cd "$work"
+home=$(pwd -P)
+state="$home/profile"
+mkdir official corp isolated
+jal() { /usr/bin/env -i HOME="$home" JALIUM_SDK_STATE="$state" PATH="$home/no-tools" "$kit/bin/jal" "$@"; }
+expect() {
+    local code=$1 actual=0
+    shift
+    jal "$@" >out 2>err || actual=$?
+    if [[ $actual != "$code" ]]; then cat out err; echo "$*: got $actual, expected $code" >&2; exit 1; fi
+}
+library() {
+    local dir=$1 id=$2 v=$3 result=$4
+    echo "module Vendor${id##*.} { value()=$result; }" > Builder/src/Builder.jal
+    jal pack Builder/Builder.jalproj --kind source --id "$id" --version "$v" -o "$dir/$id-$v.jalpkg"
+}
+jal new library Builder
+library official Acme.Json 1.8.0 18
+library official Acme.Json 2.0.0 20
+library official Acme.Core 1.0.0 1
+library official AcmeTools.Log 1.0.0 5
+library corp Acme.Json 1.8.0 81
+library corp Acme.Core 1.0.0 10
+jal source index official
+jal source index corp
+jal source add official official
+jal source add corp corp
+jal source add isolated isolated
+expect 73 source add corp official
+jal new library Reports
+r=Reports/Reports.jalproj
+jal add package "$r" Acme.Json 1.x
+jal add package "$r" Acme.Core 1.x
+printf 'use VendorJson as J; use VendorCore as C; module Reports { amount()=J.value()+C.value(); }\n' > Reports/src/Reports.jal
+jal pack "$r" --id Nova.Reports --version 1.0.0 --kind portable -o official/Nova.Reports-1.0.0.jalpkg
+jal inspect official/Nova.Reports-1.0.0.jalpkg | grep -F 'Acme.Json@1.x'
+jal source index official
+mkdir orders
+cp -R "$repo/examples/orders/"{standard,tcp,tests,00-stock.jal,10-orders.jal,Console.jalproj,Inventory.jalproj,Orders.jalproj,Orders.jalwork} orders/
+a=orders/Console.jalproj
+b=orders/Inventory.jalproj
+al=orders/Console.jal.lock
+bl=orders/Inventory.jal.lock
+suite=orders/Orders.jalwork
+jal restore "$suite"
+[[ ! -e $al && ! -e $bl ]]
+jal add package "$a" Acme.Json 1.x --offline
+jal add package "$b" Acme.Json 2.x
+jal add package "$a" Nova.Reports 1.x
+grep -q 'Acme.Json 1.8.0 .* official$' "$al"
+grep -q 'Acme.Json 2.0.0 .* official$' "$bl"
+[[ $(grep -c '^Acme.Json ' "$al") == 1 ]]
+jal build "$suite" --target wasm32 --release
+jal test "$suite"
+jal build "$b" --target wasm32 --release -o standalone
+cmp standalone orders/bin/wasm32/release/Inventory.wasm
+cp "$bl" other.lock
+cp "$b" other.manifest
+expect 65 add package "$b" Nova.Reports 1.x
+grep -q 'Inventory.jalproj -> Acme.Json 2.x' err
+grep -q 'Inventory.jalproj -> Nova.Reports@1.0.0 -> Acme.Json 1.x' err
+cmp "$b" other.manifest
+cmp "$bl" other.lock
+cp "$al" first.lock
+cp "$a" first.manifest
+library official Acme.Json 1.10.0 110
+jal source index official
+jal resolve "$a"
+cmp "$al" first.lock
+jal restore "$suite"
+cmp "$al" first.lock
+jal upgrade "$a" Acme.Json --offline
+grep -q 'Acme.Json 1.10.0 ' "$al"
+jal build "$suite" --target wasm32 --release
+cmp "$b" other.manifest
+cmp "$bl" other.lock
+cmp standalone orders/bin/wasm32/release/Inventory.wasm
+[[ ! -e orders/Orders.jal.lock ]]
+echo 'ok  two applications in one directory, diamond, conflict paths, targeted upgrade and untouched sibling'
+cp "$al" upgraded
+sed '/Acme.Json/s/"1.x"/"2.x"/' first.manifest > "$a"
+expect 69 build "$a"
+grep -q 'locked Acme.Json@1.10.0' err
+expect 65 resolve "$a"
+grep -q 'Acme.Json 2.x' err
+grep -q 'Nova.Reports@1.0.0 -> Acme.Json 1.x' err
+cmp "$al" upgraded
+cp first.manifest "$a"
+mv "$al" saved
+expect 69 check "$a"
+grep -q 'missing lock record' err
+expect 69 restore "$a"
+[[ ! -e $al ]]
+cp first.lock "$al"
+jal build "$a" --target wasm32 --release
+cmp "$al" first.lock
+mv "$al" older
+jal resolve "$a"
+cmp "$al" upgraded
+echo 'ok  lock deletion, frozen restore, manual range mismatch, explicit resolution'
+
+jal new console Client
+client=Client/Client.jalproj
+cl=Client/Client.jal.lock
+jal source bind "$client" 'Acme.*' corp
+jal add package "$client" Nova.Reports 1.x
+jal add package "$client" AcmeTools.Log 1.0.0
+echo 'use Reports; use VendorLog; main={print Reports.amount()+VendorLog.value();0;}' > Client/src/main.jal
+[[ $(jal run "$client") == 96 ]]
+grep -q 'Acme.Json 1.8.0 .* corp$' "$cl"
+grep -q 'Acme.Core 1.0.0 .* corp$' "$cl"
+grep -q 'AcmeTools.Log 1.0.0 .* official$' "$cl"
+grep -q 'Nova.Reports 1.0.0 .* official$' "$cl"
+cp "$cl" enterprise.lock
+cp "$client" enterprise.manifest
+expect 69 source bind "$client" Acme isolated
+cmp "$client" enterprise.manifest
+cmp "$cl" enterprise.lock
+sed 's/"corp"/"official"/' enterprise.manifest > "$client"
+expect 69 restore "$client"
+grep -q 'source changed' err
+grep -q 'Acme.Core' err
+grep -q 'Acme.Json' err
+cmp "$cl" enterprise.lock
+cp enterprise.manifest "$client"
+mv corp corp.off
+[[ $(jal run "$client" --offline) == 96 ]]
+mv "$state/packages/corp" private-cache
+expect 69 build "$client" --offline -o missing
+grep -q 'Nova.Reports@1.0.0 -> Acme.*corp' err
+[[ ! -e missing ]]
+cmp "$cl" enterprise.lock
+mv private-cache "$state/packages/corp"
+jal build "$client" --offline -o found
+[[ $(./found) == 96 ]]
+mv corp.off corp
+jal source unbind "$client" Acme
+[[ $(jal run "$client") == 116 ]]
+echo 'ok  exact publisher binding, transitive sources, rollback, same-name cache isolation and offline execution'
+
+# Ordinary delisting is an index filter. Frozen downloads still use the
+# original content address, even when the local cache is empty.
+sed 's/^\(1.8.0 .*\) listed$/\1 yanked/' official/Acme.Json.jalindex > next
+mv next official/Acme.Json.jalindex
+cp first.lock "$al"
+mv "$state/packages" cache
+jal restore "$a"
+cmp first.lock "$al"
+jal upgrade "$a" Nova.Reports
+cmp first.lock "$al"
+jal new console New
+new=New/New.jalproj
+nl=New/New.jal.lock
+expect 65 add package "$new" Acme.Json 1.8.0
+grep -q 'no compatible listed version' err
+grep -q '1.8.0 is yanked' err
+[[ ! -e $nl ]]
+jal add package "$new" Acme.Json '^1.0.0'
+grep -q 'Acme.Json 1.10.0 ' "$nl"
+jal upgrade "$new" Acme.Json '>=2.0.0 <3.0.0'
+grep -q 'Acme.Json 2.0.0 ' "$nl"
+cp "$nl" old
+expect 65 upgrade "$new" Acme.Json 1.8.0
+cmp "$nl" old
+expect 65 upgrade "$new" Acme.Json '1.x";type=library'
+expect 65 upgrade "$new" Acme.Json '1.01.0'
+jal remove package "$new" Acme.Json
+[[ ! -e $nl ]]
+jal check "$new"
+echo 'ok  yanked releases are restorable only by existing pins, range changes and removal'
+
+# Newest Reports requires 2.x. The resolver must try the older compatible
+# candidate and cannot settle on two versions of Json.
+jal upgrade "$r" Acme.Json 2.x
+jal pack "$r" --id Nova.Reports --version 1.1.0 --kind portable -o official/Nova.Reports-1.1.0.jalpkg
+jal source index official
+jal add package "$new" Acme.Json '~1.10.0'
+jal add package "$new" Nova.Reports 1.x
+grep -q 'Nova.Reports 1.0.0 ' "$nl"
+jal upgrade "$new"
+grep -q 'Nova.Reports 1.0.0 ' "$nl"
+echo 'ok  backtracked across package versions without relaxing the root constraint'
+
+# The same local library is consumed with different application-level
+# bindings. Its own lock is neither required nor copied into consumers.
+jal new library Common
+jal add package Common/Common.jalproj Acme.Core 1.x
+echo 'use VendorCore; module Common { sample()=VendorCore.value(); }' > Common/src/Common.jal
+mv Common/Common.jal.lock independent
+jal new console Left
+jal new console Right
+jal source bind Right/Right.jalproj Acme corp
+for app in Left Right; do
+    jal add reference "$app/$app.jalproj" Common/Common.jalproj
+    echo 'use Common; main={print Common.sample();0;}' > "$app/src/main.jal"
+done
+[[ $(jal run Left/Left.jalproj) == 1 && $(jal run Right/Right.jalproj) == 10 ]]
+jal new workspace Group
+jal workspace add Group.jalwork Left/Left.jalproj
+jal workspace add Group.jalwork Right/Right.jalproj
+jal build Group.jalwork --target wasm32
+jal restore Group.jalwork
+sed '/type = library;/a\
+    test "suite.jal";
+' Common/Common.jalproj > edit
+mv edit Common/Common.jalproj
+echo 'use Common; main={print Common.sample();0;}' > Common/suite.jal
+jal test Group.jalwork --offline > results
+[[ $(sort -n results) == "$(printf '1\n10')" ]]
+[[ ! -e Common/Common.jal.lock ]]
+echo 'ok  one shared project, two independent application sources and locks'

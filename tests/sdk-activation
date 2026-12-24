@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+[[ $# == 2 ]] || { echo 'usage: tests/sdk-activation STANDARD OFFLINE' >&2;exit 64; }
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+tool=$root/tools/activate-sdk
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+store="$tmp/SDK with spaces"
+export HOME=$tmp JALIUM_SDK_STATE="$tmp/state" JALIUM_OFFLINE=1
+"$tool" "$1" "$store"
+old=$(readlink "$store/current")
+check() {
+    [[ $(readlink "$store/current") == "$old" ]]
+    "$store/current/bin/jal" sdk verify
+    "$store/current/bin/jal" sdk list | grep '^android available '
+}
+cp -R "$2" "$tmp/bad"
+echo invalid >>"$tmp/bad/stdlib/Publish.jalpack"
+if "$tool" "$tmp/bad" "$store"; then exit 1;fi
+check
+mkdir "$store/projects"
+cp -R "$root/examples/packages/Plot" "$store/projects/"
+printf 'test-only' > "$store/user.key"
+snapshot(){ cksum "$store"/projects/Plot/*.{jalproj,lock} "$store/user.key"; }
+snapshot >"$tmp/expected"
+# The observer waits for a real staged payload and kills its own installer.
+perl -e '
+  my ($cmd,$src,$dest)=@ARGV;
+  my $pid=fork();die unless defined($pid);
+  if(!$pid){ exec $cmd,$src,$dest;die }
+  alarm 30;
+  opendir my $dh,"$dest/versions" or die;
+  while(waitpid($pid,1)==0){
+    rewinddir $dh;
+    my @entry=grep { /^\.incoming-/ && -e "$dest/versions/$_/sdk/bin/jal" } readdir $dh;
+    if(@entry){
+      kill 9,$pid;waitpid($pid,0);die unless ($? & 127)==9;
+      print "ok  killed in staging\n";exit;
+    }
+  }
+  die "did not observe interruption";
+' "$tool" "$2" "$store"
+check
+"$tool" "$2" "$store"
+"$tool" "$2" "$store"
+"$store/current/bin/jal" sdk list | grep '^android included '
+[[ $(readlink "$store/previous") == "$old" ]]
+[[ $(find "$store/versions" -mindepth 1 -maxdepth 1 -type d ! -name '.*' | wc -l) -eq 2 ]]
+"$tool" --rollback "$store"
+check
+snapshot | cmp - "$tmp/expected"
+echo 'ok  failed verification, killed update, retry, reinstall and rollback, user files unchanged'

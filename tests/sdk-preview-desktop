@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Exercise the exact same editable, multi-file Std project as the two
+# mobile editors and browser. Keep the application project pristine.
+set -euo pipefail
+[[ $# == 1 ]] || exit 64
+kit=$(cd "$1" && pwd -P)
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+cp -R "$root/examples/preview" "$temp/Geometry"
+cd "$temp"
+app=Geometry/Geometry.jalproj
+src=Geometry/src/main.jal
+export JALIUM_SDK_STATE="$temp/state"
+cli="$kit/bin/jal"
+"$cli" check "$app"
+[[ $("$cli" run "$app") == 42 ]]
+sed 's/height = 7/height = 9/' "$src" > edited
+sed 's/height = 9/height = missing/' edited > "$src"
+if "$cli" check "$app" 2>diagnostic; then exit 1; fi
+grep 'main.jal:6:' diagnostic
+cp edited "$src"
+"$cli" build "$app" --target wasm32 -o result.wasm
+[[ $("$cli" run "$app") == 54 ]]
+echo 'main [i=0] = { i==0 => {print 1; next 1;} i==2 => 0; next 1; }' >"$src"
+"$cli" run "$app" >running &
+pid=$!
+for ((i=0;i<200;i++)); do
+    [[ -s running ]] && break
+    sleep .03
+done
+kill -TERM "$pid"
+wait "$pid" 2>/dev/null || [[ $? == 143 ]]
+[[ $(cat running) == 1 ]]
+cp edited "$src"
+[[ $("$cli" run "$app") == 54 ]]
+cmp edited "$src"
+"$cli" build "$app" --target wasm32 -o reopened.wasm
+cmp result.wasm reopened.wasm
+if command -v sha256sum >/dev/null; then sha256sum reopened.wasm; else shasum -a 256 reopened.wasm; fi
+echo "ok  Std multi-file: 42, diagnostic, 54, stop, rerun 54, matching output"

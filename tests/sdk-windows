@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Run in a disposable x64 Wine prefix with a display (Xvfb is sufficient).
+set -euo pipefail
+[[ $# == 1 || $# == 3 ]] || { echo 'usage: tests/sdk-windows PATH_TO_X64_INSTALLER [TEST_KEY NEW_MATRIX]' >&2; exit 64; }
+export LC_ALL=C.UTF-8 WINEDEBUG=-all WINEDLLOVERRIDES='mscoree,mshtml='
+wine=${WINE:-wine64}
+server=${WINESERVER:-wineserver}
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+exe=$(realpath "$1")
+if [[ $# == 3 ]]; then
+    fixture=$(realpath "$2")
+    matrix=$(realpath -m "$3")
+fi
+work=$(mktemp -d)
+export WINEPREFIX="$work/prefix"
+mkdir "$WINEPREFIX"
+cleanup() {
+    "$server" -k || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+cd "$work"
+"$server" -p180
+"$wine" cmd /c ver
+appdata=$("$wine" cmd /c 'echo %LOCALAPPDATA%' | tr -d '\r')
+path="$appdata\\Programs\\Jalium\\SDK\\bin"
+base="$WINEPREFIX/drive_c/${appdata:3}/Programs/Jalium/SDK"
+base=${base//\\//}
+key='HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\JaliumSDK'
+readpath() {
+    "$wine" reg query 'HKCU\Environment' /v Path | tr -d '\r' | sed -n 's/^.*REG_EXPAND_SZ    //p'
+}
+setpath() {
+    "$wine" reg add 'HKCU\Environment' /v Path /t REG_EXPAND_SZ /d "$1" /f
+}
+remove() {
+    "$wine" "$base/uninstall.exe" /S
+    for ((i=0;i<120;i++)); do
+        if [[ ! -e "$base/uninstall.exe" ]] && ! "$wine" reg query "$key" >/dev/null 2>&1; then break; fi
+        sleep .2
+    done
+    [[ ! -e "$base/bin/jal.exe" && ! -e "$base/uninstall.exe" && ! -e "$base/stdlib/Std.jalpkg" ]]
+    if "$wine" reg query "$key" >/dev/null 2>&1; then exit 1; fi
+}
+jal() { "$wine" "$base/bin/jal.exe" "$@"; }
+expect() {
+    local wanted=$1 rc=0
+    shift
+    jal "$@" >out.log 2>err.log || rc=$?
+    [[ $rc == "$wanted" ]] || { cat out.log err.log; exit 1; }
+}
+initial="%LOCALAPPDATA%\\Other;$(printf 'C:\\Other Tool %03d;' {1..128})C:\\Development"
+setpath "$initial"
+[[ $(readpath) == "$initial" ]]
+"$wine" "$exe" /S
+[[ $(readpath) == "$path;$initial" ]]
+[[ $("$wine" cmd /c "jal --version" | tr -d '\r') == "Jalium SDK 0.9.0-rc.1" ]]
+"$wine" reg query "$key" /v QuietUninstallString | grep -q 'uninstall.exe'
+echo keep > "$base/keep.txt"
+"$wine" "$exe" /S
+[[ $(readpath) == "$path;$initial" ]]
+(cd "$base" && sha256sum -c SHA256SUMS)
+echo 'ok  silent install, registry, 2K+ user PATH, command lookup and reinstall'
+cp -R "$root/examples/geometry" '几何 工程'
+project='几何 工程\app.jalproj'
+jal check "$project"
+[[ $(jal run "$project") == 42 ]]
+jal build "$project" --release -o 'my program.exe'
+[[ $("$wine" 'my program.exe') == 42 ]]
+jal build "$project" --release -o 'my program.exe'
+expect 73 build "$project" -o 'my program.exe'
+expect 73 build "$project" --replace -o '几何 工程\area.jal'
+cp '几何 工程/area.jal' good
+printf 'module Geometry {\r\n area(s:Size)=missing; }\r\n' > '几何 工程/area.jal'
+expect 65 build "$project" --replace -o 'my program.exe'
+grep -q 'area.jal:2:' err.log
+[[ $("$wine" 'my program.exe') == 42 ]]
+cp good '几何 工程/area.jal'
+jal build "$project" --replace -o 'my program.exe'
+[[ $("$wine" 'my program.exe') == 42 ]]
+diff -r '几何 工程' "$root/examples/geometry"
+printf 'main=42;' > return.jal
+expect 42 run return.jal
+expect 66 check missing.jal
+expect 64 check return.jal --release
+printf '\0\1\377abc\n' > bytes
+jal run "$root/examples/copy.jal" <bytes >copy
+cmp bytes copy
+[[ $(printf '12\n42\n\n' | jal run "$root/examples/standard/core.jalproj") == 42 ]]
+jal ui check "$root/examples/ui/controls"
+echo 'ok  CLI, UTF-8 paths, project, diagnostics, output safety, exit, stdin and libraries'
+for target in $(jal targets); do
+    jal build "$project" --target "$target" --release -o "$target"
+    [[ -s "$target" ]]
+    jal build '几何 工程' --target "$target" --release -o "$target"
+done
+jal build "$root/compiler/self" --release -o rebuilt.exe
+cmp "$base/bin/jalc.exe" rebuilt.exe
+echo 'ok  target generation and self-hosted compiler'
+cp -R "$root/examples/packages/"{Charts,Plot} .
+jal pack 'Charts\Charts.jalproj' --kind portable --id Acme.Charts --version 1.0.0
+mv Charts removed
+pkg=Acme.Charts-1.0.0.jalpkg
+jal inspect "$pkg" > package-info
+grep -Fq 'module Series[T]' package-info
+jal extract "$pkg" -o expanded
+[[ -s expanded/ir/library.jir && ! -e expanded/source ]]
+jal build 'Plot\Plot.jalproj' -o plot.exe --release
+[[ $("$wine" plot.exe) == 42 ]]
+[[ $(jal run 'Plot\Plot.jalproj') == 42 ]]
+jal build 'Plot\Plot.jalproj' --target wasm32 --release -o plot.wasm
+mkdir Native
+cp "$base/bin/jal.exe" Native/invalid.dll
+printf 'project Native { type=library; native "windows-x64" = "invalid.dll"; }\n' > Native/N.jalproj
+expect 65 pack 'Native\N.jalproj' --kind native --id Test.Invalid --version 1.0.0
+printf 'main=0;\r\n' > before.jal
+printf 'before.jal\r\n' > script.jalproj
+jal add package script.jalproj "$pkg"
+cp Plot/src/main.jal before.jal
+[[ $(jal run script.jalproj) == 42 ]]
+mkdir feed
+cp "$pkg" feed/
+jal source index feed
+jal source add official feed
+jal new console ChartsClient
+client='ChartsClient\ChartsClient.jalproj'
+lock=ChartsClient/ChartsClient.jal.lock
+jal add package "$client" Acme.Charts 1.x --offline
+cp Plot/src/main.jal ChartsClient/src/main.jal
+grep -q 'Acme.Charts 1.0.0 .* official$' "$lock"
+mv "$lock" saved.lock
+expect 69 build "$client" --offline
+grep -q 'missing lock record' err.log
+[[ ! -e "$lock" ]]
+cp saved.lock "$lock"
+mv feed unavailable
+jal restore "$client" --offline
+[[ $(jal run "$client" --offline) == 42 ]]
+cmp saved.lock "$lock"
+echo 'ok  installed CLI, source binding, missing lock detection and cache-only restore'
+printf X | dd of="$pkg" bs=1 seek=48 conv=notrunc 2>/dev/null
+expect 65 build 'Plot\Plot.jalproj' --replace -o plot.exe
+grep -q 'Acme.Charts@1.0.0: .*SHA-256' err.log
+[[ $("$wine" plot.exe) == 42 ]]
+echo 'ok  portable package without sources, native and Wasm builds, migration, corrupt package'
+jal new console App
+jal new library Shared
+jal new workspace Suite
+jal add reference 'App\App.jalproj' 'Shared\Shared.jalproj'
+jal workspace add Suite.jalwork 'App\App.jalproj'
+jal build Suite.jalwork
+[[ $(jal run 'App\App.jalproj') == 42 ]]
+jal add reference "$project" 'Shared\Shared.jalproj'
+[[ $(jal run "$project") == 42 ]]
+cp '几何 工程/app.jalproj' before
+expect 65 add reference "$project" 'Shared\Shared.jalproj'
+cmp before '几何 工程/app.jalproj'
+mkdir '订单 项目'
+cp -R "$root/examples/orders/"{standard,tcp,tests,00-stock.jal,10-orders.jal,Console.jalproj,Inventory.jalproj,Orders.jalproj,Orders.jalwork} '订单 项目/'
+suite='订单 项目\Orders.jalwork'
+jal build "$suite"
+jal test "$suite"
+jal build "$suite" 2>group
+[[ $(grep -c '^unchanged ' group) == 3 ]]
+[[ $(printf '?\n' | "$wine" '订单 项目/bin/windows-x64/debug/Console.exe') == '200,10,0' ]]
+jal build "$suite" --target wasm32 --release
+[[ -s '订单 项目/bin/wasm32/release/Inventory.wasm' ]]
+echo 'ok  native projects, references, migration, workspace, cached builds and tests'
+if [[ $# == 3 ]]; then
+    WINE=$wine "$root/tests/sdk-matrix" "$base/bin/jal.exe" "$fixture" "$matrix"
+fi
+remove
+[[ $(readpath) == "$initial" && $(cat "$base/keep.txt") == keep ]]
+setpath 'C:\Other;%LOCALAPPDATA%\Programs\Jalium\SDK\bin'
+before=$(readpath)
+"$wine" "$exe" /S
+[[ $(readpath) == "$before" ]]
+remove
+[[ $(readpath) == "$before" && $(cat "$base/keep.txt") == keep ]]
+echo 'ok  uninstall, preservation of user files and pre-existing PATH entry'

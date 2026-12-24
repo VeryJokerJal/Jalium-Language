@@ -1,6 +1,6 @@
 // A session stores only the last successful text in the host. All parsing,
 // reuse decisions and code generation happen inside the Jalium compiler.
-import { joinSources, maxSource, targets, standardHeader, mayUseStandard } from "./compiler.mjs"
+import { projectSource, projectDiagnostic, maxSource, targets, standardHeader, mayUseStandard } from "./compiler.mjs"
 import { wasmTransport } from "./wasm-transport.mjs"
 
 const encoder = new TextEncoder()
@@ -18,13 +18,14 @@ const empty = new Uint8Array()
 // In-process and pipe transports can consume immutable spans directly.
 // A Worker needs its own transferable packet. Allocate the entire packet
 // once, including the optional package, without detaching the saved source.
-function transmit(transport, prefix, op, words, text) {
+function transmit(transport, prefix, op, words, text, projectHeader = empty) {
   const split = typeof transport.sendParts === "function"
-  const start = split ? 0 : prefix.length
+  const start = (split ? 0 : prefix.length) + projectHeader.length
   const header = start + 1 + words.length * 4
   const packet = new Uint8Array(header + (split ? 0 : text.length))
   const view = new DataView(packet.buffer)
   if (!split) packet.set(prefix)
+  packet.set(projectHeader, start - projectHeader.length)
   packet[start] = op
   words.forEach((n, i) => view.setUint32(start + 1 + i * 4, n, true))
   if (split) return transport.sendParts([prefix, packet, text])
@@ -83,7 +84,7 @@ export function createSession(target, transport, {stdlib} = {}) {
   let usesStandard = false
   if (!Object.hasOwn(targets, target)) throw new RangeError("Unknown target")
   const tag = targets[target].charCodeAt(0)
-  let source = null, valid = false, closed = false
+  let source = null, project = null, valid = false, closed = false
   let pending = Promise.resolve()
   function enqueue(action, signal) {
     if (closed) return Promise.reject(new Error("Session closed"))
@@ -103,12 +104,12 @@ export function createSession(target, transport, {stdlib} = {}) {
     pending = result.catch(() => {})
     return queued ? Promise.race([queued, result]) : result
   }
-  async function send(op, words, text, signal, use = usesStandard) {
+  async function send(op, words, text, signal, use = usesStandard, files = project) {
     const stop = () => transport.cancel?.()
     signal?.addEventListener("abort", stop, {once:true})
     try {
       const std = use && op !== 61 ? prefix : empty
-      const output = await transmit(transport, std, op, words, text)
+      const output = await transmit(transport, std, op, words, text, op === tag ? files?.header : empty)
       checkAbort(signal)
       const result = decode(output)
       valid = true
@@ -120,51 +121,89 @@ export function createSession(target, transport, {stdlib} = {}) {
       valid = false
       await transport.reset()
       checkAbort(signal)
+      if (error instanceof SyntaxError) error.message = projectDiagnostic(error.message, files)
       throw error
     } finally {
       signal?.removeEventListener("abort", stop)
     }
   }
-  const full = (bytes, signal, use) => send(tag, [bytes.length], bytes, signal, use)
+  const full = (bytes, signal, use, files) => send(tag, [bytes.length], bytes, signal, use, files)
   function requireSource() {
     if (!source) throw new Error("Compile a source before editing")
+  }
+  async function edit(path, offset, remove, replacement, {signal} = {}) {
+    checkAbort(signal)
+    const insert = sourceBytes(replacement)
+    return enqueue(async () => {
+      requireSource()
+      if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(remove) ||
+          offset < 0 || remove < 0) throw new RangeError("Edit outside source")
+      let index
+      if (path !== null) {
+        index = project?.byPath.get(path)
+        if (index === undefined) throw new RangeError("Unknown project file")
+        offset += project.files[index].start
+      }
+      if (offset > source.length || remove > source.length - offset) {
+        throw new RangeError("Edit outside source")
+      }
+      if (project) {
+        const {files} = project
+        if (index === undefined) {
+          let lo = 0, hi = files.length
+          while (lo + 1 < hi) {
+            const mid = (lo + hi) >>> 1
+            if (files[mid].start <= offset) lo = mid
+            else hi = mid
+          }
+          index = lo
+        }
+        const file = files[index]
+        if (offset + remove > file.start + file.length) throw new RangeError("Edit outside project file")
+        if (files.length > 1 && insert.includes(30)) throw new RangeError("Invalid project separator in edit")
+      }
+      const length = source.length - remove + insert.length
+      if (length > maxSource) throw new RangeError("Edit exceeds the 32 MiB session window")
+      let next = source
+      if (length !== source.length || !valid) {
+        next = new Uint8Array(length)
+        next.set(source.subarray(0, offset))
+        next.set(insert, offset)
+        next.set(source.subarray(offset + remove), offset + insert.length)
+      }
+      const use = usesStandard || editedHint(source, next, offset, remove, insert)
+      const result = valid
+        ? await send(43, [offset, remove, insert.length], insert, signal, use)
+        : await full(next, signal, use)
+      if (project && insert.length !== remove) {
+        const delta = insert.length - remove
+        project.files[index].length += delta
+        for (let i = index + 1; i < project.files.length; i++) project.files[i].start += delta
+      }
+      if (next === source) next.set(insert, offset)
+      source = next
+      return result
+    }, signal)
   }
   return {
     async compile(text, {signal} = {}) {
       checkAbort(signal)
-      const next = Array.isArray(text) ? joinSources(text) : sourceBytes(text)
+      const packed = Array.isArray(text) ? projectSource(text) : null
+      const next = packed ? packed.bytes : sourceBytes(text)
+      const files = packed && {header:packed.header, files:packed.files, byPath:packed.byPath}
       return enqueue(async () => {
-        const result = await full(next, signal, mayUseStandard(next))
+        const result = await full(next, signal, mayUseStandard(next), files)
         source = next
+        project = files
         return result
       }, signal)
     },
-    async edit(offset, remove, replacement, {signal} = {}) {
-      checkAbort(signal)
-      const insert = sourceBytes(replacement)
-      return enqueue(async () => {
-        requireSource()
-        if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(remove) ||
-            offset < 0 || remove < 0 || offset > source.length || remove > source.length - offset) {
-          throw new RangeError("Edit outside source")
-        }
-        const length = source.length - remove + insert.length
-        if (length > maxSource) throw new RangeError("Edit exceeds the 32 MiB session window")
-        let next = source
-        if (length !== source.length || !valid) {
-          next = new Uint8Array(length)
-          next.set(source.subarray(0, offset))
-          next.set(insert, offset)
-          next.set(source.subarray(offset + remove), offset + insert.length)
-        }
-        const use = usesStandard || editedHint(source, next, offset, remove, insert)
-        const result = valid
-          ? await send(43, [offset, remove, insert.length], insert, signal, use)
-          : await full(next, signal, use)
-        if (next === source) next.set(insert, offset)
-        source = next
-        return result
-      }, signal)
+    edit(offset, remove, replacement, options) {
+      return edit(null, offset, remove, replacement, options)
+    },
+    async editFile(path, offset, remove, replacement, options) {
+      if (path === null) throw new RangeError("Unknown project file")
+      return edit(path, offset, remove, replacement, options)
     },
     async repeat({signal} = {}) {
       checkAbort(signal)
@@ -185,7 +224,7 @@ export function createSession(target, transport, {stdlib} = {}) {
       if (!closed) {
         closed = true
         pending = pending.then(() => {
-          source = null
+          source = project = null
           return transport.reset()
         })
       }

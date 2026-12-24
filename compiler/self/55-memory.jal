@@ -1,0 +1,191 @@
+// A direct fixed-buffer reference, including the creation of a view.
+// Copy has two owners and is handled separately at both call sites.
+memoryReference(op) = op == 86 or op == 88 or op == 123 or op == 75 or op == 68
+    or op == 73 or op == 152 or op == 79 or op == 108 or op == 118 or op == 111 or op == 112;
+memoryWord(op) = op == 42 or op == 43 or op == 45 or op == 38 or op == 94 or op == 124;
+memoryOwner(p) = {
+    key = operand(p);
+    key >= bufferCount() or isList(key) => false;
+    op = opcode(p);
+    stride(key) == 1 => op == 108 or op == 118;
+    stride(key) == 4 and (op == 111 or op == 112);
+}
+
+// Match a left-associated expression over fixed arrays at exactly the
+// current index and loop-invariant words. Never speculate checked math,
+// indirect accesses, calls or values assigned inside the loop.
+memoryExpression(first,end,index,state) [p=first] = {
+    p >= end => false;
+    local = opcode(p) == 103;
+    value = operand(p);
+    load = local and value == index;
+    when load {
+        p+10 > end or opcode(p+5) != 108 and opcode(p+5) != 111 or !memoryOwner(p+5) => false;
+    }
+    when !load {
+        p == first or !local and opcode(p) != 105
+            or local and (value == 0 or value == state or value == index-1) => false;
+    }
+    q = { load => p+10; p+5; };
+    p == first and q == end => true;
+    p == first => next q;
+    q >= end or !memoryWord(opcode(q)) or operand(q) != 0 => false;
+    q+5 == end => true;
+    next q+5;
+}
+
+// Native counted loop, including the compiler's two hidden locals.
+// The result is either a single element store or an unsigned sum.
+memoryLoop(head,index) = {
+    index < 2 or index > 128 or head+55 >= here()
+        or !scanOp(head,1,103,index-1) or !scanOp(head,2,60,0)
+        or opcode(head+15) != 90 or opcode(head+20) != 103 => 0;
+    end = operand(head+15) & 0x7fff_ffff;
+    end < head+50 or end > head+320 or end >= here()
+        or !scanOp(end-10,0,65,256+index) or opcode(end-5) != 74
+        or (operand(end-5) & 0x7fff_ffff) != head => 0;
+    sink = end-15;
+    state = operand(head+20);
+    opcode(sink) == 115 => {
+        tag = opcode(sink-5);
+        state == 0 or state >= index-1 or operand(sink) != state
+            or tag != 43 and tag != 141 or operand(sink-5) != 0
+            or !memoryExpression(head+25,sink-5,index,state) => 0;
+        end;
+    }
+    state != index or opcode(sink) != 112 and opcode(sink) != 118
+        or !memoryOwner(sink) or !memoryExpression(head+25,sink,index,0) => 0;
+    end;
+}
+
+// nativeTargets has zeroed the address of each branch destination.
+// Reuse that word for the unique incoming edge, and the expired type
+// words for use counts. markFunctions and the live-buffer pass clear
+// both before linking. A view or a copy also counts as a use.
+memoryUses() = {
+    each i < bufferCount() { mem[1292+16*i:le32] -> 0; }
+    each i in 2..here()/5 {
+        p = 5*i;
+        op = opcode(p);
+        arg = operand(p);
+        when op == 90 or op == 74 {
+            origin = { label(arg) == 0 => p; 1; };
+            do setLabel(arg,origin);
+        }
+        when memoryReference(op) and (arg & 191) < 32 {
+            cell = 1292 + 16*(arg & 31);
+            mem[cell:le32] -> mem[cell:le32]+1;
+        }
+        when op == 67 {
+            when (arg >> 8) < 32 { mem[1292+16*(arg >> 8):le32] -> 3; }
+            when (arg & 255) != 32 { mem[1292+16*(arg & 31):le32] -> 3; }
+        }
+    }
+    0;
+}
+memoryStart(p) = {
+    p+70 >= here() or opcode(p) != 103 and opcode(p) != 105 or opcode(p+15) != 115 => 0;
+    index = operand(p+15);
+    index < 2 or index > 128 or !scanOp(p,1,115,index-1) or !scanOp(p,2,105,0)
+        or !scanOp(p,4,103,index) or opcode(p) == 103 and operand(p) >= index-1 and operand(p) <= 128 => 0;
+    memoryLoop(p+20,index);
+}
+memoryClosed(begin,head,end) = {
+    each i in begin/5..end/5 {
+        p = 5*i;
+        when mem[labelBase()+4+p] == 1 {
+            p != head or label(p) != end-5 => false;
+        }
+    }
+    true;
+}
+
+// All three moves are whole JIR instructions. Copy backwards when the
+// destination lies inside the source. J0 only has byte and word stores.
+memoryMove(src,end,dst) = {
+    each i < (end-src)/5 {
+        offset = { dst > src => end-src-5-i*5; i*5; };
+        mem[dst+offset] -> mem[src+offset];
+        mem[dst+offset+1:le32] -> mem[src+offset+1:le32];
+    }
+    0;
+}
+
+// Replace t[i]=f(a[i]) followed by g(t[i]) with g(f(a[i])).
+// The first source must reach its bounds check no later than t, or
+// the literal count must prove t safe. Both invalid native paths trap
+// with status 71. A byte store introduces a real narrowing operation.
+memoryFuse(first,mid) = {
+    store = mid-15;
+    opcode(store) != 112 and opcode(store) != 118 => 0;
+    owner = operand(store);
+    mem[1292+16*owner:le32] != 2 => 0;
+    when bufferSize(operand(first+50)) > bufferSize(owner) {
+        opcode(first) != 105 or operand(first) > bufferSize(owner) => 0;
+    }
+    // A scalar initializer may occupy the former private limit slot.
+    init = memoryStart(mid) == 0;
+    second = { init => mid+10; mid; };
+    end = memoryStart(second);
+    readOp = { opcode(store) == 118 => 108; 111; };
+    end == 0 or !scanOp(second,0,opcode(first),operand(first))
+        or !scanOp(second,10,readOp,owner) => 0;
+    cur = operand(first+15);
+    dest = operand(second+15);
+    when init {
+        opcode(mid) != 103 and opcode(mid) != 105 or !scanOp(mid,1,115,cur-1)
+            or opcode(mid) == 103 and operand(mid) >= cur-1 and operand(mid) <= 128
+            or opcode(end-15) != 115 or operand(end-15) != cur-1 => 0;
+    }
+    dest != cur+((second-mid)/10) or label(mid) != first+35
+        or !memoryClosed(mid+5,second+20,end) => 0;
+    // No invariant of the producer may become the consumer's running sum.
+    state = { opcode(end-15) == 115 => operand(end-15); 0; };
+    each i in (first+45)/5..store/5 {
+        p = i*5;
+        when opcode(p) == 103 {
+            slotNo = operand(p);
+            slotNo == state or slotNo != cur and slotNo >= cur-1 and slotNo <= 128 => 0;
+        }
+    }
+    mask = { opcode(store) == 118 => 10; 0; };
+    size = store-first-45;
+    rhs = second+55-mask-size;
+    start = rhs-(second+45-mid);
+    // The old first-loop labels are dead. Stage the consumer prelude
+    // there so the rhs and header can move in either direction.
+    code = Layout.instructions;
+    temp = labelBase()+first;
+    do memoryMove(code+mid,code+second+45,temp);
+    do memoryMove(code+first+45,code+store,code+rhs);
+    do memoryMove(temp,temp+second+45-mid,code+start);
+    each i in first/5..start/5 { mem[code+5*i] -> 0; }
+    each i < size/5 {
+        p = rhs+5*i;
+        when scanOp(p,0,103,cur) { do fix(p,dest); }
+    }
+    when mask != 0 {
+        mem[code+second+45] -> 105; do fix(second+45,255);
+        mem[code+second+50] -> 38; do fix(second+50,0);
+    }
+    do fix(end-5,rhs-25);
+    when label(end) == second+35 { do setLabel(end,rhs-10); }
+    start;
+}
+
+fuseMemoryLoops() = {
+    bufferCount() < 2 or capacity() < 1024 or cAbiMode() => 0;
+    // Only build the use index after seeing a plausible adjacent pair.
+    walk [p=15,ready=false,known=0] = {
+        p+140 >= here() => 0;
+        opcode(p+15) != 115 or opcode(p+35) != 90 => next p+5,ready,0;
+        mid = { known != 0 => known; memoryStart(p); };
+        mid == 0 or mid+70 >= here() or opcode(mid-15) == 115 => next p+5,ready,0;
+        when !ready { do memoryUses(); }
+        known == 0 and !memoryClosed(p+5,p+20,mid) => next mid,true,0;
+        joined = memoryFuse(p,mid);
+        joined == 0 => next mid,true,0;
+        next joined,true,memoryStart(joined);
+    };
+    walk;
+}

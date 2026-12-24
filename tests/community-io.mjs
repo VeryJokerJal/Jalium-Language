@@ -144,6 +144,92 @@ function shortReads(compilers) {
   console.log("ok ",cases,"short-read cases, interruptions, empty and invalid ranges")
 }
 
+// W2 carries the Linux write length and is also a possible scratch
+// register when a bound has no immediate encoding. Pass the limit and
+// a dynamic length through distinct registers across the range check.
+function largeWrites(compilers) {
+  let cases=0
+  for(const capacity of [4096,4097,5003,65537]) {
+    const src=`buffer input[4]; buffer payload[${capacity}];
+      output(count)={ write from payload[0..count]; count&255; }
+      main={ n=read into input[0..4]; payload[0]->65; payload[${capacity-1}]->90;
+             output(input[0:le32]); }`
+    for(const {run,native,target,label} of variants(src,...compilers)){
+      for(const count of [0,1,3,capacity-1,capacity,capacity+1,0xffffffff]){
+        const data=Buffer.alloc(4)
+        data.writeUInt32LE(count)
+        const name=label+" "+count+"/"+capacity
+        if(count>capacity && !native)assert.throws(()=>run(data),WebAssembly.RuntimeError,name)
+        else {
+          const expected=Buffer.alloc(count<=capacity?count:0)
+          if(expected.length)expected[0]=65
+          if(count===capacity)expected[capacity-1]=90
+          const r=run(data,{chunk:257})
+          assert.equal(r.status,count<=capacity?count&255:71,name)
+          assert.equal(r.stdout.length,expected.length,name)
+          assert.deepEqual(r.stdout,expected,name)
+          if(native&&count<=capacity){
+            const fail=run(data,{fault:"write"})
+            assert.equal(fail.status,count?73:0,name)
+            assert.equal(fail.stdout.length,0,name)
+            if(!target.startsWith("windows")){
+              const again=run(data,{chunk:257,interruptAt:[2,3,5]})
+              assert.equal(again.status,count&255,name)
+              assert.deepEqual(again.stdout,expected,name)
+            }
+          }
+        }
+        ++cases
+      }
+    }
+  }
+  console.log("ok ",cases,"large output bounds, live lengths, empty writes and retries")
+}
+
+// The short-circuit exits may return any two codes. Use the count
+// again after the checked addition, both with and without a leading
+// buffer. A similar second guard that tests one must stay independent.
+function readExits(compilers) {
+  let cases=0
+  for(const once of [false,true])for(const [pad,guard] of [[false,0],[true,0],[false,1]]){
+    const src=`${pad?"buffer pad[13];":""}buffer data[11];main={
+      first=read;
+      n=read ${once?"once ":""}into data[first..9];
+      n==0 and first==0=>31;
+      n==${guard}=>89;
+      end=first+n;
+      print n;
+      print end;
+      write from data[first..end];
+      0;
+    }`
+    for(const {run,target,native,label} of variants(src,...compilers)){
+      for(const first of [0,1,7,8,9,10])for(const chunk of [1,3,13])for(const available of [0,1,5,10]){
+        const body=Buffer.from("abcdefghij").subarray(0,available)
+        const data=Buffer.concat([Buffer.from([first]),body])
+        const name=[label,first,chunk,available,pad,guard,once].join(" ")
+        if(first>9 && !native)assert.throws(()=>run(data),WebAssembly.RuntimeError,name)
+        else {
+          const n=Math.min(available,9-first,once?(native?chunk:1):9)
+          const status=first>9?71:n===0&&first===0?31:n===guard?89:0
+          const expected=status?Buffer.alloc(0):
+            Buffer.concat([Buffer.from(n+"\n"+(first+n)+"\n"),body.subarray(0,n)])
+          const result=run(data,{chunk})
+          assert.equal(result.status,status,name)
+          assert.deepEqual(result.stdout,expected,name)
+          if(native && !target.startsWith("windows") && first<9) {
+            const retry=run(data,{chunk,interruptAt:[2,3]})
+            assert.equal(retry.status,status,name)
+            assert.deepEqual(retry.stdout,expected,name)
+          }
+        }
+        cases++
+      }
+    }
+  }
+  console.log("ok ",cases,"read exits, live byte counts, independent guards and interrupted advances")
+}
+
 // A truncated record can never publish partial output. Completed
 // frames preceding a failure remain visible even after coalescing.
 function stream(compilers,src,[data,expected]) {
@@ -161,6 +247,10 @@ function stream(compilers,src,[data,expected]) {
       if(native && release) {
         assert.equal(result.profile.divides64,3*256-(target.endsWith("-x64")?negatives:0),label)
         assert(result.steps<17000,label+" scalar fallback "+result.steps)
+        if(target==="macos-arm64"||target==="linux-arm64"){
+          assert.equal(result.profile.peak,0,label+" unnecessary frame")
+          assert.equal(result.profile.stackStore+result.profile.stackLoad,0,label+" status spill")
+        }
       }
       const tail=run(blocks.subarray(0,-1),{chunk})
       assert.equal(tail.status,65,label)
@@ -178,6 +268,84 @@ function stream(compilers,src,[data,expected]) {
     }
   }
   console.log("ok ",cases,"coalesced and split frames, distinct failures preserve previous results")
+}
+
+// A fallible record kernel can be lowered as a whole leaf only when
+// nothing remains to be done after its loop. Observe errors separately
+// from hard bounds traps, including the prefix committed before either.
+function recordLeaves(compilers,src) {
+  const kernel=src.slice(0,src.indexOf("main [")).replace("[8192]","[113]").replace("< 256","< 6")
+  const main=`main={
+    n=read into data[0..data.size];
+    assert n==data.size;
+    offset=read;
+    code=process(offset) catch e=>e;
+    write from data[0..data.size];
+    code;
+  }`
+  const min=-(1n<<63n)
+  let cases=0
+  for(const [signed,after,ret] of [[true,false,0],[false,false,0],[true,false,9],[true,true,0]]) {
+    const prefix=signed?kernel:kernel.replaceAll("i64.fromBits","u64.fromBits").replace("base + i * 16","i * 16 + base")
+    const source=prefix.replace("    0;\n}",(after?"    print base;\n":"")+"    "+ret+";\n}")+main
+    const sample=Buffer.from(Array.from({length:114},(_,i)=>i*53+23))
+    for(const {run,native,target,label,release} of variants(source,...compilers)){
+      for(const base of [0,1,17,18,97,98,99,255])for(const stop of [-1,0,2,5])for(const neg of [false,true]){
+        if(neg && !signed)continue
+        const data=Buffer.from(sample)
+        data[113]=base
+        if(stop>=0 && base+16*(stop+1)<=113){
+          data.writeBigInt64LE(min,base+16*stop)
+          data.writeBigInt64LE(neg?-1n:0n,base+16*stop+8)
+        }
+        // The ordinary -1 shortcut must store both results and
+        // continue. The positive dividend is wider than one word.
+        if(neg && stop<0 && base+16<=113){
+          data.writeBigInt64LE(0x1234567890abcdefn,base)
+          data.writeBigInt64LE(-1n,base+8)
+        }
+        const expected=Buffer.from(data.subarray(0,113))
+        let status=ret
+        for(let i=0;i<6;i++){
+          const at=base+16*i
+          if(at+16>113){status=71;break}
+          const a=signed?data.readBigInt64LE(at):data.readBigUInt64LE(at)
+          const b=signed?data.readBigInt64LE(at+8):data.readBigUInt64LE(at+8)
+          if(b===0n){status=76;break}
+          if(a===min && b===-1n){status=75;break}
+          expected.writeBigUInt64LE(BigInt.asUintN(64,a/b),at)
+          expected.writeBigUInt64LE(BigInt.asUintN(64,a%b),at+8)
+        }
+        const name=[label,signed,after,ret,base,stop,neg].join(" ")
+        if(!native && status===71)assert.throws(()=>run(data),WebAssembly.RuntimeError,name)
+        else {
+          const result=run(data,{bufferBytes:113,profile:true})
+          const output=status===71?Buffer.alloc(0):after && status===ret?
+            Buffer.concat([Buffer.from(base+"\n"),expected]):expected
+          assert.equal(result.status,status,name)
+          assert.deepEqual(result.stdout,output,name)
+          if(native)assert.deepEqual(result.buffers,expected,name)
+          if(release && status===0 && !after && native){
+            const p=result.profile
+            if(target.endsWith("-arm64")){
+              assert.equal(p.divides64,6,name)
+              // Only the caller's byte read and Windows I/O use the stack.
+              assert(p.peak<=32 && p.stackLoad<=25 && p.stackStore<=25,name)
+            }else{
+              // The -1 case uses checked NEG instead of IDIV. No frame
+              // pointer, local slots or callee saves in the worker.
+              const win=target.startsWith("windows-")
+              assert.equal(p.divides64,neg?5:6,name)
+              assert(p.peak<=(win?88:40) && p.stackLoad<=(win?44:32)
+                && p.stackStore<=(win?77:41),name)
+            }
+          }
+        }
+        cases++
+      }
+    }
+  }
+  console.log("ok ",cases,"fallible record functions, catch codes, committed prefixes and trailing effects")
 }
 
 // Compare the touched RAM even when the program traps. In a short
@@ -243,6 +411,9 @@ export function verifyCommunityIO(direct,seed,wasm,src,frame) {
   const compilers=[direct,seed,wasm]
   decimalLines(compilers)
   shortReads(compilers)
+  largeWrites(compilers)
+  readExits(compilers)
   shiftedRecords(compilers)
+  recordLeaves(compilers,src)
   stream(compilers,src,frame)
 }

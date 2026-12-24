@@ -8,7 +8,7 @@ pairAddPlan(frame) = {
     operand(frame) != 66561 or frame + 105 >= here() => false;
     opcode(frame + 5) != 103 or opcode(frame + 10) != 103 or opcode(frame + 15) != 43
         or opcode(frame + 20) != 103 or opcode(frame + 25) != 60 or opcode(frame + 30) != 90
-        or operand(frame + 30) != frame + 50 => false;
+        or (operand(frame + 30) & 0x7fff_ffff) != frame + 50 => false;
     x = operand(frame + 5);
     y = operand(frame + 10);
     x < 129 or x > 132 or y < 129 or y > 132
@@ -16,7 +16,7 @@ pairAddPlan(frame) = {
     each i < 2 {
         p = frame + 35 + 15 * i;
         opcode(p) != 105 or operand(p) != 1 - i or opcode(p + 5) != 115 or operand(p + 5) != 1
-            or opcode(p + 10) != 74 or operand(p + 10) != frame + 65 => false;
+            or opcode(p + 10) != 74 or (operand(p + 10) & 0x7fff_ffff) != frame + 65 => false;
     }
     opcode(frame + 65) != 103 or opcode(frame + 70) != 103 or opcode(frame + 75) != 43
         or opcode(frame + 80) != 103 or operand(frame + 80) != 1 or opcode(frame + 85) != 43
@@ -30,6 +30,16 @@ pairAddPlan(frame) = {
     v = operand(frame + 95);
     (u != x or v != y) and (u != y or v != x) => false;
     true;
+}
+// Each high and low input must appear once in its own limb.
+pairAddAccumulates(frame) = {
+    !pairAddPlan(frame) => false;
+    a = operand(frame+65);
+    b = operand(frame+70);
+    x = operand(frame+5);
+    y = operand(frame+10);
+    (a == 132 and b == 130 or a == 130 and b == 132)
+        and (x == 131 and y == 129 or x == 129 and y == 131);
 }
 pairAddLeaf(frame,local:bool) = {
     !pairAddPlan(frame) => false;

@@ -23,6 +23,10 @@ module ByteRun {
     encoded = work + 56;
     constants = work + 64;
     stack = work + 256;
+    // At most 32 pairs of u32. Prefix evaluation uses the preceding
+    // 32 words only. Keep this separate from later chain scratch.
+    pairs = work + 512;
+    fieldBytes = pairs + 256;
     links = work + 1024;
     groupFlags = links + 8192 * 4;
     terms = groupFlags + 8192 * 2;
@@ -225,7 +229,9 @@ byteRunPlan(root) = {
         !byteRunFrame(frame,prior,i) => false;
         prior -> frame;
     }
-    chainByteReady(mem[ByteRun.fields:le32]);
+    !chainByteReady(mem[ByteRun.fields:le32]) => false;
+    do byteRunPairs();
+    true;
 }
 // Look for repetition only in the literal column. Bound the total
 // comparisons even for nearly periodic columns. Include one group's
@@ -357,12 +363,25 @@ patternPlan(stored) = {
         cell = BytePattern.table + 4 * mem[ByteRun.terms + i];
         mem[cell:le32] -> mem[cell:le32] + 1;
     }
-    width = patternWidth();
-    width == 0 => stored;
+    period = patternWidth();
+    period == 0 => stored;
     modulus = mem[BytePattern.modulus:le32];
     lo = patternLow(modulus);
-    step = mem[BytePattern.step:le32];
-    do patternSeeds(width,stored,lo,modulus,step);
+    delta = mem[BytePattern.step:le32];
+    do patternSeeds(period,stored,lo,modulus,delta);
+    // Group whole recurrences until a native vector can read 16
+    // previous lanes. Extend the *voted* seeds, never the corrections.
+    // At most 30 bytes for a short period, within the 64-byte seed.
+    // Wasm retains the compact scalar representation.
+    copies = { isWasm() => 1; 1 + 15 / period; };
+    width = period * copies;
+    each i in period..width {
+        v = mem[BytePattern.seed + i - period] + delta;
+        seed = { v >= lo + modulus => v - modulus; v; };
+        mem[BytePattern.seed + i] -> seed;
+    }
+    step = delta * copies % modulus;
+    mem[BytePattern.step:le32] -> step;
     count = patternCheck(width,stored,lo,modulus,step);
     count > 128 or width + count * 12 + 192 >= stored => stored;
     mem[BytePattern.count:le32] -> count;
@@ -381,35 +400,48 @@ byteLiterals(stored,encoded) = {
 // The full u32 recurrence still consumes the actual bytes in order.
 byteRunColumn(column,axis) = mem[ByteRun.constants + column * 8 + 4:le32]
     +% axis *% mem[ByteRun.constants + column * 8:le32];
-armByteMap(width) = {
-    mask = mem[ByteRun.mask:le32];
-    digits = mask + 1;
-    do word32(0x10000086);
-    do word32(0x910000c7 + digits * digits * 8192);
-    do word32(0x910000eb + (mask + 1) * 4096);
-    do word32(0x14000001 + 2 * digits * (digits + 1));
-    offset = mem[ByteRun.shift:le32];
-    left = mem[ByteRun.left:le32];
-    right = mem[ByteRun.right:le32];
-    each i < mask + 1 {
-        axis = offset + i;
-        mem[Chain.mixes + i * 8:le32] -> byteRunColumn(left,axis);
-        value := 0;
-        each j < width {
-            when (right & (1 << j)) != 0 {
+// Materialize each reachable pair exactly once. Test the combined
+// XOR, not the individual fields. Narrow only the operands of XOR,
+// never the state or the addition in between.
+byteRunPairs() = {
+    bits := 0;
+    each i < mem[ByteRun.mask:le32] + 1 {
+        axis = mem[ByteRun.shift:le32] + i;
+        left = byteRunColumn(mem[ByteRun.left:le32],axis);
+        right := 0;
+        each j < mem[ByteRun.fields:le32] {
+            when (mem[ByteRun.right:le32] & (1 << j)) != 0 {
                 field = byteRunColumn(j,axis);
-                value -> value ^ field;
+                right -> right ^ field;
             }
         }
-        mem[Chain.mixes + i * 8 + 4:le32] -> value;
+        mem[ByteRun.pairs + i * 8:le32] -> left;
+        mem[ByteRun.pairs + i * 8 + 4:le32] -> right;
+        bits -> bits | left | right;
     }
+    bytes = { bits <= 255 => 1; 4; };
+    mem[ByteRun.fieldBytes] -> bytes;
+    0;
+}
+byteRunField(at) = {
+    mem[ByteRun.fieldBytes] == 1 => byte8(mem[at]);
+    word32(mem[at:le32]);
+}
+armByteMap() = {
+    mask = mem[ByteRun.mask:le32];
+    digits = mask + 1;
+    column = digits * mem[ByteRun.fieldBytes];
+    do word32(0x10000086);
+    do word32(0x910000c7 + digits * digits * 8192);
+    do word32(0x910000eb + column * 1024);
+    do word32(0x14000001 + 2 * digits * digits + column / 2);
     each delta < digits {
         each input < digits {
             each half < 2 {
                 bits := 0;
                 each k < 8 {
                     v = k + half * 8;
-                    pair = Chain.mixes + 8 * ((v + input) & mask);
+                    pair = ByteRun.pairs + 8 * ((v + input) & mask);
                     result = ((v ^ mem[pair:le32]) +% input +% delta) ^ mem[pair + 4:le32];
                     bits -> bits | ((result & 15) << (4 * k));
                 }
@@ -417,8 +449,8 @@ armByteMap(width) = {
             }
         }
     }
-    each i < mask + 1 { do word32(mem[Chain.mixes + i * 8:le32]); }
-    each i < mask + 1 { do word32(mem[Chain.mixes + i * 8 + 4:le32]); }
+    each i < mask + 1 { do byteRunField(ByteRun.pairs + i * 8); }
+    each i < mask + 1 { do byteRunField(ByteRun.pairs + i * 8 + 4); }
     0;
 }
 armByteLookahead(i) = {
@@ -436,9 +468,10 @@ armByteLookahead(i) = {
     do word32(0x12000129 + (bits - 1) * 1024);
     // The preceding XOR and the left field commute. Keep them off
     // the critical path and finish the last XOR after the group.
-    do word32(0xb86978ec);
+    load = { mem[ByteRun.fieldBytes] == 1 => 0x3869_6800; 0xb869_7800; };
+    do word32(load+0xec);
     do word32(0x4a0f018c);
-    do word32(0xb869796f);
+    do word32(load+0x16f);
     do word32(0x4a0c0063); word32(0x0b020063);
 }
 // The flags are byte pairs (prefix present, trailing XOR literal).
@@ -472,21 +505,85 @@ armBytePattern(stored,width) = {
     do image32(branch,0x3500_000a + (position() - branch) * 8);
     word32(0xaa02_03e1);
 }
+// Copy a literal seed, or repeat a column already available in memory.
+// The next source may lie in the destination of an earlier iteration.
+// Limit every load to the known distance and the full output extent.
+// A partial first step advances by only the remainder. The next full
+// store rewrites the overlap with identical bytes, never past the end.
+armColumnCopy(count,span) = {
+    limit = { count < span => count; span; };
+    shift = { limit >= 64 => 6; limit >= 16 => 4; limit >= 8 => 3; limit >= 4 => 2; limit >= 2 => 1; 0; };
+    unit = 1<<shift;
+    from = {
+        shift == 6 => 0x4c80_2000;
+        shift == 4 => 0x3c80_0400;
+        shift == 3 => 0xf800_040b;
+        shift == 2 => 0xb800_040b;
+        shift == 1 => 0x7800_040b;
+        0x3800_040b;
+    };
+    load = from+0x0040_0020;
+    save = from+9*32;
+    partial = count & (unit-1);
+    when partial != 0 {
+        // LD1/ST1 of four vectors advance by X10, or by 64 bytes
+        // when Rm is 31. The smaller forms use a signed immediate.
+        when shift == 6 { do armLiteral(10,partial); }
+        prefixStep = { shift == 6 => 10*65536; partial*4096; };
+        do word32(load+prefixStep);
+        do word32(save+prefixStep);
+    }
+    blocks = count>>shift;
+    when blocks > 1 { do armLiteral(10,blocks); }
+    at = position();
+    full = { shift == 6 => 31*65536; unit*4096; };
+    do word32(load+full);
+    do word32(save+full);
+    when blocks > 1 { do planeBack(at); }
+    0;
+}
+armSplatByte(reg,value) = word32(0x4f00_e400 + (value & 31)*32 + (value >> 5)*65536 + reg);
+// The previous 16 lanes are fully available when width >= 16.
+// Compare before adding so the unsigned test cannot wrap. At the top
+// of the interval select old+step-modulus instead of old+step. Modulo
+// 256 needs only ADD. Delay all literal corrections until completion.
+armColumnProgression(count,step,modulus) = {
+    do armSplatByte(1,step);
+    when modulus != 256 {
+        do armSplatByte(2,mem[BytePattern.lo:le32]+modulus-step-1);
+        do armSplatByte(6,256+step-modulus);
+    }
+    do armLiteral(10,count>>4);
+    loopAt = position();
+    do word32(0x3cc1_0420);
+    do word32(0x4e21_8403);
+    when modulus != 256 {
+        do word32(0x6e22_3404);
+        do word32(0x4e26_8405);
+        do word32(0x6ea4_1ca3);
+    }
+    do word32(0x3c81_0523);
+    extra = count & 15;
+    extra == 0 => planeBack(loopAt);
+    // Start one final full vector at count-16. SUBS goes from zero
+    // to UINT32_MAX on that pass, so neither branch re-enters it.
+    do word32(0x7100_054a);
+    do word32(0x5500_0008-(position()-loopAt)*8);
+    do word32(0x5400_0083);
+    back = (16-extra)*1024;
+    do word32(0xd100_0021+back);
+    do word32(0xd100_0129+back);
+    word32(0x1800_0000-(position()-loopAt)/4);
+}
 armByteDecode(stored,width) = {
     do word32(0xaa02_03e9);
-    do armLiteral(16,width);
-    do word32(0x3840_142a); do word32(0x3800_152a);
-    do word32(0x7100_0610); do word32(0x54ff_ffa1);
-    do armLiteral(16,stored - width);
+    do armColumnCopy(width,width);
+    count = stored-width;
     modulus = mem[BytePattern.modulus:le32];
-    // new = old + step. Subtract the modulus on crossing the top.
-    do word32(0x3840_012a + (512 - width) * 4096);
-    do word32(0x1100_014a + mem[BytePattern.step:le32] * 1024);
-    do word32(0x5100_014b + modulus * 1024);
-    do word32(0x7100_015f + (mem[BytePattern.lo:le32] + modulus) * 1024);
-    do word32(0x1a8a_216a);
-    do word32(0x3800_152a);
-    do word32(0x7100_0610); do word32(0x54ff_ff21);
+    step = mem[BytePattern.step:le32];
+    do word32(0xaa02_03e1);
+    when step == 0 { do armColumnCopy(count,width); }
+    when step != 0 { do armColumnProgression(count,step,modulus); }
     each i < mem[BytePattern.count:le32] {
         change = mem[BytePattern.changes + 4 * i:le32];
         offset = change & 65535;
@@ -495,6 +592,20 @@ armByteDecode(stored,width) = {
         when offset >= 4096 {
             do armLiteral(11,offset); do word32(0x382b_684a);
         }
+    }
+    0;
+}
+// X2 stays at the first byte. X9 reaches the end of the seed or
+// decoded period, then continues directly into the repeated suffix.
+armColumnFill(size,period,encoded) = {
+    when encoded != period { do armByteDecode(period,encoded); }
+    when encoded == period {
+        do word32(0xaa02_03e9);
+        do armColumnCopy(period,period);
+    }
+    when size > period {
+        do word32(0xaa02_03e1);
+        do armColumnCopy(size-period,period);
     }
     0;
 }
@@ -536,7 +647,7 @@ armByteRunBody() = {
     }
     do armLiteral(21,count);
     do armLiteral(23,mem[ByteRun.add:le32]);
-    when look { do armByteMap(width); }
+    when look { do armByteMap(); }
     when !look { do armChainByteSetup(width); }
     // Each packed record supplies W17 repetitions and W14/W13
     // prefix and tail flags. W15 carries the delayed field XOR.
@@ -597,7 +708,20 @@ armByteRunBody() = {
 // base. RSI walks the input, RDI walks literal terms, R9 walks the
 // flags and R10 points to pairs of (left, right) field values. EAX
 // carries the entire untruncated state through every iteration.
-xByteRunStep(i,mask,hasRight:bool) = {
+// One-record code interleaves the two fields. A batch shares its
+// separate 16-byte maps with the vector path, including the fallback.
+// Test the complete map, including values beyond the first apparent
+// progression. The low word of LEA must equal L(q) even at wraparound.
+xByteDirect(mask) = {
+    mem[ByteRun.size:le32] < 512 => false;
+    bias = mem[ByteRun.pairs:le32];
+    bias+%128 > 255 => false;
+    each i in 1..mask+1 {
+        mem[ByteRun.pairs+i*8:le32] != bias+%i => false;
+    }
+    true;
+}
+xByteRunStep(i,mask,hasRight:bool,split:bool,direct:bool) = {
     // ECX = input[i]. EDX = (state + ECX) & mask.
     do word32(0x004e_b60f + i * 0x100_0000);
     do word16(0x148d); do byte8(0x08);
@@ -605,9 +729,29 @@ xByteRunStep(i,mask,hasRight:bool) = {
     // Combine this byte and its literal before the dependent addition.
     do word32(0x77b6_0f44); do byte8(i);
     do word16(0x0144); do byte8(0xf1);
-    do word32(0xd204_3341);
+    // R14D no longer holds a live literal. Generate L(q) in it
+    // while the full-width R(q) load uses the original q in EDX.
+    // This avoids both the left load and partial writes to AL.
+    direct => {
+        bias = mem[ByteRun.pairs:le32];
+        when bias == 0 { do word16(0xd031); }
+        when bias != 0 {
+            do word32(0x0072_8d44 + ((bias & 255) << 24));
+            do word16(0x3144); do byte8(0xf0);
+        }
+        do word16(0xc801);
+        when hasRight { do word32(0x9204_3341); }
+        0;
+    }
+    // XOR AL preserves the high 24 bits when both fields fit.
+    bytes = mem[ByteRun.fieldBytes];
+    load = { split => 0x1204_3241; bytes == 1 => 0x5204_3241; 0xd204_3341; };
+    do word32(load);
     do word16(0xc801);
-    when hasRight { do word32(0xd244_3341); do byte8(4); }
+    when hasRight {
+        offset = { split => 16; bytes; };
+        do word32(load+0x0040_0000); do byte8(offset);
+    }
     0;
 }
 xByteRunBack(goal) = {
@@ -615,27 +759,80 @@ xByteRunBack(goal) = {
     do word16(0x850f);
     word32(goal -% position() -% 4);
 }
-byteRunData(digits,width,packed:bool,flagsSize,stored,encoded) = {
-    count = mem[ByteRun.count:le32];
-    each i < digits {
-        axis = mem[ByteRun.shift:le32] + i;
-        do word32(byteRunColumn(mem[ByteRun.left:le32],axis));
-        value := 0;
-        each j < width {
-            when (mem[ByteRun.right:le32] & (1 << j)) != 0 {
-                field = byteRunColumn(j,axis);
-                value -> value ^ field;
-            }
-        }
-        do word32(value);
-    }
-    when packed { do byteRunSpans(count,true); }
+byteRunSuffix(packed:bool,flagsSize,stored,encoded) = {
+    when packed { do byteRunSpans(mem[ByteRun.count:le32],true); }
     when !packed { each i < flagsSize { do byte8(mem[ByteRun.groupFlags + i]); } }
     do byteLiterals(stored,encoded);
     0;
 }
+byteRunData(digits,packed:bool,flagsSize,stored,encoded) = {
+    each i < digits {
+        do byteRunField(ByteRun.pairs + 8*i);
+        do byteRunField(ByteRun.pairs + 8*i + 4);
+    }
+    byteRunSuffix(packed,flagsSize,stored,encoded);
+}
 // R9/R10 keep their flag/table bases and EAX keeps the argument.
 // RDI points at the seed on entry. Return the BSS column in RDI.
+// ESI is dead after the seed copy. Keep EAX (the argument), RDX
+// (the private column) and R9/R10 (the literal plan) intact.
+xSplatByte(reg,value) = {
+    do byte8(0xbe); do word32(value*0x0101_0101);
+    do word16(0x0f66); do byte8(0x6e); do byte8(0xc6+8*reg);
+    do word16(0x0f66); do byte8(0x70); word16(0xc0+9*reg);
+}
+// PMINUB followed by PCMPEQB yields a mask for old <= top-step.
+// Those lanes add back the modulus. Every addition wraps per byte.
+xColumnProgression(count,width,step,modulus) = {
+    when modulus != 256 {
+        do xSplatByte(2,mem[BytePattern.lo:le32]+modulus-step-1);
+        do xSplatByte(3,modulus);
+    }
+    do xSplatByte(4,256+step-modulus);
+    do byte8(0xb9); do word32(count>>4);
+    loop = position();
+    do word32(0x476f_0ff3); do byte8(256-width);
+    when modulus != 256 {
+        do word32(0xca6f_0f66);
+        do word32(0xc8da_0f66);
+        do word32(0xc874_0f66);
+        do word32(0xcbdb_0f66);
+    }
+    do word32(0xc4fc_0f66);
+    when modulus != 256 { do word32(0xc1fc_0f66); }
+    do word32(0x077f_0ff3);
+    do word32(0x10c7_8348);
+    extra = count & 15;
+    extra == 0 => { do word16(0xc9ff); xPinBack(0x75,loop); }
+    // Run the final vector at the last in-bounds start. SUB sets
+    // carry on the extra pass, even when ADD changed the flags.
+    do word16(0xe983); do byte8(1);
+    do xPinBack(0x77,loop);
+    do word16(0x0672);
+    do word16(0x8348); do byte8(0xef); do byte8(16-extra);
+    xPinBack(0xeb,loop);
+}
+// Copy and expand one verified literal period. RSI points at the seed,
+// RDX and RDI at the start of the private destination. RDI ends just
+// past the last byte. A caller can extend a repeated suffix in place.
+xByteUnpack(stored,width) = {
+    do byte8(0xb9); do word32(width); do word16(0xa4f3);
+    stored == width => 0;
+    count = stored-width;
+    modulus = mem[BytePattern.modulus:le32];
+    step = mem[BytePattern.step:le32];
+    when step == 0 {
+        // Forward MOVSB also repeats a seed shorter than a vector.
+        do word16(0x8948); do byte8(0xd6);
+        do byte8(0xb9); do word32(count); do word16(0xa4f3);
+    }
+    when step != 0 { do xColumnProgression(count,width,step,modulus); }
+    each i < mem[BytePattern.count:le32] {
+        change = mem[BytePattern.changes + 4 * i:le32];
+        do word16(0x82c6); do word32(change & 65535); do byte8(change >> 16);
+    }
+    0;
+}
 xBytePattern(stored,width) = {
     mem[348:le32] -> stored + 1;
     do word16(0x8d49); do byte8(0x97); do word32(capacity() + 1);
@@ -643,31 +840,28 @@ xBytePattern(stored,width) = {
     do word16(0x850f); branch = position(); do word32(0);
     do word16(0x8948); do byte8(0xfe);
     do word16(0x8948); do byte8(0xd7);
-    do byte8(0xb9); do word32(width); do word16(0xa4f3);
-    do byte8(0xb9); do word32(stored - width);
-    modulus = mem[BytePattern.modulus:le32];
-    loop = position();
-    do word32(0x0077_b60f + (256 - width) * 0x100_0000);
-    do word16(0xc681); do word32(mem[BytePattern.step:le32]);
-    do word16(0x8d44); do byte8(0x86); do word32(0 -% modulus);
-    do word16(0xfe81); do word32(mem[BytePattern.lo:le32] + modulus - 1);
-    do word32(0xf047_0f41);
-    do word16(0x8840); do byte8(0x37);
-    do word16(0xff48); do byte8(0xc7);
-    do word16(0xc9ff); do xByteRunBack(loop);
-    each i < mem[BytePattern.count:le32] {
-        change = mem[BytePattern.changes + 4 * i:le32];
-        do word16(0x82c6); do word32(change & 65535); do byte8(change >> 16);
-    }
+    do xByteUnpack(stored,width);
     do word32(0x01ff_42c6);
     do image32(branch,position() - branch - 4);
     do word16(0x8948); byte8(0xd7);
+}
+xByteRow(n,mask,hasRight:bool,direct:bool) = {
+    chunk = { n % 4 == 0 => 4; n % 3 == 0 => 3; n % 2 == 0 => 2; 1; };
+    when n != chunk { do word16(0xbb41); do word32(n / chunk); }
+    loop = position();
+    each i < chunk { do xByteRunStep(i,mask,hasRight,false,direct); }
+    do word32(0x00c6_8348 + chunk * 0x100_0000);
+    do word32(0x00c7_8348 + chunk * 0x100_0000);
+    when n != chunk {
+        do word16(0xff41); do byte8(0xcb);
+        do xByteRunBack(loop);
+    }
+    0;
 }
 xByteRunBody() = {
     count = mem[ByteRun.count:le32];
     n = mem[ByteRun.length:le32];
     size = mem[ByteRun.size:le32];
-    width = mem[ByteRun.fields:le32];
     mask = mem[ByteRun.mask:le32];
     period = byteRunPeriod(size,n);
     stored = { period == size => size; period + n; };
@@ -685,7 +879,9 @@ xByteRunBody() = {
     do word16(0x8d4c); do byte8(0x15);
     table = position();
     do word32(0);
-    do word16(0x8d4d); do byte8(0x8a); do word32(8 * digits);
+    direct = xByteDirect(mask);
+    tableSize = { !direct => 2 * mem[ByteRun.fieldBytes] * digits; hasRight => 4*digits; 0; };
+    do word16(0x8d4d); do byte8(0x8a); do word32(tableSize);
     do word16(0x8d49); do byte8(0xb9); do word32(flagsSize);
     when encoded != stored { do xBytePattern(stored,encoded); }
     do word16(0x8d49); do byte8(0xb7); do word32(mem[ByteRun.first:le32]);
@@ -699,16 +895,7 @@ xByteRunBody() = {
     when !packed { do word32(0x0039_8041); }
     do word16(0x0574);
     do byte8(0x05); do word32(mem[ByteRun.add:le32]);
-    chunk = { n % 4 == 0 => 4; n % 3 == 0 => 3; n % 2 == 0 => 2; 1; };
-    when n != chunk { do word16(0xbb41); do word32(n / chunk); }
-    loop = position();
-    each i < chunk { do xByteRunStep(i,mask,hasRight); }
-    do word32(0x00c6_8348 + chunk * 0x100_0000);
-    do word32(0x00c7_8348 + chunk * 0x100_0000);
-    when n != chunk {
-        do word16(0xff41); do byte8(0xcb);
-        do xByteRunBack(loop);
-    }
+    do xByteRow(n,mask,hasRight,direct);
     do word32(0x49b6_0f41);
     when packed { do byte8(255); }
     when !packed { do byte8(1); do word32(0x02c1_8349); }
@@ -719,7 +906,7 @@ xByteRunBody() = {
     do word16(0xc801);
     when period != size {
         when encoded == stored {
-            do word16(0x8d49); do byte8(0x8a); do word32(8 * digits + flagsSize + period);
+            do word16(0x8d49); do byte8(0x8a); do word32(tableSize + flagsSize + period);
         }
         when encoded != stored {
             do word16(0x8d49); do byte8(0x8f); do word32(capacity() + 1 + period);
@@ -732,7 +919,11 @@ xByteRunBody() = {
     do word16(0x5e41);
     do word16(0xd231); do byte8(0xc2); do word16(8);
     do image32(table,position() - table - 4);
-    byteRunData(digits,width,packed,flagsSize,stored,encoded);
+    direct => {
+        when hasRight { each i < digits { do word32(mem[ByteRun.pairs+8*i+4:le32]); } }
+        byteRunSuffix(packed,flagsSize,stored,encoded);
+    }
+    byteRunData(digits,packed,flagsSize,stored,encoded);
 }
 byteRunRoot(end,boundary) [at = entry() + 5,callee = 0] = {
     at >= end => callee;
@@ -754,7 +945,11 @@ nativeByteBody(root,arm:bool) = {
     when mem[283] == 1 { do resolveLabel(labelBase() + root,arm); }
     do setLabel(root,position());
     when arm { do armByteRunBody(); }
-    when !arm { do xByteRunBody(); }
+    when !arm {
+        bytes = xPlaneStart();
+        when bytes != 0 { mem[348:le32] -> bytes; }
+        when bytes == 0 { do xByteRunBody(); }
+    }
     0;
 }
 nativeByteRuns(end,arm:bool) = {
@@ -789,7 +984,7 @@ byteImagePlan() = {
     flagsSize = { spans + 24 < 2 * count => spans; 2 * count; };
     // This memory is private and fixed. Only use the unused suffix
     // of its final page. Never increase the application's page count.
-    length = 8 * (1 + mem[ByteRun.mask:le32]) + flagsSize + stored;
+    length = 2 * mem[ByteRun.fieldBytes] * (1 + mem[ByteRun.mask:le32]) + flagsSize + stored;
     room = (0 -% capacity()) & 65535;
     length > room => 0;
     encoded = { length < room => patternPlan(stored); stored; };
@@ -898,7 +1093,10 @@ wasmByteBody() = {
     flagsSize = mem[ByteRun.flagsSize:le32];
     packed = flagsSize < 2 * count;
     extra = { packed => 1; 0; };
-    flagsAt = capacity() + 8 * (mask + 1);
+    field = mem[ByteRun.fieldBytes];
+    scale = { field == 1 => 1; 3; };
+    load = { field == 1 => 45; 40; };
+    flagsAt = capacity() + 2 * field * (mask + 1);
     termsAt = flagsAt + flagsSize;
     start = reserveLength();
     do byte8(1); do byte8(8 + extra); do byte8(127);
@@ -922,11 +1120,11 @@ wasmByteBody() = {
     do word16(0x4003);
     do wasmByteGet(0); do wasmByteGet(0); do wasmByteLoad(1,0);
     do word16(0x0622); do byte8(106); do wasmByteConst(mask); do byte8(113);
-    do wasmByteConst(3); do byte8(116); do word16(0x0722);
-    do word16(40); do uleb(capacity()); do byte8(115);
+    do wasmByteConst(scale); do byte8(116); do word16(0x0722);
+    do word16(load); do uleb(capacity()); do byte8(115);
     do wasmByteGet(6); do wasmByteLoad(2,0); do byte8(106); do byte8(106);
     when mem[ByteRun.right:le32] != 0 {
-        do wasmByteGet(7); do word16(40); do uleb(capacity() + 4); do byte8(115);
+        do wasmByteGet(7); do word16(load); do uleb(capacity() + field); do byte8(115);
     }
     do wasmByteSet(0);
     do wasmByteAdvance(1,1); do wasmByteAdvance(2,1);
@@ -956,7 +1154,7 @@ wasmByteData() = {
     data = section(11);
     do byte8(1); do byte8(0); do wasmByteConst(capacity()); do byte8(11);
     encoded = mem[ByteRun.encoded:le32];
-    do uleb(8 * digits + flagsSize + encoded);
-    do byteRunData(digits,mem[ByteRun.fields:le32],packed,flagsSize,stored,encoded);
+    do uleb(2 * mem[ByteRun.fieldBytes] * digits + flagsSize + encoded);
+    do byteRunData(digits,packed,flagsSize,stored,encoded);
     finishLength(data);
 }

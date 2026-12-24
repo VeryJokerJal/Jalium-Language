@@ -125,7 +125,9 @@ packSlot(start, index, size) = {
         and op != 124 and op != 94 and op != 5 and op != 6 => commit();
     extra = { size == 25 => stepWord(start + 15); 0; };
     extra > 65535 => commit();
-    code = other + op * 256;
+    packSlotCode(start,index,other + op * 256,extra);
+}
+packSlotCode(start,index,code,extra) = {
     adjacent = mem[300:le32] == start and mem[304:le32] == index + 512;
     mem[152:le32] -> start;
     when adjacent { mem[152:le32] -> start - 5; }
@@ -198,18 +200,6 @@ commitEdit(start, index) = {
 // may describe more writes to the same local in the same suite. Only
 // consume a complete positive decimal followed by its semicolon.
 // Leave all other spellings at the normal lexer's original cursor.
-sameUpdate(first,at,n) = {
-    mem[first:le32] != mem[at:le32] => false;
-    tail = n-%4;
-    mem[first+%tail:le32] != mem[at+%tail:le32] => false;
-    n <= 8 => true;
-    mem[first+%4:le32] != mem[at+%4:le32] => false;
-    n <= 12 => true;
-    each i in 2..(n-1)/4 {
-        mem[first+%4*%i:le32] != mem[at+%4*%i:le32] => false;
-    }
-    true;
-}
 moreMonotone(id,first,nameEnd) = {
     end = here();
     end < 20 or mem[300:le32] != end or kind(id) != 1 or first < Layout.source
@@ -275,21 +265,57 @@ moreMonotone(id,first,nameEnd) = {
     do fix(end-15,total);
     0;
 }
-changeValues() = {
+// A parenthesized primary may be the left operand of a longer
+// expression. Save only the closing parenthesis, then use the
+// unmodified precedence and type checks on the live suffix.
+wordPrefix(cache,first,start,index) = {
+    do enter();
+    defer leave();
+    left = primary();
+    when left == 1 and mem[224:le32] > first and mem[mem[224:le32]-1] == ')' {
+        do saveWord(cache,first,start,index,mem[224:le32]);
+    }
+    binaryTail(0,start,left);
+}
+wordContinue(start) = {
+    do enter();
+    defer leave();
+    do advance();
+    binaryTail(0,start,1);
+}
+changeValues(scope) = {
     first = mem[220:le32];
     nameEnd = cursor();
     firstId = token();
+    cache = wordUpdates(scope,firstId);
     start = here();
+    hit = { cache == 0 => 0; repeatedWord(cache,first); };
+    hit != 0 and hit < 65536 => {
+        do packSlotCode(start,slot(firstId),hit,0);
+        endStatement();
+    }
     do beginRule(0, 0);
     mem[8192:le32] -> 1;
     count [n = 0] = {
-        id = identifier();
+        id = { n == 0 => firstId; identifier(); };
         index = markWrite(id);
-        do advance();
-        do need(7);
-        token() == '?' => failSolveArrow();
-        when target()=='Q' { do qContext(kind(id)); }
-        expression() != kind(id) => failType();
+        row = { n == 0 => cache; 0; };
+        when hit == 0 or n != 0 {
+            do advance();
+            do need(7);
+            token() == '?' => failSolveArrow();
+            when target()=='Q' { do qContext(kind(id)); }
+            prefix = row != 0 and token() == '(';
+            result = { prefix => wordPrefix(row,first,start,index); expression(); };
+            result != kind(id) => failType();
+            when row != 0 and !prefix and token() == ';' { do saveWord(row,first,start,index,cursor()); }
+        }
+        when hit != 0 and n == 0 {
+            do emit(103,index);
+            do emit(103,hit & 255);
+            do simple((hit & 65535) >> 8);
+            wordContinue(start) != kind(id) => failType();
+        }
         do pending(index, 0);
         token() != ',' => n + 1;
         do advance();

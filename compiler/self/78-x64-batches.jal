@@ -1,0 +1,305 @@
+// The same proof as the ARM64 batch lowering applies here. At least
+// sixteen independent records are complete, both maps are byte-valued,
+// and the addition before a group cannot change its low byte. Keep one
+// column of constants, one set of flags and both maps for both paths.
+xBatchData() = {
+    count = mem[ByteRun.count:le32];
+    size = mem[ByteRun.size:le32];
+    period = mem[Planes.period:le32];
+    encoded = mem[Planes.encoded:le32];
+    flagCount = { mem[Planes.tails:le32] == 0 => 0; count; };
+    mem[348:le32] -> size+1;
+    do word16(0x8d4c); do byte8(0x15); do word32(5); // R10 = maps
+    do byte8(0xe9);
+    do word32(32+flagCount+encoded);
+    each j < 32 { do byte8(mem[BatchCode.left+j]); }
+    each j < flagCount { do byte8(mem[ByteRun.groupFlags+2*j+1]); }
+    do byteLiterals(period,encoded);
+    // The byte immediately before the private column starts at zero.
+    // Cache 1 (scalar) or 2 (SSSE3). CPUID also destroys EBX and EDX.
+    do word16(0x8041); do byte8(0xbf); do word32(capacity()); do byte8(0);
+    do word16(0x850f); ready = position(); do word32(0);
+    do byte8(0xb8); do word32(1); do word16(0xa20f);
+    do word16(0xe9c1); do byte8(9); do word16(0xe183); do byte8(1);
+    do word16(0xc1ff);
+    do word16(0x8841); do byte8(0x8f); do word32(capacity());
+    do word16(0x8d49); do byte8(0x97); do word32(capacity()+1);
+    do word16(0x8948); do byte8(0xd7);
+    do word16(0x8d49); do byte8(0xb2); do word32(32+flagCount);
+    do xByteUnpack(period,encoded);
+    when size > period {
+        do word16(0x8948); do byte8(0xd6);
+        do byte8(0xb9); do word32(size-period); do word16(0xa4f3);
+    }
+    image32(ready,position()-ready-4);
+}
+xBatchShuffle(dst,key) = {
+    do byte8(0x66);
+    ext = ((dst >> 3) << 2) + (key >> 3);
+    when ext != 0 { do byte8(0x40+ext); }
+    do word16(0x380f); do byte8(0);
+    byte8(0xc0+(dst & 7)*8+(key & 7));
+}
+xBatchWord(dst,offset) = {
+    do word16(0x0f66); do byte8(0x6e); do byte8(0x86+dst*8);
+    word32(offset);
+}
+// Load exactly four bytes per record. The first stage interleaves
+// four rows in one register. The next two split these 4x4 blocks
+// into four 16-byte columns in XMM0, XMM1, XMM4 and XMM2.
+xBatchGather() = {
+    span = mem[BatchCode.span:le32];
+    each j < 4 {
+        p = j*4*span;
+        do xBatchWord(j,p);
+        do xBatchWord(4,p+span);
+        do adjacentSse(0x60,j,4);
+        do xBatchWord(4,p+2*span);
+        do xBatchWord(5,p+3*span);
+        do adjacentSse(0x60,4,5);
+        do adjacentSse(0x61,j,4);
+    }
+    do adjacentZipX(0x62,0,1,4);
+    do adjacentZipX(0x62,2,3,5);
+    do adjacentZipX(0x6c,0,2,1);
+    adjacentZipX(0x6c,4,5,2);
+}
+xBatchBroadcast(dst,value) = {
+    do byte8(0xb8); do word32(value);
+    do adjacentSse(0x6e,dst,0);
+    xBatchShuffle(dst,11);
+}
+// For a byte v, signed(v ^ 128) is v-128. Adding an unshifted
+// byte wraps exactly when the signed result is below that signed
+// input. Subtracting the all-ones comparison mask counts one carry.
+xBatchTerm(offset) = {
+    do word32(0x0047_b60f + offset*0x100_0000);
+    do adjacentSse(0x6e,5,0);
+    do xBatchShuffle(5,11);
+    adjacentSse(0xef,5,12);
+}
+xBatchCarry(a,b) = {
+    do adjacentSse(0xfc,b,a);
+    do adjacentSse(0x64,a,b);
+    adjacentSse(0xf8,7,a);
+}
+// Reduce a lookup only after verifying the entire reachable domain.
+// A slope-one left map is a packed addition. A constant right map
+// already has the same value in all sixteen lanes.
+xBatchProgression(map,delta) = {
+    each i < mem[ByteRun.mask:le32]+1 {
+        mem[map+i] != ((mem[map]+delta*i) & 255) => false;
+    }
+    true;
+}
+xBatchFour(linear:bool,flat:bool) = {
+    do xBatchGather();
+    each i < 4 {
+        x = (0x2410 >> (i*4)) & 15;
+        do adjacentSse(0x6f,3,x);
+        do adjacentSse(0xfc,3,6);
+        do adjacentSse(0xdb,3,8);
+        do xBatchTerm(i);
+        do xBatchCarry(5,x);
+        when !flat {
+            do adjacentSse(0x6f,15,10);
+            do xBatchShuffle(15,3);
+        }
+        when linear {
+            do adjacentSse(0xfc,3,9);
+            do adjacentSse(0xef,6,3);
+        }
+        when !linear {
+            do adjacentSse(0x6f,5,9);
+            do xBatchShuffle(5,3);
+            do adjacentSse(0xef,6,5);
+        }
+        do xBatchCarry(x,6);
+        // The right map includes the sign bit, undoing the second bias.
+        rhs = { flat => 10; 15; };
+        do adjacentSse(0xef,6,rhs);
+    }
+    do word32(0x04c6_8348);
+    word32(0x04c7_8348);
+}
+xBatchTail(vector:bool) = {
+    mem[Planes.tails:le32] == 0 => 0;
+    do word32(0x09b6_0f41); do word16(0xff49); do byte8(0xc1);
+    do word16(0xc985); do word16(0x0074);
+    skip = position()-1;
+    when vector {
+        do adjacentSse(0x6e,5,1);
+        do xBatchShuffle(5,11);
+        do adjacentSse(0xef,6,5);
+        do xBatchTerm(0);
+        do xBatchCarry(5,6);
+        do adjacentSse(0xef,6,12);
+    }
+    when !vector {
+        do word16(0xc831); do word16(0xb60f); do byte8(0x0f);
+        do word16(0xc801);
+    }
+    do word16(0xff48); do byte8(0xc7);
+    xPinJump(skip);
+}
+xBatchWiden() = {
+    do adjacentSse(0x6f,0,7);
+    do adjacentSse(0x60,0,11);
+    do adjacentSse(0x68,7,11);
+    do adjacentSse(0xfd,13,0);
+    do adjacentSse(0xfd,14,7);
+    adjacentSse(0xef,7,7);
+}
+// Each counter is at most twice the number of literal bytes. The
+// plan caps that number at 32767. Widen before shifting the counters
+// by eight and adding the common high term modulo 2^32.
+xBatchStore() = {
+    do byte8(0xb8); do word32(mem[BatchCode.high:le32]);
+    do adjacentSse(0x6e,7,0);
+    do adjacentSse(0x70,7,7); do byte8(0);
+    do adjacentSse(0x6f,0,6);
+    do adjacentSse(0x60,0,11);
+    do adjacentSse(0x68,6,11);
+    each i < 2 {
+        low = 6*i;
+        high = 13+i;
+        do adjacentSse(0x6f,1,high);
+        do adjacentSse(0x61,1,11);
+        do adjacentSse(0x69,high,11);
+        do adjacentSse(0x6f,2,low);
+        do adjacentSse(0x61,low,11);
+        do adjacentSse(0x69,2,11);
+        each j < 2 {
+            c = { j == 0 => 1; high; };
+            v = { j == 0 => low; 2; };
+            do adjacentSse(0x72,6,c); do byte8(8);
+            do adjacentSse(0xeb,v,c);
+            do adjacentSse(0xfe,v,7);
+            do word32(0x7f0f_41f3); do word16(0x2444+v*8);
+            do byte8(32*i+16*j);
+        }
+    }
+    0;
+}
+// SSSE3 was introduced after the x64 baseline. Share the verified
+// maps and column with a one-lane scalar loop for older processors.
+xBatchScalar(chunk) = {
+    mask = mem[ByteRun.mask:le32];
+    hasRight = mem[ByteRun.right:le32] != 0;
+    each i < chunk { do xByteRunStep(i,mask,hasRight,true,false); }
+    do word32(0x00c6_8348+chunk*0x100_0000);
+    word32(0x00c7_8348+chunk*0x100_0000);
+}
+xBatchLoop(at,vector:bool) = {
+    n = mem[BatchCode.rows:le32];
+    span = mem[BatchCode.span:le32];
+    count = mem[ByteRun.count:le32];
+    width = mem[ByteRun.length:le32];
+    room = 127/(width+1);
+    lanes = { vector => 16; 1; };
+    groups = (n+lanes-1)/lanes;
+    chunk = { vector or (width & 7) != 0 => 4; 8; };
+    steps = width/chunk;
+    iflags = mem[Planes.tails:le32];
+    initial = operand(at+90) & 255;
+    linear = vector and xBatchProgression(BatchCode.left,1);
+    flat = vector and xBatchProgression(BatchCode.right,0);
+    when vector {
+        do adjacentSaveX(15,true);
+        do adjacentSse(0xef,11,11);
+        do xBatchBroadcast(8,mem[ByteRun.mask:le32]);
+        do xBatchBroadcast(12,128);
+        when linear { do xBatchBroadcast(9,mem[BatchCode.left]); }
+        when !linear { do word32(0x6f0f_45f3); do byte8(0x0a); }
+        do word32(0x6f0f_45f3); do word16(0x1052);
+        do adjacentSse(0xef,10,12);
+    }
+    when !vector { do word16(0x5641); }
+    do byte8(0xbb); do word32(groups);
+    outer = position();
+    do word16(0x8d49); do byte8(0xbf); do word32(capacity()+1);
+    when iflags != 0 { do word32(0x204a_8d4d); }
+    when vector {
+        do xBatchBroadcast(6,initial);
+        do adjacentSse(0xef,7,7);
+        do adjacentSse(0xef,13,13);
+        do adjacentSse(0xef,14,14);
+        do byte8(0xba); do word32(room);
+    }
+    when !vector { do byte8(0xb8); do word32(mem[BatchCode.high:le32]+initial); }
+    do word16(0xb841); do word32(count);
+    row = position();
+    when steps > 1 { do word16(0xbb41); do word32(steps); }
+    block = position();
+    when vector { do xBatchFour(linear,flat); }
+    when !vector { do xBatchScalar(chunk); }
+    when steps > 1 {
+        do word16(0xff41); do byte8(0xcb);
+        do xByteRunBack(block);
+    }
+    do xBatchTail(vector);
+    when vector {
+        // At most 127 additions, with up to two carries per byte.
+        do word16(0xcaff); do word16(0x0075);
+        skip = position()-1;
+        do xBatchWiden();
+        do byte8(0xba); do word32(room);
+        do xPinJump(skip);
+    }
+    do word16(0xff41); do byte8(0xc8); do xByteRunBack(row);
+    when vector {
+        when count%room != 0 { do xBatchWiden(); }
+        do xBatchStore();
+    }
+    when !vector { do word32(0x2404_8941); }
+    when groups > 1 {
+        do word16(0x8148); do byte8(0xc6); do word32(lanes*span-width*count);
+        do word32(0x00c4_8349 + lanes*0x400_0000);
+        overlap = groups*lanes-n;
+        when overlap != 0 {
+            // Only advance to the start of the last complete vector.
+            // Repeated lanes have immutable input and a disjoint result.
+            do word16(0xfb83); do byte8(2); do word16(0x0b75);
+            do word16(0x8148); do byte8(0xee); do word32(overlap*span);
+            do word32(0x00ec_8349 + overlap*0x400_0000);
+        }
+        do word16(0xcbff); do xByteRunBack(outer);
+    }
+    when vector { do adjacentSaveX(15,false); }
+    when !vector { do word16(0x5e41); }
+    0;
+}
+xBatchEmit(at) = {
+    n = mem[BatchCode.rows:le32];
+    span = mem[BatchCode.span:le32];
+    source = bufferBase(operand(at+85)>>8);
+    dest = bufferBase(operand(at+85)&255);
+    results = bufferBase(operand(at+130));
+    mem[BatchCode.used] -> 1;
+    // R15 is the arena. Save RBX (possibly a live local) and R12
+    // before using them as the group count and output cursor.
+    do byte8(0x53); do word16(0x5441);
+    do xBatchData();
+    do word16(0x8d49); do byte8(0xb7); do word32(source+mem[BatchCode.offset:le32]);
+    do word16(0x8d4d); do byte8(0xa7); do word32(results);
+    do word16(0x8041); do byte8(0xbf); do word32(capacity()); do byte8(2);
+    do word16(0x850f); scalar = position(); do word32(0);
+    do xBatchLoop(at,true);
+    do byte8(0xe9); join = position(); do word32(0);
+    do image32(scalar,position()-scalar-4);
+    do xBatchLoop(at,false);
+    do image32(join,position()-join-4);
+    do word16(0x5c41); do byte8(0x5b);
+    // Restore even the unprocessed prefix and suffix of the final
+    // record. Subsequent source statements may inspect the copy.
+    do word16(0x8d49); do byte8(0xb7); do word32(source+(n-1)*span);
+    do word16(0x8d49); do byte8(0xbf); do word32(dest);
+    do byte8(0xb9); do word32(span); do word16(0xa4f3);
+    do word16(0x8b41); do byte8(0x87); do word32(results+(n-1)*4);
+    do xLocal(0x89,0,operand(at+105));
+    do xLocal(0xc7,0,operand(at+55)); do word32((n-1)*span);
+    do byte8(0xb8); do word32(n);
+    do xLocal(0x89,0,operand(at+5));
+    do xLocal(0x89,0,operand(at+15));
+    combine(28);
+}

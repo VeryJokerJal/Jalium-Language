@@ -165,6 +165,7 @@ checkedCall(id, type) = {
         when !isWasm() { do simple(126); }
         type;
     }
+    priorSlots = mem[164:le32];
     do remember(temp);
     do emit(115, temp);
     token() == '?' => {
@@ -197,6 +198,18 @@ checkedCall(id, type) = {
     do patch(branch);
     when isWasm() { do simple(69); }
     do popScope(base);
+    // A scalar call returns (value,0) on success and (0,status)
+    // on failure. After checking the actual fallback expression, a
+    // read of exactly the bound status is just the OR of those words.
+    // Drop the branch and both hidden slots, keeping earlier locals.
+    when isRelease() and type == 1 and here() == branch+15
+        and opcode(branch-20) == 99 and opcode(branch+5) == 103
+        and operand(branch+5) == temp {
+        mem[164:le32] -> priorSlots;
+        mem[152:le32] -> branch-15;
+        do simple(124);
+        true => type;
+    }
     each i < wordCount(type) { do emit(103, first + i); }
     type;
 }

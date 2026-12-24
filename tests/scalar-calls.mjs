@@ -514,6 +514,10 @@ export async function verifyScalarCalls({all,directCompile,selfWasm,nativeCompil
           if(line!==rawBytes)assert(batch.profile.peak<=3072+80,label+" excessive row stack")
           if(t.endsWith("arm64") && [digits[0][2],digits[1][2],hugeLines].includes(line))
             assert(batch.steps<960,label+" expected scaled eight-digit loads")
+          if(!win && t.endsWith("arm64") && line===digits[0][2]) {
+            assert(batch.profile.regMoves<=6,label+" redundant row cursor moves")
+            assert(batch.steps<=884,label+" eight-digit batch took "+batch.steps+" instructions")
+          }
           if(line!==rawBytes && t==="linux-arm64" && line.length>=9*256)
             assert(batch.profile.peak<=3000,label+" response stack not sized to input")
           assert.equal(batch.transfers,3,label+" expected read, write, EOF")
@@ -527,6 +531,11 @@ export async function verifyScalarCalls({all,directCompile,selfWasm,nativeCompil
         }
         for(const chunk of [1,7,16,33,272,304,336,368,400,448,513])sample(input,{chunk},0,output)
         if(!win)sample(bytes,{interruptAt:[2]},0,line)
+        // Resume from the partial write's cursor after consecutive EINTRs.
+        if(n===1 && line!==rawBytes) {
+          if(!win)sample(bytes,{chunk:17,interruptAt:[3,4]},0,line)
+          sample(bytes,{chunk:17,zeroWriteAt:3},73,line.subarray(0,17))
+        }
         for(const fault of ["read","write"])sample(bytes,{fault},73,Buffer.alloc(0))
       }
       for(const [i,src] of cycles.entries()){

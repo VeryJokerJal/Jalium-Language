@@ -1,6 +1,34 @@
 
-// ELF64. The first segment is read/execute. A second, zero-file-size
-// load segment backs the buffer when present. The stack is never executable.
+// Some x64 loaders eagerly zero even a file-empty PT_LOAD. For a
+// large Linux reserve, ask the kernel for private, demand-zero pages.
+// The first two program headers end at 176. Bytes 205..255 fit the
+// complete request and failure exit. Replace only the original 7-byte
+// data-base LEA at 256. Text, branches and file length stay unchanged.
+// The seed passes its absolute image address, the self compiler zero.
+xPinLinuxMap(header, size) = {
+    size < 8 * Layout.MiB => false;
+    end = position();
+    do image32(header + 24, 0x0040_00cd);
+    do seek(header + 205);
+    // mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0)
+    do word16(0xff31); do byte8(0xbe); do word32(size);
+    do byte8(0xba); do word32(3);
+    do word16(0xba41); do word32(0x22);
+    do word16(0xb841); do word32(0xffff_ffff);
+    do word32(0xb8c9_3145); do word32(9); do word16(0x050f);
+    // Test the full pointer. A negative errno exits before any access.
+    do word32(0x79c0_8548); do byte8(12);
+    do byte8(0xbf); do word32(70);
+    do byte8(0xb8); do word32(60); do word16(0x050f);
+    do word16(0x8d4c); do byte8(0xb8);
+    prefix = { tcpUsed() != 0 => 4096; 0; };
+    do word32(prefix);
+    do seek(end);
+    true;
+}
+
+// ELF64. The first segment is read/execute. Small buffers and ARM64
+// use a zero-file-size load segment. The stack is never executable.
 elfImage() = {
     do image32(0, 0x464c457f); do image32(4, 0x00010102); do image32(16, 0x003e0002);
     do image32(20, 1); do image32(32, 64);
@@ -17,6 +45,7 @@ elfImage() = {
     }
     do image32(96, position());
     do image32(104, position());
+    !isArm() and xPinLinuxMap(0, capacity()) => position();
     when capacity() != 0 {
         do image32(56, 3);
         do image32(120, 1); do image32(124, 6);

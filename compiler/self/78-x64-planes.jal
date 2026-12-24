@@ -1,0 +1,555 @@
+// Parallel prefixes for a single long recurrence on x64. Share the
+// complete truth-table proof, period and carry bound with planePlan.
+// R15 is the buffer arena, RBX the eight incoming state masks and R10
+// the eight input planes. Neither scratch block outlives this call.
+// XMM0..3 hold the recovered selector bits, XMM4 all ones, XMM5
+// active positions, XMM6 input, XMM7 sum. XMM8..10 are carries for
+// input+term, the second addition and state+input, respectively.
+// Only the constant planes and feature result persist across calls.
+xPlaneMem(base,r,offset,store:bool) = {
+    do byte8(0xf3);
+    prefix = 64+4*(r>>3)+(base>>3);
+    when prefix != 64 { do byte8(prefix); }
+    code = { store => 0x7f0f; 0x6f0f; };
+    do word16(code);
+    offset == 0 => byte8((r & 7)*8+(base & 7));
+    do byte8(64+(r & 7)*8+(base & 7));
+    byte8(offset);
+}
+// PXOR with a memory operand requires 16-byte alignment. Only the
+// state and scalar masks inside the aligned arena use this form.
+xPlaneLoadXor(base,r,offset) = {
+    do word16(0x4466+256*(base>>3));
+    do word16(0xef0f);
+    bits = (r & 7)*8+(base & 7);
+    offset == 0 => byte8(bits);
+    do byte8(64+bits);
+    byte8(offset);
+}
+xPlaneMov(r,s) = { r == s => 0; adjacentSse(0x6f,r,s); }
+xPlaneXor(r,s) = adjacentSse(0xef,r,s);
+xPlaneAnd(r,s) = adjacentSse(0xdb,r,s);
+
+// Put the result in r, preserving all lower registers. Splitting
+// a truth table with n variables uses at most n temporaries. At the
+// last variable all nonconstant tables are projections or inverses.
+xPlaneLogic(table,n,r) = {
+    table == 0 => xPlaneXor(r,r);
+    table == 65535 => xPlaneMov(r,4);
+    q = n-1;
+    shift = 1<<q;
+    mask = 65535/((1<<shift)+1);
+    a = table & mask;
+    b = (table>>shift) & mask;
+    lo = a | (a<<shift);
+    hi = b | (b<<shift);
+    lo == hi => xPlaneLogic(lo,q,r);
+    lo == 0 and hi == 65535 => xPlaneMov(r,q);
+    lo == 65535 and hi == 0 => { do xPlaneMov(r,q); xPlaneXor(r,4); }
+    lo == 0 => { do xPlaneLogic(hi,q,r); xPlaneAnd(r,q); }
+    hi == 0 => {
+        do xPlaneLogic(lo,q,r+1); do xPlaneMov(r,q);
+        adjacentSse(0xdf,r,r+1);
+    }
+    lo == 65535 => {
+        do xPlaneLogic(hi,q,r+1); do xPlaneMov(r,q); do xPlaneXor(r,4);
+        adjacentSse(0xeb,r,r+1);
+    }
+    do xPlaneLogic(lo,q,r);
+    hi == 65535 => adjacentSse(0xeb,r,q);
+    lo == (hi ^ 65535) => xPlaneXor(r,q);
+    do xPlaneLogic(hi,q,r+1);
+    do xPlaneXor(r+1,r);
+    do xPlaneAnd(r+1,q);
+    xPlaneXor(r,r+1);
+}
+// On positions marked by different, keep the incoming carry.
+// The other positions take the common bit of the two addends.
+xPlaneCarry(carry,bit,different) = {
+    do xPlaneXor(carry,bit);
+    do xPlaneAnd(carry,different);
+    xPlaneXor(carry,bit);
+}
+// XMM11 holds one 128-bit delta plane per call.
+// One feature comparison per block selects both prefix and carry
+// operations. Vector operations, LEA, jumps, CALL and RET preserve
+// the integer flags until the carry count.
+xPlanePrefixBody() = {
+    do xPlaneMov(12,11);
+    do word16(0x0074); fast = position()-1;
+    // SSE2 inclusive XOR scan. First solve each 32-bit lane,
+    // then propagate parity across 32-bit and 64-bit boundaries.
+    each i < 5 {
+        do xPlaneMov(13,12);
+        do adjacentSse(0x72,6,13); do byte8(1<<i);
+        do xPlaneXor(12,13);
+    }
+    each j < 2 {
+        do xPlaneMov(13,12);
+        do adjacentSse(0x72,4,13); do byte8(31);
+        do adjacentSse(0x73,7,13); do byte8(4<<j);
+        do xPlaneXor(12,13);
+    }
+    do word16(0x00eb); save = position()-1;
+    do xPinJump(fast);
+    // Multiply each half by 64 one bits without carries. Combine
+    // the low halves into the first product's high half.
+    do word32(0x3a0f_4466); do word16(0xe444); do byte8(0);
+    do xPlaneMov(13,11);
+    do word32(0x3a0f_4466); do word16(0xec44); do byte8(1);
+    do xPlaneXor(13,12);
+    do adjacentSse(0x73,7,13); do byte8(8);
+    do xPlaneXor(12,13);
+    do xPinJump(save);
+    // The last bit is the initial state of the next 128 values.
+    // Advance with LEA to preserve the feature comparison.
+    do xPlaneLoadXor(3,12,0);
+    do adjacentSse(0x70,14,12); do byte8(255);
+    do adjacentSse(0x72,4,14); do byte8(31);
+    do xPlaneMem(3,14,0,true);
+    do word32(0x105b_8d48);
+    byte8(0xc3);
+}
+xPlaneBit(i,extra:bool,prefix) = {
+    left = mem[Planes.left+4*i:le32];
+    flip = mem[Planes.changes+4*i:le32];
+    // XMM7 = input + term. XMM8 carries into the next bit plane.
+    do xPlaneMem(10,6,i*16,false);
+    do xPlaneMem(7,7,i*16,false);
+    when i == 0 { do xPlaneMov(8,6); do xPlaneAnd(8,7); }
+    do xPlaneXor(7,6);
+    when i != 0 {
+        do xPlaneMov(11,7);
+        do xPlaneXor(7,8);
+        do xPlaneCarry(8,6,11);
+    }
+    // Delta is the change of bit i across one step. At padding or
+    // tail positions use just the scalar flip instead of the two maps.
+    reuse = flip != 0 and left == 0;
+    when flip == 0 { do xPlaneMov(11,7); }
+    when flip != 0 {
+        when flip == 65535 and extra { do xPlaneMov(11,5); }
+        when flip != 65535 or !extra {
+            do xPlaneLogic(flip,4,11);
+            when extra { do xPlaneAnd(11,5); }
+        }
+        // For an unchanged left bit the right map equals the flip.
+        // XMM15 survives the prefix and selector recovery.
+        when reuse { do xPlaneMov(15,11); }
+        do xPlaneXor(11,7);
+    }
+    when extra { do xPlaneLoadXor(9,11,16*i); }
+    when i != 0 { do xPlaneXor(11,9); }
+    do byte8(0xe8); do word32(prefix -% position() -% 4);
+    // Inclusive prefix XOR delta gives the prior state. Form q from
+    // it before computing the right map, which can depend on q[i].
+    when i < 4 {
+        do xPlaneXor(11,12);
+        do xPlaneMov(i,6);
+        do xPlaneXor(i,11);
+        when i == 0 { do xPlaneMov(10,6); do xPlaneAnd(10,11); }
+        when i != 0 {
+            when i < 3 { do xPlaneMov(13,i); }
+            do xPlaneXor(i,10);
+            when i < 3 { do xPlaneCarry(10,6,13); }
+        }
+    }
+    right = flip ^ left;
+    when reuse { do xPlaneXor(12,15); }
+    when !reuse and right != 0 {
+        // Preserve the prefix outside XMM12..15 while lowering R.
+        do xPlaneMov(11,12);
+        do xPlaneLogic(right,4,12);
+        when extra { do xPlaneAnd(12,5); }
+        do xPlaneXor(12,11);
+    }
+    i == 0 => { do adjacentSse(0xdf,12,7); xPlaneMov(9,12); }
+    do xPlaneXor(12,9);
+    xPlaneCarry(9,7,12);
+}
+xPlaneCountMask(i,r) = {
+    mask = { i == 0 => 0x5555_5555; i == 1 => 0x3333_3333; 0x0f0f_0f0f; };
+    do byte8(0xb8); do word32(mask);
+    do adjacentSse(0x6e,r,0);
+    do adjacentSse(0x70,r,r); byte8(0);
+}
+// Convert 128 sequential bytes into eight bit masks. Four byte
+// interleaves gather the columns at offsets 0..7, each eight bytes
+// apart. Rename the high result to the spare register each time.
+// Both source and destination may refer to the constant column.
+xPlaneSplit() = {
+    each i < 8 { do xPlaneMem(6,i,i*16,false); }
+    regs := 0x7654_3210;
+    spare := 8;
+    each stage < 4 {
+        out := 0;
+        each j < 4 {
+            lo = (regs >> (4*j)) & 15;
+            hi = (regs >> (16+4*j)) & 15;
+            do xPlaneMov(spare,lo);
+            do adjacentSse(0x60,lo,hi);
+            do adjacentSse(0x68,spare,hi);
+            out -> out | ((lo+16*spare)<<(8*j));
+            spare -> hi;
+        }
+        regs -> out;
+    }
+    // Exchange bit groups of width 1, 2 and 4 in each 8x8 square.
+    // The mask clears bits that crossed into a neighboring byte.
+    each k < 3 {
+        step = 1<<k;
+        do xPlaneCountMask(k,9);
+        each r < 8 {
+            when (r & step) == 0 {
+                a = (regs >> (4*r)) & 15;
+                b = (regs >> (4*(r+step))) & 15;
+                do xPlaneMov(spare,a);
+                do adjacentSse(0x71,2,spare); do byte8(step);
+                do xPlaneXor(spare,b);
+                do xPlaneAnd(spare,9);
+                do xPlaneXor(b,spare);
+                do adjacentSse(0x71,6,spare); do byte8(step);
+                do xPlaneXor(a,spare);
+            }
+        }
+    }
+    each p < 8 { do xPlaneMem(10,(regs>>(4*p)) & 15,16*p,true); }
+    0;
+}
+xPlaneNext(r) = {
+    do byte8(0x48+(r>>3));
+    do word16(0xc081+(r & 7)*256);
+    word32(128);
+}
+// Sum both 128-bit carry masks on SSE2 without scalar POPCNT.
+// Bit pairs, nibbles and bytes can hold 2, 4 and 8 respectively.
+// Add the two planes only after reducing to complete bytes.
+xPlaneSoftwareCount() = {
+    each i < 3 {
+        do xPlaneCountMask(i,0);
+        each j in 8..10 {
+            do xPlaneMov(1,j);
+            do adjacentSse(0x71,2,1); do byte8(1<<i);
+            when i == 0 { do xPlaneAnd(1,0); do adjacentSse(0xf8,j,1); }
+            when i == 1 {
+                do xPlaneAnd(1,0); do xPlaneAnd(j,0);
+                do adjacentSse(0xfc,j,1);
+            }
+            when i == 2 { do adjacentSse(0xfc,j,1); do xPlaneAnd(j,0); }
+        }
+    }
+    do adjacentSse(0xfc,8,9);
+    do xPlaneXor(0,0);
+    do adjacentSse(0xf6,8,0);
+    do xPlaneMov(1,8);
+    do adjacentSse(0x73,3,1); do byte8(8);
+    do adjacentSse(0xfe,1,8);
+    do adjacentSse(0x7e,1,0);
+    word16(0xc101);
+}
+xPlaneBlocks(bytes,mixed,link,prefix,marker) = {
+    extra = mixed != 0;
+    do word16(0xbb41); do word32(bytes/128);
+    // Only the one-time, in-place split has RSI == R10. Branch
+    // back to its setup without a call or a stack slot per block.
+    loopAt = position();
+    do image32(link,loopAt-link-4);
+    do xPlaneSplit();
+    do word16(0x394c); do byte8(0xd6);
+    do word16(0x840f); do word32(link -% position());
+    do adjacentSse(0x74,4,4);
+    when extra { do xPlaneMem(8,5,0,false); do xPlaneXor(5,4); }
+    do word16(0x8041); do byte8(0xbf); do word32(marker); do byte8(2);
+    each i < 8 { do xPlaneBit(i,extra,prefix); }
+    do word16(0x0075); software = position()-1;
+    // Count both ordinary high-byte carries. Neither field map
+    // changes any high byte. ECX holds their total plus seed>>8.
+    each j in 8..10 {
+        each k < 2 {
+            when k == 1 { do adjacentSse(0x73,3,j); do byte8(8); }
+            do word32(0x7e0f_4c66); do byte8(192+8*(j & 7));
+            do word32(0xb80f_48f3); do byte8(0xc0);
+            do word16(0xc101);
+        }
+    }
+    do byte8(0xe9); counted = position(); do word32(0);
+    do xPinJump(software);
+    do xPlaneSoftwareCount();
+    do image32(counted,position()-counted-4);
+    do word32(0x805b_8d48);
+    do xPlaneNext(6);
+    do xPlaneNext(7);
+    when extra and mixed == bytes {
+        do word32(0x10c0_8349);
+        do xPlaneNext(9);
+    }
+    when extra and mixed != bytes {
+        // The padded input is above the constants and ends at RBX.
+        // The original input is entirely below the constants. Switch
+        // exactly once, then use a fixed all-active mask and zero tails.
+        do word16(0x3948); do byte8(0xfe);
+        do word16(0x0072); ordinary = position()-1;
+        do word16(0x3948); do byte8(0xde);
+        do word16(0x0075); more = position()-1;
+        do byte8(0x5e);
+        do word32(0x10c0_8349);
+        do word16(0x894d); do byte8(0xc1);
+        do word16(0x00eb); done = position()-1;
+        do xPinJump(more);
+        do word32(0x10c0_8349);
+        do xPlaneNext(9);
+        do xPinJump(done);
+        do xPinJump(ordinary);
+    }
+    do word16(0xff41); do byte8(0xcb);
+    xByteRunBack(loopAt);
+}
+// The first visit checks the processor and expands exactly one copy
+// of the literals. All paths read the current user input on every call.
+xPlaneProbe(marker) = {
+    do word16(0x8041); do byte8(0xbf); do word32(marker); do byte8(0);
+    do word16(0x850f); known = position(); do word32(0);
+    do byte8(0xb8); do word32(1); do word16(0xa20f);
+    // ECX.1 is PCLMULQDQ and ECX.23 is POPCNT. Only the low
+    // byte of EDX is used. Record 1 for SSE2 and 2 for both.
+    do xRegImm(1,4,0x0080_0002);
+    do xRegImm(1,7,0x0080_0002);
+    do word16(0x940f); do byte8(0xc2); do word16(0xc2ff);
+    do word16(0x8841); do byte8(0x97); do word32(marker);
+    known;
+}
+xPlaneAddress(r,offset) = {
+    do word16(0x8d49+4*(r>>3));
+    do byte8(0x87+8*(r & 7));
+    word32(offset);
+}
+// The scalar tail values can form interleaved modular progressions.
+// At a fixed spacing there may be only two differences, separated by
+// the modulus. Checking the entire column and its range proves which
+// side of the wrap each byte is on. A single difference needs only
+// byte truncation. The term decoder no longer needs BytePattern here.
+xPlaneProgression(count,spacing) = {
+    a := 0;
+    b := 0;
+    low := 255;
+    high := 0;
+    each i < count {
+        p = ByteRun.groupFlags+2*i+1;
+        x = mem[p];
+        when x < low { low -> x; }
+        when x > high { high -> x; }
+        when i >= spacing {
+            d = 256+x-mem[p-2*spacing];
+            when a == 0 { a -> d; }
+            when a != d {
+                when b == 0 { b -> d; }
+                b != d => false;
+            }
+        }
+    }
+    when b != 0 {
+        (a >= 256 and b >= 256) or (a < 256 and b < 256) => false;
+    }
+    step = { b == 0 => a & 255; a > b => a-256; b-256; };
+    modulus = { b == 0 => 256; a > b => a-b; b-a; };
+    modulus > 256 or high-low >= modulus => false;
+    mem[BytePattern.lo:le32] -> low;
+    mem[BytePattern.modulus:le32] -> modulus;
+    mem[BytePattern.step:le32] -> step;
+    true;
+}
+xPlaneSpan(count) [spacing = 1] = {
+    spacing > 64 or spacing+64 >= count => count;
+    xPlaneProgression(count,spacing) => spacing;
+    next spacing+1;
+}
+// The expansion temporarily occupies the state/input scratch.
+// Both blocks are completely overwritten after the scatter.
+xPlaneScratch() = mem[Planes.area:le32]+mem[Planes.length:le32]+2*mem[Planes.mixed:le32];
+xPlaneMaskOffset(tails) = { tails > 256 => align(tails,16); 256; }
+xPlaneTails(tails) = {
+    tails == 0 => 0;
+    span = xPlaneSpan(tails);
+    when span != tails { do word16(0x8d48); do byte8(0x35); do word32(5); }
+    do byte8(0xe9); do word32(span);
+    values = position();
+    each i < span { do byte8(mem[ByteRun.groupFlags+2*i+1]); }
+    span == tails => values;
+    do xPlaneAddress(7,xPlaneScratch());
+    do byte8(0xb9); do word32(span); do word16(0xa4f3);
+    step = mem[BytePattern.step:le32];
+    modulus = mem[BytePattern.modulus:le32];
+    do byte8(0xb9); do word32(tails-span);
+    loop = position();
+    do word16(0xb60f); do byte8(0x47); do byte8(256-span);
+    when step != 0 { do xRegImm(0,0,step); }
+    when modulus != 256 {
+        do xRegImm(0,7,mem[BytePattern.lo:le32]+modulus);
+        do word16(0x0572); do byte8(0x2d); do word32(modulus);
+    }
+    do word16(0x0788); do word16(0xff48); do byte8(0xc7);
+    do word16(0xc9ff); do xPinBack(0x75,loop);
+    0;
+}
+xPlaneValues(values) = {
+    values == 0 => xPlaneAddress(6,xPlaneScratch());
+    do word16(0x8d48); do byte8(0x35);
+    word32(values -% position() -% 4);
+}
+xPlaneExpand(area,lead,tails) = {
+    period = mem[Planes.period:le32];
+    encoded = mem[Planes.encoded:le32];
+    size = mem[ByteRun.size:le32];
+    do xPlaneAddress(2,area+lead);
+    do word16(0x8d48); do byte8(0x35); do word32(5);
+    do byte8(0xe9); jump = position(); do word32(0);
+    do byteLiterals(period,encoded);
+    do image32(jump,position()-jump-4);
+    do word16(0x8948); do byte8(0xd7);
+    do xByteUnpack(period,encoded);
+    when size > period {
+        do word16(0x8948); do byte8(0xd6);
+        do byte8(0xb9); do word32(size-period); do word16(0xa4f3);
+    }
+    xPlaneTails(tails);
+}
+xPlaneData(area,length,mixed,lead,tails,width,values) = {
+    // The bit set for an inactive position stands for either leading
+    // padding or a scalar operation. Reserve a trailing zero block
+    // for both pointers when switching to the ordinary suffix.
+    when lead != 0 {
+        do word16(0xd231);
+        padding = position();
+        do word32(0x10ab_0f41);
+        do word16(0xc2ff);
+        do xRegImm(2,7,lead);
+        do xPinBack(0x72,padding);
+    }
+    when tails != 0 {
+        do xPlaneValues(values);
+        do xPlaneAddress(7,area+length);
+        do byte8(0xba); do word32(lead+width-1);
+        do byte8(0xb9); do word32(tails);
+        scatter = position();
+        do word16(0x068a); do word16(0x0488); do byte8(0x17);
+        do word32(0x10ab_0f41);
+        do word16(0xff48); do byte8(0xc6);
+        do xRegImm(2,0,width);
+        do word16(0xc9ff); do xPinBack(0x75,scatter);
+    }
+    do xPlaneAddress(6,area);
+    do word16(0x8949); do byte8(0xf2);
+    do byte8(0xb9); do word32((length+mixed)/128);
+    prepare = position();
+    do byte8(0xe9); link = position(); do word32(0);
+    do xPlaneNext(6); do xPlaneNext(10);
+    do word16(0xc9ff); do xByteRunBack(prepare);
+    link;
+}
+// Copy exactly the active input bytes. The zero gaps represent
+// padding and scalar updates. No read crosses the last live byte.
+xPlaneCopy(n,skip) = {
+    n == 0 => 0;
+    // For a partial final vector overlap earlier bytes of the same
+    // non-aliasing row. All loads stay inside the live input range.
+    when n >= 16 {
+        each i < (n+15)/16 {
+            at = { i*16+16 <= n => i*16; n-16; };
+            do xPlaneMem(6,0,at,false);
+            do xPlaneMem(7,0,at,true);
+        }
+    }
+    when n < 16 {
+        offset := 0;
+        each j < 4 {
+            bit = 8 >> j;
+            when (n & bit) != 0 {
+                prefix = { bit == 8 => 72; bit == 2 => 102; 0; };
+                when prefix != 0 { do byte8(prefix); }
+                op = { bit == 1 => 0x8a; 0x8b; };
+                do byte8(op); do word16(70+offset*256);
+                when prefix != 0 { do byte8(prefix); }
+                do byte8(op-2); do word16(71+offset*256);
+                offset -> offset+bit;
+            }
+        }
+    }
+    do word32(0x00c6_8348+n*0x100_0000);
+    word32(0x00c7_8348+(n+skip)*0x100_0000);
+}
+xPlaneBody(area,length,mixed,lead,tails,width,marker) = {
+    // Save the scalar seed before the Win64 vector save area moves SP.
+    do word32(0x245c_8b44); do byte8(8);
+    do byte8(0x53);
+    do adjacentSaveX(15,true);
+    when mixed != 0 { do xPlaneAddress(8,xPlaneScratch()+xPlaneMaskOffset(tails)); }
+    known = xPlaneProbe(marker);
+    values = xPlaneExpand(area,lead,tails);
+    do byte8(0xe9); branch = position(); do word32(0);
+    prefix = position();
+    do xPlanePrefixBody();
+    do image32(branch,position()-branch-4);
+    link = xPlaneData(area,length,mixed,lead,tails,width,values);
+    do image32(known,position()-known-4);
+    do xPlaneAddress(6,mem[ByteRun.first:le32]);
+    when mixed != 0 {
+        do xPlaneAddress(7,area+length+mixed+lead);
+        when tails != 0 {
+            do byte8(0xba); do word32(tails);
+            at = position();
+            do xPlaneCopy(width-1,1);
+            do word16(0xcaff); do xByteRunBack(at);
+        }
+        do xPlaneCopy(mixed-lead-tails*width,0);
+        when length > mixed { do byte8(0x56); }
+        do xPlaneAddress(6,area+length+mixed);
+        do xPlaneAddress(9,area+length);
+    }
+    do xPlaneAddress(7,area);
+    do xPlaneAddress(3,area+length+2*mixed);
+    do word16(0x8d4c); do byte8(0x93); do word32(128);
+    do word16(0x8944); do byte8(0xd9);
+    // Broadcast each bit of the input byte. ECX retains the high part.
+    start = position();
+    do word16(0xc889);
+    do xRegImm(0,4,1);
+    do word16(0xd8f7);
+    do word16(0xe9c1); do byte8(1);
+    do adjacentSse(0x6e,0,0);
+    do adjacentSse(0x70,0,0); do byte8(0);
+    do xPlaneMem(3,0,0,true);
+    do word32(0x10c3_8348); do word16(0x394c); do byte8(0xd3);
+    do xPinBack(0x75,start);
+    do word16(0x8148); do byte8(0xeb); do word32(128);
+    do xPlaneBlocks(length,mixed,link,prefix,marker);
+    do word16(0xc889); do word16(0xe0c1); do byte8(8);
+    each i < 8 {
+        do word16(0x538b); do byte8(i*16);
+        do xRegImm(2,4,1<<i);
+        do word16(0xd009);
+    }
+    bias = mem[Planes.bias:le32];
+    when bias != 0 { do byte8(0x05); do word32(bias); }
+    do adjacentSaveX(15,false);
+    do byte8(0x5b);
+    do word16(0xd231); do byte8(0xc2); word16(8);
+}
+xPlaneStart() = {
+    // Short chains seldom repay the transposition and dispatch cost.
+    mem[ByteRun.size:le32] < 8192 or position() > 4*Layout.MiB or !planePlan() => 0;
+    area = mem[Planes.area:le32];
+    length = mem[Planes.length:le32];
+    mixed = mem[Planes.mixed:le32];
+    tails = mem[Planes.tails:le32];
+    zero = { mixed != 0 and mixed != length => 128; 0; };
+    marker = xPlaneScratch()+xPlaneMaskOffset(tails)+mixed/8+zero;
+    marker >= Layout.addressSpace => 0;
+    start = position();
+    lead = mem[Planes.lead:le32];
+    width = mem[ByteRun.length:le32];
+    do xPlaneBody(area,length,mixed,lead,tails,width+1,marker);
+    // Bound the size of the combined image. All fixups are local,
+    // so discarding an oversized candidate also discards its jumps.
+    position()-start > 6656 => { do seek(start); 0; }
+    marker+1-capacity();
+}

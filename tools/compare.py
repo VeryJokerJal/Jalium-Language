@@ -79,8 +79,11 @@ def stages(kind, lines):
     # Derive constants independently of the source text. One extra object
     # declaration or a different line distribution must break the oracle check.
     n = max(1, min(47, lines // 2100))
-    overhead = {"project": 0, "objects": 4, "proposals": 5,
-                "reels": (ROOT / "examples/reel.jal").read_bytes().split(b"main noalloc")[0].count(b"\n")}[kind]
+    if kind == "reels":
+        header = (ROOT / "examples/reel.jal").read_bytes().split(b"main noalloc", 1)[0]
+        overhead = header.count(b"\n")
+    else:
+        overhead = {"project": 0, "objects": 4, "proposals": 5}[kind]
     extra_line = int(kind in ("proposals", "reels"))
     width, extra = divmod(lines - 4 - 3*21 - overhead, 21*n)
     step = 0
@@ -263,10 +266,12 @@ def target():
     return os_name + "-" + cpu
 
 
-def cpp_options():
-    result = ["-std=c++20", "-O3", "-mcpu=native" if target().endswith("arm64") else "-march=native",
+def cpp_options(host=None):
+    # Verification can run on a different host from the measured program.
+    host = target() if host is None else host
+    result = ["-std=c++20", "-O3", "-mcpu=native" if host.endswith("arm64") else "-march=native",
               "-fno-exceptions", "-fno-rtti", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
-    if sys.platform == "darwin":
+    if host.startswith("macos-"):
         result += ["-nostdlib++", "-Wl,-dead_strip", "-Wl,-x"]
     else:
         result += ["-s", "-Wl,--gc-sections"]

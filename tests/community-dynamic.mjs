@@ -152,13 +152,24 @@ function checkBatchedRows(direct,seed) {
       const use=width>=3&&width<=12&&step===width&&guard>=0&&count>=2*lanes&&
         !(word&&host.endsWith("x64"))
       assert.equal(!!r.profile.vectorMinMax,use,label+" vector path")
-      if(use)vectorized++
+      if(use){
+        vectorized++
+        if(!word&&width>=6&&width%2===0){
+          if(host.endsWith("-arm64"))assert.equal(r.profile.laneTransfers||0,0,label+" lane I/O")
+          if(width===10&&count===32)
+            assert(r.steps<(host.endsWith("-arm64")?490:740),label+" row steps "+r.steps)
+        }
+      }
       checked++
     }
   }
   for(let width=3;width<=12;width++)for(const word of [false,true]) {
     test(width,word,false,32)
     test(width,word,true,33+(width*7)%15)
+  }
+  // Exact allocations and every possible overlapping final vector.
+  for(const width of [6,8,10,12])for(let tail=0;tail<16;tail++){
+    test(width,false,!!(tail&1),32+tail,width,tail%5,0)
   }
   for(const word of [false,true])for(const down of [false,true]){
     for(const count of [1,7,8,15,16,17,31,33,47])test(10,word,down,count,10,1,0)
@@ -219,7 +230,39 @@ function checkTailRanges(directCompile,seedCompile,runWasm) {
   console.log("ok ",tests,"fixed-end intervals, short transfers, empty ranges, traps and write faults")
 }
 
+// A read or write outside the computation must keep its position.
+// Neither accesses a local, so it need not disable an independent loop.
+function checkFrameControls(direct,seed){
+  let runs=0
+  for(const id of ["R07","R08","R15"]){
+    const [data,answer]=frame(id,true)
+    const src=source(id).replace("    each ", "    write 1;read!=1=>65;\n    each ")
+      .replace("    write from ", "    write 2;read!=2=>65;\n    write from ")
+    for(const target of Object.keys(targets).filter(t=>/-(arm64|x64)$/.test(t))){
+      const label=id+" "+target+" separate reads"
+      const image=Buffer.from(direct(src,target,{release:true}))
+      assert(image.equals(Buffer.from(seed(src,target,{release:true}))),label)
+      const run=machine(target,image)
+      for(const [commands,code,bytes] of [
+        [[0],65,[1]],[[1,0],65,[1,2]],[[1,2],0,[1,2,...answer]]
+      ]){
+        const r=run(Buffer.concat([data,Buffer.from(commands)]),{profile:true,chunk:1024})
+        assert.equal(r.status,code,label)
+        assert.deepEqual(r.stdout,Buffer.from(bytes),label)
+        if(commands[0]===1){
+          if(id==="R07")assert(r.profile.vectorMinMax>0,label)
+          if(id==="R08")assert(r.steps<6000,label)
+          if(id==="R15")assert(r.steps<8000,label)
+        }
+        runs++
+      }
+    }
+  }
+  console.log("ok ",runs,"scalar commands around independent row and division loops")
+}
+
 export function verifyCommunityFrames(directCompile,seedCompile,runWasm) {
+  checkFrameControls(directCompile,seedCompile)
   checkFiniteRows(directCompile,seedCompile,runWasm)
   checkShortRows(directCompile,seedCompile)
   checkBatchedRows(directCompile,seedCompile)

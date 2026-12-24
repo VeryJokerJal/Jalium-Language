@@ -70,19 +70,11 @@ batchPlan(at,n) = {
     }
     // Low-byte arithmetic modulo 256 is independent of all higher
     // bits. Aggregate the two possible carries of each step exactly.
+    mem[ByteRun.fieldBytes] != 1 => false;
     each j < 16 {
-        axis = mem[ByteRun.shift:le32] + (j & mem[ByteRun.mask:le32]);
-        l = byteRunColumn(mem[ByteRun.left:le32],axis);
-        r := 0;
-        each field < mem[ByteRun.fields:le32] {
-            when (mem[ByteRun.right:le32] & (1 << field)) != 0 {
-                value = byteRunColumn(field,axis);
-                r -> r ^ value;
-            }
-        }
-        (l | r) > 255 => false;
-        mem[BatchCode.left+j] -> l;
-        mem[BatchCode.right+j] -> r;
+        pair = ByteRun.pairs + 8*(j & mem[ByteRun.mask:le32]);
+        mem[BatchCode.left+j] -> mem[pair];
+        mem[BatchCode.right+j] -> mem[pair+4];
     }
     period = byteRunPeriod(size,width);
     area = (capacity()+64) & 0xffff_ffc0;
@@ -114,7 +106,6 @@ module BatchScratch {
     temp = map + 64;
     header = temp + 4;
 }
-batchByte(reg,value) = word32(0x4f00_e400 + (value & 31)*32 + (value >> 5)*65536 + reg);
 batchBack(at,r) = {
     do word32(0x7100_0400 + 33*r);
     word32(0x5500_0001-(position()-at)*8);
@@ -142,14 +133,7 @@ batchData() = {
     }
     each i < ((0 -% position()) & 3) { do byte8(0); }
     do image32(jump,0x1400_0000 + (position()-jump)/4);
-    when encoded != period { do armByteDecode(period,encoded); }
-    when encoded == period { do planeBytes(period); }
-    when size != period {
-        do armAddress(1,area);
-        do armAddress(2,area+period);
-        do planeBytes(size-period);
-    }
-    do armAddress(2,area);
+    do armColumnFill(size,period,encoded);
     do word32(0x5280_002a); do word32(0x381f_f04a);
     do image32(branch,0x3500_000a+(position()-branch)*8);
     0;
@@ -297,7 +281,7 @@ batchFlush(sets) = {
         do planeOp(0x2e20_1000,0,0,28+s);
         do planeOp(0x6e20_1000,1,1,28+s);
         do word32(0xad00_07e0+loc);
-        do batchByte(28+s,0);
+        do armSplatByte(28+s,0);
     }
     0;
 }
@@ -312,10 +296,10 @@ batchRows(at,sets,chunk) = {
     do armAddress(16,mem[Planes.area:le32]);
     do planeAdr(17,mem[BatchScratch.header:le32]);
     do word32(0xacc1_5e36);
-    do batchByte(21,mem[ByteRun.mask:le32]);
+    do armSplatByte(21,mem[ByteRun.mask:le32]);
     each s < sets {
-        do batchByte(24+s,operand(at+90) & 255);
-        do batchByte(28+s,0);
+        do armSplatByte(24+s,operand(at+90) & 255);
+        do armSplatByte(28+s,0);
         do word32(0xad00_73fc+(4+s*2)*32768);
     }
     do armLiteral(23,mem[ByteRun.count:le32]);

@@ -265,26 +265,30 @@ xPinCompare(at, access, address, base) = {
     do xJump(xFalse(op), operand(at + 15));
     true;
 }
-xAccess(at, op, key) = {
+// Encode a scaled index in the SIB byte instead of multiplying
+// by the element width. For other row sizes IMUL clears RAX[63:32].
+// A popped slot or an opaque producer can have unused high bits.
+xPinScale(at, width, inEax:bool) = {
+    width != 1 and width != 4 and width != 8 => { do xTimes(width); 0; }
+    prior = opcode(at-5);
+    clean = prior == 43 or prior == 45 or prior == 42 or prior == 38
+        or prior == 94 or prior == 124 or prior == 108 or prior == 111
+        or prior == 105 or prior == 103 and opcode(at-10) != 115;
+    when !inEax or !clean { do word16(0xc089); }
+    width == 4 => 0x8000;
+    width == 8 => 0xc000;
+    0;
+}
+xPinAccess(at, op, key, address, inEax:bool) = {
     region = key & 32767;
-    store = op == 118 or op == 112;
-    when store and xLive() { do word16(0xc189); }
-    when store and !xLive() { do byte8(0x59); }
-    when store or !xLive() {
-        // A stack slot can have unused high bits. A 32-bit move clears them.
-        do byte8(0x58); do word16(0xc089);
-    }
     when key < 32768 and opcode(at - 5) != 121 and opcode(at) != 123 {
         do xSmallImm(0x3d, accessLimit(region, op));
-        do xTrap(71, 3);
+        do xBoundsTrap();
     }
-    when stride(region) > 1 { do xTimes(stride(region)); }
+    base = address + xPinScale(at,stride(region),inEax);
     offset = bufferBase(region);
-    base = { !store and tableLoad(key) => 0x0600; 0x0700; };
-    !store and xPinCompare(at, op, offset, base) => {
-        mem[296] -> 0;
-        combine(3);
-    }
+    store = op == 118 or op == 112;
+    !store and xPinCompare(at, op, offset, base) => true;
     mod = { offset == 0 => 0; offset < 128 => 64; 128; };
     when op == 108 { do word16(0x0f41); do byte8(0xb6); }
     when op == 111 { do word16(0x8b41); }
@@ -294,6 +298,19 @@ xAccess(at, op, key) = {
     do word16(base + field + mod);
     when mod == 64 { do byte8(offset); }
     when mod == 128 { do word32(offset); }
+    false;
+}
+xAccess(at, op, key) = {
+    store = op == 118 or op == 112;
+    when store and xLive() { do word16(0xc189); }
+    when store and !xLive() { do byte8(0x59); }
+    inEax = !store and xLive();
+    when !inEax { do byte8(0x58); }
+    base = { !store and tableLoad(key) => 0x0600; 0x0700; };
+    xPinAccess(at,op,key,base,inEax) => {
+        mem[296] -> 0;
+        combine(3);
+    }
     mem[296] -> 1;
     when store { mem[296] -> 0; }
     0;
@@ -304,19 +321,34 @@ xFixedField(offset, field) = {
     do byte8(0x87 + field);
     word32(offset);
 }
-xFixedStore(op, offset, use, value) = {
-    use == 103 => {
+// R15 is the buffer base. EAX holds a checked subscript when present.
+// Preserve a pinned RHS in its physical register, including R8..R11.
+// Only a memory-to-memory store needs a scratch register (ECX).
+xPinStore(op, offset, base, local:bool, value) = {
+    reg = {
+        !local => 0;
+        value -% 1 < mem[8707] => value * 2 + 1;
+        mem[8484:le32] != 0 => xParam(registerSlot(value));
         do xLocal(0x8b, 1, value);
-        when op == 118 { do word16(0x8841); }
-        when op == 112 { do word16(0x8941); }
-        xFixedField(offset, 8);
+        1;
+    };
+    narrow = op == 118;
+    code = { local => 0x8841; 0xc641; };
+    extra = { narrow => 0; 256; };
+    do word16(code + extra + 4 * (reg >> 3));
+    field = (reg & 7) * 8;
+    when base == 0 { do xFixedField(offset, field); }
+    when base != 0 {
+        mod = { offset == 0 => 0; offset < 128 => 64; 128; };
+        do word16(base + 4 + field + mod);
+        when mod == 64 { do byte8(offset); }
+        when mod == 128 { do word32(offset); }
     }
-    when op == 118 { do word16(0xc641); }
-    when op == 112 { do word16(0xc741); }
-    do xFixedField(offset, 0);
-    op == 118 => byte8(value);
+    local => 0;
+    narrow => byte8(value);
     word32(value);
 }
+xFixedStore(op, offset, use, value) = xPinStore(op,offset,0,use == 103,value);
 xDirect(at, op, index, region) = {
     offset = knownAddress(region, op, index);
     offset == 0xffff_ffff => false;
@@ -489,6 +521,56 @@ xExitLocal(index) = {
     }
     xSharedExit();
 }
+xPinPairBounds(owner) = {
+    do word16(0x3b41); do xFixedField(bufferBase(owner+65536),0); xBoundsTrap();
+}
+xPinIndexedPair(owner,arms) = {
+    offset = bufferBase(owner);
+    mode = { offset == 0 => 0; offset < 128 => 64; 128; };
+    mod = { arms == 0 => 0xc70c; 0xc734; };
+    do word16(0x8b49); do word16(mod+mode);
+    when mode == 64 { do byte8(offset); }
+    when mode == 128 { do word32(offset); }
+    0;
+}
+// The list header and the two fields have the same owner. Compare
+// the unscaled index with the current size before loading either field.
+// The checked list length never exceeds capacity. A single qword load
+// also works for unaligned lists and for an input reused as an output.
+xPinListPair(at,index,cached:bool) = {
+    at+45 > here() or !scanOp(at,2,111,32) or !scanOp(at,3,4,0)
+        or !scanOp(at,4,72,0) or !scanOp(at,5,103,index)
+        or opcode(at+30) != 75 or opcode(at+35) != 115 or opcode(at+40) != 115 => false;
+    owner = operand(at+30);
+    header = operand(at+5);
+    a = operand(at+40);
+    b = operand(at+35);
+    owner >= 32 or header != owner+65536 or !isList(owner) or stride(owner) != 8
+        or a == b or a == 0 or a > 128 or b == 0 or b > 128 => false;
+    each i < 8 { following(at+5*i) == 0 => false; }
+    when cached {
+        // The scaled address consumes all 64 bits. A popped u32 can
+        // have stale high bytes. A preceding word AND clears them.
+        when opcode(at-10) != 38 or following(at-10) != 115 { do word16(0xc089); }
+        when a != index and b != index { do xLocal(0x89,0,index); }
+    }
+    when !cached { do xLocal(0x8b,0,index); }
+    arms = xPinRoleAccess(at,a,b);
+    do xPinPairBounds(owner);
+    do xPinIndexedPair(owner,arms);
+    arms != 0 => {
+        begin = { cached => at-5; at; };
+        do combine(xPinRoleInline(at,a,b,arms,begin));
+        true;
+    }
+    do xLocal(0x89,1,a);
+    do word32(0x20e9_c148);
+    do xLocal(0x89,1,b);
+    when cached { do combine(9); }
+    when !cached { do combine(8); }
+    true;
+}
+
 // A wrapping edit reads only the accumulator and possibly other
 // slots. A preceding write to that same local may therefore wait
 // until the edit is committed. Exclude labels and aliases explicitly.
@@ -566,6 +648,18 @@ xPinProduct(at, index, liveAcc:bool) = {
     do combine(3);
     true;
 }
+// An already live subscript stays in EAX while a plain RHS goes
+// straight to the store. No branch may enter the store.
+xPinIndexedStore(at, op, local:bool, value) = {
+    key = operand(at+5);
+    region = key & 32767;
+    when key < 32768 {
+        do xSmallImm(0x3d, accessLimit(region,op));
+        do xBoundsTrap();
+    }
+    base = 0x0700 + xPinScale(at,stride(region),true);
+    xPinStore(op,bufferBase(region),base,local,value);
+}
 xValue(at, op, arg) = {
     use = following(at);
     local = op == 103;
@@ -582,6 +676,11 @@ xValue(at, op, arg) = {
         xSharedExit();
     }
     xLive() and xAlu(use) => xRight(at, use, arg, local);
+    xLive() and (use == 118 or use == 112) and mem[8484:le32] != 10 => {
+        do xPinIndexedStore(at,use,local,arg);
+        mem[296] -> 0;
+        combine(1);
+    }
     local and use == 103 and isRelease() and !inRegisterFrame()
         and xPinProduct(at, arg, xLive()) => { mem[296] -> 1; 0; }
     local and use == 130 and isRelease() and !xLive() and !inRegisterFrame()
@@ -606,6 +705,14 @@ xValue(at, op, arg) = {
             do byte8(0x44); do xLocal(0x8b, 0, arg);
             do byte8(0x44); do xLocal(0x8b, 1, operand(at + 5));
             xInterval(transfer, operand(at + 10));
+        }
+    }
+    // Leave a lone local subscript in EAX for the following store.
+    when local and (use == 103 or use == 105) and mem[8484:le32] != 10 {
+        access = following(at+5);
+        access == 118 or access == 112 => {
+            mem[296] -> 1;
+            xLocal(0x8b,0,arg);
         }
     }
     // A call, byte write or multi-argument operation already expects
@@ -965,9 +1072,11 @@ xLower(at, op, arg) = {
             use = following(at);
             use == 71 and xPinForward(at, arg, true) => combine(1);
             use == 103 and operand(at + 5) == arg => {
+                isRelease() and !inRegisterFrame() and following(at+5) == 86
+                    and xPinListPair(at+5,arg,true) => 0;
                 mem[296] -> 1;
                 do combine(1);
-                xPinForward(at, arg, false) => 0;
+                xPinForward(at, arg, false) or isRelease() and armPinDead(at+10,arg) => 0;
                 xLocal(0x89, 0, arg);
             }
             xLocal(0x89, 0, arg);

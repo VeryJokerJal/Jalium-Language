@@ -29,13 +29,14 @@ function choices(n) {
 }
 
 export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
+  const native=all.filter(t=>t.endsWith("arm64")||t.endsWith("x64"))
   let trials=0,selected=0
   function check(text,cases,expectSelection=false) {
     const wasm=directCompile(text,"wasm32",{release:false})
     for (const [input,status,expected] of cases) {
       if(status===0)assert.deepEqual(execute(wasm,input),[status,Buffer.from(expected)])
     }
-    for(const target of all.filter(t=>t.endsWith("arm64")))for(const release of [false,true]){
+    for(const target of native)for(const release of [false,true]){
       const image=Buffer.from(directCompile(text,target,{release}))
       const seed=Buffer.from(seedCompile(text,target,{release}))
       assert.deepEqual(image,seed,target)
@@ -98,6 +99,44 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
     }
     check(text,inputs,methods.length===8)
   }
+  // A closed-role constructor is also a pair selector. The key and
+  // payload can occupy either input and either output register. A
+  // changed arm, payload or default must retain its actual result.
+  for(const reverse of [false,true])for(const swap of [false,true]){
+    const params=reverse?"payload,key":"key,payload"
+    const args=reverse?"buf[4:le32],buf[0:le32]":"buf[0:le32],buf[4:le32]"
+    for(const [limit,change] of [[1,""],[5,""],[9,""],[5,"payload"],[5,"tag"],[5,"default"]]){
+      const choice=i=>{
+        const tag=(change==="tag"&&i===2)||(change==="default"&&i===limit)?99:i
+        const value=change==="payload"&&i===1?"key":"payload"
+        return swap?`Both(${tag},${value})`:`Both(${value},${tag})`
+      }
+      const arms=Array.from({length:limit},(_,i)=>`key==${i} => ${choice(i)};`).join("\n")
+      const src=`record Both(left,right);buffer buf[8];
+        make(${params})={${arms} ${choice(limit)};}
+        main={n=read into buf[0..8]; result=make(${args});
+              print result.left;print result.right;0;}`
+      const cases=[]
+      for(const key of [0,1,2,4,5,6,8,9,10,0x7fffffff,0x80000000,0xffffffff]){
+        const payload=(0xdf001c03^key)>>>0
+        const input=Buffer.alloc(8)
+        input.writeUInt32LE(key);input.writeUInt32LE(payload,4)
+        const i=Math.min(key,limit)
+        const tag=(change==="tag"&&i===2)||(change==="default"&&i===limit)?99:i
+        const value=change==="payload"&&i===1?key:payload
+        cases.push([input,0,(swap?[tag,value]:[value,tag]).join("\n")+"\n"])
+      }
+      check(src,cases)
+      const x64=Buffer.from(directCompile(src,"linux-x64",{release:true}))
+      const arm=Buffer.from(directCompile(src,"linux-arm64",{release:true}))
+      const dst=swap?3:4, key=reverse?11:12
+      const select=Buffer.alloc(8)
+      select.writeUInt32LE(0x1a803000+dst*65537+key*32)
+      select.writeUInt32LE(0xd65f03c0,4)
+      assert.equal(arm.includes(select),!change,src)
+      assert.equal(x64.includes(Buffer.of(15,66,192+(swap?0:16)+(reverse?7:6),195)),!change,src)
+    }
+  }
   const build=(expression,extra="")=>`
     object A(p){apply(v)=v+%p;}
     object B(p,s){apply(v)=${expression};}
@@ -154,10 +193,15 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
       if(reference)assert.deepEqual(want,reference(buf))
       return [buf,want]
     })
-    for(const target of all.filter(t=>t.endsWith("arm64")))for(const release of [false,true]){
+    for(const target of native)for(const release of [false,true]){
       const image=Buffer.from(directCompile(src,target,{release}))
       assert.deepEqual(image,Buffer.from(seedCompile(src,target,{release})),target+" "+src)
-      const pairAt=signature(image)
+      const pairAt=target.endsWith("arm64")?signature(image):-1
+      if(release && target.endsWith("x64") && src===stream(6)){
+        assert(image.includes(Buffer.from("89f748c1ee20","hex")),target+" unpack role in registers")
+        assert(image.includes(Buffer.from("4901c241ffc3","hex")),target+" add RAX to R10 and advance R11D in registers")
+        assert(image.includes(Buffer.from("83fe040f47c1","hex")),target+" inlined default role")
+      }
       const planned=pairAt>=0
       if(planned && src===stream(6)) {
         const payload=image.readUInt32LE(4*pairAt)&31
@@ -220,6 +264,52 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
       return [0,Buffer.from([x,total>>32n,total&0xffffffffn].join("\n")+"\n")]
     })
   }
+  // With payload one and initial state zero, x == i holds for
+  // all 255 calls. Even when a whole phase can be summed at once,
+  // each changed state must contribute, including the final tail.
+  const repeated=stream(6)
+  const key="((v>>16)^v^i)&7"
+  const threeLive=stream(6,"a ^ (p+%(a^(p>>1)))")
+  const badKey=repeated.replace(key,"v^(i&7)")
+  const first=Buffer.of(255,1,0,0,0,0,0,0,0)
+  const allOnes=Buffer.alloc(9,255)
+  for(const target of native){
+    const arm=target.endsWith("arm64")
+    const probe=Buffer.from(arm?"9f00056b":"413bc1","hex")
+    const image=Buffer.from(directCompile(repeated,target,{release:true}))
+    assert(image.includes(probe),target+" missing previous-index guard")
+    const seen=machine(target,image)(first,{chunk:2})
+    assert.equal(seen.status,0,target)
+    const sum=0x81fe1029fffffffan+255n*256n/2n
+    assert.deepEqual(seen.stdout,Buffer.from([255,sum>>32n,sum&0xffffffffn].join("\n")+"\n"))
+    assert(seen.steps<(arm?2100:2400),target+" did not fold a unit-step phase: "+seen.steps)
+    const invalid=Buffer.from(directCompile(badKey,target,{release:true}))
+    // The first key equals the x64 cache sentinel. The bounds check
+    // must still fire before any stale payload becomes observable.
+    const fault=machine(target,invalid)(allOnes)
+    assert.equal(fault.status,71,target)
+    assert.equal(fault.stdout.length,0)
+    if(!arm){
+      assert(invalid.includes(probe),target+" expected checked cache")
+      const nested=Buffer.from(directCompile(threeLive,target,{release:true}))
+      assert(!nested.includes(probe),target+" R9D required by nested expression")
+    }
+  }
+  // Compare repeated and changing indices with the unfused evaluator.
+  // Move different expressions into the first arm, including a
+  // multi-instruction case, then keep a nonzero tag on repeated hits.
+  const replayInputs=[first,allOnes,...seeds.slice(-20)]
+  for(const expression of ["a ^ p","p -% a","a *% p","p","(a ^ (a>>3))+%p"]){
+    compareLoop(repeated.replace("a +% p",expression),replayInputs,undefined)
+  }
+  compareLoop(threeLive,replayInputs,undefined)
+  compareLoop(badKey,replayInputs,undefined)
+  compareLoop(repeated.replace(key,"v&7").replace("a ^ p","a +% 8"),
+              [Buffer.of(255,0,0,0,0,1,0,0,0),...replayInputs],undefined)
+  // Keep the list fields live across the inlined selection. Also
+  // exercise the fallback for a role method containing a variable shift.
+  compareLoop(stream(6,"","v->job.apply(v);"),seeds,undefined)
+  compareLoop(stream(6,"(a>>p)|(p<<a)"),seeds,undefined)
   compareLoop(stream(4,"","",0),seeds,true)
   compareLoop(stream(4,"","",3),seeds,true)
   compareLoop(stream(4,"a+p"),seeds,false)
@@ -229,12 +319,13 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
   // Checkpoint comparisons use the complete state and the phase of
   // the index. Exercise both halves of the sum through carry, borrow
   // and wrapping, also at a nonzero start and beyond a whole period.
-  const loop=stream(2,"a^(p<<1)").replace("a +% p","a ^ p")
+  const ranged=source=>source
     .replace("buffer data[9]","buffer data[16]").replace("into data[0..9]","into data[0..16]")
     .replace("sum(x,n)","sum(x,n,start)").replace("each i<n","each i in start..n")
     .replace("sum(data[5:le32],data[0])","sum(data[4:le32],data[8:le32],data[12:le32])")
     .replace("p=data[1:le32]","p=data[0:le32]")
     .replace("plus(answer,0,v&255)","plus(answer,0x789abcde,v)")
+  const loop=ranged(stream(2,"a^(p<<1)").replace("a +% p","a ^ p"))
   const wideInputs=[]
   for(const [a,b] of [[0,0],[0,31],[0,32],[0,63],[0,64],[0,65],[0,129],
       [32,4321],[33,4311],[120,99],[201,230],[250,4097],[0xffffff80,0xffffffff]]){
@@ -248,26 +339,45 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
   // MOV W0,#32, STP XZR,XZR, SUBS W0,W0,#1, B.NE
   const init=Buffer.from("00048052ff7fbfa900040071c1ffff54","hex")
   const extended=Buffer.from("00108052ff7fbfa900040071c1ffff54","hex") // 128 pairs
+  // The x64 table, zeroed with REP STOSD, is local to one invocation.
+  const xTable=Buffer.from("4889e7f3ab","hex")
   let accelerated=0, fallbacks=0, compared=0
-  function cycles(src,enabled,inputs=wideInputs,small=false,extend=0){
+  function cycles(src,enabled,inputs=wideInputs,small=false,extend=0,selector=null){
     const ref=directCompile(src,"wasm32",{release:false})
     const cases=inputs.map(input=>{
       try {return [input,...execute(ref,input)]}
       catch(e){if(!(e instanceof WebAssembly.RuntimeError))throw e;return [input,71,Buffer.alloc(0)]}
     })
-    for(const target of all.filter(t=>t.endsWith("arm64"))){
+    for(const target of native){
       const image=Buffer.from(directCompile(src,target,{release:true}))
       assert.deepEqual(image,Buffer.from(seedCompile(src,target,{release:true})),target+" "+src)
-      assert.equal(image.includes(init),enabled&&!extend,target+" "+src)
-      assert.equal(image.includes(extended),enabled&&!!extend,target+" "+src)
-      if(extend)assert(image.includes(Buffer.from("ff032091","hex")),target+" missing 2 KiB restore")
-      const compact=Buffer.from("007c1a53e40f208b","hex") // LSR #26, ADD UXTB #3
-      assert.equal(image.includes(compact),enabled&&small)
-      if(extend){
-        // Xlo += UXT{B,H,W}(Wn), then take the carry at a checkpoint
-        // or at a partial exit. Require this path in the actual body.
-        const ops=Array.from({length:image.length>>>2},(_,i)=>image.readUInt32LE(4*i))
-        assert(ops.some(w=>(w&0xffe0fc00)>>>0===extend && (w&31)===(w>>>5&31)),src)
+      if(target.endsWith("x64")){
+        assert.equal(image.includes(xTable),enabled,target+" "+src)
+        if(extend)assert(image.includes(Buffer.from("4901c241ffc3","hex")),target+" expected register accumulator")
+      }else {
+        assert.equal(image.includes(init),enabled&&!extend,target+" "+src)
+        assert.equal(image.includes(extended),enabled&&!!extend,target+" "+src)
+        if(extend)assert(image.includes(Buffer.from("ff032091","hex")),target+" missing 2 KiB restore")
+        const compact=Buffer.from("007c1a53e40f208b","hex") // LSR #26, ADD UXTB #3
+        assert.equal(image.includes(compact),enabled&&small)
+        if(extend){
+          // Xlo += UXT{B,H,W}(Wn), then take the carry at a checkpoint
+          // or at a partial exit. Require this path in the actual body.
+          const ops=Array.from({length:image.length>>>2},(_,i)=>image.readUInt32LE(4*i))
+          assert(ops.some(w=>(w&0xffe0fc00)>>>0===extend && (w&31)===(w>>>5&31)),src)
+          if(selector){
+            // Two independent input chains, EOR and UBFX, feed an
+            // AND and EOR. The high slice must fit in the source word.
+            const [shift,width]=selector
+            const extract=0x53000001+(shift<<16)+((shift+width-1)<<10)
+            const split=ops.some((w,i)=>
+              (w&0xffe0fc1f)>>>0===0x4a000000 &&
+              ops[i+1]===extract+(w&0x3e0) &&
+              ops[i+2]===0x12000000+((width-1)<<10) &&
+              (ops[i+3]&0xffffffe0)>>>0===0x4a010000)
+            assert.equal(split,shift+width<=32,target+" shift="+shift+" width="+width)
+          }
+        }
       }
       const run=machine(target,image)
       for(const [input,status,out] of cases){
@@ -285,10 +395,102 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
     .replace("print answer.hi;print answer.lo;","print answer;")
   const noSum=loop.replace("value=plus(answer,0x789abcde,v);","").replace("answer->value;","")
   cycles(loop,true)
+  // A repeated-index fast path must also handle nonzero starts,
+  // unsigned wrap boundaries, partial final phases and a changed
+  // receiver between calls. Exercise every reduction shape, including
+  // the ones which need no column in the checkpoint table.
+  const many=ranged(repeated)
+  const narrow=many.replace("0x789abcde,v)","0,v&255)")
+  const rangeCases=wideInputs.concat([0,1,29,32,63,255,0xffffff80].map(start=>{
+    const b=Buffer.alloc(16)
+    b.writeUInt32LE(1)
+    b.writeUInt32LE((start^(start>>>16))>>>0,4)
+    b.writeUInt32LE(Math.min(0xffffffff,start+133),8)
+    b.writeUInt32LE(start,12)
+    return b
+  }))
+  cycles(narrow,true,rangeCases,false,0x8b200000,[16,3])
+  // Verify masks, a phase cut by a high-part change, a non-unit
+  // step, a short tail and a zero/partial read. Make all receivers
+  // additions with distinct payloads so a changed key is observable.
+  let slot=0
+  const uniform=narrow.replace(/jobs\[\]->Work\(Task\d\(p\+%\d\)\);/g,
+    ()=>"jobs[]->Work(Task0(p+%"+(slot++)+"));")
+  assert(uniform.includes("Task0(p+%7)"))
+  const phaseCases=[Buffer.alloc(0),Buffer.alloc(1),Buffer.alloc(15,0)]
+  for(const x of [0,16,32,224,240,65504,65520,0xffffffe0,0xfffffff0]){
+    for(const step of [1,2,0xffffffff]){
+      const buf=Buffer.alloc(16)
+      buf.writeUInt32LE(step)
+      buf.writeUInt32LE(x,4)
+      buf.writeUInt32LE(131,8)
+      buf.writeUInt32LE(32,12)
+      phaseCases.push(buf)
+    }
+  }
+  for(const bits of [8,16]){
+    const src=uniform.replace("v&255)","v&"+(2**bits-1)+")")
+    cycles(src,true,phaseCases,false,bits===8?0x8b200000:0x8b202000)
+  }
+  cycles(uniform.replace(key,"(v^i)&7"),true,phaseCases,false,0x8b200000)
+  for(const [shift,width] of [[4,3],[4,1],[3,8],[29,3],[30,3],[31,3]]){
+    const selector="((v>>"+shift+")^v^i)&"+(2**width-1)
+    cycles(uniform.replace(key,selector),true,phaseCases,false,0x8b200000,[shift,width])
+  }
+  cycles(uniform.replace("a +% p","p +% p"),true,phaseCases,false,0x8b200000)
+  cycles(many,true,rangeCases)
+  const update="value=plus(answer,0x789abcde,v);"
+  const plain=many.replace(update,"").replace("answer->value;","")
+  cycles(plain,true,rangeCases,true)
+  const word=plain.replace("answer:=Pair(0x81fe1029,0xfffffffa)","answer:=0xffffffe1")
+    .replace("print answer.hi;print answer.lo;","print answer;")
+  for(const op of ["+%","-%","^","&","|"]){
+    cycles(word.replace("v->y;","v->y;answer->answer"+op+"(v&255);"),true,rangeCases,op==="&"||op==="|")
+  }
+  const invoke="sum(data[4:le32],data[8:le32],data[12:le32]);"
+  const twice=narrow.replace(invoke,"do "+invoke+"jobs[0]->Work(Task0(p+%19));"+invoke)
+  assert.notEqual(narrow,twice)
+  cycles(twice,true,rangeCases,false,0x8b200000)
   for(const term of ["v","v&255","v&65535","v&127"]){
     const zeroHigh=loop.replace("0x789abcde,v)","0,"+term+")")
     const kind=term==="v&255"?0x8b200000:term==="v&65535"?0x8b202000:0x8b204000
     cycles(zeroHigh,true,wideInputs,false,kind)
+  }
+  // The key may be an input followed by arithmetic, or a constant
+  // shift followed by two XORs. Keep the mask and the unsigned limit
+  // even if the first checkpoint is just below the end of u32.
+  const registerLoop=loop.replace("0x789abcde,v)","0,v&255)")
+  for(const index of ["((v+%i)&7)","(((v<<3)^v^i)&7)","(((i&63)^v)&7)"]){
+    const variant=registerLoop.replace("((v>>16)^v^i)&7",index)
+    assert.notEqual(variant,registerLoop)
+    cycles(variant,true,wideInputs,false,0x8b200000)
+  }
+  cycles(registerLoop.replace("jobs.size->8","jobs.size->7"),true,wideInputs,false,0x8b200000,[16,3])
+  // Keep the u32 carry and a constant high-limb contribution correct
+  // for both IMUL immediate widths and the identity operation.
+  for(const upper of ["1","127","128","0xffffff80","0xffffffff"]){
+    cycles(loop.replace("0x789abcde,v)",upper+",v&65535)"),true,wideInputs.filter((_,i)=>i%4===2))
+  }
+  // A proven short traversal needs no checkpoint array on either
+  // architecture. The x64 loop still keeps its operands in registers.
+  for(const limit of [1,31,32,257]){
+    const fixed=registerLoop.replace("each i in start..n","each i<"+limit)
+    assert.notEqual(fixed,registerLoop)
+    const ref=directCompile(fixed,"wasm32",{release:false})
+    for(const target of native){
+      const image=Buffer.from(directCompile(fixed,target,{release:true}))
+      assert.deepEqual(image,Buffer.from(seedCompile(fixed,target,{release:true})))
+      assert(!image.includes(xTable)&&!image.includes(init)&&!image.includes(extended),target+" unexpected checkpoint")
+      if(target.endsWith("x64"))assert(image.includes(Buffer.from("4901c241ffc3","hex")),target+" lost short register loop")
+      const run=machine(target,image)
+      for(const data of wideInputs.slice(0,4)){
+        const [status,expected]=execute(ref,data)
+        const r=run(data,{chunk:3})
+        assert.equal(r.status,status)
+        assert.deepEqual(r.stdout,expected)
+        ++compared
+      }
+    }
   }
   cycles(add32,true)
   const packedAdd=add32.replace("answer+%(v&255)","answer+%v")
@@ -327,7 +529,7 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
   // limbs independently, including the product of the low-word delta.
   const huge=loop.replace("a^(p<<1)","a ^ p").replaceAll("Task1(p+%1)","Task1(p+%0)")
   let jumped=0
-  for(const target of all.filter(t=>t.endsWith("arm64"))){
+  for(const target of native){
     const image=Buffer.from(directCompile(huge,target,{release:true}))
     assert.deepEqual(image,Buffer.from(seedCompile(huge,target,{release:true})))
     const run=machine(target,image)
@@ -352,12 +554,12 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
   // supported phase accumulates 65536 full words before a carry.
   const delayed=huge.replace("0x789abcde,v)","0,v)")
     .replace("0x81fe1029,0xfffffffa","0xffffffff,0xfffffffa")
-  for(const target of all.filter(t=>t.endsWith("arm64"))){
+  for(const target of native){
     for(const phase of [32,65536]){
       const text=phase===32?delayed:delayed.replace("v^i","v^(i&65535)")
       const image=Buffer.from(directCompile(text,target,{release:true}))
       assert.deepEqual(image,Buffer.from(seedCompile(text,target,{release:true})))
-      assert(image.includes(extended))
+      assert(image.includes(target.endsWith("x64")?xTable:extended))
       const run=machine(target,image)
       for(const start of phase===32?[0,31,0xffffff9f,0xfffffffe]:[0xfffdffff]){
         const buf=Buffer.alloc(16,255)
@@ -365,7 +567,7 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
         buf.writeUInt32LE(start,12)
         const n=BigInt(0xffffffff-start)
         const total=BigInt.asUintN(64,0xfffffffffffffffAn+n*0xffffffffn)
-        const r=run(buf,{maxSteps:7000000})
+        const r=run(buf,{maxSteps:target.endsWith("x64")?20000000:7000000})
         assert.equal(r.status,0,target)
         assert.deepEqual(r.stdout,Buffer.from([0xffffffff,total>>32n,total&0xffffffffn].join("\n")+"\n"))
         ++jumped
@@ -386,10 +588,10 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
   assert.equal(path.slice(32).reduce((a,b)=>a^b),64)
   for(const op of ["+%","-%","^","&","|"]){
     const src=periodic.replace("answer+%","answer"+op)
-    for(const target of all.filter(t=>t.endsWith("arm64"))){
+    for(const target of native){
       const image=Buffer.from(directCompile(src,target,{release:true}))
       assert.deepEqual(image,Buffer.from(seedCompile(src,target,{release:true})))
-      assert(image.includes(init),target+" "+src)
+      assert(image.includes(target.endsWith("x64")?xTable:init),target+" "+src)
       const run=machine(target,image)
       for(const n of [511,512,513,0x7fffffff,0xffffffbf,0xffffffdf,0xffffffff]){
         const buf=Buffer.alloc(16)
@@ -417,10 +619,10 @@ export function verifyRoleArms({all,directCompile,seedCompile,execute}) {
   // partial final period must give exactly the scalar sum. An odd
   // stride visits all 4096 residues once in every full period.
   const evict=huge.replaceAll("a ^ p","(a +% p)&4095")
-  for(const target of all.filter(t=>t.endsWith("arm64"))){
+  for(const target of native){
     const image=Buffer.from(directCompile(evict,target,{release:true}))
     assert.deepEqual(image,Buffer.from(seedCompile(evict,target,{release:true})))
-    assert(image.includes(init))
+    assert(image.includes(target.endsWith("x64")?xTable:init))
     const run=machine(target,image)
     for(const start of [0,95,0x7fff0000,0xff0000ff])for(const p of [1,127,32769]){
       const input=Buffer.alloc(16),x=0xf0de3985,limit=0xfffffffd

@@ -177,6 +177,50 @@ function oracle(input) {
   return [status,Buffer.from(output),size,cursor]
 }
 
+// An identity catch keeps all 32 bits. Exercise the temporary at the
+// end of a frame, a value live on just one edge, and a transformed
+// fallback with an observable effect. Reusing a slot in a loop must
+// not carry the answer from the previous iteration.
+function identityCatches(checkStatus){
+  const value=`value(n)?={
+    n==0=>fail 67; n==1=>0; n==2=>0x80000000;
+    n==3=>fail 0xffffffff; n==4=>fail n+70; n;
+  }`
+  const words=[67,0,0x80000000,0xffffffff,74,5]
+  const samples=fn=>words.map((v,n)=>[n,...fn(v,n)])
+  const caught="value(read) catch code => code"
+  const full=v=>{
+    const b=Buffer.alloc(4)
+    b.writeUInt32LE(v>>>0)
+    return [0,b]
+  }
+  for(const expr of [caught,"outer(read) catch code => code"]){
+    const outer=expr===caught?"":"outer(n)?=value(n)?;"
+    checkStatus("buffer data[4];"+value+outer+
+      `main={data[0:le32]->${expr};write from data[0..4];0;}`,samples(full))
+  }
+  for(const op of ["==","!="]){
+    const truth=v=>op==="=="?v===0:v!==0
+    for(const locals of [0,2,7,10]){
+      const prefix=Array.from({length:locals},(_,i)=>"v"+i+"="+i+";").join("")
+      checkStatus(value+`main={${prefix} result=${caught};result${op}0=>41;42;}`,
+                  samples(v=>[truth(v)?41:42]))
+    }
+    checkStatus(value+`main={result=${caught};result${op}0=>{write result&255;11;}12;}`,
+                samples(v=>truth(v)?[11,[v&255]]:[12]))
+  }
+  checkStatus(value+`main={n=read;each i<3{
+      result=value(n+i) catch code=>code;
+      when result!=0{write result&255;}
+    }0;}`,[[0,0,[67,0]],[1,0,[0,255]],[2,0,[0,255,74]],[3,0,[255,74,5]]])
+  checkStatus(value+`note(n)={write 77;n^1;}
+    main={result=value(read) catch code => note(code);result&255;}`,
+    samples((v,n)=>[0,3,4].includes(n)?[(v^1)&255,[77]]:[v&255]))
+  checkStatus(value+`main={n=read;result=7+% (value(n) catch code=>code);
+      sum=result+% (value(n+1) catch code=>code);sum&255;}`,
+    samples((v,n)=>[(7+v+(words[n+1]??6))&255]))
+}
+
 export async function verifyFailures({all,build,compile,execute,format,host,run,
                                       directCompile,seedCompile,selfWasm,nativeCompiler}) {
   for(const [text,expected] of cases) {
@@ -225,6 +269,7 @@ export async function verifyFailures({all,build,compile,execute,format,host,run,
     }
     for(const width of [1,2,5,32,33,64,125,127])
       checkStatus(propagation(width),[[0,51],[1,52],[2,53],[3,42]])
+    identityCatches(checkStatus)
     checkStatus(cleanupPath,[[0,61],[1,61,[12]],[2,61,[13,12]],[3,42,[13,12]]])
   }
   if(process.argv.includes("--deep")) {

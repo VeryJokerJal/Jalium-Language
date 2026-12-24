@@ -126,7 +126,7 @@ export function runX64(m) {
     const left=get(to)
     const incoming=op===2&&carry?1:0
     let value
-    if(width===8 && op===2) { // ADC, including carry from NEG on the low limb
+    if(width===8 && (op===0 || op===2)) { // ADD and ADC, including wide loop reductions
       const a=BigInt.asUintN(64,BigInt(left)),b=BigInt.asUintN(64,BigInt(right))
       const total=a+b+BigInt(incoming)
       const signed=BigInt.asIntN(64,a)+BigInt.asIntN(64,b)+BigInt(incoming)
@@ -140,12 +140,13 @@ export function runX64(m) {
       set(to,flags(word64(BigInt(left)|BigInt(right))))
       return
     }
-    if(width===8 && op===7) {
+    if(width===8 && (op===5 || op===7)) {
       const a=BigInt.asUintN(64,BigInt(left)),b=BigInt.asUintN(64,BigInt(right))
       const signed=BigInt.asIntN(64,a)-BigInt.asIntN(64,b)
       overflow=signed!==BigInt.asIntN(64,signed)
       carry=a<b
-      flags(word64(signed))
+      const result=flags(word64(signed))
+      if(op===5)set(to,result)
       return
     }
     if(width===4)right>>>=0
@@ -189,7 +190,7 @@ export function runX64(m) {
     if(++steps>maxSteps)throw Error("instruction limit exceeded")
     if(m.pc<start||m.pc>=limit)throw Error("branch outside code")
     let op=ram[pc++]
-    const small=op===0x66
+    let small=op===0x66
     // REP and MOVDQU share a prefix. Consume it only for SIMD transfers.
     const repeat=(op===0xf3||op===0xf2)&&ram[pc+Number(ram[pc]>=0x40&&ram[pc]<0x50)]===0x0f?op:0
     if(small||repeat)op=ram[pc++]
@@ -197,6 +198,17 @@ export function runX64(m) {
     if(op>=0x40 && op<0x50){rex=op;op=ram[pc++]}
     width=rex&8?8:small?2:4
     if(op===0x0f)op=0x100+ram[pc++]
+    if(repeat===0xf3&&op===0x1b8) { // POPCNT
+      if(m.popcnt===false)throw Error("POPCNT is unavailable")
+      const other=addr()
+      let bits=BigInt.asUintN(width*8,BigInt(get(other))),count=0
+      for(;bits;bits&=bits-1n)count++
+      set(reg,count)
+      zero=count===0
+      sign=overflow=carry=false
+      if(profile)profile.popcounts=(profile.popcounts||0)+1
+      continue
+    }
     if(repeat && op!==0x16f && op!==0x17f) {
       const other=addr(),double=repeat===0xf2
       if(other<0)throw Error("expected register scalar float operand")
@@ -246,7 +258,60 @@ export function runX64(m) {
       }
       continue
     }
-    if(small&&(op===0x160||op===0x161||op===0x162||op===0x169||op===0x16a||op===0x167)) {
+    if(op===0x1a2) { // CPUID.1 provides three independent feature bits in ECX.
+      if(r[0]!==1)throw Error("unsupported CPUID leaf")
+      if(profile)profile.cpuid=(profile.cpuid||0)+1
+      r[0]=0x6a1
+      r[3]=0x0800
+      r[1]=(m.ssse3===false?1:513)|(m.pclmul===false?0:2)|(m.popcnt===false?0:0x800000)
+      r[2]=0x07808111
+      continue
+    }
+    // Register MOVAPS, ANDPS, ANDNPS, ORPS and XORPS have the same
+    // bit semantics as MOVDQA and the corresponding integer operations.
+    if(!small&&!repeat&&ram[pc]>=0xc0&&(op===0x128||op>=0x154&&op<=0x157)) {
+      op=op===0x128?0x16f:[0x1db,0x1df,0x1eb,0x1ef][op-0x154]
+      small=true
+    }
+    if(small&&op===0x13a&&ram[pc]===0x44) { // PCLMULQDQ
+      if(m.pclmul===false)throw Error("PCLMULQDQ is unavailable")
+      pc++
+      const other=addr(),sel=ram[pc++]
+      if(other<0)throw Error("expected two prefix registers")
+      const dst=reg*16
+      const x=lanes.getBigUint64(dst+(sel&1)*8,true)
+      const y=lanes.getBigUint64(other*16+((sel>>4)&1)*8,true)
+      // Independent long multiplication. Only XOR contributes to each bit.
+      let product=0n
+      for(let i=0n;i<64n;i++)if(y>>i&1n)product^=x<<i
+      lanes.setBigUint64(dst,product,true)
+      lanes.setBigUint64(dst+8,product>>64n,true)
+      if(profile)profile.products=(profile.products||0)+1
+      continue
+    }
+    if(small&&op===0x1d7) { // PMOVMSKB
+      const other=addr()
+      if(other<0)throw Error("expected packed byte register")
+      let mask=0
+      for(let i=0;i<16;i++)mask|=(xmm[16*other+i]>>7)<<i
+      set(reg,mask,4)
+      continue
+    }
+    if(small&&op===0x138&&ram[pc]===0) { // PSHUFB
+      if(m.ssse3===false)throw Error("SSSE3 is unavailable")
+      pc++
+      const other=addr()
+      if(other<0)throw Error("expected byte mask register")
+      if(profile)profile.byteShuffles=(profile.byteShuffles||0)+1
+      const x=reg*16,y=other*16,src=xmm.slice(x,x+16)
+      for(let j=0;j<16;j++){
+        const i=xmm[y+j]
+        xmm[x+j]=i&128?0:src[i&15]
+      }
+      continue
+    }
+    if(small&&(op===0x160||op===0x161||op===0x162||op===0x168||op===0x169||op===0x16a||
+              op===0x16c||op===0x16d||op===0x167)) {
       const other=addr()
       if(other<0)throw Error("expected packed register")
       const x=reg*16,y=other*16
@@ -256,7 +321,7 @@ export function runX64(m) {
           out[i]=Math.min(255,Math.max(0,lanes.getInt16((i<8?x:y)+2*(i&7),true)))
         xmm.set(out,x)
       }else{ // PUNPCKL/H, read both sources before updating either.
-        const n=1<<(op&3),off=op&8?8:0
+        const n=op>=0x16c?8:1<<(op&3),off=(op>=0x16c?op&1:op&8)?8:0
         const a=xmm.slice(x+off,x+off+8),b=xmm.slice(y+off,y+off+8)
         for(let i=0;i<8;i+=n){
           xmm.set(a.subarray(i,i+n),x+2*i)
@@ -268,6 +333,43 @@ export function runX64(m) {
     if(small&&op===0x1c4) { // PINSRW loads exactly one 16-bit source.
       const other=addr(),lane=ram[pc++]&7
       lanes.setUint16(reg*16+2*lane,get(other,2),true)
+      continue
+    }
+    if(small&&op===0x173) { // PSLLDQ / PSRLDQ
+      const other=addr(),count=Math.min(16,ram[pc++])
+      if(other<0||group!==7&&group!==3)throw Error("expected byte shift")
+      const x=other*16
+      if(group===7)xmm.copyWithin(x+count,x,x+16-count).fill(0,x,x+count)
+      else xmm.copyWithin(x,x+count,x+16).fill(0,x+16-count,x+16)
+      continue
+    }
+    if(small&&op===0x172) { // PSLLD / PSRAD immediate
+      const other=addr(),count=ram[pc++]
+      if(other<0||group!==6&&group!==4)throw Error("expected doubleword shift")
+      for(let j=16*other;j<16*other+16;j+=4) {
+        const v=lanes.getInt32(j,true)
+        lanes.setUint32(j,group===4?v>>Math.min(31,count):count>=32?0:v<<count,true)
+      }
+      continue
+    }
+    if(small&&op===0x1fd) { // PADDW
+      const other=addr()
+      if(other<0)throw Error("expected packed word register")
+      for(let j=0;j<16;j+=2){
+        const a=reg*16+j,b=other*16+j
+        lanes.setUint16(a,lanes.getUint16(a,true)+lanes.getUint16(b,true),true)
+      }
+      continue
+    }
+    if(small&&(op===0x174||op===0x1fc||op===0x1f8||op===0x164)) { // PCMPEQB / PADDB / PSUBB / PCMPGTB
+      const other=addr()
+      if(other<0)throw Error("expected register byte vector operand")
+      const x=reg*16,y=other*16
+      for(let j=0;j<16;j++){
+        const a=xmm[x+j],b=xmm[y+j]
+        const greater=(a<<24)>(b<<24)
+        xmm[x+j]=op===0x1fc?a+b:op===0x1f8?a-b:(op===0x164?greater:a===b)?255:0
+      }
       continue
     }
     if(small&&(op===0x1c5||op===0x171||op===0x175||op===0x16f||op===0x1da||op===0x1de)) {
@@ -294,21 +396,29 @@ export function runX64(m) {
       }
       continue
     }
+    if(small&&op===0x1ef&&ram[pc]<0xc0) { // PXOR from an aligned plane
+      const at=~addr(),x=reg*16
+      if((at&15)||at+16>ram.length)throw Error("invalid packed XOR address")
+      if(profile&&at>=profile.stack)profile.stackLoad+=16
+      for(let i=0;i<16;i++)xmm[x+i]^=ram[at+i]
+      continue
+    }
     if(small&&(op===0x1ef||op===0x1f6||op===0x1fe||op===0x1d4||op===0x170||op===0x17e||op===0x16e||
-              op===0x1db||op===0x1eb||op===0x1fa)) {
+              op===0x1db||op===0x1df||op===0x1eb||op===0x1fa)) {
       const other=addr()
-      if(other<0)throw Error("expected register SIMD operand")
+      if(other<0&&op!==0x16e&&op!==0x17e)throw Error("expected register SIMD operand")
       const x=reg*16,y=other*16
-      if(op===0x16e) { // MOVD from a general register clears the upper bits.
+      if(op===0x16e) { // MOVD from memory or a register clears the upper bits.
         if(width!==2)throw Error("unexpected MOVD width")
         xmm.fill(0,x,x+16)
         lanes.setUint32(x,get(other,4),true)
-      } else if(op===0x1ef || op===0x1db || op===0x1eb) { // PXOR, PAND, POR
+      } else if(op===0x1ef || op===0x1db || op===0x1df || op===0x1eb) { // PXOR, PAND, PANDN, POR
         for(let j=0;j<16;j++) {
           const a=xmm[x+j],b=xmm[y+j]
-          xmm[x+j]=op===0x1ef?a^b:op===0x1db?a&b:a|b
+          xmm[x+j]=op===0x1ef?a^b:op===0x1db?a&b:op===0x1df?~a&b:a|b
         }
       } else if(op===0x1f6) { // PSADBW
+        if(profile)profile.byteSums=(profile.byteSums||0)+1
         for(let j=0;j<16;j+=8) {
           let sum=0
           for(let k=j;k<j+8;k++)sum+=Math.abs(xmm[x+k]-xmm[y+k])
@@ -329,7 +439,7 @@ export function runX64(m) {
           const i=(pattern>>(2*j)&3)*4
           xmm.set(src.subarray(i,i+4),x+4*j)
         }
-      } else if(width===8)set(other,Number(lanes.getBigUint64(x,true)),8) // MOVQ
+      } else if(width===8)set(other,word64(lanes.getBigUint64(x,true)),8) // MOVQ
       else set(other,lanes.getUint32(x,true),4) // MOVD
       continue
     }
@@ -372,12 +482,19 @@ export function runX64(m) {
       const i=(op&7)+(rex&1?8:0)
       if(op<0x58)push(r[i]);else r[i]=pop()
     } else switch(op) {
+      case 0xa8:width=1;alu(8,0,s8());break
+      case 0xa9:alu(8,0,s32());break
       case 0x3c:width=1;alu(7,0,s8());break
       case 0x3d:alu(7,0,s32());break
       case 0x05:case 0x0d:case 0x25:case 0x2d:case 0x35:alu(op>>3,0,s32());break
       case 0x81:case 0x83:case 0x80:
         if(op===0x80)width=1
         x=addr();alu(group,x,op===0x81?s32():s8());break
+      case 0x32: // XOR AL, byte ptr [base + scaled index + offset]
+        width=1
+        x=addr()
+        if(x>=0||reg!==0||rex!==0x41)throw Error("unexpected byte XOR operands")
+        alu(6,reg,get(x));break
       case 0x03:case 0x0b:case 0x23:case 0x2b:case 0x33:case 0x3b:
         x=addr();alu(op>>3,reg,get(x));break
       case 0x00:case 0x08:case 0x20:case 0x28:case 0x30:
@@ -424,8 +541,13 @@ export function runX64(m) {
         if(width!==8)throw Error("unexpected CDQ")
         set(2,BigInt.asIntN(64,BigInt(get(0)))<0n?-1:0)
         break
+      case 0xf6: // TEST r/m8, imm8 (including R11B)
+        width=1;x=addr()
+        if(group!==0)throw Error("unexpected F6/"+group)
+        alu(8,x,s8());break
       case 0xf7:
         x=addr()
+        if(group===2&&width===4){set(x,~get(x));break} // NOT leaves flags intact
         if(group===0&&width===4){alu(8,x,s32());break} // TEST r/m32, imm32
         if(group===4&&width===4) {
           const product=BigInt(get(0,4))*BigInt(get(x,4))
@@ -465,11 +587,36 @@ export function runX64(m) {
         x=addr();y=op===0xc1?s8():get(1,1)
         if(group===1 && width===4){set(x,get(x)>>>y|get(x)<<(32-y));break}
         if(group!==4&&group!==5)throw Error("unexpected shift")
+        // SHR followed by JNZ tests the shifted value, not the
+        // preceding XOR. A masked count of zero preserves all flags.
+        y&=width===8?63:31
+        if(!y){set(x,get(x));break}
         if(width===8) {
-          const value=BigInt.asUintN(64,BigInt(get(x))),count=BigInt(y&63)
-          set(x,word64(group===4?value<<count:value>>count))
-        } else set(x,group===4?get(x)<<y:get(x)>>>y)
+          const value=BigInt.asUintN(64,BigInt(get(x))),count=BigInt(y)
+          const result=word64(group===4?value<<count:value>>count)
+          carry=!!((value>>(group===4?64n-count:count-1n))&1n)
+          if(y===1)overflow=group===4?(result<0)!==carry:!!(value>>63n)
+          set(x,flags(result))
+        } else {
+          const value=get(x), result=group===4?value<<y:value>>>y
+          if(width===4){
+            carry=!!((value>>>(group===4?32-y:y-1))&1)
+            if(y===1)overflow=group===4?(result<0)!==carry:!!(value>>>31)
+            flags(result)
+          }
+          set(x,result)
+        }
         break
+      case 0x1ab: { // BTS addresses a bit string using a signed bit index.
+        const ref=addr()
+        if(ref>=0||width!==4)throw Error("expected a memory bit string")
+        const index=get(reg,4)|0,at=~ref+4*(index>>5)
+        if(at<0||at+4>ram.length)throw Error("invalid bit address")
+        const before=get(~at),bit=1<<(index&31)
+        carry=(before&bit)!==0
+        set(~at,before|bit)
+        break
+      }
       case 0x1bc: // BSF, low nonzero bit of the first decimal digit.
         if(width!==4)throw Error("unsupported BSF width")
         x=get(addr());zero=x===0
@@ -478,9 +625,11 @@ export function runX64(m) {
       case 0x1af:case 0x6b:case 0x69:
         x=addr()
         y=op===0x1af?get(reg):op===0x6b?s8():s32()
-        v=width===8 ? get(x)*y : Math.imul(get(x),y)
-        if(!Number.isSafeInteger(v))throw Error("imprecise IMUL")
-        set(reg,v)
+        if(width===8) {
+          const product=BigInt.asIntN(64,BigInt(get(x)))*BigInt.asIntN(64,BigInt(y))
+          carry=overflow=product!==BigInt.asIntN(64,product)
+          set(reg,word64(product))
+        } else set(reg,Math.imul(get(x),y))
         break
       case 0x68:push(s32());break
       case 0x6a:push(s8());break

@@ -149,10 +149,10 @@ adjacentMatch(at,cur) = {
 }
 // Select min and max together. Rotate the freed register after each
 // exchange. The same schedule is valid for one row or a vector of rows.
-adjacentSort(n,down:bool,lanes) = {
+adjacentSort(n,down:bool,lanes,spare) = {
     map = 24768;
     cmp = { down => 0x2000; 0x9000; };
-    temp := { lanes == 0 => 12; lanes == 8 => n+1; 31; };
+    temp := spare;
     limit = { lanes == 4 => 0x6ea0_6400; 0x6e20_6400; };
     lowOp = { down => 0xde; 0xda; };
     highOp = { down => 0xda; 0xde; };
@@ -194,7 +194,7 @@ adjacentSort(n,down:bool,lanes) = {
             }
         }
     }
-    0;
+    temp;
 }
 // A short sequence of shrinking passes can keep every element live.
 // W0..W11 hold data, W12 is free for the next selected minimum, and
@@ -214,7 +214,7 @@ adjacentRegs(n,owner,base,down:bool) = {
         do word32(0x3940_0200 + word + j*1025);
         mem[map+j] -> j;
     }
-    do adjacentSort(n,down,0);
+    do adjacentSort(n,down,0,12);
     each j < n+1 { do word32(0x3900_0200 + word + j*1024 + mem[map+j]); }
     0;
 }
@@ -267,6 +267,94 @@ adjacentNest(at,cur) = {
     do adjacentRegs(operand(at-20),(plan & 63)-1,plan >> 8,(plan & 64) != 0);
     true;
 }
+// Keep V8..V15 intact. The two disjoint banks contain twelve vectors
+// each. V31 is free during the permutations and a temporary during sort.
+adjacentBank(i,high:bool) = {
+    high => 19+i;
+    i < 8 => i;
+    i < 11 => 8+i;
+    31;
+}
+adjacentPair(a,b,x,y,zip:bool) = {
+    code = { zip => 0x4e00_3800; 0x4e00_1800; };
+    op = code+x*32+y*65536;
+    do word32(op+a);
+    word32(op+0x4000+b);
+}
+// Transpose consecutive blocks before sorting, then invert the
+// permutation using the actual register assignment after the network.
+adjacentBlocks(width,store:bool,free) = {
+    map = 24768;
+    transferCode = { store => 0x4c9f_0120; 0x4cdf_0200; };
+    width == 10 => {
+        // A ten-byte row has no structure load. Interleave the first
+        // and second half of 160 consecutive bytes four times. Each
+        // ZIP moves one more row-index bit into the lane number.
+        when !store {
+            do word32(transferCode+0x2013); do word32(transferCode+0x2017);
+            do word32(transferCode+0xa01b);
+        }
+        each pass < 4 {
+            high = (pass & 1) == 0;
+            each i < 5 {
+                when !store {
+                    do adjacentPair(adjacentBank(i*2,!high),adjacentBank(i*2+1,!high),
+                        adjacentBank(i,high),adjacentBank(i+5,high),true);
+                }
+                when store {
+                    x = { pass == 0 => mem[map+2*i]; adjacentBank(2*i,high); };
+                    y = { pass == 0 => mem[map+2*i+1]; adjacentBank(2*i+1,high); };
+                    do adjacentPair(adjacentBank(i,!high),adjacentBank(i+5,!high),x,y,false);
+                }
+            }
+        }
+        when store {
+            do word32(transferCode+0x2013); do word32(transferCode+0x2017);
+            do word32(transferCode+0xa01b);
+        }
+        0;
+    }
+    // Structure loads split groups of three or four columns. UZP
+    // separates each pair of interleaved columns, ZIP rejoins them.
+    span = { width == 8 => 4; 3; };
+    memory = { width == 8 => transferCode; transferCode+0x4000; };
+    when !store {
+        each i < width/span { do word32(memory+adjacentBank(i*span,width == 12)); }
+    }
+    when width == 12 {
+        when store and free != 31 {
+            do word32(0x4ebf_1fe0+free);
+            each col < 12 { when mem[map+col] == 31 { mem[map+col] -> free; } }
+        }
+        when !store {
+            each half < 2 {
+                each i < 3 {
+                    j = 6*half+i;
+                    do adjacentPair(adjacentBank(j,false),adjacentBank(j+3,false),19+j,22+j,false);
+                }
+            }
+        }
+    }
+    halfSize = width >> 1;
+    each i < halfSize {
+        a = adjacentBank(i,false);
+        b = adjacentBank(i+halfSize,false);
+        when !store { do adjacentPair(19+i,19+i+halfSize,a,b,false); }
+        when store { do adjacentPair(a,b,mem[map+i],mem[map+i+halfSize],true); }
+    }
+    when store and width == 12 {
+        each half < 2 {
+            each i < 3 {
+                j = 6*half+i;
+                do adjacentPair(19+j,22+j,adjacentBank(j,false),adjacentBank(j+3,false),true);
+            }
+        }
+    }
+    when store {
+        each i < width/span { do word32(memory+adjacentBank(i*span,width == 12)); }
+    }
+    0;
+}
 // Each row occupies one lane of each column vector. The post-index
 // advances exactly the number of elements accessed, never past the row.
 // Vector registers V8..V15 are preserved on every host.
@@ -297,10 +385,15 @@ adjacentColumns(width,lanes,store:bool) = {
 // 16-bit lanes. Keep the high byte clear until the final interleave.
 // An odd last column uses the high byte of the last *in-row* pair.
 adjacentSse(code,dst,src) = {
-    do byte8(0x66);
+    // Register MOVAPS, ANDPS, ANDNPS, ORPS and XORPS operate on
+    // all 128 bits and do not require the integer SIMD prefix.
+    op = { code == 0x6f => 0x28; code == 0xdb => 0x54;
+           code == 0xdf => 0x55; code == 0xeb => 0x56;
+           code == 0xef => 0x57; code; };
+    when op == code { do byte8(0x66); }
     ext = ((dst >> 3) << 2) + (src >> 3);
     when ext != 0 { do byte8(0x40+ext); }
-    do word16(0x0f+code*256);
+    do word16(0x0f+op*256);
     byte8(0xc0+(dst & 7)*8+(src & 7));
 }
 adjacentShiftX(dst,left:bool) = {
@@ -308,17 +401,20 @@ adjacentShiftX(dst,left:bool) = {
     do adjacentSse(0x71,field,dst);
     byte8(8);
 }
-adjacentSaveX(width,save:bool) = {
-    !isWindows() or width <= 4 => 0;
-    // Only XMM6 through the mask register require preservation on Win64.
-    n = width-4;
+adjacentSaveX(last,save:bool) = {
+    !isWindows() or last < 6 => 0;
+    // Preserve XMM6 through the last vector used on Win64.
+    n = last-5;
     when save { do word16(0x8148); do byte8(0xec); do word32(n*16); }
     op = { save => 0x7f0f; 0x6f0f; };
     each i < n {
         do byte8(0xf3);
         when i >= 2 { do byte8(0x44); }
-        do word16(op); do byte8(0x44+((i+6) & 7)*8);
-        do byte8(0x24); do byte8(i*16);
+        displacement = { i < 8 => 0x44; 0x84; };
+        do word16(op); do byte8(displacement+((i+6) & 7)*8);
+        do byte8(0x24);
+        when i < 8 { do byte8(i*16); }
+        when i >= 8 { do word32(i*16); }
     }
     when !save { do word16(0x8148); do byte8(0xc4); do word32(n*16); }
     0;
@@ -331,7 +427,8 @@ adjacentSaveX(width,save:bool) = {
 adjacentZipX(op,a,b,temp) = {
     do adjacentSse(0x6f,temp,a);
     do adjacentSse(op,a,b);
-    adjacentSse(op+8,temp,b);
+    high = { op == 0x6c => 0x6d; op+8; };
+    adjacentSse(high,temp,b);
 }
 adjacentSquareX(width,store:bool) = {
     map = 24768;
@@ -368,10 +465,117 @@ adjacentSquareX(width,store:bool) = {
     }
     0;
 }
+// SSE2 can transpose sixteen rows without a gather. Rotate one
+// spare register across the pairs. Each output of PUNPCKLBW/HBW
+// replaces a source, and the released high operand becomes scratch.
+adjacentHalfX(start,span,op,spare) = {
+    map = 24768+start;
+    temp := spare;
+    each i < span {
+        a = mem[map+i];
+        b = mem[map+i+span];
+        do adjacentZipX(op,a,b,temp);
+        mem[map+12+2*i] -> a;
+        mem[map+13+2*i] -> temp;
+        temp -> b;
+    }
+    each i < 2*span { mem[map+i] -> mem[map+12+i]; }
+    temp;
+}
+// RDI points halfway through the block so all sixteen rows fit
+// signed byte displacements, even for twelve-column rows.
+adjacentMemoryX(op,reg,offset) = {
+    when reg >= 8 { do byte8(0x44); }
+    do word16(op); do byte8(0x47+(reg & 7)*8);
+    byte8(offset & 255);
+}
+adjacentGroupX(width,first,parts,spare) = {
+    map = 24768+first;
+    temp := spare;
+    each level < 3 {
+        span = 1 << level;
+        when span < parts {
+            each piece < parts/(span*2) {
+                freed = adjacentHalfX(first+piece*span*2,span,0x60+level,temp);
+                temp -> freed;
+            }
+        }
+    }
+    each i < parts {
+        reg = mem[map+i];
+        pos = (i*16/parts)*width+first -% width*8;
+        when width == parts {
+            do byte8(0xf3); do adjacentMemoryX(0x7f0f,reg,pos);
+        }
+        when width != parts and parts == 8 {
+            do adjacentMemoryX(0x130f,reg,pos);
+            do adjacentMemoryX(0x170f,reg,pos +% width);
+        }
+        when parts == 4 {
+            each j < 4 {
+                when j != 0 { do adjacentSse(0x73,3,reg); do byte8(4); }
+                do byte8(0x66); do adjacentMemoryX(0x7e0f,reg,pos +% j*width);
+            }
+        }
+        when parts == 2 {
+            each j < 8 {
+                do adjacentSse(0xc5,0,reg); do byte8(j);
+                do word16(0x8966); do byte8(0x47); do byte8((pos +% j*width) & 255);
+            }
+        }
+    }
+    temp;
+}
+adjacentBlocksX(plan,cur,width,count,privateSlots:bool) = {
+    map = 24768;
+    do adjacentSaveX(width,true);
+    do word16(0x8d49); do byte8(0xbf); do word32(bufferBase((plan & 63)-1)+width*8);
+    do byte8(0xb9); do word32(count/16);
+    begin = position();
+    each i < width {
+        mem[map+i] -> i;
+        do byte8(0xf3); do adjacentMemoryX(0x6f0f,i,i*16 -% width*8);
+    }
+    temp := width;
+    each pass < 4 {
+        freed = adjacentHalfX(0,width/2,0x60,temp);
+        temp -> freed;
+    }
+    scratch = adjacentSort(width-1,(plan & 64) != 0,8,temp);
+    temp -> scratch;
+    // Interleave whole powers of two. Each store writes only the
+    // selected columns, including the final two-byte row suffix.
+    each p < 3 {
+        parts = 8 >> p;
+        when (width & parts) != 0 {
+            // Skip the larger blocks which have already been stored.
+            first = width & (0 -% (2*parts));
+            freed = adjacentGroupX(width,first,parts,temp);
+            temp -> freed;
+        }
+    }
+    do word16(0x8148); do byte8(0xc7); do word32(16*width);
+    do word16(0xe983); do byte8(1);
+    do word16(0x870f); do word32(begin -% position() -% 4);
+    when count%16 != 0 {
+        do word16(0x0c72);
+        do word16(0x8148); do byte8(0xef); do word32((16-count%16)*width);
+        do byte8(0xe9); do word32(begin -% position() -% 4);
+    }
+    do adjacentSaveX(width,false);
+    when !privateSlots {
+        do byte8(0xb8); do word32(count);
+        do xLocal(0x89,0,cur-1); do xLocal(0x89,0,cur);
+        do byte8(0xb8); do word32((count-1)*width);
+        do xLocal(0x89,0,cur+1);
+    }
+    true;
+}
 adjacentVectorX(plan,cur,width,count,privateSlots:bool) = {
     owner = (plan & 63)-1;
     count < 16 or stride(owner) != 1 => false;
-    do adjacentSaveX(width,true);
+    width >= 6 and (width & 1) == 0 => adjacentBlocksX(plan,cur,width,count,privateSlots);
+    do adjacentSaveX(width+1,true);
     do word16(0x8d49); do byte8(0xbf); do word32(bufferBase(owner));
     do byte8(0xb9); do word32(count >> 3);
     mask = width+1;
@@ -405,7 +609,7 @@ adjacentVectorX(plan,cur,width,count,privateSlots:bool) = {
         }
         when square { do adjacentSse(0x67,col,col); }
     }
-    do adjacentSort(width-1,(plan & 64) != 0,8);
+    do adjacentSort(width-1,(plan & 64) != 0,8,width);
     when square { do adjacentSquareX(width,true); }
     each pair in first..(width+1)/2 {
         col = pair*2;
@@ -435,7 +639,7 @@ adjacentVectorX(plan,cur,width,count,privateSlots:bool) = {
         do word32(0x00ef_8348+(8-count%8)*width*0x0100_0000);
         do byte8(0xe9); do word32(loopAt -% position() -% 4);
     }
-    do adjacentSaveX(width,false);
+    do adjacentSaveX(width+1,false);
     when !privateSlots {
         do byte8(0xb8); do word32(count);
         do xLocal(0x89,0,cur-1); do xLocal(0x89,0,cur);
@@ -464,17 +668,22 @@ adjacentVector(head,cur,arm:bool) = {
     do armLiteral(10,count/lanes);
     loopAt = position();
     do word32(0xaa10_03e9); // Preserve the first address for the stores.
-    do adjacentColumns(width,lanes,false);
+    blocks = lanes == 16 and width >= 6 and (width & 1) == 0;
+    when blocks { do adjacentBlocks(width,false,31); }
+    when !blocks { do adjacentColumns(width,lanes,false); }
     map = 24768;
     each j < width { mem[map+j] -> 19+j; }
-    do adjacentSort(width-1,(plan & 64) != 0,lanes);
-    // Last write may use V19. Do it after all other sources are consumed.
-    each j < width {
-        reg = mem[map+j];
-        dest = { j < 8 => j; 8+j; };
-        do word32(0x4ea0_1c00+reg*65568+dest);
+    free = adjacentSort(width-1,(plan & 64) != 0,lanes,31);
+    when blocks { do adjacentBlocks(width,true,free); }
+    when !blocks {
+        // Last write may use V19, after all other sources are consumed.
+        each j < width {
+            reg = mem[map+j];
+            dest = { j < 8 => j; 8+j; };
+            do word32(0x4ea0_1c00+reg*65568+dest);
+        }
+        do adjacentColumns(width,lanes,true);
     }
-    do adjacentColumns(width,lanes,true);
     do word32(0x7100_054a);
     do word32(0x5500_0008 - (position()-loopAt)*8);
     when count%lanes != 0 {

@@ -1,0 +1,216 @@
+// In a one-shot parse larger than 1 MiB the session directory exists
+// but has no prior image to patch. Borrow 1,440 bytes in that area.
+// Four exact update spellings and four single-argument methods fit.
+// Source offsets are valid for the current lexical suite only.
+module Reuse {
+    bindings = 4;
+    words = 8;
+    wordRows = 12;
+    arguments = 64;
+    owner = 68;
+    // The current, normally parsed decimal index, before offsetIndex.
+    digits = 72;
+    instruction = 76;
+    bufferId = 80;
+    argumentRows = 96;
+    capacity = 4;
+    header = 32;
+    codeBytes = 300;
+    value = header + codeBytes;
+    stride = value + 4;
+}
+
+resetWordSuite(cache) = {
+    mem[cache+Reuse.bindings:le32] -> live();
+    mem[cache+Reuse.words:le32] -> 0;
+    mem[cache+Reuse.arguments:le32] -> 0;
+    0;
+}
+openWordSuite() = {
+    directory() == 0 or mem[204] != 0 => 0;
+    cache = directory()+Layout.patchStart;
+    mem[cache+Reuse.owner:le32] -> 0;
+    methodOwner() != 0 or activeTemplate() != 0 or mem[8560] != 0
+        or target() == 'D' or target() == 'Q' or mem[208:le32] != 0 => 0;
+    mem[cache+Reuse.owner:le32] -> functionName();
+    do resetWordSuite(cache);
+    cache;
+}
+closeWordSuite(cache) = {
+    // A child suite invalidates the parent's entries too. Returning
+    // to the same local count does not prove the names still match.
+    mem[cache+Reuse.words:le32] -> 0;
+    mem[cache+Reuse.owner:le32] -> 0;
+    0;
+}
+
+// Compare two validated slices of at least four bytes.
+sameUpdate(first,at,n) = {
+    mem[first:le32] != mem[at:le32] => false;
+    tail = n-%4;
+    mem[first+%tail:le32] != mem[at+%tail:le32] => false;
+    n <= 8 => true;
+    mem[first+%4:le32] != mem[at+%4:le32] => false;
+    n <= 12 => true;
+    mem[first+%8:le32] != mem[at+%8:le32] => false;
+    n <= 16 => true;
+    mem[first+%12:le32] != mem[at+%12:le32] => false;
+    n <= 20 => true;
+    mem[first+%16:le32] != mem[at+%16:le32] => false;
+    n <= 24 => true;
+    each i in 5..(n-%1)>>2 {
+        mem[first+%4*%i:le32] != mem[at+%4*%i:le32] => false;
+    }
+    true;
+}
+// Argument row, all u32. The two source slices include the '[' and ']'
+// delimiters. The only replacement is the immediate of the indexed read.
+//  0 member, 4 prefix start, 8 length, 12 suffix start, 16 length
+// 20 code bytes, 24 index instruction offset, 28 buffer binding
+// 32..331 unmodified instructions, 332 decimal accumulator
+// A pure method argument may vary in one direct decimal subscript.
+// Keep its checked read in the instruction stream. Matching the prefix
+// and suffix including both delimiters proves that only the digits
+// changed. Do not specialize views, lists, calls or control flow.
+rememberArgument(cache,member,first,start) = {
+    count = mem[cache+Reuse.arguments:le32];
+    end = mem[224:le32];
+    digits = mem[cache+Reuse.digits:le32];
+    at = mem[cache+Reuse.instruction:le32];
+    here() < start => 0;
+    width = here() - start;
+    count >= Reuse.capacity or end <= first or end-first > 160 or width > Reuse.codeBytes
+        or mem[first] != '(' or mem[end-1] != ')' or digits < first+4 or digits >= end
+        or at < start or at+10 > here() or opcode(at) != 105 or opcode(at+5) != 108 => 0;
+    owner = mem[cache+Reuse.bufferId:le32];
+    region = operand(at+5);
+    kind(owner) != 4 or region != bufferOwner(owner) or region >= 32 or isList(region)
+        or elementType(region) != 0 => 0;
+    last [p=digits] = { isDigit(mem[p]) => next p+1; p; };
+    mem[last] != ']' or last-digits > 9 or last == digits => 0;
+    // Only one subscript can appear and no identifier can call a
+    // function. Comments, strings, qualified names and line breaks miss.
+    word := false;
+    each p in first..end {
+        c = mem[p];
+        letter = mem[40960+%c] > 1;
+        c == '(' and word or c == '[' and p+1 != digits or c == ']' and p != last => 0;
+        !letter and c != ' ' and c != 9 and c != '(' and c != ')' and c != '[' and c != ']'
+            and c != '-' and c != '+' and c != '%' and c != '^' and c != '*' and c != '&' and c != '|' => 0;
+        when c != ' ' and c != 9 { word -> letter; }
+    }
+    each j < width/5 {
+        pos = start+5*j;
+        op = opcode(pos);
+        op != 103 and op != 105 and op != 43 and op != 45 and op != 42
+            and op != 38 and op != 94 and op != 124 and pos != at+5 => 0;
+    }
+    item = cache+Reuse.argumentRows+count*Reuse.stride;
+    mem[item:le32] -> member;
+    mem[item+4:le32] -> first;
+    mem[item+8:le32] -> digits-first;
+    mem[item+12:le32] -> last;
+    mem[item+16:le32] -> end-last;
+    mem[item+20:le32] -> width;
+    mem[item+24:le32] -> at-start;
+    mem[item+28:le32] -> owner;
+    copy mem[Layout.instructions+start..Layout.instructions+here()] into mem[item+Reuse.header];
+    mem[cache+Reuse.arguments:le32] -> count+1;
+    0;
+}
+argumentMatches(item,first,start) = {
+    prefix = mem[item+8:le32];
+    length = mem[item+16:le32];
+    begin = first+prefix;
+    begin+length >= sourceEnd() or !sameUpdate(mem[item+4:le32],first,prefix) => false;
+    digit = mem[begin] -% '0';
+    digit > 9 => false;
+    end [p=begin+%1,n=digit] = {
+        d = mem[p] -% '0';
+        d < 10 and p-%begin < 9 => next p+%1,n*%10+%d;
+        mem[item+Reuse.value:le32] -> n;
+        p;
+    };
+    end+length > sourceEnd() => false;
+    tail = mem[item+12:le32];
+    when length >= 4 { !sameUpdate(tail,end,length) => false; }
+    when length < 4 { each i < length { mem[tail+i] != mem[end+i] => false; } }
+    owner = mem[item+28:le32];
+    kind(owner) != 4 => false;
+    do checkView(owner);
+    width = mem[item+20:le32];
+    copy mem[item+Reuse.header..item+Reuse.header+width] into mem[Layout.instructions+start];
+    do fix(start+mem[item+24:le32],mem[item+Reuse.value:le32]);
+    mem[152:le32] -> start+width;
+    mem[128:le32] -> end+length;
+    mem[144:le32] -> ')';
+    do advance();
+    true;
+}
+methodArguments(member,signature,skip) = {
+    // Only the first participant in an edit, before any proposal can
+    // introduce an alias. The callee still passes through invoke.
+    cache = directory()+Layout.patchStart;
+    mem[cache+Reuse.owner:le32] != functionName() or mem[cache+Reuse.bindings:le32] != live()
+        or (signature & 255) != skip+1 or argumentExpected(signature,skip) != 1
+        or ruleEnd() != mem[1276:le32] >> 8 or mem[1176:le32] != 0
+        or here()+16384 > mem[8408:le32] => argumentsFrom(signature,skip);
+    first = cursor();
+    start = here();
+    count = mem[cache+Reuse.arguments:le32];
+    each i < count {
+        item = cache+Reuse.argumentRows+i*Reuse.stride;
+        mem[item:le32] == member and argumentMatches(item,first,start) => skip+1;
+    }
+    mem[cache+Reuse.digits:le32] -> 0;
+    n = argumentsFrom(signature,skip);
+    when n == skip+1 and mem[cache+Reuse.digits:le32] != 0 {
+        do rememberArgument(cache,member,first,start);
+    }
+    n;
+}
+
+// Update rows hold a source position, spelling length and operation.
+wordUpdates(cache,id) = {
+    cache == 0 or kind(id) != 1 or slot(id) > 128 or flags(id) == 0
+        or mem[8676:le32] != 0 or mem[1176:le32] != 0 or here()+16384 > mem[8408:le32] => 0;
+    cache;
+}
+repeatedWord(cache,first) = {
+    count = mem[cache+Reuse.words:le32];
+    each i < count {
+        item = cache+%Reuse.wordRows+%i*%12;
+        width = mem[item+%4:le32];
+        first+%width <= sourceEnd() and sameUpdate(mem[item:le32],first,width) => {
+            code = mem[item+8:le32];
+            mem[128:le32] -> first+width;
+            last = mem[first+width-1];
+            mem[144:le32] -> last;
+            last == ';' => code;
+            code + 65536;
+        }
+    }
+    0;
+}
+saveWord(cache,first,start,index,end) = {
+    count = mem[cache+Reuse.words:le32];
+    count >= Reuse.capacity or here() != start+15 or opcode(start) != 103
+        or operand(start) != index or opcode(start+5) != 103 or operand(start+5) == index => 0;
+    op = opcode(start+10);
+    op != 43 and op != 45 and op != 42 and op != 38 and op != 94 and op != 124 => 0;
+    end < first => 0;
+    n = end-first;
+    n < 5 or n > 128 => 0;
+    each i < n-1 {
+        c = mem[first+%i];
+        mem[40960+%c] <= 1 and c != ' ' and c != 9 and c != '(' and c != ')' and c != '.'
+            and c != '-' and c != '>' and c != '+' and c != '%' and c != '^'
+            and c != '*' and c != '&' and c != '|' => 0;
+    }
+    item = cache+Reuse.wordRows+count*12;
+    mem[item:le32] -> first;
+    mem[item+4:le32] -> n;
+    mem[item+8:le32] -> operand(start+5) | (op << 8);
+    mem[cache+Reuse.words:le32] -> count+1;
+    0;
+}

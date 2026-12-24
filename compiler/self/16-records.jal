@@ -105,6 +105,16 @@ noteLayout(type) = {
     }
     0;
 }
+// A bound, concrete receiver is a contiguous span of slots. A
+// zero-argument pure projection needs just one of them. Keep the
+// original full call for computed receivers, roles and transitions.
+receiverSlots(id,type) = {
+    each i < flags(type) {
+        index = { slot(id) > 128 => slot(id) - i; slot(id) + i; };
+        do emit(103, index);
+    }
+    type;
+}
 recordRead(id) = {
     do noteLayout(kind(id));
     do advance();
@@ -114,11 +124,8 @@ recordRead(id) = {
         field >> 8;
     }
     type = kind(id);
-    each i < flags(type) {
-        index = { slot(id) > 128 => slot(id) - i; slot(id) + i; };
-        do emit(103, index);
-    }
-    type;
+    token() == '.' and kind(type) == 18 => readBoundObject(id,type);
+    receiverSlots(id,type);
 }
 storeWords(first, type) = {
     count = wordCount(type);

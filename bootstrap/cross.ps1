@@ -5,8 +5,9 @@ $program = [IO.File]::ReadAllBytes($Compiler)
 $machine = Join-Path $Root 'bin\j0-self.exe'
 $tags = [ordered]@{ 'macos-arm64'='m'; 'macos-x64'='d'; 'linux-x64'='l'; 'linux-arm64'='a'; 'windows-x64'='w'; 'windows-arm64'='v' }
 foreach ($target in $tags.Keys) {
-    $image = Invoke-JaliumCompiler $text $tags[$target]
-    $expected = Invoke-JaliumProcess $machine $program $text $tags[$target]
+    $releaseTag = 'R' + $tags[$target]
+    $image = Invoke-JaliumCompiler $text $releaseTag
+    $expected = Invoke-JaliumProcess $machine $program $text $releaseTag
     if ((Get-JaliumDigest $image) -ne (Get-JaliumDigest $expected)) {
         throw "Seed mismatch for $target"
     }

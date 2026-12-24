@@ -1703,7 +1703,7 @@ globalWrite() = {
     0;
 }
 
-statement(ctx, depth) = {
+statement(ctx, depth, scope) = {
     when target()=='Q' { do qContext(0); }
     qHole() => qComplete(0);
     id = token();
@@ -1727,7 +1727,7 @@ statement(ctx, depth) = {
     c == '-' and suffix == '>' => {
         kind(id) == 4 => replaceLine(ctx, depth);
         kind(id) == 22 => globalWrite();
-        do changeValues();
+        do changeValues(scope);
         0;
     }
     when c == '[' {
@@ -1780,6 +1780,7 @@ suite(ctx, depth, actions) = {
     mem[300:le32] -> 0;
     do enter();
     token() != '{' => failOpenBrace();
+    scope = openWordSuite();
     pendingBase = ruleEnd();
     base = live();
     do advance();
@@ -1787,9 +1788,11 @@ suite(ctx, depth, actions) = {
         done == 1 or token() == '}' => done;
         token() == 256 => failCloseBrace();
         token() == ';' => failEmptyStmt();
-        next statement(ctx, depth);
+        when scope != 0 and mem[scope+Reuse.bindings:le32] != live() { do resetWordSuite(scope); }
+        next statement(ctx, depth, scope);
     };
     mem[300:le32] -> 0;
+    when scope != 0 { do closeWordSuite(scope); }
     end != 0 and actions != 0 => failActionValue();
     end == 0 and actions == 0 => failNoAnswer();
     token() == 256 => failCloseBrace();

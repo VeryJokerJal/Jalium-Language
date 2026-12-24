@@ -1,3 +1,48 @@
+// A constructor or pair selector that returns (payload, min(key,n))
+// can copy the payload once and clamp the tag with an unsigned select.
+// Prove every arm, the fallback, both field positions and the exact
+// function boundary before removing any of the branches.
+roleArmConstructor(frame) = {
+    frame+55 > here() or frame == entry() => false;
+    tag = operand(frame+5);
+    slotNo = { opcode(frame+25) == 103 => 1; 0; };
+    value = operand(frame+30-slotNo*5);
+    tag < 129 or tag > 130 or value < 129 or value > 130 => false;
+    limit [p=frame+5,i=0] = {
+        p+15 > here() or i > 255 => 0;
+        branch = p+35 <= here() and scanOp(p,0,103,tag) and scanOp(p,1,105,i)
+            and scanOp(p,2,1,0) and opcode(p+15) == 90;
+        start = { branch => p+20; p; };
+        !scanOp(start,slotNo,105,i) or !scanOp(start,1-slotNo,103,value)
+            or !scanOp(start,2,82,258) => 0;
+        branch and (operand(p+15) & 0x7fff_ffff) != p+35 => 0;
+        branch => next p+35,i+1;
+        p+15 < here() and opcode(p+15) != 70 => 0;
+        i;
+    };
+    limit == 0 => false;
+    when isArm() {
+        key = tag-118;
+        dst = 3+slotNo;
+        do word32(0x2a00_03e0+(value-118)*65536+4-slotNo);
+        do armLiteral(dst,limit);
+        do word32(0x6b00_001f+dst*65536+key*32);
+        do word32(0x1a80_3000+dst*65537+key*32);
+        do word32(0xd65f_03c0);
+    }
+    when !isArm() {
+        key = xParam(tag-129);
+        dst = 2*slotNo;
+        do xRegPair(0x8b,2-dst,xParam(value-129));
+        do byte8(0xb8+dst); do word32(limit);
+        do xRegPair(0x3b,key,dst);
+        do byte8(0x0f); do xRegPair(0x42,dst,key);
+        do byte8(0xc3);
+    }
+    do combine(7*limit+3);
+    true;
+}
+
 // A closed role returning one word can dispatch without an indirect
 // branch. Verify every branch and every concrete method first. Only
 // total, effect-free word expressions may run for an inactive variant.
@@ -200,7 +245,11 @@ roleArmChoose(n,tag) [strideSize = 1] = {
         do fpPut(0x1a80_3040);
         0;
     }
-    each i < n {
+    // Finish the unsigned default pair first. The remaining pairs
+    // can share a single flag producer, with the multiply selected last.
+    rotate = strideSize == 1 and n > 4 and (n & 1) == 0;
+    each j < n {
+        i = { !rotate => j; j < 2 => j+n-2; j-2; };
         when i % (strideSize * 2) == 0 and i + strideSize < n {
             left = roleRegister(i);
             right = roleRegister(i + strideSize);
@@ -244,8 +293,17 @@ roleArmPlan(frame,shape) = {
         codeAt = mem[DoubleFrame.code:le32];
         method >= frame or opcode(method) != 70 or operand(method) != inputs * 256
             or !roleArmValue(call,inputs,count,roleRegister(i),method) => 0;
+        // Keep a single-instruction first method for a repeated
+        // receiver. Capture it before scheduling other candidates.
+        when i == 0 and mem[DoubleFrame.stack+39] != 0 {
+            candidate = {
+                mem[DoubleFrame.code:le32] == first+4 => mem[first:le32];
+                0;
+            };
+            mem[DoubleFrame.stack+44:le32] -> candidate;
+        }
         do roleArmSchedule(first,codeAt,i);
-        branch and operand(at + 15) != call + 10 => 0;
+        branch and (operand(at + 15) & 0x7fff_ffff) != call + 10 => 0;
         branch => next call + 10,i + 1;
         i == 0 or (call + 10 < here() and opcode(call + 10) != 70) => 0;
         mem[DoubleFrame.count:le32] -> i + 1;

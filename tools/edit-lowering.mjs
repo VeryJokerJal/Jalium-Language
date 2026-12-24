@@ -48,7 +48,7 @@ for(let pc=10;pc<code.length;pc+=5) {
 // These helpers share word arithmetic, but the seed uses a different
 // scratch layout and clobbers named J0 registers. The seed shares frame
 // storage between non-overlapping helpers in the newer planners.
-const select=/^fixedEndRange$|^joinRecordReads$|^walk(Sum|Accumulate|Loop|Series|Plan)$|^residue(Prefix|Operand|Count|Guard|Series)$|^armDiv(Words|Test|Const)$|^scan(DigitWindow|Op|End|Nine|Pairs|Final|Parse|Width|Widths|Bias|Format|Leaf|CountVectors|Count|Loop|PairSlots|RangeVectors|Ranges|Equal|Return|Fold|Clear)$|^pairAdd|^roleArm|^roleRegister$|^roleWord$|^treeSum|^fp[A-Z]|^wideInt[A-Z]|^finite[A-Z]|^adjacent[A-Z]|^(eachOutput|eachOutputSimple|selectStatus|fixedArgs|armProductArg|armProductSum|checkedLeaf|extentClosed|extentLimit|inputHead|seriesTriangle|polynomialSeries|fixedSeries|checkedSeries|affineLoop|affineSeries|affineFixed|affineArm|affineX|affineInputs)$|^(chain|armChain|flow|armFlow|xFlow|armPin|xPin|armSum)|^(foldedCall|fullyFolded|editPrimitive|editPrimitiveEnd|armDeadReceiver|following|armOpBits|integerOverflow|armLawPlan|armLawReg|regOperation|inlineOperator|checkedOperator|wordOperator|simpleOperator|nativeGuard|developmentGuards|fix|nativeUpdate|nativeModify|comparison|armLogic)$/
+const select=/^accessLimit$|^fixedEndRange$|^joinRecordReads$|^walk(Sum|Accumulate|Loop|Series|Plan)$|^residue(Prefix|Operand|Count|Guard|Series)$|^armDiv(Words|Test|Const)$|^scan(DigitWindow|Op|End|Nine|Pairs|Final|Parse|Width|Widths|Bias|Format|Leaf|CountVectors|Count|Loop|PairSlots|RangeVectors|Ranges|Equal|Return|Fold|Clear)$|^pairAdd|^roleArm|^roleRegister$|^roleWord$|^treeSum|^fp[A-Z]|^wideInt[A-Z]|^finite[A-Z]|^armSplatByte$|^adjacent[A-Z]|^(eachOutput|eachOutputSimple|selectStatus|fixedArgs|armProductArg|armProductSum|checkedLeaf|extentClosed|extentLimit|inputHead|seriesTriangle|polynomialSeries|fixedSeries|checkedSeries|affineLoop|affineSeries|affineFixed|affineArm|affineX|affineInputs)$|^(chain|armChain|flow|armFlow|xFlow|armPin|xPin|armSum)|^(foldedCall|fullyFolded|editPrimitive|editPrimitiveEnd|armDeadReceiver|following|armOpBits|integerOverflow|armLawPlan|armLawReg|regOperation|inlineOperator|checkedOperator|wordOperator|simpleOperator|nativeGuard|developmentGuards|fix|nativeUpdate|nativeModify|comparison|armLogic)$/
 const adapters={
   // The front end uses relative JIR offsets. Both emitters return the
   // instruction address preceding the append. R is the J0 instruction cursor.
@@ -70,17 +70,17 @@ const adapters={
   armFailureReturn:"&arm_failure_return '0",xFailureReturn:"'\\A &x_failure_return '0",
   armReturn:"'A &arm_return '0",armEntryReg:"&arm_entry_reg",armStepBits:"'8604: &arm_step_bits '0",
   armShiftBits:"'AZ '8604: &arm_shift_bits '0",
-  entry:"'4194305@",here:"'r",labelBase:"'65536",position:"'p",
+  entry:"'4194305@",here:"'r",labelBase:"'65536",position:"'p",seek:"'?P",
   byte8:"&byte8 '0",word16:"&word16 '0",word32:"&word32 '0",image32:"'\\:0",combine:"&combine '0",
   knownAddress:"'AZY &known_address",armFixed:"'XYZ &arm_fixed '0",
   // nativeUpdate only emits xTrap for ADD and SUB with unsigned carry (2).
   // The seed selects this condition from the synthesized arithmetic opcode.
   xResidueZero:"'70 '4 &x_trap '0",
   xBoundsTrap:"'71 '3 &x_trap '0",xZeroTrap:"'71 '4 &x_trap '0",xNegTrap:"'71 '0 &x_trap '0",
-  armReadResult:"'1 '460: '0",
+  armReadResult:"'1 '460: '0",consumeReadResult:"'0 '460: '0",xHalt:"&x_halt '0",
   sharedIO:"'T &shared_io",armIO:"'T &arm_io '0",xTransfer:"'T &x_transfer '0",
   armTransferLoop:"'T &arm_transfer_loop '0",xTransferLoop:"'T &x_transfer_loop '0",
-  xRegImm:"'ZYX &x_reg_imm '0",xValidRange:"&x_valid_range '0",xExitTail:"&x_exit_tail '0",
+  xRegPair:"'YX &x_reg_pair '0",xRegImm:"'ZYX &x_reg_imm '0",xValidRange:"&x_valid_range '0",xExitTail:"&x_exit_tail '0",
   xFalse:"'T &x_false",xJump:"'A &x_jump '0",
   xLocal:"&x_local '0",xStep:"&x_step '0",xTrap:"', '144T '71= '[ '141T '] &x_overflow '0",xFixedField:"'\\Y &x_fixed_field '0",
   armPacked:"&arm_packed",armMask:"&arm_mask",armOffset:"&arm_offset",armBitIndex:"&arm_bit_index",
@@ -121,7 +121,7 @@ const references=new Map()
 // Assign new helpers after the existing native scratch slots. The
 // generated J0 uses these same addresses irrespective of source order.
 const helpers=[...functions].filter(([name])=>select.test(name))
-const additions=["fixedSeries","checkedSeries","armPinPair","inputHead","extentClosed","extentLimit","checkedLeaf","armProductArg","armProductSum","fixedArgs","selectStatus","seriesTriangle","polynomialSeries","xPinProduct","eachOutput","eachOutputSimple","fpCompare","fpArmFalse","fpArmOp","fpArm","fpXLoad","fpX","fpWLocal","fpWJoin","fpWasm","fpPut","fpGeneral","fpDouble","fpPair","fpInit","fpJump","fpMath","fpAssign","fpSmall","fpScalar","fpStep","fpEnd","fpLabel","fpCommit","fpLeaf","treeSumStep","treeSumCall","treeSum","treeSumGuard","chainByteItem","chainByteShift","chainByteField","chainByteReady","armChainByteSetup","armChainByteStep","armChainBytes","roleRegister","roleWord","roleArmValue","roleArmChoose","roleArmLeaf","pairAddReg","pairAddLeaf","armPinFields","armPinResult","fpMerge","scanOp","scanEnd","scanParse","scanLeaf","scanWidth","scanWidths","scanBias","scanFormat","scanCountVectors","scanCount","scanLoop","scanPairSlots","scanRanges","armDivWords","armDivConst","armDivTest","armPinRow","armPinAppendReg","armPinAppend","armPinGrowth","armPinListRead","scanEqual","scanReturn","scanFold","armPinFieldTarget","armPinLoadFields","xPinClear","scanClear","armPinShiftBits","armPinSink","armPinShift","armPinShiftCall","armPinGuard","scanNine","scanPairs","scanFinal","armPinLineSet","armPinLineCopy","armPinLineOp","armPinLines","armPinLineInit","armPinLineReg","armPinLineWrite","armPinLineLoop","armPinGatherAccess","armPinGatherOp","armPinGatherWrite","armPinGather","fpSelect","fpResolve","fpPlan","fpPackCalls","fpPackOp","fpPackArgs","fpPackRun","fpPackShape","fpPackInputs","fpPackWord","fpPackSlots","fpPackRead","fpPackBody","fpPackGuard","fpPackLoop","fpBatch","armPinRowMath","armPinRowCompare","armPinRowTests","armPinRowScan","armPinProbe","armPinWinSlot","armPinWinStack","armPinWinGet","armPinWinImm","armPinWinMath","armPinWinStore","armPinWinMemory","armPinWinPlan","armPinWinWrite","armPinWindow","armPinWinBias","armPinWinSave","armPinWinPair","armPinShiftCount","armPinWinShift","roleArmPlan","pairAddPlan","armPinWinDest","armPinWinList","armPinWinWide","armPinWinRole","armPinWinCopy","roleArmInput","fpRangeInput","fpRangeEmit","fpRange","fpImmediate","flowInvariant","flowInvariantTarget","armPinProduct","armPinChecked","armPinFacts","armPinMatchCmp","armPinMatchVectors","armPinMatches","armPinRowWord","armPinRowPlan","armPinWinRow","armPinWinIncrement","fpPackCommon","armPinWinChoice","armPinWinTest","armPinWinOutput","armPinCallRun","armPinRecord","armPinCycleSum","armPinCyclePlan","armPinCycleHead","residuePrefix","residueOperand","residueCount","residueGuard","residueSeries","armPinResidue","xPinResidue","armPinDivTerm","armPinDivTerms","armPinDivPlan","armPinDivMark","armPinDivSweep","armPinDivCovered","armPinDivComplete","armPinDivKnown","armPinDivSubtract","armPinDivQuotients","armPinDivEmit","armPinDivRange","armPinEqualPlan","armPinFindPlan","armPinFindBody","armPinFind","armPinFindCheck","armPinFindGrow","armPinFindFixed","armPinFindHashes","armPinFindLoop","armPinFindBatch","armPinFill","xPinFill","armPinExtend","xPinAppend","armPinAppendPlan","armPinDisplacePlan","armPinDisplace","armPinMapPairs","armPinWidePlan","armPinWideAddress","armPinWideLeaf","armPinTreeAppend","armPinTreePlan","armPinTreeChildren","armPinTreeSeven","armPinTree","armPinPostorder","armPinPostSum","armPinVisit","armPinSquarePlan","armPinSquareVectors","armPinSquareLoop","armPinSquares","armPinned","armPinLoop","armPinRange","armPinWin","armPinTest","armPinCompute","armPinSource","armPinAddress","armPinModify","armPinLoad","armPinOffset","armPinBase","armPinSlice","armPinClosed","armPinChoiceReg","armPinChoice","armPinLeafExpr","treeSumBinary","treeSumLinear","armPinFindFold","armPinRekeyHashes","armPinRekey","armPinWalkAdd","armPinWalkRepeat","armPinWalkHistory","armPinWalkSpan","armPinWalk","walkSum","walkAccumulate","walkLoop","walkPlan","walkSeries","armPinCycleWide","armPinCycleFlush","armPinAluImmediate","armPinStepOp","armPinRoleStep","armPinBound","armPinScale","armPinDead","armPinFeed","armPinMaybeByte","armPinFinal","scanRangeVectors","scanDigitWindow","joinRecordReads","roleArmSchedule","roleArmParity","fixedEndRange","armPinOnce","xPinOnce"]
+const additions=["fixedSeries","checkedSeries","armPinPair","inputHead","extentClosed","extentLimit","checkedLeaf","armProductArg","armProductSum","fixedArgs","selectStatus","armPinTrim","seriesTriangle","polynomialSeries","xPinProduct","eachOutput","eachOutputSimple","fpCompare","fpArmFalse","fpArmOp","fpArm","fpXLoad","fpX","fpWLocal","fpWJoin","fpWasm","fpPut","fpGeneral","fpDouble","fpPair","fpInit","fpJump","fpMath","fpAssign","fpSmall","fpScalar","fpStep","fpEnd","fpLabel","fpCommit","fpLeaf","treeSumStep","treeSumCall","treeSum","treeSumGuard","chainByteItem","chainByteShift","chainByteField","chainByteReady","armChainByteSetup","armChainByteStep","armChainBytes","roleRegister","roleWord","roleArmValue","roleArmChoose","roleArmLeaf","pairAddReg","pairAddLeaf","armPinFields","armPinResult","fpMerge","scanOp","scanEnd","scanParse","scanLeaf","scanWidth","scanWidths","scanBias","scanFormat","scanCountVectors","scanCount","scanLoop","scanPairSlots","scanRanges","armDivWords","armDivConst","armDivTest","armPinRow","armPinAppendReg","armPinAppend","armPinGrowth","armPinListRead","scanEqual","scanReturn","scanFold","armPinFieldTarget","armPinLoadFields","xPinClear","scanClear","armPinShiftBits","armPinSink","armPinShift","armPinShiftCall","armPinGuard","scanNine","scanPairs","scanFinal","armPinLineSet","armPinLineCopy","armPinLineOp","armPinLines","armPinLineInit","armPinLineReg","armPinLineWrite","armPinLineLoop","armPinGatherAccess","armPinGatherOp","armPinGatherWrite","armPinGather","fpSelect","fpResolve","fpPlan","fpPackCalls","fpPackOp","fpPackArgs","fpPackRun","fpPackShape","fpPackInputs","fpPackWord","fpPackSlots","fpPackRead","fpPackBody","fpPackGuard","fpPackLoop","fpBatch","armPinRowMath","armPinRowCompare","armPinRowTests","armPinRowScan","armPinProbe","armPinWinSlot","armPinWinStack","armPinWinGet","armPinWinImm","armPinWinMath","armPinWinStore","armPinWinMemory","armPinWinPlan","armPinWinWrite","armPinWindow","armPinWinBias","armPinWinSave","armPinWinPair","armPinShiftCount","armPinWinShift","roleArmPlan","pairAddPlan","armPinWinDest","armPinWinList","armPinWinWide","armPinWinRole","armPinWinCopy","roleArmInput","fpRangeInput","fpRangeEmit","fpRange","fpImmediate","flowInvariant","flowInvariantTarget","armPinProduct","armPinChecked","armPinFacts","armPinMatchCmp","armPinMatchVectors","armPinMatches","armPinRowWord","armPinRowPlan","armPinWinRow","armPinWinIncrement","fpPackCommon","armPinWinChoice","armPinWinTest","armPinWinOutput","armPinCallRun","armPinRecord","armPinCycleSum","armPinCyclePlan","armPinCycleHead","residuePrefix","residueOperand","residueCount","residueGuard","residueSeries","armPinResidue","xPinResidue","armPinDivTerm","armPinDivTerms","armPinDivPlan","armPinDivMark","armPinDivSweep","armPinDivCovered","armPinDivComplete","armPinDivKnown","armPinDivSubtract","armPinDivQuotients","armPinDivEmit","armPinDivRange","armPinEqualPlan","armPinFindPlan","armPinFindBody","armPinFind","armPinFindCheck","armPinFindGrow","armPinFindFixed","armPinFindHashes","armPinFindLoop","armPinFindBatch","armPinFill","xPinFill","armPinExtend","xPinAppend","armPinAppendPlan","armPinDisplacePlan","armPinDisplace","armPinMapPairs","armPinWidePlan","armPinWideAddress","armPinWideLeaf","armPinTreeAppend","armPinTreePlan","armPinTreeChildren","armPinTreeSeven","armPinTree","armPinPostorder","armPinPostSum","armPinVisit","armPinSquarePlan","armPinSquareVectors","armPinSquareLoop","armPinSquares","armPinned","armPinLoop","armPinRange","armPinWin","armPinTest","armPinCompute","armPinSource","armPinAddress","armPinModify","armPinLoad","armPinOffset","armPinBase","armPinSlice","armPinClosed","armPinChoiceReg","armPinChoice","armPinLeafExpr","treeSumBinary","treeSumLinear","armPinFindFold","armPinRekeyHashes","armPinRekey","armPinWalkAdd","armPinWalkRepeat","armPinWalkHistory","armPinWalkSpan","armPinWalk","walkSum","walkAccumulate","walkLoop","walkPlan","walkSeries","armPinCycleWide","armPinCycleFlush","armPinAluImmediate","armPinStepOp","armPinRoleStep","armPinBound","armPinScale","armPinDead","armPinFeed","armPinMaybeByte","armPinFinal","scanRangeVectors","scanDigitWindow","joinRecordReads","roleArmSchedule","roleArmParity","fixedEndRange","armPinOnce","xPinOnce","armPinMoveBytes","armPinFrontCopy","xPinFrontCopy","armPinCopyPlan","armPinReadGuard","armPinReadTarget","armPinReadTail","xPinReadTail","armPinPower","armPinCycleBits","xPinCycleSum","xPinCycleHeader","xPinListPair","xPinPairUpdate","xPinRecord","pairAddAccumulates","xPinRoleOp","xPinRoleHome","xPinRoleCopy","xPinRoleValue","xPinRoleMethods","xPinRoleAccess","xPinRoleInline","xPinIndexedPair","xPinPairMask","xPinCycleLookup","xPinCycleBody","armPinLinux","armPinSyscall","roleArmConstructor","armPinRepeatLoad","xPinPairBounds","xPinCycleAdvance","armPinRunPlan","armPinRunAdd","xPinRunPlan","xPinRunAdd","xPinLinuxMap","accessLimit","xPinIndexedStore","xPinStore","xPinScale","xPinAccess","armPinSplitKey","armPinEmitKey"]
 const order=name=>additions.includes(name)?2+additions.indexOf(name):Number(name.startsWith("affine"))
 helpers.sort(([a],[b])=>order(a)-order(b))
 // The original helpers use fixed private slots. New planners form an
@@ -224,7 +224,7 @@ for(const [name,{pc,count,slots,body}] of helpers){
   // jumps across nested intervals and long skips. A closing bracket is a
   // no-op, including on paths entering from other blocks.
   const guards=new Map(),otherwise=new Map(),ends=new Map(),labels=new Set(),open=[]
-  const omit=new Set(),incoming=new Map(),returns=new Set()
+  const omit=new Set(),incoming=new Map(),returns=new Set(),shortAnswers=new Map()
   for(const [,op,goal] of body){
     if(op===74||op===90)incoming.set(goal,(incoming.get(goal)??0)+1)
   }
@@ -235,7 +235,9 @@ for(const [name,{pc,count,slots,body}] of helpers){
     assert.equal(body[j]?.[0],goal,name+" jump outside body")
     if(op===74&&goal===at+5){omit.add(at);continue}
     if(op===74&&body[j][1]===82){returns.add(at);continue}
-    const fits=end=>end>=at+10&&end<=at+400&&(!open.length||end<=open.at(-1))
+    // Use balanced skips for up to 160 JIR instructions. This saves
+    // names in the fixed seed table while bounding the J0 scan.
+    const fits=end=>end>=at+10&&end<=at+5*160&&(!open.length||end<=open.at(-1))
     const guard=(end,token)=>{
       guards.set(at,token)
       open.push(end)
@@ -262,8 +264,19 @@ for(const [name,{pc,count,slots,body}] of helpers){
       guard(body[j-1][2],"'1\\[,")
       open.push(goal-5)
       otherwise.set(goal-5,"'0][")
+    }else if(op===90&&body[j-1]?.[1]===90&&body[j-1][2]>goal&&fits(goal-5)){
+      // The next predicate falls through to this edge's destination.
+      // If this predicate is false, retain a 1 so the next test also
+      // falls through. Otherwise replace it with the computed operand.
+      // End the skip *before* that test so its own skip can be nested.
+      guard(goal-5,"'1\\[,")
     }else if(op===90&&fits(goal))guard(goal,"'[")
-    else labels.add(goal)
+    // An unstructured jump to a one-digit answer followed by RET
+    // need not reserve another JAS label. Use this helper's own
+    // epilogue so pinned locals are restored on the taken edge.
+    else if(body[j][1]===105&&body[j][2]<=9&&body[j+1]?.[1]===82){
+      shortAnswers.set(at,body[j][2])
+    }else labels.add(goal)
   }
   lines.push(":ec_"+name)
   for(let i=0;i<count;i++)put(addr(129+i)+":")
@@ -277,6 +290,13 @@ for(const [name,{pc,count,slots,body}] of helpers){
     if(op===0||omit.has(at))continue
     if(otherwise.has(at)){put(otherwise.get(at));continue}
     if(returns.has(at)||op===82){put(restore);continue}
+    if(shortAnswers.has(at)){
+      if(op===90)put("'0=[")
+      put(quote(shortAnswers.get(at)))
+      put(restore)
+      if(op===90)put("']")
+      continue
+    }
     if(op===99){
       const dep=names.get(value)
       if(select.test(dep)){
@@ -318,6 +338,20 @@ const current=readFileSync(arm,"utf8")
 const index=current.indexOf(mark)
 if(index<0||current.indexOf(last,index)<0)throw Error("missing seed lowering region")
 const next=current.slice(0,index)+generated+current.slice(current.indexOf(last,index)+last.length+1)
+// A fixed table holds the symbols shared by all seed units. Fail
+// before updating the generated file if it would exceed capacity.
+// Match JAS token boundaries: a '#' inside a quoted token is output.
+const seedUnits=["frontend","answers","relations","native","arm64","x64","elf-pe","wasm","macho"]
+const labelLimit=4095 // maxLabels in compiler/assembler.jal and the 1 MiB J0 table
+const seedNames=new Set()
+for(const unit of seedUnits){
+  const text=unit==="arm64"?next:readFileSync(new URL("compiler/"+unit+".jas",root),"utf8")
+  for(const line of text.split("\n"))for(const word of line.split(/\s+/)){
+    if(word.startsWith("#"))break
+    if(/^[:&>@]/.test(word))seedNames.add(word.slice(1))
+  }
+}
+assert(seedNames.size<=labelLimit,"JAS symbol capacity exceeded: "+seedNames.size+" / "+labelLimit)
 if(process.argv[2]==="--write"){
   if(current!==next)writeFileSync(arm,next)
 }else if(process.argv[2]&&process.argv[2]!=="--check"){
@@ -325,4 +359,4 @@ if(process.argv[2]==="--write"){
 }else if(current!==next){
   throw Error("stale edit lowering. Run node tools/edit-lowering.mjs --write")
 }
-console.log("ok ",references.size,"seed functions generated from Jalium")
+console.log("ok ",references.size,"seed functions generated from Jalium,",seedNames.size+"/"+labelLimit,"JAS symbols")

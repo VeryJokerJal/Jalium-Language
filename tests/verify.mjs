@@ -73,6 +73,9 @@ import { verifyResidues } from "./residues.mjs"
 import { verifySeries } from "./series.mjs"
 import { verifyResync } from "./resync.mjs"
 import { verifyLayouts } from "./layout.mjs"
+import { verifyElfBuffers } from "./elf.mjs"
+import { verifyIndexedStores } from "./indexed-stores.mjs"
+import { verifySourceReuse } from "./source-reuse.mjs"
 import { verifySessions } from "./session.mjs"
 import { verifyContinuity } from "./continuity.mjs"
 import { verifyWebWorker } from "./web-worker.mjs"
@@ -269,9 +272,15 @@ function compile(source, target = "wasm32", options) {
 // The system script embeds wasm32 and has separate container checks.
 const all = Object.keys(targets).filter(t => t !== "check" && t !== "macos-system")
 for (const target of all) {
-  const expected = build(compilerSource, target)
-  format(target, expected)
-  assert.deepEqual(Buffer.from(compile(compilerSource, target)), expected)
+  // Keep checking both compiler modes. The installed desktop compiler
+  // is the release image. The Wasm host retains the development build.
+  let expected
+  for (const release of [false,true]) {
+    const image = build(compilerSource, target, {release})
+    format(target, image)
+    assert.deepEqual(Buffer.from(compile(compilerSource, target, {release})), image)
+    if (release === (target !== "wasm32")) expected = image
+  }
   if (nativeCompiler && target === host) assert.deepEqual(read(nativeCompiler), expected)
   if (target !== "wasm32" && existsSync("bin/hosts")) {
     const path = "bin/hosts/" + target + "/jalc" + (target.startsWith("windows-") ? ".exe" : "")
@@ -345,6 +354,9 @@ verifyResync({ ...suite, run, host })
 verifyApplications(suite)
 verifyOptimizer({ ...suite, run, host })
 verifyCodegen({all,compile:directCompile,seedCompile})
+verifyElfBuffers({compile})
+verifyIndexedStores({compile})
+verifySourceReuse({all,directCompile,seedCompile})
 verifyRegisters({all,compile:directCompile,seedCompile,execute})
 verifyPeriodic({ ...suite,compile:directCompile,seedCompile })
 verifyConditions({all,compile:directCompile,seedCompile,execute})

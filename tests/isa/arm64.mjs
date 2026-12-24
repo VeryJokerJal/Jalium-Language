@@ -393,9 +393,10 @@ export function runArm(m) {
       const offset=(w<<11)>>23
       vector(w&0x00400000,dst,r[a]+(w&0x800?offset:0),wideVector?16:8)
       r[a]+=offset
-    } else if((w&0xfffffc00)===0x4cdf2000) { // LD1 {Vd.16B .. Vd+3.16B}, [Xn], #64
-      for(let j=0;j<4;j++)vector(true,(dst+j)&31,r[a]+j*16,16)
-      r[a]+=64
+    } else if((w&0xffa07c00)===0x4c802000) { // LD1/ST1 two or four consecutive Q registers
+      const count=w&0x8000?2:4
+      for(let j=0;j<count;j++)vector(w&0x00400000,(dst+j)&31,r[a]+j*16,16)
+      r[a]+=b===31?count*16:r[b]
     } else if((w&0xffffffe0)===0x4f000400) { // MOVI Vd.4S, #0
       vectors.fill(0,dst*16,dst*16+16)
     } else if((w&0xffffffe0)===0x4f00e420) { // MOVI Vd.16B, #1
@@ -700,6 +701,7 @@ export function runArm(m) {
       if(w&0x800000)r[a]+=32
     } else if((w&0xbf9fc000)===0x0d9f0000 || (w&0xbf9fcc00)===0x0d9f8000) {
       // LD1..4 / ST1..4 on one B or S lane with immediate post-index.
+      if(profile)profile.laneTransfers=(profile.laneTransfers||0)+1
       const length=1+(w>>>21&1)+2*(w>>>13&1),size=w&0x8000?4:1
       const lane=(w>>>30&1)*8+(w>>>10&7),ptr=r[a]-base,bytes=length*size
       if(ptr<0||ptr+bytes>m.ram.length)throw Error("SIMD lane outside memory")
@@ -720,8 +722,9 @@ export function runArm(m) {
         if(size===1)vectors[16*dst+i]=select(vectors[16*a+i],vectors[16*b+i])
         else lanes.setUint32(16*dst+i,select(lanes.getUint32(16*a+i,true),lanes.getUint32(16*b+i,true)),true)
       }
-    } else if((w&0xffbfb400)===0x4c9f0000) { // LD3/4 or ST3/4 .16B/.4S with post-index
-      const length=w&0x4000?3:4,size=w&0x800?4:1
+    } else if((w&0xffbfb000)===0x4c9f0000) { // LD3/4 or ST3/4 with post-index
+      const length=w&0x4000?3:4,size=1<<(w>>>10&3)
+      if(profile&&!(w&0x400000)&&length===4)profile.interleavedStores=(profile.interleavedStores||0)+1
       const ptr=r[a]-base,bytes=length*16
       if(ptr<0||ptr+bytes>m.ram.length)throw Error("SIMD structure outside memory")
       if(!(w&0x400000))written(ptr,bytes)
@@ -734,9 +737,13 @@ export function runArm(m) {
         }
       }
       r[a]+=bytes
-    } else if((w&0xfffffc00)===0x4c9f2000) { // ST1 {Vd.16B..Vd+3.16B}, [Xn], #64
-      for(let j=0;j<4;j++)vector(false,(dst+j)&31,r[a]+j*16,16)
-      r[a]+=64
+    } else if((w&0xffe0bc00)===0x4e003800) { // ZIP1 / ZIP2 .16B
+      const offset=(w>>>14&1)*8
+      for(let j=0;j<8;j++){
+        permute[2*j]=vectors[a*16+offset+j]
+        permute[2*j+1]=vectors[b*16+offset+j]
+      }
+      vectors.set(permute,16*dst)
     } else if((w&0xffe0bc00)===0x4e001800) { // UZP1 or UZP2 .16B
       const tmp=new Uint8Array(16),offset=(w>>>14)&1
       for(let j=0;j<16;j++)tmp[j]=vectors[(j<8?a:b)*16+2*(j&7)+offset]

@@ -102,6 +102,103 @@ finiteValue(begin,end,slotNo,key,dest) = {
     };
     run;
 }
+// Look up sixteen independent byte keys at once. For a remainder by
+// d <= 16 split x into two nibbles. (16*hi)%d + lo is at most 30,
+// so a second, 32-byte table reduces it exactly. Power-of-two divisors
+// need only the mask. Neither path reads beyond the proved input range.
+finiteColumn(keys,step,col) = {
+    v = mem[Finite.table+col];
+    each i in 1..keys {
+        mem[Finite.table+i*step+col] != v => 256;
+    }
+    v;
+}
+finiteLane(col,out,mask) = {
+    (mask & (1 << col)) == 0 => 16+col;
+    // TBL indexes a column by the current keys in V0.
+    do word32(0x4e00_0200+col*32+out);
+    out;
+}
+finiteVectors(src,dst,count,step,mode,k,keys) = {
+    remap = mode == 37 and (k & (k -% 1)) != 0;
+    do armAddress(9,src);
+    do armAddress(11,dst);
+    do armLiteral(10,count/16);
+    address = position();
+    do word32(0);
+    when mode == 37 or mode == 38 {
+        bitsToKeep = { mode == 38 => k; remap => 15; k-1; };
+        do armSplatByte(2,bitsToKeep);
+    }
+    when remap {
+        each i < 3 { do word32(0x3cc1_0603+i); }
+    }
+    // V16..V23 hold columns, including constant columns which
+    // can go directly to ZIP. V8..V15 remain untouched.
+    mask := 0;
+    each col < step {
+        c = finiteColumn(keys,step,col);
+        when c < 256 { do armSplatByte(16+col,c); }
+        when c == 256 {
+            mask -> mask | (1 << col);
+            do word32(0x3cc1_0610+col);
+        }
+    }
+    begin = position();
+    do word32(0x3cc1_0520); // LDR Q0,[X9],#16
+    when remap { do word32(0x6f0c_0401); } // USHR #4
+    when mode == 37 or mode == 38 { do word32(0x4e22_1c00); }
+    when remap {
+        do word32(0x4e01_0061); // TBL V1,{V3},V1
+        do word32(0x4e21_8400);
+        do word32(0x4e00_2080); // TBL V0,{V4,V5},V0
+    }
+    when mode == 6 { do word32(0x6f10_0400-k*65536); }
+    when step == 4 {
+        each col < 4 {
+            reg = finiteLane(col,24+col,mask);
+            when reg != 24+col { do word32(0x4ea0_1c18+reg*65568+col); }
+        }
+        do word32(0x4c9f_0178); // ST4 .16B
+    }
+    when step == 8 {
+        each pair < 4 {
+            a = finiteLane(2*pair,6,mask);
+            b = finiteLane(2*pair+1,7,mask);
+            do word32(0x4e00_3818+pair+a*32+b*65536);
+            do word32(0x4e00_781c+pair+a*32+b*65536);
+        }
+        do word32(0x4c9f_0578); do word32(0x4c9f_057c); // ST4 .8H
+    }
+    do word32(0x7100_054a);
+    do word32(0x5500_0008-(position()-begin)*8);
+    when (count & 15) != 0 {
+        // The last full vector may overlap its predecessor. All reads
+        // are pure, and the two buffers are distinct. The extra SUBS
+        // underflows once, so B.LO then skips the adjustment.
+        back = 16-(count & 15);
+        do word32(0x5400_0083);
+        do word32(0xd100_0129+back*1024);
+        do word32(0xd100_016b+back*step*1024);
+        do word32(0x1800_0000-(position()-begin)/4);
+    }
+    skip = position();
+    do word32(0);
+    do image32(address,0x1000_0010+(position()-address)*8);
+    when remap {
+        each hi < 16 { do byte8((16*hi)%k); }
+        each i < 32 { do byte8(i%k); }
+    }
+    each col < step {
+        when (mask & (1 << col)) != 0 {
+            each i < 16 {
+                v = { i < keys => mem[Finite.table+i*step+col]; 0; };
+                do byte8(v);
+            }
+        }
+    }
+    image32(skip,0x1400_0000+(position()-skip)/4);
+}
 // Materialize packed result words immediately after the loop. A direct
 // branch skips the immutable bytes. All addresses are image-relative.
 finiteArm(src,dst,count,strideSize,mode,keyArg,bytes) = {
@@ -126,33 +223,71 @@ finiteArm(src,dst,count,strideSize,mode,keyArg,bytes) = {
     do word32(0x1400_0001+bytes/4);
     image32(address,0x1000_0010+(position()-address)*8);
 }
+// For a byte x, the low word of x*ceil(2^32/d) is the fractional
+// part of x/d scaled by 2^32, plus an error strictly below 256.
+// Divide that word into B power-of-two buckets, d <= B <= 256.
+// Distinct remainders have distinct buckets. The distance to the
+// next bucket boundary is at least 2^32/(d*B) >= 65536. Thus the
+// top log2(B) bits select floor((x%d)*B/d) without a division.
+// Bound padding to 64 bytes. Larger gaps use the exact quotient.
+finiteBuckets(d,step) [n=2] = {
+    n < d => next n*2;
+    (n-1-d)*step > 64 => 0;
+    n;
+}
 finiteX(src,dst,count,strideSize,mode,keyArg,bytes) = {
-    do word16(0x8d49); do byte8(0xb7); do word32(src);
-    do word16(0x8d49); do byte8(0xbf); do word32(dst);
+    // Both buffers are independent. Count down with the same RCX
+    // index for the byte read, scaled result store and loop branch.
+    do word16(0x8d49); do byte8(0xb7); do word32(src -% 1);
+    do word16(0x8d49); do byte8(0xbf); do word32(dst -% strideSize);
     do byte8(0xb9); do word32(count);
-    when mode == 37 { do word16(0xb941); do word32(keyArg); }
     do word16(0x8d4c); do byte8(5);
     address = position();
     do word32(0);
     loopAt = position();
-    do word16(0xb60f); do byte8(6);
-    do word16(0xff48); do byte8(0xc6);
-    when mode == 37 { do word16(0xd231); do word16(0xf741); do byte8(0xf1); }
-    when mode == 38 { do byte8(0x25); do word32(keyArg); }
-    when mode == 6 { do word16(0xe8c1); do byte8(keyArg); }
-    // DIV leaves the index in EDX. All other cases use EAX.
-    indexBits = { mode == 37 => 16; 0; };
+    do word32(0x0e04_b60f); // MOVZX EAX,[RSI+RCX]
+    mask = mode == 37 and (keyArg & (keyArg -% 1)) == 0;
+    buckets = { mode == 37 and !mask => finiteBuckets(keyArg,strideSize); 0; };
+    when buckets != 0 {
+        shift [s=24] = { 1 << (32-s) == buckets => s; next s+1; };
+        do word16(0xc069); do word32(0xffff_ffff/keyArg+1);
+        do word16(0xe8c1); do byte8(shift);
+    }
+    when mode == 37 and !mask and buckets == 0 {
+        // The quotient error for x <= 255 is below 1/256.
+        do word16(0xd069); do word32(65535/keyArg+1);
+        do word16(0xeac1); do byte8(16);
+        do word16(0xd269); do word32(keyArg);
+        do word16(0xd029);
+    }
+    when mode == 38 or mask {
+        value = { mask => keyArg-1; keyArg; };
+        when value < 128 { do word16(0xe083); do byte8(value); }
+        when value >= 128 and value != 255 { do byte8(0x25); do word32(value); }
+    }
+    when mode == 6 and keyArg != 0 { do word16(0xe8c1); do byte8(keyArg); }
     when strideSize == 4 {
-        do word32(0x8004_8b41 + (indexBits << 24)); do word16(0x0789);
+        do word32(0x8004_8b41); do word16(0x0489); do byte8(0x8f);
     }
     when strideSize == 8 {
-        do word32(0xc004_8b49 + (indexBits << 24)); do word16(0x8948); do byte8(7);
+        do word32(0xc004_8b49); do word32(0xcf04_8948);
     }
-    do word32(0x00c7_8348+(strideSize << 24));
     do word16(0xc9ff);
     do word16(0x75+(254+loopAt-position())*256);
-    do byte8(0xe9); do word32(bytes);
-    image32(address,position()-address-4);
+    total = { buckets != 0 => (buckets-1)*strideSize; bytes; };
+    when total < 128 { do word16(0xeb+total*256); }
+    when total >= 128 { do byte8(0xe9); do word32(total); }
+    do image32(address,position()-address-4);
+    buckets == 0 => false;
+    // For non-powers of two d < B < 2*d. The last bucket used
+    // is B-2, with at most one empty bucket between adjacent keys.
+    each i < keyArg {
+        when i > 0 and i*buckets/keyArg > (i-1)*buckets/keyArg+1 {
+            each j < strideSize/4 { do word32(0); }
+        }
+        each j < strideSize/4 { do word32(mem[Finite.table+i*strideSize+4*j:le32]); }
+    }
+    true;
 }
 // Accept one or two consecutive little-endian results of the
 // same private byte key. Calls may branch or recurse but cannot inspect
@@ -228,9 +363,13 @@ finiteRows(head,cur,arm:bool) = {
         at = start+5*j;
         when opcode(at) == 99 { do foldedCall(operand(at)); }
     }
+    arm and count >= 64 and keys <= 16 => {
+        do finiteVectors(bufferBase(src),bufferBase(owner),count,step,mode,k,keys);
+        true;
+    }
     bytes = keys*step;
     when arm { do finiteArm(bufferBase(src),bufferBase(owner),count,step,mode,k,bytes); }
-    when !arm { do finiteX(bufferBase(src),bufferBase(owner),count,step,mode,k,bytes); }
+    !arm and finiteX(bufferBase(src),bufferBase(owner),count,step,mode,k,bytes) => true;
     each j < bytes/4 { do word32(mem[Finite.table+4*j:le32]); }
     true;
 }

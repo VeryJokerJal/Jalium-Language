@@ -42,7 +42,7 @@ function verifyByteLinks({all,source,directCompile,execute}) {
 function experiment(decl,groups,width,options) {
   const {gap=0,period=0,tail=false,add=false,drift=false,live=false,skew=false,
     dynamic=false,extra=false,guard=false,offset=1,mask=15,second=false,
-    bad=false,zero=false,near=false,twice=false,single=false,literal}=options
+    bad=false,zero=false,near=false,twice=false,single=false,literal,start=100,free=15}=options
   const steps=[]
   let index=0,termIndex=0
   const length=groups*(width+gap)+11
@@ -53,7 +53,7 @@ function experiment(decl,groups,width,options) {
     const prefix=add&&i%3===0
     const bias=options.aligned?255:drift&&i===3?200:100
     code.push(`block${i}(x)? = { v := ${prefix?`plus(${value},${bias},17)`:value};`)
-    code.push("clip := Reel(100,15,4,3,15);")
+    code.push(`clip := Reel(${start},15,4,3,${free});`)
     if(prefix)steps.push(v=>(v+(bias+1)*17)>>>0)
     if(guard)code.push("when x != 0 {")
     for(let j=0;j<width;j++){
@@ -63,26 +63,29 @@ function experiment(decl,groups,width,options) {
       const subscript=dynamic&&j===1?"(v & 3)":String(k)
       const currentOffset=bad&&j===width-1?19:offset
       const f=`(((v+%data[${subscript}]) & ${mask}) +% ${currentOffset})`
-      const rhs=[`resize(${f})`,`trim(160-%4*%${f})`,`reserve(60-%3*%${f})`][at%3]
+      const rhs=[`resize(${f})`,`trim(${start+60}-%4*%${f})`,`reserve(${free+45}-%3*%${f})`][at%3]
       const t=termIndex++
       const term=literal?literal(t):zero?0:1+((period?t%period:t)*53+11+(near&&i===groups-1&&j===width-1?1:0))%255
       code.push(`edit clip.${rhs}?;`)
       if(extra&&j===0)code.push("write clip.count();")
-      code.push(`v -> (v ^ clip.count())${term?" +% "+term:""} +% data[${mix}];`)
-      if(!single)code.push("v -> v ^ clip.first(); v -> v ^ clip.available();")
+      const left=options.swap?"first":"count",right=options.swap?"count":"first"
+      code.push(`v -> (v ^ clip.${left}())${term?" +% "+term:""} +% data[${mix}];`)
+      if(!single)code.push(`v -> v ^ clip.${right}(); v -> v ^ clip.available();`)
       steps.push((v,data,out)=>{
         const n=((v+data[dynamic&&j===1?v&3:k])&mask)+currentOffset
         if(n>20)return null
         if(extra&&j===0)out.push(n)
-        const a=((v^n)+term+data[mix])>>>0
-        return single?a:(a^(160-4*n)^(60-3*n))>>>0
+        const first=start+60-4*n
+        const a=((v^(options.swap?first:n))+term+data[mix])>>>0
+        return single?a:(a^(options.swap?n:first)^(free+45-3*n))>>>0
       })
     }
     if(guard)code.push("}")
     if(typeof tail==="number"?i<tail:tail&&i%2===0){
       const t=termIndex++,term=1+((period?t%period:t)*53+11)%255
-      code.push(`v -> (v ^ 67) +% ${term};`)
-      steps.push(v=>((v^67)+term)>>>0)
+      const flip=options.tailXor?.(i)??67
+      code.push(`v -> (v ^ ${flip}) +% ${term};`)
+      steps.push(v=>((v^flip)+term)>>>0)
     }
     if(live)code.push("write clip.first();")
     code.push("v; }")
@@ -121,7 +124,13 @@ export function verifyByteRuns({all,directCompile,seedCompile,source,execute}) {
     [22,24,{tail:true,period:29,add:true}],[19,27,{period:37,near:true}],
     [24,23,{mask:7,offset:3}],[9,59,{mask:3,offset:11,single:true}],
     [10,52,{tail:true,mask:1,offset:1,period:71,add:true}],
+    // In the first pair the largest first() is 255 or 256. Then
+    // cancel two identical high bits, or leave only the second one.
+    [23,23,{start:199}],[23,23,{start:200,wide:true}],
+    [23,23,{start:356,free:271}],[23,23,{free:271,wide:true}],
     [16,32,{zero:true}],[7,73,{add:true}],[262,3,{period:17}],
+    [16,32,{swap:true}], [16,32,{swap:true,single:true}],
+    [16,32,{mask:3,offset:6,single:true}], [16,32,{mask:7,offset:0}],
     [64,8,{tail:true,period:71}],[52,10,{add:true,tail:true,period:91}],[7,74,{drift:true,add:true}]
   ]
   for(const [groups,width,opt] of cases) {
@@ -180,10 +189,21 @@ export function verifyByteRuns({all,directCompile,seedCompile,source,execute}) {
         if(target.endsWith("arm64")&&groups*width>=512 && groups>=20) {
           const shift=Buffer.from([0xa8,0x24,0xc8,0x9a])
           assert(image.includes(shift)&&!control.includes(shift),label+" expected packed state lookup")
+          const left=Buffer.from(opt.wide?"ec7869b8":"ec686938","hex")
+          assert(image.includes(left),label+" unexpected field width")
         }
         if(target.endsWith("x64")){
-          const tableLoad=Buffer.from("413304d2","hex")
-          assert(image.includes(tableLoad),label+" expected indexed field load")
+          const size=groups*width+(opt.tail?Math.ceil(groups/2):0)
+          const fast=size>=512 && !opt.swap
+          const original=Buffer.from(opt.wide?"413304d2":"41320452","hex")
+          const right=Buffer.from("41330492","hex")
+          assert.equal(image.includes(original),!fast,label+" left map")
+          assert.equal(image.includes(right),fast&&!opt.single,label+" right map")
+          if(fast){
+            const bias=opt.offset??1
+            const left=bias?Buffer.of(0x44,0x8d,0x72,bias,0x44,0x31,0xf0):Buffer.of(0x31,0xd0)
+            assert(image.includes(left),label+" full-width XOR")
+          }
         }
         ++compact
       }else if(release&&!shared)++fallback
@@ -266,12 +286,17 @@ export function verifyBytePatterns({source,directCompile}) {
   const decl=source("reel").split("main noalloc")[0]
   const adjustments=new Set([0,1,3,184,611,4095,4096,4402,4607])
   const ramp=t=>1+((t*73+Math.floor(t/19))%251)
+  // Keep the sampled prefix intact. Corrections near the end require
+  // long offsets and must switch back to raw literals after entry 128.
+  const corrected=count=>t=>(1+t*73%251)^(t>=96*48-count?93:0)
   let samples=0
   for(const [literal,compact,extra] of [
     [t=>adjustments.has(t)?0:ramp(t),true,{}],
     [t=>1+(t*55+Math.floor(t/64))%255,true,{tail:true,add:true}],
     [t=>t%121===0?255:(t*53+Math.floor(t/7))%251,true,{single:true}],
     [t=>t%500===1?19:17,true,{}],
+    [corrected(128),true,{single:true}],
+    [corrected(129),false,{single:true}],
     [t=>((Math.imul(t,145925863)+Math.imul(t*t,163841))>>>15)&255,false,{}]
   ]) {
     const {text,length,run}=experiment(decl,96,48,{literal,...extra})
@@ -300,7 +325,170 @@ export function verifyBytePatterns({source,directCompile}) {
       }
     }
   }
-  console.log("ok ",samples,"literal columns and sparse exceptions")
+  // Inspect every reconstructed byte. A wrong carry or a stale lane
+  // can disappear from the final checksum. Cover all 16 tail lengths,
+  // the short overlapping copies, both wrap edges and a modulus of 256.
+  let columns=0
+  const intervals=[[1,251,1],[129,127,126],[0,256,173],[3,251,119]]
+  for(const [span,lo,modulus,step] of [
+    ...[1,2,3,5,7,8,9,15,16,17,31,63,64].map(n=>[n,0,256,0]),
+    [7,35,213,71],
+    ...[1,3,7,15,...Array.from({length:16},(_,i)=>16+i),32,47,63,64]
+      .map((n,i)=>[n,...intervals[i%4]])
+  ]){
+    let x=span*317+step+1
+    const seed=Array.from({length:span},(_,i)=>{
+      x^=x<<13;x^=x>>>17;x^=x<<5
+      return i===0?0:i===1?modulus-1:(x>>>0)%modulus
+    })
+    const size=32*48
+    const terms=Buffer.from(Array.from({length:size},(_,i)=>
+      lo+(seed[i%span]+Math.floor(i/span)*step)%modulus))
+    // The corrections must not participate in later recurrence steps.
+    for(const i of [0,3,679,size-1])terms[i]^=93
+    const t=experiment(decl,32,48,{literal:i=>terms[i],single:true})
+    const bytes=Buffer.from(Array.from({length:t.length},(_,i)=>(i*31)^(i>>>2)))
+    for(const target of ["linux-arm64","linux-x64"]){
+      const label=JSON.stringify({target,span,lo,modulus,step})
+      const image=Buffer.from(directCompile(t.text,target,{release:true}))
+      const arm=target==="linux-arm64"
+      const add=Buffer.from(arm?"0384214e":"660ffcc4","hex")
+      const compare=Buffer.from(arm?"0434226e":"660fdac8","hex")
+      const packed=(step*Math.ceil(16/span))%modulus!==0
+      assert.equal(image.includes(add),packed,label+" progression")
+      assert.equal(image.includes(compare),packed&&modulus!==256,label+" correction")
+      const r=machine(target,image)(bytes,{chunk:91,bufferBytes:t.length+1+size})
+      assert.deepEqual([r.status,r.stdout],t.run(bytes),label)
+      assert.equal(r.buffers[t.length],1,label+" ready marker")
+      assert.equal(r.buffers.subarray(t.length+1).compare(terms),0,label+" literal bytes")
+      ++columns
+    }
+  }
+  console.log("ok ",samples,"literal columns and sparse exceptions,",columns,"full column checks")
+}
+
+function planeFixture(decl,groups,width,options) {
+  const t=experiment(decl,groups,width,options)
+  const call="block"+(groups-1)+"(data[0:le32])?"
+  const src=t.text.split("main={")[0]+`main [j=0]={
+    j==4=>0;n=read into data[0..${t.length}];n!=${t.length}=>81;
+    v=${call};data[0:le32]->v;write from data[0..${t.length}];next j+1;}`
+  const inputs=[Buffer.alloc(t.length),Buffer.alloc(t.length,255)]
+  let x=width+groups
+  for(let k=0;k<2;k++){
+    const data=Buffer.alloc(t.length)
+    for(let j=0;j<data.length;j++){
+      x^=x<<13;x^=x>>>17;x^=x<<5
+      data[j]=x
+    }
+    data.writeUInt32LE(k?0xfffffffc:x>>>0)
+    inputs.push(data)
+  }
+  const input=Buffer.concat(inputs)
+  const expected=Buffer.concat(inputs.map(data=>{
+    const [status,value]=t.run(data)
+    assert.equal(status,0)
+    return Buffer.concat([value,data.subarray(4)])
+  }))
+  return {src,inputs,input,expected}
+}
+
+function verifyX64Planes(directCompile,decl,ramp,changing) {
+  // The two-column sequence wraps independently. Corrupt the very
+  // last byte to force raw storage after a long regular prefix.
+  const flip=i=>1+(Math.floor(i/2)*119+(i%2)*33)%251
+  const broken=i=>i===355?flip(i)^127:flip(i)
+  const samples=[
+    [256,32,{zero:true},true],
+    // All high bytes exercise both carry planes and lane boundaries.
+    [257,32,{literal:()=>255,mask:3,offset:7},true],
+    [257,32,{period:19,tail:0},true],
+    [257,32,{tail:1,offset:0},true],
+    [346,24,{tail:37,literal:ramp,add:true,aligned:true},true],
+    [237,35,{tail:5,literal:changing,add:true,aligned:true},true],
+    [347,24,{tail:63,literal:ramp,add:true,aligned:true},true],
+    [261,32,{tail:20,mask:7,offset:3},true],
+    [306,27,{tail:80,mask:3,offset:11},true],
+    [384,21,{tail:384,mask:1,period:37},true],
+    [1024,7,{tail:1024,mask:1,period:37},true],
+    [517,15,{tail:517,mask:7,period:11,tailXor:i=>1+(i*197)%255},true],
+    [410,21,{tail:356,tailXor:flip,compressed:true},true],
+    [410,21,{tail:356,tailXor:broken,compressed:false},true],
+    [256,32,{tail:256,period:13,tailXor:i=>i%2?128:255},true],
+    [277,30,{tail:2,mask:15,offset:5},true],
+    [211,39,{period:7,mask:7,offset:10},true],
+    [265,31,{tail:4,offset:2},true],
+    [265,31,{tail:4,offset:4},true],
+    [201,41,{tail:2,offset:1,mask:7},true],
+    [105,78,{tail:105,offset:3,mask:7},true],
+    [74,111,{tail:2,period:127},true],
+    [74,112,{tail:1,period:7},true],
+    [343,24,{single:true},false],
+    [342,24,{swap:true},true],
+    [342,24,{add:true},false],
+    [342,24,{tail:true},false],
+    [342,24,{start:200,wide:true},false],
+    [255,32,{zero:true},false],
+    // An oversized candidate must rewind completely before fallback.
+    [320,32,{literal:t=>(Math.imul(t%5003,145925863)>>>19)&255},false],
+    [204,41,{literal:t=>(Math.imul(t,145925863)>>>19)&255},false]
+  ]
+  let passed=0,plans=0,fallbacks=0
+  const prefix=Buffer.from("66440f3a44e400","hex")
+  for(const [groups,width,options,active] of samples) {
+    const {src,inputs,input,expected}=planeFixture(decl,groups,width,options)
+    const blocks=Math.ceil((groups*width+(options.tail||0))/128)
+    for(const target of ["macos-x64","linux-x64","windows-x64"]) {
+      const image=Buffer.from(directCompile(src,target,{release:true}))
+      const label=JSON.stringify({target,groups,width,options})
+      assert.equal(image.includes(prefix),active,label+" parallel prefix")
+      if(active)++plans
+      if(options.tailXor&&options.compressed!==undefined){
+        const raw=Buffer.from(Array.from({length:options.tail},(_,i)=>options.tailXor(i)))
+        assert.equal(image.includes(raw),!options.compressed,label+" tail storage")
+      }
+      const execute=machine(target,image)
+      const variants=active?[{}, {pclmul:false}, {popcnt:false}, {ssse3:false,pclmul:false,popcnt:false}]:[{}]
+      for(const opts of variants) {
+        const chunk=opts.popcnt===false?65536:65
+        const r=execute(input,{...opts,chunk,profile:true})
+        assert.equal(r.status,0,label)
+        assert.equal(r.stdout.compare(expected),0,label+" differs from the sequential oracle")
+        const fast=active&&opts.pclmul!==false&&opts.popcnt!==false
+        assert.equal(r.profile.cpuid??0,Number(active),label+" CPU probe count")
+        assert.equal(r.profile.products??0,fast?16*blocks*inputs.length:0,label+" prefix products")
+        assert.equal(r.profile.popcounts??0,fast?4*blocks*inputs.length:0,label+" carry counts")
+        if(active) {
+          // Each portable block reduces both carry masks together.
+          // An older CPU must still use the complete vector scan.
+          assert.equal(r.profile.byteSums??0,fast?0:blocks*inputs.length,label+" SSE2 carry reductions")
+          if(!fast)fallbacks+=inputs.length
+        }
+        passed+=inputs.length
+      }
+      // Reject a partial frame before entering the recurrence. A previously
+      // processed full frame must still be returned byte for byte.
+      if(active&&target==="linux-x64")for(const count of [0,inputs[0].length+7]) {
+        const partial=execute(input.subarray(0,count),{chunk:17,profile:true})
+        assert.equal(partial.status,81,label)
+        assert.equal(partial.stdout.compare(expected.subarray(0,count?inputs[0].length:0)),0,label+" partial")
+        assert.equal(partial.profile.cpuid??0,Number(count!==0),label+" premature dispatch")
+      }
+    }
+  }
+  // With 8192 literal bytes, two 128-byte work blocks and 64-byte
+  // alignment, exactly one reserved byte can decide the feature marker.
+  const {src,inputs,input,expected}=planeFixture(decl,256,32,{zero:true})
+  for(const spare of [8513,8512,0]) {
+    const size=64*1024*1024-spare
+    const t=src.replace("buffer data["+inputs[0].length+"]","buffer data["+size+"]")
+    const image=Buffer.from(directCompile(t,"linux-x64",{release:true}))
+    assert.equal(image.includes(prefix),spare===8513)
+    const r=machine("linux-x64",image)(input)
+    assert.equal(r.status,0)
+    assert.deepEqual(r.stdout,expected)
+  }
+  console.log("ok ",passed,"x64 record buffers,",plans,"bit-plane images,",fallbacks,"CPU fallbacks")
 }
 
 // A dynamic bit-plane plan may combine arbitrary term columns,
@@ -311,6 +499,7 @@ export function verifyPlanes({source,directCompile}) {
   const decl=source("reel").split("main noalloc")[0]
   const ramp=t=>1+(t*73+Math.floor(t/19))%251
   const changing=t=>t===4097||t===2||t===6143?0:ramp(t)
+  verifyX64Planes(directCompile,decl,ramp,changing)
   const samples=[
     [128,32,{zero:true},true],
     [129,32,{period:19,tail:0},true],
@@ -335,28 +524,7 @@ export function verifyPlanes({source,directCompile}) {
   ]
   let passed=0,plans=0
   for(const [groups,width,options,plan] of samples){
-    const t=experiment(decl,groups,width,options)
-    const call="block"+(groups-1)+"(data[0:le32])?"
-    const src=t.text.split("main={")[0]+`main [j=0]={
-      j==4=>0;n=read into data[0..${t.length}];n!=${t.length}=>81;
-      v=${call};data[0:le32]->v;write from data[0..${t.length}];next j+1;}`
-    const inputs=[Buffer.alloc(t.length),Buffer.alloc(t.length,255)]
-    let x=width+groups
-    for(let k=0;k<2;k++){
-      const data=Buffer.alloc(t.length)
-      for(let j=0;j<data.length;j++){
-        x^=x<<13;x^=x>>>17;x^=x<<5
-        data[j]=x
-      }
-      data.writeUInt32LE(k?0xfffffffc:x>>>0)
-      inputs.push(data)
-    }
-    const input=Buffer.concat(inputs)
-    const expected=Buffer.concat(inputs.map(data=>{
-      const [status,value]=t.run(data)
-      assert.equal(status,0)
-      return Buffer.concat([value,data.subarray(4)])
-    }))
+    const {src,inputs,input,expected}=planeFixture(decl,groups,width,options)
     for(const target of ["macos-arm64","linux-arm64","windows-arm64"]) for(const release of [false,true]){
       const image=Buffer.from(directCompile(src,target,{release}))
       const label=JSON.stringify({target,groups,width,options,release})
@@ -393,6 +561,7 @@ export function verifyPlanes({source,directCompile}) {
 // the caller's live values, and every result in the original order.
 export function verifyByteBatches({source,directCompile}) {
   const decl=source("reel").split("main noalloc")[0]
+  const marker=t=>Buffer.from(t.endsWith("x64")?"0fa2c1e90983e101":"00103c2e21103c6e","hex")
   let plans=0,records=0,runs=0
   for(const [n,groups,width,options,fast=true] of [
     [16,64,4,{zero:true}],
@@ -406,6 +575,14 @@ export function verifyByteBatches({source,directCompile}) {
     [192,10,112,{tail:10,mask:7,period:37}],
     [80,43,8,{add:true,aligned:true,mask:7,period:23}],
     [64,175,24,{tail:51,mask:15,period:47,add:true,aligned:true}],
+    [256,64,4,{mask:15,offset:4,literal:()=>255}],
+    // Moving the descending field before the add rules out replacing
+    // the left map by a constant increment. Test both right-map forms.
+    [33,31,12,{mask:15,offset:1,swap:true,tail:true}],
+    [16,36,8,{mask:3,offset:5,swap:true,single:true}],
+    // Force a compressed column with a nonzero step and a final
+    // partial vector. The same column is used after both cache hits.
+    [17,21,112,{literal:i=>(i%19+Math.floor(i/19)*7)%251}],
     [15,24,12,{},false],
     // The first and last vectors must stay in the source even with a
     // one-record tail. Check repetitions and groups with a full gap.
@@ -455,11 +632,12 @@ export function verifyByteBatches({source,directCompile}) {
       expected.push(batch.subarray(-t.length))
     }
     const bytes=Buffer.concat(input),want=Buffer.concat(expected)
-    for(const target of ["linux-arm64","windows-arm64","macos-arm64"]){
+    for(const target of ["linux-arm64","windows-arm64","macos-arm64","linux-x64","windows-x64","macos-x64"]){
       const image=Buffer.from(directCompile(src,target,{release:true}))
-      const planned=image.includes(Buffer.from("00103c2e21103c6e","hex"))
+      const x64=target.endsWith("x64")
+      const planned=image.includes(marker(target))
       assert.equal(planned,fast,target+" "+label+" unexpected batch plan")
-      if(planned){
+      if(planned&&!x64){
         const sets=n<=64?Math.ceil(n/16):Math.ceil(n/48)*3<Math.ceil(n/64)*4?3:4
         const spill=width%8===0 && sets>2?64:0
         const stack=64+sets*(48+spill)
@@ -473,12 +651,20 @@ export function verifyByteBatches({source,directCompile}) {
           .filter(w=>(w&0xfffffc1f)>>>0===0xf9808000).map(w=>w>>>5&31)
         const count=width%8===0&&t.length>=256 ? 15*sets : 0
         assert.deepEqual(hints,Array.from({length:count},(_,i)=>i%15),target+" "+label)
-        plans++
       }
+      if(planned)plans++
       const run=machine(target,image)
       for(const chunk of [199,1<<20]){
-        const r=run(bytes,{chunk})
+        const ssse3=chunk===199
+        const r=run(bytes,{chunk,ssse3,profile:planned&&x64})
         assert.equal(r.status,0,label)
+        if(planned&&x64){
+          assert.equal(r.profile.cpuid,1,"probe once over three requests")
+          assert.equal(!!r.profile.byteShuffles,ssse3,"feature selection")
+          // The key register holds (input + state) & mask. Only a
+          // proven unit-slope map may add the broadcast bias to it.
+          assert.equal(image.includes(Buffer.from("66410ffcd9","hex")),!options.swap,label)
+        }
         assert.equal(r.stdout.compare(want),0,target+" "+label+" whole buffer")
         runs++
       }
@@ -506,10 +692,9 @@ export function verifyByteBatches({source,directCompile}) {
       write from payload[0..64];0;
     }`
   const input=Buffer.from(Array.from({length:size},(_,j)=>(j*73+(j>>4))&255))
-  const target="linux-arm64"
-  const mark=Buffer.from("00103c2e21103c6e","hex")
-  assert.ok(Buffer.from(directCompile(src,target,{release:true})).includes(mark))
   let rejected=0
+  for(const target of ["linux-arm64","linux-x64"])
+    assert.ok(Buffer.from(directCompile(src,target,{release:true})).includes(marker(target)))
   for(const [name,variant] of [
     ["short source",src.replace("each i<16","each i<17").replace("result[64]","result[68]")],
     ["short result",src.replace("result[64]","result[63]").replace("result[0..64]","result[0..63]")],
@@ -522,7 +707,8 @@ export function verifyByteBatches({source,directCompile}) {
     ["early return",src.replace("v=block31(7)?","i==7=>19;v=block31(7)?")],
     ["other buffer",src.replaceAll("+%data[","+%payload[").replaceAll("+% data[","+% payload[")],
     ["fallible edit",src.replaceAll("+% 1)","+% 20)")]
-  ]){
+  ])for(const target of ["linux-arm64","linux-x64"]){
+    const mark=marker(target)
     assert.notEqual(variant,src,name)
     const image=Buffer.from(directCompile(variant,target,{release:true}))
     assert.equal(image.includes(mark),false,name)
@@ -532,5 +718,5 @@ export function verifyByteBatches({source,directCompile}) {
     assert.equal(actual.stdout.compare(dev.stdout),0,name)
     rejected++
   }
-  console.log("ok ",records,"independent records,",plans,"batched ARM64 images,",runs,"complete dynamic streams,",rejected,"guard cases")
+  console.log("ok ",records,"independent records,",plans,"batched ARM64 and x64 images,",runs,"complete dynamic streams,",rejected,"guard cases")
 }

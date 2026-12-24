@@ -2,12 +2,17 @@ param([switch]$Replace,[string]$FromCompiler)
 # Without -FromCompiler the native bootstrap starts with the matching machine-code seed.
 . "$PSScriptRoot\io.ps1"
 $hostTag = if ((Get-JaliumWindowsTarget) -eq 'windows-arm64') { 'v' } else { 'w' }
+$releaseTag = "R$hostTag"
 $compilerText = Get-JaliumCompilerSource
 $sourceListing = Get-JaliumCompilerListing
 if ($FromCompiler) {
     $from = (Resolve-Path -LiteralPath $FromCompiler).ProviderPath
-    $probe = Invoke-JaliumProcess $from $null $compilerText $hostTag
-    if ((Get-JaliumDigest $probe) -ne (Get-JaliumDigest ([IO.File]::ReadAllBytes($from)))) {
+    $digest = Get-JaliumDigest ([IO.File]::ReadAllBytes($from))
+    $probe = Invoke-JaliumProcess $from $null $compilerText $releaseTag
+    if ((Get-JaliumDigest $probe) -ne $digest) {
+        $probe = Invoke-JaliumProcess $from $null $compilerText $hostTag
+    }
+    if ((Get-JaliumDigest $probe) -ne $digest) {
         throw 'The supplied compiler does not match this host and source tree.'
     }
     [void][IO.Directory]::CreateDirectory((Join-Path $Root 'bin'))
@@ -16,7 +21,7 @@ if ($FromCompiler) {
     $stageZero = [IO.File]::ReadAllBytes($Compiler)
 }
 $products = @(
-    @{ Name='jalc.exe'; Tag=$hostTag; Data=$compilerText },
+    @{ Name='jalc.exe'; Tag=$releaseTag; Data=$compilerText },
     @{ Name='jalc.wasm'; Tag='b'; Data=$compilerText },
     @{ Name='jas.exe'; Tag=$hostTag; Data=[IO.File]::ReadAllBytes((Join-Path $Root 'compiler\assembler.jal')) },
     @{ Name='j0-self.exe'; Tag=$hostTag; Data=[IO.File]::ReadAllBytes((Join-Path $Root 'runtime\j0.jal')) },

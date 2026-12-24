@@ -58,18 +58,24 @@ bodyCandidate(frame) = {
 bodyChanges(base, frame) = {
     last := 0;
     count := 0;
-    each i < (here() - frame) / 5 {
-        at = frame +% 5 *% i;
-        prior = base +% 5 *% i;
-        op = opcode(at);
+    // Both instruction spans have the same checked length. Walk the
+    // two absolute byte ranges together and read each operand once.
+    first = Layout.instructions + frame;
+    length = (here() - frame) / 5;
+    each i < length {
+        offset = 5 *% i;
+        at = first +% offset;
+        prior = base +% offset;
+        op = mem[at];
         op != mem[prior] => 0xffff_ffff;
-        bits = operand(at) ^ mem[prior +% 1:le32];
+        value = mem[at +% 1:le32];
+        bits = value ^ mem[prior +% 1:le32];
         when bits != 0 {
-            when op == 105 and i + 1 < (here() - frame) / 5 and opcode(at + 5) == 108 {
-                knownAddress(operand(at + 5),108,operand(at)) == 0xffff_ffff => 0xffff_ffff;
+            when op == 105 and i +% 1 < length and mem[at +% 5] == 108 {
+                knownAddress(mem[at +% 6:le32],108,value) == 0xffff_ffff => 0xffff_ffff;
             }
             when op == 99 {
-                dest = operand(at);
+                dest = value;
                 dest < 10 or dest >= frame or opcode(dest) != 70 => 0xffff_ffff;
                 shape = operand(dest);
                 oldDest = mem[prior + 1:le32];

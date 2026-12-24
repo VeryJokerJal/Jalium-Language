@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Recompute local benchmark scores. Compilation is opt-in and uses only pipes."""
 import argparse
+import gzip
 import hashlib
 import json
 import math
@@ -8,16 +9,29 @@ from pathlib import Path
 import random
 from statistics import median
 import struct
+import subprocess
 import sys
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path[:0] = [str(HERE), str(ROOT / "tools")]
 import compare_wire as wire
-from benchlang import run as bench, scale
+from benchlang import dispatch, run as bench, scale
 from wire import matrix as project_matrix, resident
 
 MIB = 1 << 20
+DEFAULT_REPORT = HERE / "results-native.json.gz"
+
+
+def read_report(path):
+    raw = path.read_bytes()
+    if raw.startswith(b"\x1f\x8b"):
+        try:
+            raw = gzip.decompress(raw)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise ValueError(f"invalid compressed report ({exc})") from exc
+    return json.loads(raw)
 
 
 def require(ok, message):
@@ -188,6 +202,48 @@ def check_matrix(rows, unit, stream, compiler):
                 peak_bytes=max(peaks), idle_bytes=max(idle), release_bytes=sizes)
 
 
+def check_spans(sample):
+    spans = ("spawn_ms", "feed_ms", "finish_ms")
+    require(type(sample["ms"]) in (int, float) and math.isfinite(sample["ms"])
+            and all(k in sample and type(sample[k]) in (int, float)
+                and math.isfinite(sample[k]) and sample[k] >= 0 for k in (*spans, "cpu_ms"))
+            and math.isclose(sum(sample[k] for k in spans), sample["ms"], rel_tol=0, abs_tol=1e-9),
+            "import timing split")
+
+
+def check_first_uses(data, imports, current):
+    """Explain, but never discard or substitute, the first concurrent sample."""
+    import imports as std_imports
+
+    trial = next(row for row in imports if row["project"] == "project"
+                 and row["target"] == "macos-arm64" and not row["release"])
+    require(all(data[k] == trial[k] for k in ("target", "compiler_sha256", "image_sha256", "rss_method"))
+            and is_digest(data["request_sha256"]), "different launch probe")
+    if current:
+        src, names, _, _ = std_imports.program("project", 100_000)
+        lib = (ROOT / "stdlib/Std.jalpkg").read_bytes()
+        request = (b"S%d\n" % len(lib) + lib + project_matrix.TARGETS[trial["target"]]
+                   + std_imports.sources(src, names)["explicit"])
+        require(wire.digest(request) == data["request_sha256"], "launch request")
+    runs = data["trials"]
+    modes = ("first", "second", "installed")
+    require(len(runs) == 16 and all(row.keys() == set(modes) for row in runs), "launch coverage")
+    for row in runs:
+        for sample in row.values():
+            require(sample["ms"] > 0 and type(sample["peak_bytes"]) is int and sample["peak_bytes"] > 0,
+                    "launch samples")
+            check_spans(sample)
+    result = {}
+    for mode in modes:
+        summary = {key: median(row[mode][key] for row in runs)
+                   for key in ("ms", "spawn_ms", "feed_ms", "finish_ms", "cpu_ms")}
+        result[mode] = dict(summary, builds=len(runs),
+                            under_100_ms=sum(row[mode]["ms"] < 100 for row in runs),
+                            max_ms=max(row[mode]["ms"] for row in runs),
+                            peak_bytes=max(row[mode]["peak_bytes"] for row in runs))
+    return result
+
+
 def check_imports(rows, targets, compiler):
     """Every spelling must build the same program in every mode and target."""
     import imports as std_imports
@@ -199,7 +255,9 @@ def check_imports(rows, targets, compiler):
     pending = {(name, target, release) for name in names for target in targets for release in (False, True)}
     times = {k: [] for k in ("explicit", "group", "star")}
     sizes = {}
-    peak, rounds = 0, None
+    peak = 0
+    spans = ("spawn_ms", "feed_ms", "finish_ms")
+    phases = None
     for row in rows:
         case = (row["project"], row["target"], row["release"])
         label = f"imports {case}"
@@ -217,12 +275,19 @@ def check_imports(rows, targets, compiler):
         if case[2]:
             sizes.setdefault(case[0], {})[case[1]] = row["image_bytes"]
         for key, samples in row["samples"].items():
-            if rounds is None:
-                rounds = len(samples)
-            require(len(samples) == rounds and rounds >= 3 and all(
-                s["image_sha256"] == digest and math.isfinite(s["ms"]) and s["ms"] > 0
+            require(len(samples) == 6 and all(
+                s["image_sha256"] == digest and type(s["ms"]) in (int, float)
+                and math.isfinite(s["ms"]) and s["ms"] > 0
                 and type(s["peak_bytes"]) is int and s["peak_bytes"] > 0 for s in samples),
                 label + " " + key + " samples")
+            for sample in samples:
+                # Older campaigns recorded only the combined interval.
+                present = any(k in sample for k in (*spans, "cpu_ms"))
+                if phases is None:
+                    phases = present
+                require(phases == present, label + " inconsistent import timing fields")
+                if phases:
+                    check_spans(sample)
             values = [s["ms"] for s in samples]
             require(median(values) == row["median_ms"][key], label + " " + key + " median")
             peak = max(peak, max(s["peak_bytes"] for s in samples))
@@ -301,7 +366,7 @@ def check_import_sessions(rows, full, compiler, *, minimum=51):
                 **{k: wire.distribution(t) for k, t in times.items()})
 
 
-def check_pool(result, unit, replay, compiler):
+def check_pool(result, unit, replay, compiler, *, x64=False):
     args = result["args"]
     batch, groups = args["batch"], result["groups"]
     builds, trials = result["builds"], result["trials"]
@@ -315,15 +380,22 @@ def check_pool(result, unit, replay, compiler):
         actual = resident.resident_source(unit, batch) if channel == "resident" else unit
         require(build["source_sha256"] == wire.digest(actual) and build["compiler_sha256"] == compiler["native"],
                 channel + " source or compiler")
-        cpp = {"cpp-predict": "#define PACKED\n" + (HERE/"wire/compact.cpp").read_text(),
-               "cpp-planes": (HERE/"wire/planes.cpp").read_text()}
+        manual = (HERE/"wire/compact.cpp").read_text()
+        cpp = {"cpp-predict": "#define PACKED\n" + manual}
+        if x64:
+            cpp["cpp-compact"] = manual
+        else:
+            cpp["cpp-planes"] = (HERE/"wire/planes.cpp").read_text()
         checks = {"ordinary", "jalium"}
         if channel == "resident":
             checks.add("single")
             cpp = {name: resident.cpp_source(source, batch) for name, source in cpp.items()}
-            for streams in range(1, 5):
-                prefix = f"#define RECORDS {batch}\n#define STREAMS {streams}\n".encode()
-                cpp[f"cpp-batch{streams}"] = prefix + (HERE/"wire/batches.cpp").read_bytes()
+            if x64:
+                cpp.update(resident.x64_candidates(batch, [16, 32]))
+            else:
+                for streams in range(1, 5):
+                    prefix = f"#define RECORDS {batch}\n#define STREAMS {streams}\n".encode()
+                    cpp[f"cpp-batch{streams}"] = prefix + (HERE/"wire/batches.cpp").read_bytes()
         else:
             cpp = {name: source.encode() for name, source in cpp.items()}
         require(checks | cpp.keys() == build["products"].keys(), channel + " programs")
@@ -337,15 +409,20 @@ def check_pool(result, unit, replay, compiler):
             w = sample["workers"]
             key = sample["channel"], sample["name"], w
             ns = sample["times_ns"]
-            require(key in expected and key not in present and len(ns) * w == groups
+            require(type(w) is int and key in expected and key not in present and len(ns) * w == groups
+                    and all(type(t) is int and t > 0 for t in ns)
                     and len(sample["child_peak_bytes"]) == w and min(sample["child_peak_bytes"]) > 0
                     and sample["checked"] == batch * groups and sample["warmup_checked"] == batch * w
-                    and min(ns) > 0 and sample["per_record_ns"] == sum(ns) / sample["checked"],
+                    and sample["per_record_ns"] == sum(ns) / sample["checked"],
                     "invalid sample " + str(key))
             present.add(key)
             expected[key].append(sample)
         require(present == expected.keys(), "missing pool measurements")
     summary = result["summary"]
+    require(summary.keys() == builds.keys() and all(
+        summary[c].keys() == build["products"].keys()
+        and all(w.keys() == {str(n) for n in args["workers"]} for w in summary[c].values())
+        for c, build in builds.items()), "pool summary coverage")
     for (channel, name, w), samples in expected.items():
         g = summary[channel]
         key = str(w)
@@ -386,6 +463,10 @@ def check_batch256(result, unit, stream, replay, compiler):
     for key in ("ordinary", "jalium"):
         require(result["builds"]["pipe"]["products"][key]["sha256"] == stream["products"][key]["sha256"],
                 "different pipe executable at 256 records")
+    return add_batch_times(rows, result)
+
+
+def add_batch_times(rows, result):
     for row in rows:
         samples = {s["name"]: [] for s in result["trials"][0]["samples"] if s["channel"] == row["channel"]}
         for trial in result["trials"]:
@@ -474,7 +555,7 @@ def check_scale(rows, lengths):
 
 def check_task(row, workload, replay):
     import compare_walk as walk
-    from benchlang import dispatch, filters
+    from benchlang import filters
     source = {"walk": lambda: walk.SOURCE, "cycle": dispatch.program, "divisors": filters.program}[workload]()
     names = row["products"].keys()
     require(row["workload"] == workload and row["source_sha256"] == wire.digest(source)
@@ -515,6 +596,24 @@ def check_task(row, workload, replay):
             expected = [dispatch.DEFAULT, 0, 1, 0xffffffff, 20261222]
             expected.extend(rng.getrandbits(32) for _ in range(len(per_run[0])-len(expected)))
             require(row["calls"] == dispatch.CALLS and row["guards"] == 11, "dispatch iteration counts")
+            # The preflight also consumes random seeds. Check the actual
+            # request sequence, not just the unordered set of answers.
+            for _ in range(row["guards"]):
+                rng.getrandbits(32)
+            candidates = ["ordinary", "jalium", *dispatch.controls()]
+            if "previous" in names:
+                candidates.append("previous")
+            for run in range(row["rounds"]):
+                cases = expected.copy()
+                rng.shuffle(cases)
+                for position, seed in enumerate(cases):
+                    order = candidates.copy()
+                    rng.shuffle(order)
+                    result = records[run * len(cases) + position]
+                    require(result["run"] == run and result["seed"] == seed, "dispatch request order")
+                    # dispatch.measure writes the timings in execution
+                    # order. Older archives do not store an explicit order.
+                    require(result.get("order", list(result["ns"])) == order, "dispatch execution order")
             if replay:
                 for seed, answer in per_run[0].items():
                     require(dispatch.reference(seed, row["calls"], skip_periods=True) == answer,
@@ -530,7 +629,7 @@ def check_task(row, workload, replay):
     total = {k: sum(t) for k,t in times.items()}
     best = min((k for k in names if k.startswith("cpp")), key=total.get)
     gains = sorted(a/b for a,b in zip(times["ordinary"], times["jalium"]))
-    passed = sum(r >= 100 for r in gains)
+    passed = sum(a >= 100*b for a, b in zip(times["ordinary"], times["jalium"]))
     speedup, against = total["ordinary"]/total["jalium"], total[best]/total["jalium"]
     if workload == "walk":
         require((row["total_ns"], row["best_cpp_total"], row["paired_100x"], row["total_speedup"],
@@ -550,6 +649,172 @@ def check_task(row, workload, replay):
                 "paired p05")
     return dict(samples=count, pairs_100=passed, total_ns=total, speedup=speedup,
                 best_cpp=best, cpp_over_jalium=against)
+
+
+def is_digest(value, length=64):
+    return isinstance(value, str) and len(value) == length and all(c in "0123456789abcdef" for c in value)
+
+
+def verify_x64_batch(data, current=False, replay=False):
+    """One measured request per process after a full warm-up. Separate from the ARM suite."""
+    import base64
+
+    args, target = data["args"], "linux-x64"
+    require(args["channel"] == "resident" and args["workers"] == [1] and type(args["workers"][0]) is int
+            and all(type(args[k]) is int for k in ("batch", "rounds", "groups"))
+            and (args["batch"], args["rounds"], args["groups"]) == (256, 35, 1)
+            and data["groups"] == 1 and type(data["seed"]) is int and args["seed"] in (None, data["seed"])
+            and data["builds"].keys() == {"resident"}, "x64 batch conditions")
+    build = data["builds"]["resident"]
+    products = build["products"]
+    require(build["target"] == target and build["workload"] == "wire"
+            and build["x64_lanes"] == [16, 32] and build["flags"] == resident.cpp_options(target)
+            and build["cxx"] == args["cxx"] and build["cpp_version"].strip()
+            and all(is_digest(build[k]) for k in
+                    ("compiler_sha256", "control_wasm_sha256", "single_control_wasm_sha256"))
+            and build["control_wasm_sha256"] != build["single_control_wasm_sha256"], "x64 builds")
+    require(all(is_digest(p["sha256"]) and type(p["size"]) is int and p["size"] > 0 for p in products.values())
+            and len({products[k]["sha256"] for k in ("ordinary", "single", "jalium")}) == 3, "x64 images")
+    # The runner shuffles the previous order on each trial. Recreate it
+    # independently of key ordering in the archive.
+    order = ["ordinary", "jalium", "cpp-predict", "cpp-compact", *resident.x64_candidates(256, [16, 32]), "single"]
+    for i, trial in enumerate(data["trials"]):
+        random.Random(data["seed"] + i + 35).shuffle(order)
+        require(type(trial["seed"]) is int and all(is_digest(trial[k]) for k in ("input_sha256", "output_sha256"))
+                and [s["name"] for s in trial["samples"]] == order, "x64 trial coverage or order")
+    unit = wire.source()
+    source = resident.resident_source(unit, 256)
+    require(build["source_bytes"] == len(source), "x64 source length")
+    if current:
+        compiler = ROOT / "bin/hosts" / target / "jalc"
+        require(wire.digest(compiler.read_bytes()) == build["compiler_sha256"], "x64 compiler")
+        native = subprocess.check_output([ROOT / "bin/jalc"], input=b"R" + project_matrix.TARGETS[target] + source)
+        require(products["jalium"]["sha256"] == wire.digest(native)
+                and products["jalium"]["size"] == len(native), "x64 release")
+        for name, flag, field in (("ordinary", "--wire-control", "control_wasm_sha256"),
+                                  ("single", "--batch-control", "single_control_wasm_sha256")):
+            control = json.loads(subprocess.check_output(
+                ["node", ROOT / "tools/call-wasm.mjs", flag, target], input=source))
+            image = base64.b64decode(control["executable"], validate=True)
+            require(build[field] == control["control_sha256"] and products["jalium"]["sha256"] == control["native_sha256"]
+                    and products[name]["sha256"] == wire.digest(image) and products[name]["size"] == len(image),
+                    "x64 " + name + " control")
+    rows = check_pool(data, unit, replay, {"native": build["compiler_sha256"]}, x64=True)
+    row, = add_batch_times(rows, data)
+    times = [{s["name"]: s["times_ns"][0] for s in t["samples"]} for t in data["trials"]]
+    row["wins"] = sum(t["jalium"] < t[row["cpp"]] for t in times)
+    row["wins_against_all"] = sum(t["jalium"] < min(t[k] for k in t if k.startswith("cpp-")) for t in times)
+    row["over_single"] = row["batch_ns"]["single"]["median"] / row["batch_ns"]["jalium"]["median"]
+    goals = {"x64_batch256_100x": row["speedup"] >= 100,
+             "x64_batch256_faster_than_cpp": row["cpp_over_jalium"] > 1}
+    return dict(x64_batch256=row, goals=goals, failed=[k for k, v in goals.items() if not v])
+
+
+def check_dispatch_run(row, name, controls, current, replay, *, previous):
+    """Check identical evidence in the complete and stand-alone reports."""
+    import base64
+
+    products = row["products"]
+    require(all(type(row[k]) is int for k in ("rounds", "seed", "calls", "guards"))
+            and row["target"] == name and row["rounds"] == 3 and row["seed"] == 20261222
+            and len(row["records"]) == 51, name + " dispatch conditions")
+    required = {"ordinary", "jalium", *controls}
+    if previous:
+        required.add("previous")
+    require(products.keys() == required and row["runtime_peak_bytes"].keys() == required, name + " controls")
+    for implementation, src in controls.items():
+        require(products[implementation]["source_sha256"] == wire.digest(src),
+                name + " " + implementation + " source")
+    require(is_digest(row["compiler_sha256"]) and is_digest(row["control_wasm_sha256"])
+            and ("previous_compiler_sha256" in row) == previous, name + " compiler identities")
+    if previous:
+        require(is_digest(row["previous_compiler_sha256"])
+                and row["previous_compiler_sha256"] != row["compiler_sha256"], name + " previous compiler")
+        require(all("order" in r for r in row["records"]), name + " missing execution order")
+    require(all(is_digest(p["sha256"]) and type(p["size"]) is int and p["size"] > 0 for p in products.values())
+            and all(type(v) is int and v > 0 for v in row["runtime_peak_bytes"].values())
+            and products["ordinary"]["sha256"] != products["jalium"]["sha256"], name + " products")
+    require(all(type(r["seed"]) is int and type(r["run"]) is int
+                and type(r["answer"]) is int and 0 <= r["answer"] <= 255*row["calls"] + 0xffffffff
+                and r["ns"].keys() == required
+                and all(type(t) is int and t > 0 for t in r["ns"].values()) for r in row["records"]),
+            name + " dispatch measurements")
+    require(isinstance(row["cpp_version"], str) and row["cpp_version"].strip()
+            and row["flags"] == dispatch.cpp_flags(name), name + " C++ build")
+    if current:
+        compiler = ROOT / "bin/hosts" / name / "jalc"
+        require(wire.digest(compiler.read_bytes()) == row["compiler_sha256"], name + " compiler")
+        control = json.loads(subprocess.check_output(
+            ["node", ROOT / "tools/call-wasm.mjs", "--cycle-control", name],
+            input=dispatch.program()))
+        ordinary = base64.b64decode(control["executable"], validate=True)
+        native = subprocess.check_output([ROOT / "bin/jalc"], input=b"R" + project_matrix.TARGETS[name]
+                                         + dispatch.program())
+        require(row["control_wasm_sha256"] == control["control_sha256"]
+                and products["jalium"]["sha256"] == control["native_sha256"] == wire.digest(native)
+                and products["jalium"]["size"] == len(native)
+                and products["ordinary"]["sha256"] == wire.digest(ordinary)
+                and products["ordinary"]["size"] == len(ordinary), name + " regenerated program or checkpoint control")
+    score = check_task(row, "cycle", replay)
+    seeds = {str(r["seed"]) for r in row["records"]}
+    require(row["by_seed"].keys() == seeds, name + " seed coverage")
+    for seed, summary in [(None, row["summary"]), *row["by_seed"].items()]:
+        samples = [r["ns"] for r in row["records"] if seed is None or str(r["seed"]) == seed]
+        total = {k: sum(t[k] for t in samples) for k in products}
+        best = min(controls, key=total.get)
+        require(type(summary["samples"]) is int and summary["samples"] == len(samples)
+                and type(summary["at_least_100x"]) is int and summary["total_ns"] == total
+                and summary["median_ns"] == {k: median(t[k] for t in samples) for k in products}
+                and summary["best_cpp"] == best
+                and summary["over_best_cpp"] == total[best] / total["jalium"]
+                and summary["overall_speedup"] == total["ordinary"] / total["jalium"]
+                and summary["at_least_100x"] == sum(t["ordinary"] >= 100*t["jalium"] for t in samples),
+                f"{name} dispatch summary for {seed}")
+        if previous:
+            require(type(summary["faster_than_previous"]) is int and type(summary["previous_at_least_100x"]) is int
+                    and summary["over_previous"] == total["previous"] / total["jalium"]
+                    and summary["faster_than_previous"] == sum(t["previous"] > t["jalium"] for t in samples)
+                    and summary["previous_at_least_100x"] == sum(t["previous"] >= 100*t["jalium"] for t in samples),
+                    f"{name} previous compiler summary for {seed}")
+    return score
+
+
+def verify_dispatch(data, current=False, replay=False):
+    """Verify the two-target role comparison independently of the 45-test archive."""
+    rows = data["platforms"]
+    require(data.get("format") == "jalium-dispatch/1" and set(rows) == {"macos-arm64", "linux-x64"}
+            and data["environment"].keys() == rows.keys()
+            and all(isinstance(v, str) and v.strip() for v in data["environment"].values())
+            and is_digest(data["previous_revision"], 40), "dispatch targets or previous revision")
+    controls = dispatch.controls()
+    answers = None
+    failed, output = [], {}
+    for name, row in rows.items():
+        # check_task verifies the same answer in every round. Replay
+        # each distinct input only once, then compare the second host.
+        score = check_dispatch_run(row, name, controls, current, replay and answers is None, previous=True)
+        observed = {str(r["seed"]): r["answer"] for r in row["records"]}
+        require(answers is None or observed == answers, "dispatch hosts disagree")
+        answers = observed
+        products = row["products"]
+        # A zero seed leaves every generated payload equal to one.
+        # Keep this diagnostic split separate from all pass/fail gates.
+        groups = {}
+        for label, zero in (("zero_seed", True), ("other_seeds", False)):
+            times = [r["ns"] for r in row["records"] if (r["seed"] == 0) == zero]
+            totals = {k: sum(t[k] for t in times) for k in products}
+            best = min(controls, key=totals.get)
+            groups[label] = dict(samples=len(times), total_ns=totals, best_cpp=best,
+                                 wins=sum(t["jalium"] < t[best] for t in times),
+                                 over_previous=totals["previous"] / totals["jalium"],
+                                 cpp_over_jalium=totals[best] / totals["jalium"])
+        output[name] = dict(score, over_previous=row["summary"]["over_previous"],
+                            previous_at_least_100x=row["summary"]["previous_at_least_100x"], groups=groups)
+        if score["speedup"] < 100:
+            failed.append(name + " cycle_100x")
+        if score["cpp_over_jalium"] <= 1:
+            failed.append(name + " cycle_faster_than_cpp")
+    return dict(dispatch=output, failed=failed)
 
 
 def evaluate(data, current=False, replay=False):
@@ -585,6 +850,15 @@ def evaluate(data, current=False, replay=False):
                 for r in rows}
 
     require(images(data["imports"]) == images(data["imports_concurrent"]), "non-deterministic import builds")
+    require(("import_first_use" in data) == ("imports_installed" in data),
+            "incomplete first-use and installed measurements")
+    if "import_first_use" in data:
+        concurrent["first_use"] = check_first_uses(data["import_first_use"], data["imports_concurrent"], current)
+        # This repeat uses a previously launched executable. Keep both
+        # measurements separate and score only the original campaign.
+        repeat = data["imports_installed"]
+        concurrent["repeat"] = check_imports(repeat, matrix_result["release_bytes"], compiler)
+        require(images(data["imports"]) == images(repeat), "different installed import builds")
     sessions = check_import_sessions(data["import_sessions"], data["imports"], compiler)
     linux_wire = check_wire(secondary, unit, replay, linux=True)
     linux = check_suite(data["linux"], False, compiler)
@@ -596,6 +870,14 @@ def evaluate(data, current=False, replay=False):
     resident_run = data["resident"]
     require(resident_run["args"]["workers"] == [1] and resident_run["args"]["channel"] == "resident",
             "single-process resident run")
+    # Compare the full campaigns. Reducing "rounds" and dropping a slow
+    # trial can otherwise yield self-consistent but incomparable statistics.
+    if data["schema"] == 2:
+        for label, rounds, groups in (("resident", 11, 12), ("wide", 7, 24)):
+            run = data[label]
+            require(run["args"]["rounds"] == rounds and run["args"]["batch"] == 192
+                    and run["groups"] == groups and len(run["trials"]) == rounds,
+                    label + " campaign coverage")
     pool = check_pool(resident_run, unit, replay, compiler)[0]
     wide = check_pool(data["wide"], unit, replay, compiler)
     require(data["wide"]["args"]["channel"] == "both"
@@ -610,7 +892,10 @@ def evaluate(data, current=False, replay=False):
     archive = check_suite(suites[1], True, compiler)
     compiled = check_scale(data["scale"], [100000])
     stress = check_scale(data["stress"], [10000, 100000, 1000000])
-    extra = {name: check_task(data[name], name, replay) for name in tasks}
+    extra = {name: check_task(data[name], name, replay) for name in tasks if name != "cycle"}
+    cycle = data["cycle"]
+    extra["cycle"] = check_dispatch_run(cycle, "macos-arm64", dispatch.controls(), current, replay,
+                                        previous="previous" in cycle["products"])
     metric = wire_result["timings"]
     builds = [r for r in compiled + stress if r["lines"] == 100000 and r["language"] != "cpp"]
     goals = {
@@ -707,7 +992,8 @@ def rebuild_imports(rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("file", type=Path, nargs="?", default=HERE / "results.json")
+    parser.add_argument("file", type=Path, nargs="?", default=DEFAULT_REPORT,
+                        help="JSON or gzipped JSON (default: %(default)s)")
     parser.add_argument("--current", action="store_true", help="compare local compiler and Std to the report")
     parser.add_argument("--replay", action="store_true", help="regenerate wire, walk, divisor and dispatch reference data")
     parser.add_argument("--rebuild-imports", action="store_true",
@@ -715,11 +1001,19 @@ def main():
     parser.add_argument("--goals", action="store_true", help="also fail on unmet performance goals")
     args = parser.parse_args()
     try:
-        data = json.loads(args.file.read_bytes())
-        result = evaluate(data, args.current or args.rebuild_imports, args.replay)
+        data = read_report(args.file)
+        if isinstance(data, dict) and data.get("format") == "jalium-dispatch/1":
+            require(not args.rebuild_imports, "dispatch files do not contain import sessions")
+            result = verify_dispatch(data, args.current, args.replay)
+        elif isinstance(data, dict) and "builds" in data and "trials" in data:
+            require(not args.rebuild_imports, "batch files do not contain import sessions")
+            result = verify_x64_batch(data, args.current, args.replay)
+        else:
+            result = evaluate(data, args.current or args.rebuild_imports, args.replay)
         if args.rebuild_imports:
             result["rebuilt_imports"] = rebuild_imports(data["import_sessions"])
-    except (OSError, ValueError, KeyError, IndexError, ArithmeticError, TypeError, RuntimeError) as exc:
+    except (OSError, ValueError, KeyError, IndexError, ArithmeticError, TypeError, RuntimeError,
+            EOFError, AttributeError, subprocess.CalledProcessError) as exc:
         parser.error(f"invalid report ({exc})")
     print(json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2))
     return int(args.goals and bool(result["failed"]))

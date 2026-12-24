@@ -75,15 +75,22 @@ def program(name, lines):
 def build(compiler, request):
     start = time.perf_counter_ns()
     child = compare.measured_process([compiler], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    spawned = time.perf_counter_ns()
     with child.stdin as stream:
         stream.write(request)
+    fed = time.perf_counter_ns()
     with child.stdout as stream:
         image = stream.read()
+    phases = {}
     try:
-        peak = compare.finish(child)
+        peak = compare.finish(child, phases)
     except RuntimeError as exc:
         raise RuntimeError(image[:300]) from exc
-    return image, dict(ms=(time.perf_counter_ns()-start)/1e6, peak_bytes=peak)
+    end = time.perf_counter_ns()
+    # A blocking write can overlap the child's initial reads. Keep it
+    # inside the wall time and record CPU separately from all three spans.
+    phases.update(spawn_ms=(spawned-start)/1e6, feed_ms=(fed-spawned)/1e6, finish_ms=(end-fed)/1e6)
+    return image, dict(ms=(end-start)/1e6, peak_bytes=peak, **phases)
 
 
 def sources(src, names):
@@ -159,6 +166,35 @@ def sessions(header, case, target, count):
                    session=session)
 
 
+def first_uses(compiler, header, copies, target):
+    """Measure independently prepared copies. Do not create or modify any files."""
+    src, names, _, _ = program("project", 100_000)
+    unit = sources(src, names)["explicit"]
+    request = header + measure.TAGS[target] + unit
+    original = compiler.read_bytes()
+    seen = set()
+    for exe in [compiler, *copies]:
+        stat = exe.stat()
+        key = (stat.st_dev, stat.st_ino)
+        if key in seen or exe.is_symlink() or not exe.is_file() or exe.read_bytes() != original:
+            raise ValueError("need distinct, byte-identical compiler copies")
+        seen.add(key)
+    trials, expected = [], None
+    for copy in copies:
+        trial = {}
+        for mode, path in (("first", copy), ("second", copy), ("installed", compiler)):
+            image, sample = build(path, request)
+            if expected is None:
+                expected = image
+            if not image or image != expected:
+                raise RuntimeError("different import image at launch")
+            trial[mode] = sample
+        trials.append(trial)
+    return dict(target=target, compiler_sha256=sha256(original).hexdigest(),
+                request_sha256=sha256(request).hexdigest(), image_sha256=sha256(expected).hexdigest(),
+                trials=trials, rss_method=compare.rss_method())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     targets = [key for key in measure.TAGS if key != "check"]
@@ -166,6 +202,8 @@ def main():
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--rounds", type=int, default=3)
     group.add_argument("--edits", type=int, help="measure this many local and public edits with use Std;")
+    group.add_argument("--first-use", type=Path, nargs="+", metavar="COPY",
+                       help="compare first and second launches of distinct pre-existing compiler copies")
     parser.add_argument("--require-limits", action="store_true")
     args = parser.parse_args()
     if args.rounds < 1:
@@ -177,6 +215,15 @@ def main():
     lib = (ROOT / "stdlib/Std.jalpkg").read_bytes()
     header = b"S%d\n" % len(lib) + lib
     failed = False
+    if args.first_use:
+        if args.target != compare.target() or args.require_limits:
+            parser.error("--first-use only measures the native host, without --require-limits")
+        try:
+            result = first_uses(compiler, header, [p.absolute() for p in args.first_use], args.target)
+        except (ValueError, OSError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result))
+        return 0
     projects = measure.PROJECTS if args.edits else (*measure.PROJECTS, "core")
     for name in projects:
         case = program(name, 100_000)

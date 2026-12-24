@@ -89,4 +89,91 @@ export function verifyMoves({all,compile,seedCompile,execute}){
     }
   }
   console.log("ok ",fixed,"fixed-length bidirectional copies")
+  verifyPrefixes({all,compile,seedCompile,execute})
+}
+
+// Fixed destinations can only need a forward move. In a mixed function,
+// either operation may be the first one emitted. A later general call
+// still has to handle high, overlapping destinations in reverse order.
+function verifyPrefixes({all,compile,seedCompile,execute}) {
+  const prefix="copy data[a..end] into data;"
+  const back="copy data[0..258] into data[1];"
+  let checked=0
+  for(const order of [[prefix],[prefix,prefix],[prefix,back,prefix,back],[back,prefix,back]]) {
+    const program=`buffer data[521]; main={
+      read into data[0..521]!=521=>65;
+      a=read+read*256; end=read+read*256; ${order.join("")}
+      write from data[0..521]; 0;
+    }`
+    for(const target of all) {
+      const label=target+" "+order.join(" ")
+      const image=Buffer.from(compile(program,target,{release:true}))
+      assert.deepEqual(image,Buffer.from(seedCompile(program,target,{release:true})),label+" seed")
+      const run=target==="wasm32"?null:machine(target,image)
+      if(target.endsWith("arm64")) {
+        const reverse=Buffer.from("60057fad","hex") // LDP Q0,Q1,[X11,#-32]
+        assert.equal(image.includes(reverse),order.includes(back),label+" reverse path")
+      }
+      const cases=[[0,521],[0,0],[521,521],[520,521],[70,70],[65535,3],[7,2],[5,522],[0,65535]]
+      for(let n=0;n<130;n++)cases.push([13,13+n])
+      for(const [a,end] of cases){
+        const input=Buffer.concat([src,Buffer.of(a,a>>>8,end,end>>>8)])
+        const expected=Buffer.from(src)
+        let status=0
+        for(const op of order) {
+          if(op===back)expected.copyWithin(1,0,258)
+          else if(a>end||end>521){status=71;break}
+          else expected.copyWithin(0,a,end)
+        }
+        if(run) {
+          const r=run(input,{bufferBytes:521,chunk:37})
+          assert.equal(r.status,status,label+" "+a+" "+end)
+          assert.deepEqual(r.buffers,expected,label)
+          assert.deepEqual(r.stdout,status?Buffer.alloc(0):expected,label)
+        }else if(status)assert.throws(()=>execute(image,input),WebAssembly.RuntimeError)
+        else assert.deepEqual(execute(image,input),[0,expected],label)
+        checked++
+      }
+    }
+  }
+  // Two different capacities, 12-byte elements, nonzero bases and a
+  // callee with parameters in place of the caller's local variables.
+  for(const same of [false,true]) {
+    const dst=same?"a":"b"
+    const program=`record Row(x,y,z);
+      buffer first[3]; buffer a[23]:Row; buffer b[18]:Row; buffer last[1];
+      shift(lo,hi)={copy a[lo..hi] into ${dst};0;}
+      main={
+        first[2]->129;last[0]->183;
+        each i<23 {a[i]->Row(i+5,i+37,i+124);}
+        do shift(read,read);
+        write first[2];
+        each j<${same?23:18} {v=${dst}[j];write v.x;write v.y;write v.z;}
+        write last[0];0;
+      }`
+    for(const target of all) {
+      const image=Buffer.from(compile(program,target,{release:true}))
+      assert.deepEqual(image,Buffer.from(seedCompile(program,target,{release:true})),target)
+      const run=target==="wasm32"?null:machine(target,image)
+      for(const [a,b] of [[3,21],[0,0],[23,23],[3,22],[1,23],[5,12],[22,23],[0,23],[0,24],[7,6]]) {
+        const input=Buffer.of(a,b)
+        const fault=a>b||b>23||(!same&&b-a>18)
+        const bytes=[129]
+        for(let j=0;j<(same?23:18);j++){
+          const i=j<b-a?a+j:j
+          bytes.push(...(j<b-a||same?[i+5,i+37,i+124]:[0,0,0]))
+        }
+        bytes.push(183)
+        const expected=Buffer.from(bytes)
+        if(run){
+          const r=run(input)
+          assert.equal(r.status,fault?71:0,target+" "+a+" "+b)
+          assert.deepEqual(r.stdout,fault?Buffer.alloc(0):expected,target)
+        }else if(fault)assert.throws(()=>execute(image,input),WebAssembly.RuntimeError)
+        else assert.deepEqual(execute(image,input),[0,expected])
+        checked++
+      }
+    }
+  }
+  console.log("ok ",checked,"prefix copies, mixed move directions, checked record counts")
 }

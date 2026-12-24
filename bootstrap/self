@@ -46,7 +46,10 @@ assemble_seed() {
 }
 if [[ -n "$from" ]]; then
     [[ -f "$from" && -x "$from" ]] || { echo 'Need an executable Jalium compiler' >&2; exit 66; }
-    produce "$tag" compiler/self | cmp - "$from" || {
+    # A matching development compiler can also bootstrap the release
+    # product. Check the supplied image before creating any output.
+    produce "R$tag" compiler/self | cmp -s - "$from" ||
+    produce "$tag" compiler/self | cmp -s - "$from" || {
         echo 'The supplied compiler does not rebuild itself from this source tree' >&2
         exit 65
     }
@@ -57,11 +60,16 @@ fi
 write_product bin/j0-self executable produce "$tag" runtime/j0.jal
 write_product bin/jas executable produce "$tag" compiler/assembler.jal
 write_product bin/j0.wasm module produce b runtime/j0.jal
-write_product bin/jalc executable produce "$tag" compiler/self
 write_product bin/jalc.wasm module produce b compiler/self
 if [[ -n "$from" ]]; then
     bin/jas < compiler/assembler.jas | cmp - bootstrap/assembler.j0
     write_product bin/jalc.j0 program assemble_seed
+fi
+# An in-place upgrade must not depend on the executable it replaces.
+if [[ -n "$from" && "$from" -ef bin/jalc ]]; then
+    write_product bin/jalc executable compile_source bin/j0-self "R$tag" compiler/self
+else
+    write_product bin/jalc executable produce "R$tag" compiler/self
 fi
 # Invoke the newly built compiler directly. No seed or J0 bytecode in this path.
 direct_compile() {
@@ -79,10 +87,10 @@ for pass in 1 2; do
         bin/j0-self | cmp - bootstrap/assembler.j0
     { cat bootstrap/assembler.j0; printf '\0'; cat compiler/{frontend,answers,relations,native,arm64,x64,elf-pe,wasm,macho}.jas; } |
         bin/j0-self | cmp - bin/jalc.j0
-    compile_source bin/j0-self "$tag" compiler/self | cmp - bin/jalc
+    compile_source bin/j0-self "R$tag" compiler/self | cmp - bin/jalc
     compile_machine bin/j0-self "$tag" | cmp - bin/j0-self
     compile_machine bin/j0-self b | cmp - bin/j0.wasm
-    direct_compile "$tag" compiler/self | cmp - bin/jalc
+    direct_compile "R$tag" compiler/self | cmp - bin/jalc
     direct_compile b compiler/self | cmp - bin/jalc.wasm
     if [[ -f bin/system-jalc ]]; then direct_compile Rj compiler/self | cmp - bin/system-jalc; fi
     direct_compile "$tag" runtime/j0.jal | cmp - bin/j0-self

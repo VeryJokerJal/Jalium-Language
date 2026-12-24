@@ -51,7 +51,49 @@ const formulas=[
     return a+word(b*word(c+word(d*word(e+inner))))
   }]
 ]
+// Powers of two discard exactly k high bits. Exercise the last
+// representable product, the first overflow and the sign bit of the
+// input, including recoverable failures across a call.
+function verifyPowerProducts({all,compile,seedCompile,execute}){
+  let count=0
+  for(let k=1;k<32;k++)for(const fallible of [false,true]){
+    const factor=2**k
+    const edge=2**(32-k)
+    const src=`buffer data[4];
+      ${fallible?"scale(v)?=v*"+factor+";":""}
+      main={
+        n=read into data[0..4];
+        v=data[0:le32];
+        y=${fallible?"scale(v)?":"v*"+factor};
+        data[0:le32]->y;
+        write from data[0..4];
+        0;
+      }`
+    for(const target of all){
+      const label=target+" shift "+k+" fallible "+fallible
+      const image=Buffer.from(compile(src,target,{release:true}))
+      assert(image.equals(Buffer.from(seedCompile(src,target,{release:true}))),label+" seed")
+      const run=target==="wasm32"?null:machine(target,image)
+      for(const n of new Set([0,1,edge-1,edge,edge+1,0x80000000,0xffffffff])){
+        const input=Buffer.alloc(4)
+        input.writeUInt32LE(n)
+        if(!run && !fallible && n>=edge)assert.throws(()=>execute(image,input),WebAssembly.RuntimeError,label)
+        else {
+          const result=run?run(input):null
+          const [status,out]=run?[result.status,result.stdout]:execute(image,input)
+          assert.equal(status,n<edge?0:fallible?75:71,label+" "+n)
+          assert.equal(out.length,n<edge?4:0,label+" "+n)
+          if(n<edge)assert.equal(out.readUInt32LE(),n*factor,label+" "+n)
+        }
+        count++
+      }
+    }
+  }
+  console.log("ok ",count,"checked power-of-two products and recoverable overflows")
+}
+
 export function verifyCheckedRegisters({all,compile,seedCompile,execute}){
+  verifyPowerProducts({all,compile,seedCompile,execute})
   verifyLoopGuards({all,compile,seedCompile,execute})
   const samples=[[0,0,0,0,0,0],[2,3,5,7,11,13],[12,2,3,1,0,0],[1,1,1,1,1,1],
     [65535,65537,0,0,1,1],[65536,65536,0,1,1,1],[0xffffffff,1,1,1,0,0],

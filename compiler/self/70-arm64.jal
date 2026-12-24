@@ -459,42 +459,57 @@ armRecord(op, region) = {
 // speculative reads beyond either interval, even for a zero-length move.
 // Use X2 as a local continuation, leaving the caller's LR untouched.
 // A release image shares this body. A patchable frame owns its own copy.
-armMoveBytes() = {
-    body = mem[8688:le32];
-    body != 0 => {
-        do word32(0x10000042);
-        word32(0x14000000 + (((body -% position()) >> 2) & 0x03ff_ffff));
+// The high bit on the shared address means that only the forward
+// loop has been emitted. A later general copy can prepend its overlap
+// check and reverse loop, branching to the existing forward tail.
+armPinMoveBytes(forward:bool) = {
+    prior = mem[8688:le32];
+    body = prior & 0x7fff_ffff;
+    body != 0 and (forward or prior == body) => {
+        do word32(0x1000_0042);
+        word32(0x1400_0000 + (((body -% position()) >> 2) & 0x03ff_ffff));
     }
-    mem[8688:le32] -> position() + 4;
-    do word32(0x10000782); do word32(0x53067d4c);
-    // Only 0 < dst - src < length needs the backward loop. A lower
-    // destination wraps to a large unsigned distance. Equal pointers
-    // return immediately, even when the length is zero.
-    do word32(0xeb0b012d); do word32(0x540003c0);
-    do word32(0xeb0a01bf); do word32(0x540003a2);
-    // Load the higher pair first, then update each pointer only once.
-    do word32(0x8b0a016b); do word32(0x8b0a0129);
-    do word32(0x340000ec); do word32(0xad7f0560); do word32(0xadfe0d62);
-    do word32(0xad3f0520); do word32(0xadbe0d22);
-    do word32(0x7100058c); do word32(0x54ffff61);
-    do word32(0x3628006a); do word32(0xadff0560); do word32(0xadbf0520);
-    do word32(0x3620006a); do word32(0x3cdf0d60); do word32(0x3c9f0d20);
-    do word32(0x3618006a); do word32(0xfc5f8d60); do word32(0xfc1f8d20);
-    do word32(0x3610006a); do word32(0xb85fcd6c); do word32(0xb81fcd2c);
-    do word32(0x3608006a); do word32(0x785fed6c); do word32(0x781fed2c);
-    do word32(0x3600006a); do word32(0x385ffd6c); do word32(0x381ffd2c);
-    do word32(0xd61f0040);
-    // Disjoint or lower destination. Both loads precede either store.
-    do word32(0x340000ec); do word32(0xad410560); do word32(0xacc20d62);
-    do word32(0xad010520); do word32(0xac820d22);
-    do word32(0x7100058c); do word32(0x54ffff61);
-    do word32(0x3628006a); do word32(0xacc10560); do word32(0xac810520);
-    do word32(0x3620006a); do word32(0x3cc10560); do word32(0x3c810520);
-    do word32(0x3618006a); do word32(0xfc408560); do word32(0xfc008520);
-    do word32(0x3610006a); do word32(0xb840456c); do word32(0xb800452c);
-    do word32(0x3608006a); do word32(0x7840256c); do word32(0x7800252c);
-    do word32(0x3600006a); do word32(0x3840156c); do word32(0x3800152c);
-    word32(0xd61f0040);
+    link = position();
+    tag = { forward => 0x8000_0000; 0; };
+    mem[8688:le32] -> (link + 4) | tag;
+    do word32(0); do word32(0x5306_7d4c);
+    when !forward {
+        // Only 0 < dst - src < length needs the backward loop. A lower
+        // destination wraps to a large unsigned distance. Equal pointers
+        // return immediately, even when the length is zero.
+        do word32(0xeb0b012d); do word32(0x540003c0);
+        do word32(0xeb0a01bf); do word32(0x540003a2);
+        // Load the higher pair first, then update each pointer only once.
+        do word32(0x8b0a016b); do word32(0x8b0a0129);
+        do word32(0x340000ec); do word32(0xad7f0560); do word32(0xadfe0d62);
+        do word32(0xad3f0520); do word32(0xadbe0d22);
+        do word32(0x7100058c); do word32(0x54ffff61);
+        do word32(0x3628006a); do word32(0xadff0560); do word32(0xadbf0520);
+        do word32(0x3620006a); do word32(0x3cdf0d60); do word32(0x3c9f0d20);
+        do word32(0x3618006a); do word32(0xfc5f8d60); do word32(0xfc1f8d20);
+        do word32(0x3610006a); do word32(0xb85fcd6c); do word32(0xb81fcd2c);
+        do word32(0x3608006a); do word32(0x785fed6c); do word32(0x781fed2c);
+        do word32(0x3600006a); do word32(0x385ffd6c); do word32(0x381ffd2c);
+        do word32(0xd61f0040);
+    }
+    when body != 0 {
+        // W12 already holds the block count. Skip the shared LSR.
+        do word32(0x1400_0000 + (((body + 4 -% position()) >> 2) & 0x03ff_ffff));
+    }
+    when body == 0 {
+        // Disjoint or lower destination. Both loads precede either store.
+        do word32(0x340000ec); do word32(0xad410560); do word32(0xacc20d62);
+        do word32(0xad010520); do word32(0xac820d22);
+        do word32(0x7100058c); do word32(0x54ffff61);
+        do word32(0x3628006a); do word32(0xacc10560); do word32(0xac810520);
+        do word32(0x3620006a); do word32(0x3cc10560); do word32(0x3c810520);
+        do word32(0x3618006a); do word32(0xfc408560); do word32(0xfc008520);
+        do word32(0x3610006a); do word32(0xb840456c); do word32(0xb800452c);
+        do word32(0x3608006a); do word32(0x7840256c); do word32(0x7800252c);
+        do word32(0x3600006a); do word32(0x3840156c); do word32(0x3800152c);
+        do word32(0xd61f0040);
+    }
+    image32(link,0x1000_0002+(position()-link)*8);
 }
 armCopy(pair) = {
     (pair & 64) != 0 => {
@@ -516,7 +531,7 @@ armCopy(pair) = {
     do armBase(src, 11); do armBase(dst, 9);
     do armScale(10, stride(src));
     do word32(0x8b0b026b); do word32(0x8b090269);
-    armMoveBytes();
+    armPinMoveBytes(false);
 }
 
 // ADDS and SUBS set C with opposite meanings. UMULL retains the
@@ -635,7 +650,7 @@ armReadResult() = { mem[296:le32] -> 1; 0; }
 // read once uses at most one successful host transfer. Preserve both
 // offsets while restarting an interrupted syscall. An empty span reads
 // nothing, even if stdin is closed.
-armPinOnce(darwin:bool,offset) = {
+armPinOnce(darwin:bool,offset,dest) = {
     again = position();
     do word32(0x5280_0000);
     empty = position();
@@ -648,17 +663,16 @@ armPinOnce(darwin:bool,offset) = {
     }
     when !darwin {
         do word32(0xd280_07e8); do word32(0xd400_0001);
-        do word32(0xf100_001f); do word32(0x5400_00ca);
-        do word32(0xb100_101f);
+        do word32(0xb6f8_00c0); do word32(0xb100_101f);
     }
     do word32(0x5500_0000 - (position()-again)*8);
     do word32(0x5280_0920); do armExit();
     do image32(empty,0x3400_000a + (position()-empty)*8);
-    word32(0x2a00_03e3);
+    word32(0x2a00_03e0+dest);
 }
 armIO(op) = {
     when op == 73 or op == 114 or op == 152 { do armReadResult(); }
-    op == 152 => { isWindows() => armIOBody(op); armPinOnce(isDarwin(),9); }
+    op == 152 => { isWindows() => armIOBody(op); armPinOnce(isDarwin(),9,3); }
     !sharedIO(op) => armIOBody(op);
     cell = ioSlot(op);
     site = { mem[283] == 1 => pendingSite(cell + 220); mem[cell:le32]; };
@@ -700,38 +714,67 @@ armFormat() = {
     isWindows() or sharedIO(79) => word32(0xd65f0320);
     word32(0xd65f03c0);
 }
-// Preserve the source bound through short transfers and EINTR. The
-// cursor is the result for reads and a scratch register for writes.
-// A nonempty literal range needs no zero-size branch.
-armPinLoop(op, base, total, progress, variable:bool, darwin:bool) = {
-    do word32(0x52800000 + progress);
-    when variable {
-        when darwin { do word32(0x34000200 + total); }
-        when !darwin { do word32(0x34000220 + total); }
+// Use the Linux syscall registers as the live cursor and remaining
+// count when the range starts in X1 or the length starts in W2. A
+// constant read can recover the byte count from X1 minus the origin.
+// A retry after EINTR must reuse both original arguments.
+armPinLinux(op,base,total,progress,variable:bool) = {
+    when base != 1 { do word32(0xaa00_03e1 + base*65536); }
+    when total != 2 { do word32(0x2a00_03e2 + total*65536); }
+    empty = position();
+    when variable { do word32(0); }
+    again = position();
+    do armPinSyscall(op,again);
+    do word32(0x8b00_0021);
+    do word32(0x6b00_0042);
+    do word32(0x5500_0001 - (position()-again)*8);
+    when variable { do image32(empty,0x3400_0002+(position()-empty)*8); }
+    when op == 73 and total == 2 { do word32(0x4b13_0020 + progress); }
+    when op == 73 and total != 2 { do word32(0x4b02_0000 + total*32 + progress); }
+    0;
+}
+// Both callers reload Darwin's volatile X1 at the retry target.
+armPinSyscall(op,again) = {
+    isDarwin() => {
+        when op == 73 { do word32(0xd280_0000); do word32(0xd280_0070); }
+        when op == 79 { do word32(0xd280_0020); do word32(0xd280_0090); }
+        do word32(0xd400_1001); do word32(0x5400_00c3);
+        do word32(0xf100_101f); do word32(0x5500_0000 - (position()-again)*8);
+        do word32(0x5280_0920); do armExit();
+        when op == 73 { do word32(0xb400_0080); }
+        when op == 79 { do word32(0xb4ff_ffa0); }
+        0;
     }
-    when op == 73 { do word32(0xd2800000); }
-    when op == 79 { do word32(0xd2800020); }
-    do word32(0x8b000001 + progress * 65536 + base * 32);
-    do word32(0x4b000002 + progress * 65536 + total * 32);
-    when darwin {
-        when op == 73 { do word32(0xd2800070); }
-        when op == 79 { do word32(0xd2800090); }
-        do word32(0xd4001001); do word32(0x540000c3);
-        do word32(0xf100101f); do word32(0x54ffff20);
-    }
-    when !darwin {
-        when op == 73 { do word32(0xd28007e8); }
-        when op == 79 { do word32(0xd2800808); }
-        do word32(0xd4000001); do word32(0xf100001f); do word32(0x540000ca);
-        do word32(0xb100101f); do word32(0x54ffff00);
-    }
-    do word32(0x52800920); do armExit();
-    when op == 73 { do word32(0xb4000080); }
-    when op == 79 { do word32(0xb4ffffa0); }
-    do word32(0x0b000000 + progress * 33);
-    do word32(0x6b00001f + progress * 32 + total * 65536);
-    when darwin { do word32(0x54fffe43); }
-    when !darwin { do word32(0x54fffe23); }
+    when op == 73 { do word32(0xd280_0000); do word32(0xd280_07e8); }
+    when op == 79 { do word32(0xd280_0020); do word32(0xd280_0808); }
+    do word32(0xd400_0001);
+    // A short read of zero is EOF. A zero-byte write is an error.
+    when op == 79 { do word32(0xf100_001f); }
+    ok = position(); do word32(0);
+    do word32(0xb100_101f);
+    do word32(0x5500_0000 - (position()-again)*8);
+    do word32(0x5280_0920); do armExit();
+    test = { op == 73 => 0xb6f8_0000; 0x5400_000c; };
+    do image32(ok,test+(position()-ok)*8);
+    when op == 73 { do word32(0xb400_0080); }
+    0;
+}
+// Darwin can return data in X1. On Linux use the same indexed loop
+// if neither input is already in its syscall register. Computing
+// address and count from progress avoids two register copies.
+armPinLoop(op,base,total,progress,variable:bool,darwin:bool) = {
+    !darwin and (base == 1 or total == 2) => armPinLinux(op,base,total,progress,variable);
+    do word32(0x5280_0000 + progress);
+    empty = position();
+    when variable { do word32(0); }
+    again = position();
+    do word32(0x8b00_0001 + progress*65536 + base*32);
+    do word32(0x4b00_0002 + progress*65536 + total*32);
+    do armPinSyscall(op,again);
+    do word32(0x0b00_0000 + progress*33);
+    do word32(0x6b00_001f + progress*32 + total*65536);
+    do word32(0x5500_0003 - (position()-again)*8);
+    when variable { do image32(empty,0x3400_0000+total+(position()-empty)*8); }
     0;
 }
 // For a direct read-then-store, count into the destination from the
@@ -741,12 +784,20 @@ armPinRange(at, op, start, n, limit, variable:bool, darwin:bool) = {
     !variable and n == 0 => { op == 73 => { do armLiteral(3, 0); 1; } 0; }
     count = {
         variable and armPinned(n) => armEntryReg(n);
-        when variable { do armLocal(103, n, 10); }
-        when !variable { do armLiteral(10, n); }
-        10;
+        // A dynamic bound may need W2 for the comparison literal.
+        // Only put an unchecked constant length directly in the ABI slot.
+        reg = { !darwin and !variable and (op == 79 or armOffset(start) != 0xffff_ffff) => 2; 10; };
+        when variable { do armLocal(103,n,reg); }
+        when !variable { do armLiteral(reg,n); }
+        reg;
     };
-    when variable { do armUpper(count, limit); }
-    base = { start == 0 => 19; do armAddress(9, start); 9; };
+    when variable { do armUpper(count,limit); }
+    base = {
+        start == 0 => 19;
+        dst = { darwin or op == 73 and !variable and count != 2 => 9; 1; };
+        do armAddress(dst,start);
+        dst;
+    };
     progress = {
         op != 73 => 11;
         when following(at + 10) == 115 {
@@ -756,6 +807,10 @@ armPinRange(at, op, start, n, limit, variable:bool, darwin:bool) = {
         3;
     };
     do armPinLoop(op, base, count, progress, variable, darwin);
+    // Subtract the constant range start from the final cursor offset.
+    when op == 73 and count == 2 and start != 0 {
+        do word32(0x5100_0000 + armOffset(start) + progress*33);
+    }
     progress == 3 => 1;
     0;
 }
@@ -1032,10 +1087,37 @@ armPinBound(at) = {
     prior == 47 and n != 0 => 0xffff_ffff / n;
     0xffff_ffff;
 }
+// A checked left shift overflows iff one of the discarded high
+// bits is set. TST can encode the whole mask as one immediate. Check
+// before updating an aliased destination, including on a catch edge.
+armPinPower(bits,amount,status) = {
+    amount == 1 => {
+        do word32(0x2b00_0000 + (bits >> 5)*65536 + bits);
+        do armTrap(status,0x5400_0002,0x5400_0003);
+        0;
+    }
+    mask = 0xffff_ffff << (32-amount);
+    do word32(0x7200_001f + armMask(mask) + (bits & 0x3e0));
+    do armTrap(status,0x5400_0001,0x5400_0000);
+    armShiftBits(bits,5,amount);
+}
 armPinScale(at,op,value,reg) = {
-    value < 2 or value >= 8192 => false;
+    value < 2 => false;
     op == 143 or op == 146 => {
-        armPinBound(at) > 0xffff_ffff / value => false;
+        power = (value & (value-1)) == 0;
+        !power and value >= 8192 => false;
+        bound = armPinBound(at);
+        power => {
+            amount = armBitIndex(value);
+            when bound > 0xffff_ffff >> amount {
+                status = { op == 146 => 75; 71; };
+                do armPinPower(reg*33,amount,status);
+            }
+            when bound <= 0xffff_ffff >> amount { do armShiftBits(reg*33,5,amount); }
+            do combine(1);
+            true;
+        }
+        bound > 0xffff_ffff / value => false;
         do armStepBits(16384+value,reg*33);
         do combine(1);
         true;
@@ -1153,6 +1235,10 @@ armForward(at) = {
     };
     do combine((pos - at) / 5);
     use = following(pos);
+    when (use == 105 or use == 115) and isRelease() {
+        consumed = armPinZero(pos,0,0);
+        consumed != 0 => combine((pos-at)/5+consumed);
+    }
     when use == 100 or use == 120 or use == 90 or use == 113 or use == 115 or use == 82 and operand(pos + 5) < 256 {
         do combine((pos - at) / 5 + 1);
         use == 100 => 0;
@@ -2211,12 +2297,35 @@ armPinDead(head,slotNo) [p=head,left=256,top=0,seen=0] = {
         ((arg >> 8) & 255) == slotNo or ((arg >> 16) & 255) == slotNo => false;
         next p+5,left-1,top,seen;
     }
+    // Copy and single-read operands name buffers. Their dynamic
+    // bounds are explicit loads, just like full reads and writes.
     op == 0 or simpleOperator(op) or op >= 141 and op <= 147 or op == 105 or op == 97 or op == 72
         or op == 99 or op == 108 or op == 111 or op == 118 or op == 112 or op == 73 or op == 79
+        or op == 67 or op == 152
         or op == 113 or op == 114 or op == 119 or op == 100 or op == 126 or op == 129
         or op == 115 or op == 83 or op == 86 or op == 68 or op == 75 or op == 89 or op == 80 =>
             next p+5,left-1,top,seen;
     false;
+}
+// A checked operation or a scalar call can leave its word in a
+// register all the way through a zero test. A named intermediate must
+// be private on both exits. Never skip the index kept by a range check.
+armPinZero(at,delta,reg) = {
+    current = at+delta;
+    store = following(current) == 115;
+    site = { store => current+10; current; };
+    following(site) != 105 or operand(site+5) != 0
+        or following(site+10) != 90 or site+20 < here() and opcode(site+20) == 121 => 0;
+    op = following(site+5);
+    op != 1 and op != 2 => 0;
+    when store {
+        index = operand(current+5);
+        following(current+5) != 103 or operand(site) != index
+            or !armPinDead(site+5,index) => 0;
+    }
+    branch = { op == 1 => 0x3500_0000; 0x3400_0000; };
+    do armBranch(at,operand(site+15),branch+reg);
+    (site-at)/5+3;
 }
 // When a temporary is copied and then dies, write the original
 // expression directly into the final home. Keep the first destination
@@ -2250,6 +2359,8 @@ armPinFeed(at,index) = {
         do armPinProduct(bits + 3*65536,status);
     }
     when op != 143 and op != 146 { do armPinCompute(op,bits,3,true); }
+    consumed = armPinZero(at,15,dst);
+    consumed != 0 => { do combine(consumed); true; }
     when dst == 3 { do armLocal(115,to,3); }
     do combine(4);
     true;
@@ -2584,7 +2695,10 @@ armLower(at, op, arg) = {
                 mem[296:le32] -> 0;
                 0;
             }
-            when following(at) == 103 and operand(at + 5) == arg { do combine(1); }
+            when following(at) == 103 and operand(at + 5) == arg {
+                do combine(1);
+                isRelease() and armPinDead(at+10,arg) => 0;
+            }
             when mem[300:le32] == 0 { mem[296:le32] -> depth - 1; }
             armLocal(op, arg, newReg - 1);
         }
@@ -3218,14 +3332,18 @@ armPinChecked(at,index) = {
     end = following(at+10);
     end != 115 and end != 82 or end == 82 and operand(at+15) >= 256 => false;
     value = operand(at+5);
-    tag == 105 and (op == 143 or armOffset(value) == 0xffff_ffff) => false;
+    when tag == 105 {
+        op == 143 and (value < 2 or (value & (value-1)) != 0) => false;
+        op != 143 and armOffset(value) == 0xffff_ffff => false;
+    }
     last = { end == 82 => at+15; armPinFinal(at+15); };
     to = { end == 82 => 0; operand(last); };
     dest = armPinSink(to);
     left = armPinSource(index,3);
     right = { tag == 105 => value; index == value => left; armPinSource(value,4); };
     bits = left*32 + dest;
-    when op == 143 { do armPinProduct(bits + right*65536,71); }
+    when op == 143 and tag == 103 { do armPinProduct(bits + right*65536,71); }
+    when op == 143 and tag == 105 { do armPinPower(bits,armBitIndex(value),71); }
     when op != 143 {
         step = { op == 141 and tag == 105 and (armPinFacts(at,index) & 2) != 0 => 43; op; };
         do armPinCompute(step,bits,right,tag == 103);

@@ -26,7 +26,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT/"tools"))
 import compare_wire as wire
-from compare import finish, save_image, target
+from compare import cpp_options, finish, save_image, target
 from compare_affine import build_comparison
 
 
@@ -91,6 +91,20 @@ int main() {{
 """).encode()
 
 
+def x64_candidates(batch, widths):
+    source = (HERE/"batches-x64.cpp").read_bytes()
+    variants = {}
+    for lanes in widths:
+        for streams in range(1, 5):
+            if batch < lanes or lanes * streams >= batch + lanes:
+                continue
+            config = f"#define RECORDS {batch}\n#define LANES {lanes}\n#define STREAMS {streams}\n"
+            for signed, label in ((0, ""), (1, "signed-")):
+                key = f"cpp-{label}{lanes}x{streams}"
+                variants[key] = (config + f"#define SIGNED_CARRY {signed}\n").encode() + source
+    return variants
+
+
 def binaries(cxx, jal, batch, channel):
     resident = channel == "resident"
     manual = (HERE/"compact.cpp").read_text()
@@ -107,11 +121,21 @@ def binaries(cxx, jal, batch, channel):
             if batch >= 16 and 16*streams < batch+16:
                 constants = f"#define RECORDS {batch}\n#define STREAMS {streams}\n".encode()
                 cpp[f"cpp-batch{streams}"] = constants + (HERE/"batches.cpp").read_bytes()
+    x64 = resident and batch >= 16 and target().endswith("x64")
+    if x64:
+        # Match the exact CPU options used to build the C++ alternatives.
+        # Older CPUs can run the scalar controls without SSSE3 or AVX2.
+        macros = subprocess.check_output([cxx, *cpp_options(), "-dM", "-E", "-x", "c++", "-"], input=b"")
+        widths = [n for n, key in ((16, b"__SSSE3__"), (32, b"__AVX2__")) if key in macros]
+        cpp["cpp-compact"] = cpp_source(manual, batch)
+        cpp.update(x64_candidates(batch, widths))
     info, paths = build_comparison(cxx, "wire", jal, cpp, product_group="wire-"+channel)
+    if x64:
+        info["x64_lanes"] = widths
     info["source_bytes"] = len(jal)
     # A second control retains the single-record optimizations. The
     # compilation with every pass active must agree across both hosts.
-    if resident and target().endswith("arm64") and batch >= 16:
+    if resident and batch >= 16 and (x64 or target().endswith("arm64")):
         control = json.loads(subprocess.check_output(
             ["node", ROOT/"tools/call-wasm.mjs", "--batch-control", target()], input=jal))
         if control["native_sha256"] != info["products"]["jalium"]["sha256"]:

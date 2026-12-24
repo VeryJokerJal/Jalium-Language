@@ -10,9 +10,10 @@ import {openByteProgram} from "../web/bytes.mjs"
 import {wasmRunner} from "../web/wasm-transport.mjs"
 
 const {values:options}=parseArgs({options:{
-  check:{type:"string"}, cpp:{type:"boolean"}, summary:{type:"boolean"},
+  check:{type:"string"}, replay:{type:"boolean"}, cpp:{type:"boolean"}, summary:{type:"boolean"},
   rounds:{type:"string",default:"101"}, requests:{type:"string",default:"128"}
 }})
+if(options.replay && !options.check)throw Error("--replay requires --check and a sample file")
 const hash=bytes=>createHash("sha256").update(bytes).digest("hex")
 const rows=path=>readFileSync(path,"utf8").trim().split("\n").map(line=>JSON.parse(line))
 const charts=rows("docs/native-scale-current.jsonl").filter(r=>r.language==="Jalium")
@@ -109,7 +110,9 @@ function measure(chart,outputs,record,factories,verify) {
   const expected=Buffer.alloc(out.length)
   const cases=["freshInstance","fixed","fresh"]
   const active={}
-  if(!verify)for(const key of names)active[key]=factories[key]()
+  if(options.replay)assert.deepEqual(Object.keys(factories),names,
+    "supply the matching C++ images with --cpp to replay a C++ comparison")
+  if(!verify || options.replay)for(const key of names)active[key]=factories[key]()
   const result={}
   for(const kind of cases) {
     const cold=kind==="freshInstance"
@@ -130,26 +133,27 @@ function measure(chart,outputs,record,factories,verify) {
       if(r>=0)hashOut.update(want)
       const row={}
       const sequence=order(names,r+2)
-      if(verify) {
-        if(r<0)continue
+      if(verify && r>=0) {
         const previous=reference.samples_ns[r]
         assert.deepEqual(Object.keys(previous),sequence)
         for(const name of sequence)assert(Number.isSafeInteger(previous[name]) && previous[name]>0)
         samples.push(previous)
-        continue
       }
+      // Recreate the same instances and inputs, including both warmups.
+      // A replay verifies actual output without replacing measured times.
+      if(verify && !options.replay)continue
       for(const name of sequence) {
         out.fill(255)
-        const t=now()
+        const t=verify ? 0n : now()
         const run=cold ? factories[name]() : active[name]
         for(let k=0;k<count;k++)received[k]=run(inputs[k],buffers[k])
-        row[name]=Number(now()-t)
+        if(!verify)row[name]=Number(now()-t)
         for(let k=0;k<count;k++){
           if(received[k]!==buffers[k])buffers[k].set(received[k])
         }
         assert(out.subarray(0,want.length).equals(want),name+" output mismatch")
       }
-      if(r>=0)samples.push(row)
+      if(!verify && r>=0)samples.push(row)
     }
     const ns=Object.fromEntries(names.map(name=>[name,distribution(samples.map(row=>row[name]/count))]))
     const current={count,ns,input_sha256:hashIn.digest("hex"),output_sha256:hashOut.digest("hex"),samples_ns:samples}
@@ -204,6 +208,7 @@ for(const [index,chart] of charts.entries()) {
   const cases=measure(chart,outputs,record,factories,!!report)
   if(options.summary)console.log(JSON.stringify({lines,bytes:image.length,
     ns:Object.fromEntries(Object.entries(cases).map(([k,v])=>[k,v.ns]))}))
-  else if(report)console.log("ok",lines,"WebAssembly inputs, answers, build, timings and statistics")
+  else if(report)console.log("ok",lines,"WebAssembly inputs, build, timings and statistics",
+    options.replay ? "with all execution results replayed" : "with reference outputs")
   else console.log(JSON.stringify({...record,cases}))
 }

@@ -4,6 +4,39 @@ import {strict as assert} from "node:assert"
 import {machine} from "./isa/host.mjs"
 import {runX64} from "./isa/x64.mjs"
 
+// Capture the four condition bits actually consumed by emitted code.
+// A zero effective count must leave the preceding CMP flags intact.
+function shiftFlags() {
+  for(const bits of [32,64])for(const useCL of [false,true]){
+    const high=1n<<BigInt(bits-1)
+    for(const [left,input,count,output,carry,zero,sign,overflow] of [
+      [false,3n,4,0n,0,1,0],
+      [false,high+1n,1,(high>>1n),1,0,0,1],
+      [true,high,1,0n,1,1,0,1],
+      [true,high>>1n,1,high,0,0,1,1],
+      [false,9n,bits,9n,0,1,0,0],
+      [true,1n,bits+1,2n,0,0,0,0]
+    ]){
+      const bytes=[
+        0x39,0xd2, // cmp edx,edx
+        ...(bits===64?[0x48]:[]),useCL?0xd3:0xc1,left?0xe0:0xe8,
+        ...(useCL?[]:[count]),
+        0x0f,0x92,0xc1,0x0f,0x94,0xc2,0x0f,0x98,0xc3,0x40,0x0f,0x90,0xc6,
+        0x0f,0x05
+      ]
+      const ram=Uint8Array.from(bytes),r=Array(16).fill(0)
+      r[0]=bits===64?input:Number(input)
+      r[1]=count
+      const m={ram,view:new DataView(ram.buffer),r,entry:0,base:0,start:0,
+        limit:ram.length,maxSteps:10,syscall:()=>{m.done=true;return false}}
+      assert.equal(runX64(m),7)
+      assert.equal(BigInt.asUintN(bits,BigInt(r[0])),output)
+      assert.deepEqual(r.slice(1,4),[carry,zero,sign])
+      if(overflow!==undefined)assert.equal(r[6],overflow)
+    }
+  }
+}
+
 function fullWidthSlots() {
   for (const word of [0x0a39330000000032n, 0xfee12345ffffffffn, 0x7fffffffaabbccddn]) {
     const ram = new Uint8Array(256), view = new DataView(ram.buffer), r = Array(16).fill(0)
@@ -425,6 +458,7 @@ const limits = [
 
 export function verifyRegisters({all, compile, seedCompile, execute}) {
   fullWidthSlots()
+  shiftFlags()
   verifyCallRuns({all,compile,seedCompile})
   verifyConditionalBytes({all,compile,seedCompile,execute})
   verifyChoices({all,compile,seedCompile,execute})
@@ -474,6 +508,32 @@ export function verifyRegisters({all, compile, seedCompile, execute}) {
       if(target==="wasm32") assert.throws(()=>run(Buffer.of(0)),WebAssembly.RuntimeError)
       else assert.equal(run(Buffer.of(0))[0],70)
       runs+=2
+    }
+  }
+  // With only two promoted locals on Windows ARM64 these temporaries
+  // spill if the store is removed before inspecting its producer.
+  // Exercise both edges, a caught failure and a live value on one edge.
+  const forwarded=[
+    ["main={x=read;a=x^52;b=(a+%x)^3;v=a^b;v!=0=>13;12;}",
+      x=>((x^52)^(((x^52)+x)^3))?13:12,31,10],
+    ["f(k)?={k==0=>fail 77;k==1=>fail 0xffffffff;k==2=>0;k+%255;}"+
+     "outer(a,b)=(a+%b)^a;main={x=read;a=x^327;b=(a+%x)^420;c=(b+%x)^194;"+
+     "v=outer(x,f(x) catch code=>code);v==0=>13;12;}",x=>x===2?13:12,53,32],
+    ["main={x=read;a=x^52;b=(a+%x)^3;v=a^b;v==0=>13;v&255;}",
+      x=>(((x^52)^(((x^52)+x)^3))||13)&255]
+  ]
+  for(const [src,answer,maxSteps,maxTraffic] of forwarded){
+    const host="windows-arm64",opts={release:true}
+    const image=Buffer.from(compile(src,host,opts))
+    assert.deepEqual(image,Buffer.from(seedCompile(src,host,opts)))
+    const run=machine(host,image)
+    for(let x=0;x<256;x++){
+      const r=run(Buffer.of(x),{profile:true})
+      assert.equal(r.status,answer(x),src+" "+x)
+      if(maxSteps){
+        assert(r.steps<=maxSteps,src+" "+r.steps+" instructions")
+        assert(r.profile.stackLoad+r.profile.stackStore<=maxTraffic,src+" spilled value")
+      }
     }
   }
   // Six arguments still leave room for one local. The guard can

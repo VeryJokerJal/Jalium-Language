@@ -68,13 +68,14 @@ def probe(data, product, saved=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("file", nargs="?", type=Path, default=HERE.parent/"results.json")
+    parser.add_argument("file", nargs="?", type=Path, default=verify.DEFAULT_REPORT,
+                        help="benchmark report (default: %(default)s)")
     parser.add_argument("--check", type=Path, help="verify saved inputs, control and statistics without timing")
     args = parser.parse_args()
     try:
         saved = json.loads(args.check.read_bytes()) if args.check else None
         if args.check and not isinstance(saved, dict):
             raise ValueError("expected a transport report")
-        print(json.dumps(probe(json.loads(args.file.read_bytes()), HERE.parents[1]/"bin/compare-wire-pipe", saved)))
+        print(json.dumps(probe(verify.read_report(args.file), HERE.parents[1]/"bin/compare-wire-pipe", saved)))
     except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
         parser.error(str(exc))

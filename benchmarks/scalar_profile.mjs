@@ -1,7 +1,8 @@
 // Rebuild the precise scale workloads for every native ISA. These are
 // instruction counts in the project simulator, never elapsed times.
 // From the repository root run node benchmarks/scalar_profile.mjs
-// or supply a matching pair of compiler path and JSONL sample path.
+// to use this release's community samples. For a historical run, supply
+// a matching pair of compiler path and native_scale.py JSONL sample path.
 // --stress checks two non-periodic alternatives at each size.
 // --layouts replays the same arithmetic with fewer or no function calls.
 // --imports compares unchanged workloads with unused Std declarations.
@@ -9,6 +10,7 @@ import { strict as assert } from "node:assert"
 import { execFile, execFileSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { readFileSync } from "node:fs"
+import { gunzipSync } from "node:zlib"
 import { machine } from "../tests/isa/host.mjs"
 import { openCompiler, standardHeader, targets } from "../web/compiler.mjs"
 
@@ -30,8 +32,10 @@ const compiler = option && !option.startsWith("--") ? option : "bin/jalc"
 if (option === "--stress") await stress()
 else if (option?.startsWith("--") && !["--imports","--layouts"].includes(option)) throw Error("Unknown option "+option)
 else {
-  const samples = readFileSync(process.argv[3] ?? "docs/native-scale-current.jsonl","utf8").trim().split("\n")
-    .map(row => JSON.parse(row)).filter(row => row.language === "Jalium")
+  const records = process.argv[3]
+    ? readFileSync(process.argv[3],"utf8").trim().split("\n").map(row => JSON.parse(row))
+    : JSON.parse(gunzipSync(readFileSync("benchmarks/community/samples.json.gz")).toString("utf8")).scale
+  const samples = records.filter(row => row.language === "Jalium")
   assert.deepEqual(samples.map(x=>x.lines),[100000,1000000])
   for(const sample of samples) {
     const {lines, input_hex, output_sha256, source_sha256, binary_sha256} = sample
@@ -54,7 +58,10 @@ else {
       if (!/-(arm64|x64)$/.test(name)) continue
       const image = await buildImage(compiler,Buffer.concat([Buffer.from("R"+tag),source]))
       const sha256 = digest(image)
-      if (name === "linux-arm64") assert.equal(sha256, binary_sha256)
+      if (name === "linux-arm64") {
+        assert.equal(sha256, binary_sha256, "Linux ARM64 program differs from the selected scale sample")
+        assert.equal(image.length, sample.binary_bytes)
+      }
       const run = machine(name,image)
       const {status, stdout, stderr, steps, transfers, profile} = run(data,{profile:true})
       assert.equal(status,0)

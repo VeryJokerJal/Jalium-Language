@@ -7,6 +7,7 @@ newline, and checks every result. No request overlaps another request.
 """
 import argparse
 from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ import time
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT/"tools"))
-from compare import cpp_options, finish, target
+from compare import build, cpp_options, finish, target
 from compare_affine import build_comparison
 
 DEFAULT = 88675123
@@ -56,6 +57,11 @@ main [at=0] = {
 }
 """)
     return src.encode()
+
+
+def cpp_flags(host):
+    # The variant control needs the standard C++ runtime on macOS.
+    return [flag for flag in cpp_options(host) if flag != "-nostdlib++"]
 
 
 def controls():
@@ -159,7 +165,7 @@ def measure(paths, args):
                     if (len(set(results.values())) != 1 or
                             (seed == DEFAULT and args.calls == CALLS and value != 11139141693)):
                         raise RuntimeError(f"mismatch at {seed}: {results}")
-                    records.append(dict(seed=seed, run=run, answer=value, ns=times))
+                    records.append(dict(seed=seed, run=run, answer=value, order=order, ns=times))
             for name, child in children.items():
                 child.stdin.close()
                 if child.stdout.read():
@@ -176,7 +182,12 @@ def measure(paths, args):
         median = {k: statistics.median(v) for k,v in times.items()}
         total = {k: sum(v) for k,v in times.items()}
         best = min((k for k in times if k.startswith("cpp-")), key=total.get)
-        return dict(median_ns=median, total_ns=total, best_cpp=best,
+        comparison = {}
+        if "previous" in total:
+            comparison = dict(over_previous=total["previous"]/total["jalium"],
+                              faster_than_previous=sum(a>b for a,b in zip(times["previous"], times["jalium"])),
+                              previous_at_least_100x=sum(a>=100*b for a,b in zip(times["previous"], times["jalium"])))
+        return dict(median_ns=median, total_ns=total, best_cpp=best, **comparison,
                     overall_speedup=total["ordinary"]/total["jalium"],
                     over_best_cpp=total[best]/total["jalium"],
                     at_least_100x=sum(a>=100*b for a,b in zip(times["ordinary"], times["jalium"])),
@@ -194,14 +205,26 @@ def main():
     p.add_argument("--random", type=int, default=7, help="additional random seeds after compilation")
     p.add_argument("--seed", type=int, default=20261222)
     p.add_argument("--cxx", default=os.getenv("CXX",shutil.which("clang++") or shutil.which("g++")))
+    p.add_argument("--previous", type=Path, help="also compile this same source with a previous Jalium compiler")
     args = p.parse_args()
-    if not args.cxx or not target().endswith("-arm64"):
-        p.error("requires a native AArch64 host and C++20 compiler")
+    if not args.cxx or not target().endswith(("-arm64", "-x64")):
+        p.error("requires an ARM64 or x64 host and a C++20 compiler")
+    if args.previous:
+        compiler = args.previous.resolve()
+        if not compiler.is_file() or not os.access(compiler, os.X_OK):
+            p.error("--previous must name an executable compiler for this host")
+        if compiler.parent == ROOT/"bin" and compiler.name.startswith("compare-cycle-"):
+            p.error("--previous aliases a comparison product")
     if args.rounds<1 or args.random<0 or not 0<=args.calls<=0x7fffffff:
         p.error("expected positive rounds, nonnegative random count and signed nonnegative call count")
-    # The variant control needs the standard C++ runtime on macOS.
-    flags = [f for f in cpp_options() if f != "-nostdlib++"]
-    info, paths = build_comparison(args.cxx, "cycle", program(), controls(), flags=flags)
+    flags = cpp_flags(target())
+    source = program()
+    info, paths = build_comparison(args.cxx, "cycle", source, controls(), flags=flags)
+    if args.previous:
+        path = ROOT/"bin/compare-cycle-previous"
+        info["previous_compiler_sha256"] = hashlib.sha256(compiler.read_bytes()).hexdigest()
+        info["products"]["previous"] = build(path, "jalium", source, compiler, flags)
+        paths["previous"] = path
     print(json.dumps({**info, **measure(paths, args)}))
 
 

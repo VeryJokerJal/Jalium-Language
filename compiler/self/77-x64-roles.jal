@@ -1,0 +1,149 @@
+// Select a one-word result from a two-word closed role and one
+// additional argument. EDI, ESI and EDX are immutable throughout
+// dispatch. EAX holds the selected answer, ECX the next candidate.
+// R8D and R9D hold nested expressions. No callee saves or spills.
+xPinRoleOp(op) = {
+    op == 43 => 0;
+    op == 124 => 1;
+    op == 38 => 4;
+    op == 45 => 5;
+    op == 94 => 6;
+    8;
+}
+xPinRoleHome(h,dst) = { h == 0 => dst; h+7; }
+xPinRoleCopy(dst,src) = {
+    dst == src => 0;
+    xRegPair(0x8b,dst,src);
+}
+// The shared selector proof has already checked every branch, call
+// and method for totality. Check the x64 subset without emitting a
+// prefix. Unknown expressions keep the ordinary call, even if they
+// belong to a variant that happens to be inactive at run time.
+// With cur != 0 evaluate a lookup index instead of a method. Both
+// inputs then have fixed homes for the entire register loop.
+xPinRoleValue(first,call,dst,cur,writeCode:bool) [p=first,h=0] = {
+    p == call and cur != 0 => {
+        h != 1 => false;
+        when writeCode { do xPinRoleCopy(dst,mem[DoubleFrame.stack+32]); }
+        true;
+    }
+    p >= call or h > 4 => false;
+    // A third live operand can make R9D an expression temporary.
+    // Deeper expressions still inline, without remembering the key.
+    when h > 2 { mem[Window.spareKey] -> 0; }
+    op = opcode(p);
+    arg = operand(p);
+    top = DoubleFrame.stack+32+h;
+    op == 82 and cur == 0 => {
+        h != 1 => false;
+        when writeCode { do xPinRoleCopy(dst,mem[top-1]); }
+        true;
+    }
+    op == 103 => {
+        h >= 4 => false;
+        cur != 0 => {
+            arg != cur and arg != mem[Window.state] => false;
+            localReg = { arg == cur => 11; 2; };
+            mem[top] -> localReg;
+            next p+5,h+1;
+        }
+        slotNo = operand(call-5*(arg-128));
+        source = { slotNo == 131 => 7; slotNo == 130 => 6; 2; };
+        mem[top] -> source;
+        next p+5,h+1;
+    }
+    h == 0 => false;
+    op == 105 or op == 147 => {
+        // The fourth operand may be consumed directly by a binary
+        // operation. Never use R10 for an expression temporary.
+        h > 3 or op == 105 and p+5 >= call => false;
+        step = { op == 147 => 147; opcode(p+5); };
+        kindCode = xPinRoleOp(step);
+        shift = step == 147 or step == 5 or step == 6;
+        op == 105 and step == 147 or !shift and kindCode == 8 => false;
+        dest = xPinRoleHome(h-1,dst);
+        identity = { shift => (arg & 31) == 0; kindCode == 4 => arg == 0xffff_ffff; arg == 0; };
+        identity and step == 147 => next p+5,h;
+        identity => next p+10,h;
+        when writeCode {
+            do xPinRoleCopy(dest,mem[top-1]);
+            when shift {
+                mode = { step == 147 => 1; step == 5 => 4; 5; };
+                do xRegPair(0xc1,mode,dest);
+                do byte8(arg & 31);
+            }
+            when !shift {
+                invert = kindCode == 6 and arg == 0xffff_ffff;
+                when invert { do xRegPair(0xf7,2,dest); }
+                when !invert { do xRegImm(dest,kindCode,arg); }
+            }
+        }
+        mem[top-1] -> dest;
+        step == 147 => next p+5,h;
+        next p+10,h;
+    }
+    kindCode = xPinRoleOp(op);
+    h < 2 or kindCode == 8 and op != 42 => false;
+    dest = xPinRoleHome(h-2,dst);
+    when writeCode {
+        a = mem[top-2];
+        b = mem[top-1];
+        // LEA Rd,[Ra+Rb] adds two immutable inputs in one instruction.
+        sum = op == 43 and dest < 8 and a >= 2 and a < 8 and b < 8;
+        when sum { do word16(0x048d+dest*2048); do byte8(a+b*8); }
+        when !sum {
+            do xPinRoleCopy(dest,a);
+            code = { op == 42 => 0xaf; 3+8*kindCode; };
+            do xRegPair(code,dest,b);
+        }
+    }
+    mem[top-2] -> dest;
+    next p+5,h-1;
+}
+xPinRoleMethods(frame,n,writeCode:bool) [i=0,p=frame+5] = {
+    i == n => true;
+    start = { i+1 < n => p+20; p; };
+    call [q=start] = { opcode(q) == 103 => next q+5; q; };
+    dst = { i == 0 => 0; 1; };
+    !xPinRoleValue(operand(call)+5,call,dst,0,writeCode) => false;
+    when writeCode and i != 0 {
+        // CMOVA also directs all tags beyond the final explicit
+        // comparison to the default method.
+        when i == 1 { do word16(0xf685); }
+        when i != 1 { do xRegImm(6,7,i-1); }
+        do word16(0x470f); do byte8(0xc1);
+    }
+    next i+1,call+10;
+}
+xPinRoleAccess(at,a,b) = {
+    at+70 > here() or !scanOp(at,9,103,a) or !scanOp(at,10,103,b)
+        or opcode(at+55) != 103 or opcode(at+60) != 99 or opcode(at+65) != 115
+        or operand(at+55) == a or operand(at+55) == b => 0;
+    frame = operand(at+60);
+    operand(frame) != 768 or !scanOp(frame,1,103,130) => 0;
+    each i in 8..13 { following(at+i*5) == 0 => 0; }
+    mem[DoubleFrame.stack+39] -> 0;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    !roleArmPlan(frame,768) => 0;
+    n = mem[DoubleFrame.count:le32];
+    n > 6 or !xPinRoleMethods(frame,n,false) => 0;
+    n;
+}
+xPinRoleInline(at,a,b,n,start) = {
+    // The packed load is in RSI. Keep either binding when it might
+    // be observed again, including by the next iteration.
+    do word16(0xf789); do word32(0x20ee_c148);
+    when !flowPrivate(start,at+65,a,1) { do xLocal(0x89,7,a); }
+    when !flowPrivate(start,at+65,b,1) { do xLocal(0x89,6,b); }
+    do xLocal(0x8b,2,operand(at+55));
+    do xPinRoleMethods(operand(at+60),n,true);
+    last = armPinFinal(at+65);
+    do xLocal(0x89,0,operand(last));
+    nops = (last-start)/5;
+    following(last) != 103 or following(last+5) != 103 => nops;
+    // A following wide reduction can consume the same EAX, with no
+    // intervening label or local reload.
+    extra = xPinPairUpdate(last+5,operand(last+5),operand(last));
+    extra == 0 => nops;
+    nops+1+extra;
+}

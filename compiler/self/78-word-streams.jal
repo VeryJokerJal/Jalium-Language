@@ -253,7 +253,7 @@ wordGuardKey(p, shift) = opcode(p) == 103 and operand(p) == 129
     and opcode(p + 5) == 105 and operand(p + 5) == 255 and opcode(p + 10) == 38
     and opcode(p + 15) == 105 and operand(p + 15) == shift and opcode(p + 20) == 5
     and opcode(p + 25) == 105 and opcode(p + 30) == 43;
-wordGuardShape(frame, call) = {
+wordGuardShape(frame) = {
     frame + 60 >= here() or operand(frame) != 65792 => 0;
     base = operand(frame + 30);
     split = opcode(frame + 40) == 105;
@@ -278,14 +278,7 @@ wordGuardShape(frame, call) = {
     opcode(sum) != plus or opcode(sum + 5) != 105 or operand(sum + 5) != 0 or opcode(sum + 10) != 82 or operand(sum + 10) != 257 => 0;
     bytes = { split => 2048; 1024; };
     size = { low => bytes + 256; bytes; };
-    textBytes() < size or base -% tableBase() > textBytes() - size or call + 70 >= here() => 0;
-    status = operand(call + 5);
-    value = operand(call + 10);
-    status == value or opcode(call + 10) != 115 or opcode(call + 15) != 103 or operand(call + 15) != status => 0;
-    opcode(call + 20) != 90 or (operand(call + 20) & 0x7fff_ffff) != call + 35 => 0;
-    opcode(call + 25) != 103 or operand(call + 25) != status => 0;
-    opcode(call + 30) != 115 or operand(call + 30) != value or opcode(call + 35) != 103 or operand(call + 35) != value => 0;
-    opcode(call + 40) != 115 or operand(call + 40) != status => 0;
+    textBytes() < size or base -% tableBase() > textBytes() - size => 0;
     mem[Flow.work + 64:le32] -> base;
     mem[Flow.work + 68:le32] -> 0;
     // 16 and 32 are ordinary delta and interleaved delta/guard.
@@ -297,7 +290,7 @@ wordGuardShape(frame, call) = {
 }
 
 wordMapLoop(at, index, arm:bool, source) = {
-    at < 10 or at + 100 >= here() or mem[8705] != 0 => false;
+    at < 10 or at + 95 >= here() or mem[8705] != 0 => false;
     opcode(at - 10) != 105 or operand(at - 10) != 0 or opcode(at - 5) != 115 => false;
     operand(at - 5) != index or mem[labelBase() + at - 1] == 1 => false;
     opcode(at + 5) != 103 or opcode(at + 10) != 60 or opcode(at + 15) != 90 => false;
@@ -310,7 +303,7 @@ wordMapLoop(at, index, arm:bool, source) = {
     opcode(at + 50) != 115 or opcode(at + 55) != 103 or operand(at + 55) != operand(at + 50) => false;
     feedback = opcode(at + 60) == 103;
     when feedback {
-        at + 120 >= here() or opcode(at + 65) != 94 or operand(at + 60) == 0 => false;
+        at + 115 >= here() or opcode(at + 65) != 94 or operand(at + 60) == 0 => false;
     }
     prior = { feedback => operand(at + 60); 0; };
     input = { feedback => at + 70; at + 60; };
@@ -324,10 +317,12 @@ wordMapLoop(at, index, arm:bool, source) = {
     callAt = { bounded => input + 10; input; };
     callAt + 35 >= here() or opcode(callAt) != 99 => false;
     frame = operand(callAt);
-    caught = opcode(callAt + 5) == 115 and operand(frame) == 65792;
+    // A scalar identity catch consumes both return words with OR.
+    // A transformed fallback retains its branch and cannot match.
+    caught = opcode(callAt + 5) == 124 and operand(frame) == 65792;
     caught and bounded => false;
     width = {
-        caught => wordGuardShape(frame, callAt);
+        caught => wordGuardShape(frame);
         feedback => {
             address = lookupBody(frame);
             address == 0 => 0;
@@ -340,7 +335,7 @@ wordMapLoop(at, index, arm:bool, source) = {
     width == 0 => false;
     checked = operand(frame) > 65535;
     checked and !caught and opcode(callAt + 5) != 126 => false;
-    pos = { caught => callAt + 40; checked => callAt + 10; callAt + 5; };
+    pos = { checked => callAt + 10; callAt + 5; };
     opcode(pos) != 115 => false;
     when feedback {
         opcode(pos + 5) != 103 or operand(pos + 5) != operand(pos) => false;
@@ -365,10 +360,6 @@ wordMapLoop(at, index, arm:bool, source) = {
     mem[Flow.opaque] -> 0;
     each i < 64 { mem[Flow.outside + 4 * i:le32] -> 0; }
     !flowClosed(at, back) or flowExternal(index) or flowExternal(address) or flowExternal(value) or flowExternal(result) => false;
-    when caught {
-        tempSlot = operand(callAt + 10);
-        tempSlot == index or tempSlot == limit or tempSlot == address or tempSlot == prior or flowExternal(tempSlot) => false;
-    }
     test = extentLimit(at - 10, limit, bufferSize(region) / 4) != 0xffff_ffff;
     // A private bound copied from a live local and the zero index
     // need no physical stores when the entire loop is emitted here.

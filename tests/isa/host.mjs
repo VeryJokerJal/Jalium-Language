@@ -57,7 +57,13 @@ function layout(target, image) {
 export function machine(target, image) {
   const map=layout(target,image)
   const {base,entry,os,cpu,regions,imports,end}=map
-  const stack=Math.ceil(end/4096)*4096+4096
+  // Reserve simulator space for a Linux x64 anonymous mapping. Its pages
+  // become writable only after the image actually requests them.
+  const anonymous=Math.ceil(end/4096)*4096+4096
+  const mappedSize=target==="linux-x64" && entry-base>=176 && entry-base<256 &&
+    image.readUIntLE(entry-base,3)===0xbeff31 ? image.readUInt32LE(entry-base+3) : 0
+  if(mappedSize)assert(anonymous+mappedSize<=128*MiB)
+  const stack=anonymous+(mappedSize ? Math.ceil(mappedSize/4096)*4096+4096 : 0)
   const ram = new Uint8Array(stack+2*MiB)
   const view = new DataView(ram.buffer)
   const load64 = at => view.getUint32(at,true)+two32*view.getInt32(at+4,true)
@@ -68,6 +74,7 @@ export function machine(target, image) {
   }
   const functions = new Map()
   const writable = regions.filter(([,len,,,flags])=>len && flags&2)
+  const staticRegions=writable.length
   for (const [at,,file,n] of regions) if(n)ram.set(image.subarray(file,file+n),at)
   if(imports) {
     const iat=[imports]
@@ -106,6 +113,7 @@ export function machine(target, image) {
     if(pages.size)for(const [at,,file,n] of regions)if(n && at>=4096)ram.set(image.subarray(file,file+n),at)
     for(const address of functions.keys())store64(address-base,address)
     pages.clear()
+    writable.length=staticRegions
     stackWritten=0
     if(dirtyStack)ram.fill(0,stack)
     dirtyStack=true
@@ -135,6 +143,9 @@ export function machine(target, image) {
       if(fault===(read?"read":"write"))return -1
       const at=pointer-base
       if(at<0||n<0||at+n>ram.length)throw Error("invalid I/O range")
+      // A successful write may report no progress. Let tests inject this
+      // after earlier chunks have committed, independently of EINTR.
+      if(!read && transfers===options.zeroWriteAt)return 0
       const count=Math.min(n,chunk,read?input.length-pos:n)
       if(read) {
         if(count) {
@@ -149,8 +160,21 @@ export function machine(target, image) {
     const number=mac ? (arm?0:0x2000000) : 0
     const sys=mac?[3,4,1]:arm?[63,64,93]:[0,1,60]
     const code={...map,ram,view,r,profile,load64,store64,written,maxSteps,done:false,pc:entry,
+      ssse3:options.ssse3!==false, pclmul:options.pclmul!==false, popcnt:options.popcnt!==false,
       syscall(id) {
         assert.notEqual(os,"windows")
+        if(mappedSize && id===9) {
+          assert.equal(writable.length,staticRegions,"duplicate arena allocation")
+          assert.deepEqual([r[7],r[6],r[2],r[10],r[8]>>>0,r[9]],[0,mappedSize,3,0x22,0xffffffff,0])
+          r[1]=0xdead01
+          r[11]=0xdead0b
+          if(fault==="mmap")r[0]=-12
+          else {
+            writable.push([anonymous,mappedSize])
+            r[0]=base+anonymous
+          }
+          return false
+        }
         const op=sys.indexOf(id-number)
         if(op<0 || options.system && op<=1 && (arm?r[0]:r[7])>2) {
           if(!options.net && !options.system)throw Error("unknown syscall 0x"+id.toString(16))

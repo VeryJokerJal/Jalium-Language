@@ -39,22 +39,23 @@ wideIntTransfer(a,b,x,y,store:bool) = {
 // The second word is read or written at displacement+4. A dynamic
 // origin is safe when this complete field fits in the owning buffer.
 wideIntRoom(q) = bufferSize(operand(q))-4-operand(q+10);
-wideIntStreamArm(a,b,c,d,rem:bool,both:bool,arg,step,n,base,room) = {
+wideIntStreamArm(a,b,c,d,rem:bool,both:bool,arg,step,n,base,room,leaf:bool) = {
     ab = { a < b => a; b; };
     cd = { c < d => c; d; };
     origin = { ab < cd => ab; cd; };
     fields = (a-origin) | (b-origin) | (c-origin) | (d-origin);
     fields > 32760 or (fields & 7) != 0 => false;
-    do armAddress(9,origin);
+    when base == 0 or origin != 0 { do armAddress(9,origin); }
     do armLiteral(10,n);
     when base != 0 {
         // Keep the number of complete records minus one in W12. On
         // a short tail, do all observable stores before reporting 71.
-        src = armPinSource(base,3);
+        src = { leaf => 3; armPinSource(base,3); };
         do armLiteral(12,room);
         do word32(0x6b00_018c + src*65536);
         do armTrap(71,0x5400_0003,0x5400_0002);
-        do word32(0x8b20_4129 + src*65536);
+        ptr = { origin == 0 => 19; 9; };
+        do word32(0x8b20_4009 + ptr*32 + src*65536);
         when step > 1 and (step & (step-1)) == 0 {
             do armShiftBits(12*33,6,armBitIndex(step));
         }
@@ -67,7 +68,16 @@ wideIntStreamArm(a,b,c,d,rem:bool,both:bool,arg,step,n,base,room) = {
     }
     loopAt = position();
     do wideIntTransfer(a-origin,b-origin,3,5,false);
-    do wideIntArmGuard(arg);
+    // In a complete leaf the caller expects a zero value and the error
+    // code in W3/W4. Keep all exceptional returns off the loop back edge.
+    checked = leaf and (arg & 2048) != 0;
+    zeroAt = position();
+    when checked and (arg & 512) != 0 { do word32(0); }
+    overflowAt = position()+8;
+    when checked and (arg & 1024) != 0 {
+        do word32(0xeb03_03ff); do word32(0xba41_68a0); do word32(0);
+    }
+    when !checked { do wideIntArmGuard(arg); }
     when (arg & 256) != 0 { do word32(0x9ac5_0c67); }
     when (arg & 256) == 0 { do word32(0x9ac5_0867); }
     when both or rem { do word32(0x9b05_8ce8); }
@@ -86,6 +96,22 @@ wideIntStreamArm(a,b,c,d,rem:bool,both:bool,arg,step,n,base,room) = {
         do armCompareLimit(12,n-1);
         do armTrap(71,0x5400_0003,0x5400_0002);
     }
+    when leaf {
+        do armLiteral(4,0);
+        done = position();
+        do armLiteral(3,0);
+        do word32(0xd65f_03c0);
+        when checked and (arg & 512) != 0 {
+            do image32(zeroAt,0xb400_0005 + (position()-zeroAt)*8);
+            do armLiteral(4,76);
+            do word32(0x1800_0000-(position()-done)/4);
+        }
+        when checked and (arg & 1024) != 0 {
+            do image32(overflowAt,0x5400_0000 + (position()-overflowAt)*8);
+            do armLiteral(4,75);
+            do word32(0x1800_0000-(position()-done)/4);
+        }
+    }
     true;
 }
 wideIntMemoryX(offset,reg,store:bool) = {
@@ -96,26 +122,74 @@ wideIntMemoryX(offset,reg,store:bool) = {
     do word16(0x3784 + reg*8);
     word32(offset);
 }
-wideIntStreamX(a,b,c,d,rem:bool,both:bool,arg,step,n,base,room) = {
-    // The two operands are loaded before either result is written.
-    // This permits overlapping input and output buffers and retains
-    // the visible prefix on division by zero partway through the run.
+wideIntStreamX(a,b,c,d,rem:bool,both:bool,arg,step,n,base,room,leaf:bool) = {
+    // A complete two-result leaf has no frame pointer. The only
+    // argument sits just above the return address and RET pops it.
+    limited = leaf and base != 0;
     when base == 0 { do word16(0xf631); }
-    when base != 0 { do xLocal(0x8b,6,base); }
-    do byte8(0xbf); do word32(n*step);
-    when base != 0 { do word16(0xf701); }
+    when base != 0 and !leaf { do xLocal(0x8b,6,base); }
+    when limited {
+        // ESI walks records. R8D is the last requested byte, EDI
+        // the smaller of that byte and the last safe record start.
+        // Check before adding the offset. If a later record is short,
+        // earlier stores and division failures must remain observable.
+        do word32(0x0824_748b);
+        do xRegImm(6,7,room+1); do xBoundsTrap();
+        do word16(0x8d44); do byte8(0x86); do word32(n*step-1);
+        do byte8(0xbf); do word32(room);
+        do xRegPair(0x3b,7,8);
+        do word32(0xf847_0f41);
+    }
+    when !limited {
+        do byte8(0xbf); do word32(n*step);
+        when base != 0 { do word16(0xf701); }
+    }
     loopAt = position();
-    when base != 0 { do xRegImm(6,7,room+1); do xBoundsTrap(); }
+    when base != 0 and !leaf { do xRegImm(6,7,room+1); do xBoundsTrap(); }
+    // Load both operands before writing even the first output field.
     do wideIntMemoryX(a,0,false); do wideIntMemoryX(b,1,false);
-    do wideIntXDivide(arg);
+    zero = leaf and (arg & 512) != 0;
+    neg = leaf and (arg & 1024) != 0;
+    zeroAt = position()+4;
+    when zero { do word16(0x8548); do byte8(0xc9); do word16(0x74); }
+    negAt = position()+5;
+    when neg { do word32(0xfff9_8348); do word16(0x74); }
+    div = { leaf => arg & 256; arg; };
+    do wideIntXDivide(div);
+    storeAt = position();
     x = { rem => 2; 0; };
     do wideIntMemoryX(c,x,true);
     when both { do wideIntMemoryX(d,2-x,true); }
     do word16(0xc683); do byte8(step);
-    do word16(0xfe39); do word16(0x820f);
-    word32(loopAt -% position() -% 4);
+    when limited {
+        do word16(0xf739); do xPinBack(0x73,loopAt);
+        do xRegPair(0x3b,8,6); do xBoundsTrap();
+    }
+    when !limited {
+        do word16(0xfe39);
+        short = position()-loopAt <= 126;
+        when short { do xPinBack(0x72,loopAt); }
+        when !short { do word16(0x820f); do word32(loopAt -% position() -% 4); }
+    }
+    !leaf => 0;
+    do word16(0xd231);
+    done = position();
+    do word16(0xc031); do word16(0x08c2); do byte8(0);
+    // Keep error returns and the safe -1 divisor path off the back
+    // edge. NEG handles MIN/-1 without allowing a hardware exception.
+    when neg {
+        do xPinJump(negAt);
+        do word16(0xf748); do byte8(0xd8); do word16(0x0470);
+        do word16(0xd231); do xPinBack(0xeb,storeAt);
+        do byte8(0xba); do word32(75); do xPinBack(0xeb,done);
+    }
+    when zero {
+        do xPinJump(zeroAt);
+        do byte8(0xba); do word32(76); do xPinBack(0xeb,done);
+    }
+    0;
 }
-wideIntRun(at,cur,arm:bool) = {
+wideIntRun(at,cur,arm:bool,leaf:bool) = {
     at < mem[8472:le32]+25 or at+205 >= here() or cur < 2 or cur > 119
         or opcode(at-20) != 105 or !scanOp(at-15,0,115,cur-1)
         or !scanOp(at-10,0,105,0) or !scanOp(at-5,0,115,cur)
@@ -130,7 +204,7 @@ wideIntRun(at,cur,arm:bool) = {
     fieldsAt = { shifted => at+50; at+40; };
     base = { prefix => operand(at+20); suffix => operand(at+35); 0; };
     add = { opcode(indexAt+10) == 146 => 144; 141; };
-    shifted and (base == 0 or base >= cur-1 and base <= 128 or !scanOp(at,8,add,0))
+    leaf and shifted and base != 129 or shifted and (base == 0 or base >= cur-1 and base <= 128 or !scanOp(at,8,add,0))
         or !scanOp(indexAt,0,103,cur) or opcode(indexAt+5) != 105
         or !scanOp(indexAt,2,add+2,0) or !scanOp(fieldsAt-5,0,115,cur+1) => false;
     n = operand(at-20);
@@ -189,8 +263,25 @@ wideIntRun(at,cur,arm:bool) = {
     rightRoom = wideIntRoom(rhs+5);
     room = { leftRoom < rightRoom => leftRoom; rightRoom; };
     shifted and (wideIntRoom(out+10) < room or wideIntRoom(last+10) < room) => false;
-    arm and !wideIntStreamArm(a,b,c,d,rem,both,arg,step,n,base,room) => false;
-    when !arm { do wideIntStreamX(a,b,c,d,rem,both,arg,step,n,base,room); }
+    leaf and (arg & 1536) != 0 and (arg & 2048) == 0 => false;
+    arm and !wideIntStreamArm(a,b,c,d,rem,both,arg,step,n,base,room,leaf) => false;
+    when !arm { do wideIntStreamX(a,b,c,d,rem,both,arg,step,n,base,room,leaf); }
+    true;
+}
+
+// A complete one-argument, two-result frame takes its origin directly
+// from W3 or the input stack slot. Require a single counted loop and
+// two zero success words. Additional work uses the ordinary frame.
+wideIntLeaf(frame,shape) = {
+    (shape >> 8) != 257 or frame == entry() or frame+230 >= here()
+        or opcode(frame+5) != 105 or opcode(frame+25) != 103 => false;
+    head = frame+25;
+    exit = operand(head+15) & 0x7fff_ffff;
+    exit < head+205 or exit+15 > here() or !scanOp(exit,0,105,0)
+        or !scanOp(exit,1,105,0) or !scanOp(exit,2,82,257)
+        or exit+15 != here() and opcode(exit+15) != 70 => false;
+    !wideIntRun(head,operand(head),isArm(),true) => false;
+    do combine((exit+10-frame)/5);
     true;
 }
 
@@ -201,7 +292,7 @@ wideIntStart(start,arm:bool) = {
         or opcode(start+15) != 115 or opcode(start+20) != 103 or opcode(start+35) != 90 => false;
     cur = operand(start+15);
     head = start+20;
-    cur != operand(head) or !(wideIntRun(head,cur,arm)
+    cur != operand(head) or !(wideIntRun(head,cur,arm,false)
         or finiteRows(head,cur,arm) or adjacentVector(head,cur,arm) or arm and adjacentNest(head,cur)) => false;
     do combine(((operand(head+15) & 0x7fff_ffff)-start)/5-1);
     true;

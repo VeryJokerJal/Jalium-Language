@@ -14,13 +14,13 @@ if(passName==="--control" || native) {
   const directory=new URL("../compiler/self/",import.meta.url)
   const self=readdirSync(directory).filter(name=>name.endsWith(".jal")).sort()
     .map(name=>readFileSync(new URL(name,directory),"utf8")).join("")
-  const batch="arm and batchPlan(at,arg) => batchEmit(at);"
+  const batch="batchPlan(at,arg) => { arm => batchEmit(at); xBatchEmit(at); }"
   const pass={
     "--batch-control":batch,
     "--divisors-control":"    armPinDivRange(at,cur) => true;",
     "--walk-control":"    armPinWalk(at,cur) => true;",
     "--residue-control":"residueSeries(source,head,isWasm())",
-    "--cycle-control":"armPinCyclePlan(at,exit);",
+    "--cycle-control":"armPinCycleBits(proof) = proof;",
     "--control":"    !isRelease() and developmentImage() => flushImage();",
     "--wire-control":"and nativeByteRuns(end,arm);",
     "--recursion-control":"    when isRelease() and count == 1 { do treeSum(frame,isWasm()); }",
@@ -34,7 +34,7 @@ if(passName==="--control" || native) {
   const build=await openCompiler(installed)
   if(!Buffer.from(build(self,"wasm32")).equals(installed))
     throw new Error("the installed compiler does not match compiler/self")
-  const replacement=(passName==="--output-control"||passName==="--residue-control")?"false":passName==="--cycle-control"?"0;":""
+  const replacement=(passName==="--output-control"||passName==="--residue-control")?"false":passName==="--cycle-control"?"armPinCycleBits(proof) = 0;":""
   let source=self.replace(pass,replacement)
   if(passName==="--walk-control") {
     const front="walkSeries(source,head,isWasm()) or "

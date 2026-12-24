@@ -279,11 +279,153 @@ extentLimit(at, slotNo, maximum) = {
     maximum;
 }
 
+// From a dynamic interval into element zero. A lower destination or
+// disjoint allocations need only the forward half of memmove. Check
+// both endpoints before skipping a self-copy. Work in logical indices
+// until after the bounds checks, including for records wider than u32.
+armPinFrontCopy(first,last,source,dest) = {
+    begin = armPinSource(first,3);
+    end = armPinSource(last,4);
+    do armUpper(end,bufferSize(source));
+    do word32(0x6b00_000a + begin*65536 + end*32);
+    do armTrap(71,0x5400_0003,0x5400_0002);
+    when bufferSize(dest) < bufferSize(source) { do armUpper(10,bufferSize(dest)); }
+    skip = position();
+    when source == dest { do word32(0); }
+    width = stride(source);
+    do armAddress(9,bufferBase(dest));
+    base = { source == dest => 9; bufferBase(source) == 0 => 19; do armAddress(11,bufferBase(source)); 11; };
+    when width == 1 { do word32(0x8b20_400b + base*32 + begin*65536); }
+    when width > 1 {
+        do armLiteral(2,width);
+        do word32(0x1b02_7c0d + begin*32);
+        do word32(0x1b02_7d4a);
+        do word32(0x8b0d_000b + base*32);
+    }
+    do armPinMoveBytes(true);
+    when source == dest { do image32(skip,0x3400_0000+begin+(position()-skip)*8); }
+    0;
+}
+xPinFrontCopy(first,last,source,dest) = {
+    do xLocal(0x8b,6,first);
+    do xLocal(0x8b,1,last);
+    do xRegImm(1,7,bufferSize(source));
+    do xValidRange(0x76);
+    do word16(0xf129); do xValidRange(0x73);
+    when bufferSize(dest) < bufferSize(source) {
+        do xRegImm(1,7,bufferSize(dest)); do xValidRange(0x76);
+    }
+    when source == dest { do word16(0xf685); do word16(0x74); }
+    skip = position()-1;
+    width = stride(source);
+    when width > 1 {
+        do word16(0xf669); do word32(width);
+        do word16(0xc969); do word32(width);
+    }
+    when bufferBase(source) != 0 { do xRegImm(6,0,bufferBase(source)); }
+    when bufferBase(dest) == 0 { do word16(0xff31); }
+    when bufferBase(dest) != 0 { do byte8(0xbf); do word32(bufferBase(dest)); }
+    do word32(0x4cfe_014c); do word16(0xff01);
+    do word16(0xa4f3);
+    when source == dest { do xPinJump(skip); }
+    0;
+}
+armPinCopyPlan(at,arm:bool) = {
+    following(at+5) != 105 or operand(at+10) != 0 or following(at+10) != 67 => false;
+    pair = operand(at+15);
+    source = pair >> 8;
+    dest = pair & 255;
+    source >= 32 or dest >= 32 or isList(source) or isList(dest)
+        or stride(source) != stride(dest) => false;
+    first = operand(at);
+    last = operand(at+5);
+    when arm { do armPinFrontCopy(first,last,source,dest); }
+    when !arm { do xPinFrontCopy(first,last,source,dest); }
+    do combine(3);
+    true;
+}
+
+// A complete read or a single transfer returns 0..(limit - first).
+// Fold the two short-circuit EOF exits and the subsequent checked
+// advance only if every incoming path carries that same count. Neither
+// the status literals nor the buffer or record sizes are prescribed.
+armPinReadGuard(at) = {
+    !entryBody() or at+120 > here() or following(at+10) != 115 => false;
+    first = operand(at);
+    n = operand(at+15);
+    p = at+20;
+    first == n or n == 0 or n > 128
+        or !scanOp(p,0,103,n) or !scanOp(p,1,105,0) or !scanOp(p,2,1,0)
+        or opcode(p+15) != 90 or (operand(p+15) & 0x7fff_ffff) != p+50
+        or !scanOp(p,4,103,first) or !scanOp(p,5,105,0) or !scanOp(p,6,1,0)
+        or opcode(p+35) != 90 or (operand(p+35) & 0x7fff_ffff) != p+50
+        or opcode(p+40) != 105 or !scanOp(p,9,82,0)
+        or !scanOp(p,10,103,n) or !scanOp(p,11,105,0) or !scanOp(p,12,1,0)
+        or opcode(p+65) != 90 or (operand(p+65) & 0x7fff_ffff) != p+80
+        or opcode(p+70) != 105 or !scanOp(p,15,82,0)
+        or !scanOp(p,16,103,first) or !scanOp(p,17,103,n)
+        or !scanOp(p,18,141,0) or opcode(p+95) != 115 => false;
+    mem[Flow.visits:le32] -> 1024;
+    mem[Flow.opaque] -> 0;
+    mem[Flow.outside+n] -> 0;
+    flowClosed(at+15,at+115);
+}
+consumeReadResult() = { mem[296:le32] -> 0; 0; }
+armPinReadTail(at,reg) = {
+    !armPinReadGuard(at) => false;
+    n = operand(at+15);
+    when reg == 3 and flowExternal(n) { do armLocal(115,n,reg); }
+    startReg = armPinSource(operand(at),4);
+    fast = position();
+    do word32(0);
+    do armLiteral(0,operand(at+60));
+    empty = position();
+    do word32(0);
+    do armLiteral(0,operand(at+90));
+    do image32(empty,0x3400_0000+startReg+(position()-empty)*8);
+    do armHalt();
+    do image32(fast,0x3500_0000+reg+(position()-fast)*8);
+    slotNo = operand(at+115);
+    dst = armPinSink(slotNo);
+    do word32(0x0b00_0000+reg*65536+startReg*32+dst);
+    when dst == 3 { do armLocal(115,slotNo,3); }
+    do consumeReadResult();
+    do combine(23);
+    true;
+}
+xPinReadTail(at) = {
+    !armPinReadGuard(at) => false;
+    n = operand(at+15);
+    when flowExternal(n) { do xLocal(0x89,0,n); }
+    do word16(0xc085); do word16(0x75);
+    fast = position()-1;
+    // EAX already holds zero. Only materialize a nonzero clean-EOF code.
+    when operand(at+60) != 0 { do byte8(0xb8); do word32(operand(at+60)); }
+    do xLocal(0x83,7,operand(at)); do byte8(0); do word16(0x74);
+    empty = position()-1;
+    do byte8(0xb8); do word32(operand(at+90));
+    do xPinJump(empty);
+    do xHalt();
+    do xPinJump(fast);
+    do xLocal(0x03,0,operand(at));
+    do xLocal(0x89,0,operand(at+115));
+    do consumeReadResult();
+    do combine(23);
+    true;
+}
+armPinReadTarget(at) = {
+    following(at+10) != 115 or !armPinned(operand(at+15)) => 3;
+    do combine(3);
+    armEntryReg(operand(at+15));
+}
+
 // A constant end in bounds leaves one possible fault for start..end.
 // SUBS/SUB checks the order and gives the byte count in one operation.
 // Only consume the store after a read if no label targets that store.
 fixedEndRange(at,arm:bool) = {
-    following(at) != 105 => false;
+    nextOp = following(at);
+    nextOp == 103 => armPinCopyPlan(at,arm);
+    nextOp != 105 => false;
     op = following(at + 5);
     op != 73 and op != 79 and op != 152 => false;
     region = operand(at + 10);
@@ -299,6 +441,7 @@ fixedEndRange(at,arm:bool) = {
         do xValidRange(0x73);
         when base != 0 { do word16(0x8141); do byte8(0xc0); do word32(base); }
         do xTransfer(op);
+        when op != 79 { do xPinReadTail(at); }
         true;
     }
     src = armPinSource(first, 3);
@@ -307,8 +450,9 @@ fixedEndRange(at,arm:bool) = {
     do armTrap(71, 0x5400_0003, 0x5400_0002);
     // A short read can address the buffer with the cursor directly.
     op == 152 and base == 0 and !isWindows() => {
-        do armPinOnce(isDarwin(),src);
-        do armReadResult();
+        progress = armPinReadTarget(at);
+        do armPinOnce(isDarwin(),src,progress);
+        when !armPinReadTail(at,progress) and progress == 3 { do armReadResult(); }
         true;
     }
     isWindows() or op == 152 or sharedIO(op) => {
@@ -318,20 +462,15 @@ fixedEndRange(at,arm:bool) = {
             do word32(0x0b00_0129 + src * 65536);
         }
         do armIO(op);
+        when op != 79 { do armPinReadTail(at,3); }
         true;
     }
     ptr = { base == 0 => 19; do armAddress(9,base); 9; };
-    do word32(0x8b20_4009 + ptr*32 + src*65536);
-    progress = {
-        op != 73 => 11;
-        when following(at + 10) == 115 {
-            dst = operand(at + 15);
-            armPinned(dst) => { do combine(3); armEntryReg(dst); }
-        }
-        3;
-    };
-    do armPinLoop(op, 9, 10, progress, true, isDarwin());
-    when progress == 3 { do armReadResult(); }
+    dest = { isDarwin() => 9; 1; };
+    do word32(0x8b20_4000 + ptr*32 + src*65536 + dest);
+    progress = { op == 73 => armPinReadTarget(at); 11; };
+    do armPinLoop(op,dest,10,progress,true,isDarwin());
+    when op == 73 and !armPinReadTail(at,progress) and progress == 3 { do armReadResult(); }
     true;
 }
 
@@ -760,43 +899,65 @@ registerArgs(frame, arm:bool) = {
     }
     0;
 }
-// Exactly one jump may enter this catch, at its join. The temporary
-// holding the value must not be used after the selection. Test the
-// returned status before touching either destination.
-selectStatus(at, arm) = {
-    mem[8705] != 0 or mem[8484:le32] != 0 or at + 40 >= here() => 0;
-    opcode(at + 5) != 115 or opcode(at + 10) != 115 or opcode(at + 15) != 103
-        or opcode(at + 20) != 90 or (operand(at + 20) & 0x7fff_ffff) != at + 35
-        or opcode(at + 25) != 103 or opcode(at + 30) != 115
-        or opcode(at + 35) != 103 or opcode(at + 40) != 115 => 0;
-    status = operand(at + 5);
-    value = operand(at + 10);
-    status == 0 or status > 128 or value == 0 or value > 128 or status == value
-        or operand(at + 15) != status or operand(at + 25) != status
-        or operand(at + 30) != value or operand(at + 35) != value or operand(at + 40) != status => 0;
-    first = mem[8472:le32];
-    at <= first or at > first + 1240 => 0;
-    clear [p = first + 5] = {
-        p >= here() or opcode(p) == 70 => p > at + 40;
-        p - first > 1280 => false;
-        when p != at + 20 and (opcode(p) == 74 or opcode(p) == 90) {
-            dest = operand(p) & 0x7fff_ffff;
-            dest > at and dest <= at + 40 => false;
-        }
-        next p + 5;
+// An identity catch can leave a slot whose only use is testing
+// the combined return registers. Erase its private store/load at
+// the top of main before either layout pass. Keep all JIR offsets,
+// including branch destinations, unchanged. In-place receivers and
+// frames too large for the bounded use proof retain their full area.
+armPinTrim() = {
+    frame = entry();
+    slots = operand(frame);
+    limit = { isArm() and !isWindows() => 7; 2; };
+    slots <= limit or slots > 128 or mem[labelBase()+4+frame] != 0 => 0;
+    site [p=frame+5] = {
+        p+5 >= here() or p-frame > 4096 or opcode(p) == 70 => 0;
+        opcode(p) == 115 and operand(p) == slots => p;
+        next p+5;
     };
-    !clear or !flowPrivate(at + 5, at + 45, value, 1) => 0;
-    when arm != 0 {
-        pinned = armPinned(status);
-        dst = { pinned => armEntryReg(status); 3; };
-        do word32(0x7100009f); do word32(0x1a840060 + dst);
-        when !pinned { do armLocal(115, status, dst); }
+    site < frame+15 or opcode(site-10) != 99 or following(site-10) != 124
+        or (operand(operand(site-10)) >> 16) != 1
+        or following(site-5) != 115 or following(site) != 103
+        or operand(site+5) != slots or following(site+5) != 105 or operand(site+10) != 0
+        or following(site+10) != 1 and following(site+10) != 2 or following(site+15) != 90 => 0;
+    prior = mem[8472:le32];
+    mem[8472:le32] -> frame;
+    private = flowPrivate(site,site+10,slots,1);
+    mem[8472:le32] -> prior;
+    !private => 0;
+    mem[Layout.instructions+site] -> 0;
+    mem[Layout.instructions+site+5] -> 0;
+    fix(frame,slots-1);
+}
+// Both words of a scalar identity catch are already in registers.
+// Reuse OR's flags on x64 when a zero test is the only consumer.
+selectStatus(at, arm) = {
+    following(at) != 124 => 0;
+    when arm != 0 { do word32(0x2a04_0063); }
+    when arm == 0 { do word16(0xd009); }
+    last = {
+        at+15 < here() and opcode(at+10) == 0 and opcode(at+15) == 0
+            and mem[labelBase()+at+14] == 0 and mem[labelBase()+at+19] == 0 => at+15;
+        following(at+5) != 115 or following(at+10) != 103
+            or operand(at+10) != operand(at+15)
+            or !armPinDead(at+20,operand(at+10)) => at+5;
+        at+15;
+    };
+    when following(last) == 105 and operand(last+5) == 0
+        and following(last+10) == 90 and (last+20 >= here() or opcode(last+20) != 121) {
+        op = following(last+5);
+        op == 1 or op == 2 => {
+            goal = operand(last+15);
+            when arm != 0 {
+                branch = { op == 1 => 0x3500_0003; 0x3400_0003; };
+                do armBranch(last+15,goal,branch);
+            }
+            when arm == 0 { do xJump(xFalse(op),goal); }
+            do combine((last+15-at)/5);
+            1;
+        }
     }
-    when arm == 0 {
-        do word32(0x450fd285); do byte8(0xc2);
-        do xLocal(0x89, 0, status);
-    }
-    do combine(8);
+    do armReadResult();
+    do combine((last-at)/5);
     1;
 }
 // A run of independently proven scalar reads can feed the internal
@@ -1502,8 +1663,10 @@ nativeInstruction(at, arm:bool) = {
         opcode(at+5) == 153 => wideIntLine(operand(at+5),arm);
         arm and mark == 2 and arg == 771 and isRelease() and armPinProbe(at) => 0;
         arm and mark == 2 and arg == 770 and isRelease() and scanEqual(at) => 0;
+        mark == 2 and arg == 66048 and isRelease() and roleArmConstructor(at) => 0;
         arm and mark == 2 and arg == 66561 and isRelease() and pairAddLeaf(at,true) => 0;
         arm and mark == 0 and (arg == 65792 or arg == 65794) and armPackedMap(at,arg) => 0;
+        mark == 0 and isRelease() and wideIntLeaf(at,arg) => 0;
         arm and mark == 0 and isRelease() and (roleArmLeaf(at,arg) or fpLeaf(at,arg) or scanLeaf(at,arg)) => 0;
         arm and opcode(at + 5) == 139 and armPacked(arg) != 0 and armLawBody(at, armPacked(arg), arg & 255) => 0;
         mark == 9 => saveArgument(arm);
@@ -1516,7 +1679,7 @@ nativeInstruction(at, arm:bool) = {
         }
         do registerArgs(arg, arm);
     }
-    op == 103 and isRelease() and mem[296:le32] == 0 and !inRegisterFrame() and (fixedEndRange(at,arm) or wideIntLocals(at,arm) or affineInputs(at, arm)) => 0;
+    op == 103 and isRelease() and mem[296:le32] == 0 and !inRegisterFrame() and (fixedEndRange(at,arm) or wideIntLocals(at,arm) or affineInputs(at, arm) or !arm and xPinRecord(at)) => 0;
     op == 103 and isRelease() and textBytes() >= 256 and mem[296:le32] == 0
         and !inRegisterFrame() and wordMapStart(at, arg, arm) => 0;
     op == 103 and mark == 1 and mem[296:le32] == 0 and mem[8484:le32] < 9 and flowWordMap(at, arg, arm, target() == 119) => 0;
@@ -1525,7 +1688,7 @@ nativeInstruction(at, arm:bool) = {
             or arm and mem[8484:le32] < 9 and scanFold(at,arg)
             or byteSum(at, arg, arm) or !inRegisterFrame() and (arm and (fpRange(at,arg) or armPinLineLoop(at,arg) or armPinGather(at,arg) or scanLoop(at,arg))
             or adjacentPass(at,arg,arm) or scalarEach(at, arg, arm) or flowLoop(at, arg, arm)
-            or textBytes() >= 256 and wordMapLoop(at, arg, arm, 0)) or arm and armPinWindow(at,arg)) => 0;
+            or textBytes() >= 256 and wordMapLoop(at, arg, arm, 0)) or armPinWindow(at,arg)) => 0;
     op == 103 and isRelease() and textBytes() >= 1024 and lookupLoop(at, arg, arm) => 0;
     op == 103 and offsetArgument(at, arg, arm) => 0;
     when op == 103 and mem[296:le32] == 0 {
@@ -1555,7 +1718,7 @@ nativeInstruction(at, arm:bool) = {
     when op == 105 {
         when isRelease() and mem[296:le32] == 0 and !inRegisterFrame() {
             opcode(at+5) == 115 and wideIntStart(at,arm) => 0;
-            arm and batchPlan(at,arg) => batchEmit(at);
+            batchPlan(at,arg) => { arm => batchEmit(at); xBatchEmit(at); }
             span = fixedArgs(at, arm);
             span != 0 => {
                 callAt = at + span * 5;
@@ -1703,7 +1866,10 @@ nativePass(pass) = {
     mem[300:le32] -> 0;
     mem[304:le32] -> 0;
     mem[308:le32] -> 0;
-    when pass == 0 { do nativeTargets(); }
+    when pass == 0 {
+        do nativeTargets();
+        when isRelease() { do armPinTrim(); }
+    }
     tiny = constantProgram();
     when tiny { do constantImage(); }
     when !tiny and !mapped { do nativeSections(arm); }

@@ -157,7 +157,7 @@ lineMapSeparator(width) = {
 // is scaled by eight. Eight destinations advance by eight rows each.
 // Store in order so that only the padding overlaps. Tail code uses
 // the first pointer, which also supplies the final byte count.
-armDigitRows(width,separator) = {
+armDigitRows(width,separator,src) = {
     prefix = width-9;
     when prefix != 0 {
         do armLiteral(4,separator >> 8);
@@ -165,7 +165,7 @@ armDigitRows(width,separator) = {
     }
     do word32(0x9100_012d + prefix*1024);
     do word32(0xfd44_0390);
-    do word32(0x7100_2063);
+    do word32(0x7100_2003 + src*32);
     tail = position(); do word32(0);
     each i in 1..8 { do word32(0x9100_01b3 + i + i*width*1024); }
     start = position();
@@ -202,8 +202,7 @@ armReadSome(count) = {
         do word32(0xaa13_03e1);
         do armLiteral(2,count);
         do word32(0x9100_23e3); do word32(0xd280_0004);
-        do armReadFile();
-        word32(0x2a00_03e3);
+        armReadFile();
     }
     do word32(0xd280_0000);
     do word32(0xaa13_03e1);
@@ -216,8 +215,7 @@ armReadSome(count) = {
         do word32(0xd280_07e8); do word32(0xd400_0001);
         do word32(0xf100_001f); do word32(0x5400_008a);
     }
-    do armIOError();
-    word32(0x2a00_03e3);
+    armIOError();
 }
 // Four 64-byte register groups cover the byte alphabet. Each lane
 // matches exactly one group. TBX retains the previous result in lanes
@@ -248,9 +246,9 @@ armFourRows(width) = {
 }
 // Reserve the next group before each iteration. Restore the exact
 // remainder on exit. A short read never needs an out-of-range load.
-armRowGroups(width) = {
+armRowGroups(width,src) = {
     step = { width == 1 => 16*1024; 4*1024; };
-    do word32(0x7100_0063 + step);
+    do word32(0x7100_0003 + src*32 + step);
     tail = position(); do word32(0);
     loopAt = { width == 1 => armByteRows(); armFourRows(width); };
     do word32(0x7100_0063 + step);
@@ -260,9 +258,10 @@ armRowGroups(width) = {
     done = position(); do word32(0);
     done;
 }
-armRegularRows(width,variable:bool) = {
+armRegularRows(width,variable:bool,src) = {
     do word32(0xaa09_03ed);
-    done = { variable => 0; armRowGroups(width); };
+    when variable and src != 3 { do word32(0x2a00_03e3); }
+    done = { variable => 0; armRowGroups(width,src); };
     head = position();
     when width == 1 {
         do word32(0x3940_01a4); do word32(0x3864_6b84); do word32(0x3800_15a4);
@@ -299,8 +298,10 @@ armLineMap(n,width,variable:bool,separator) = {
         do word32(0x9100_03f3 + gapBytes*1024);
     }
     when !isWindows() and width > 1 and separator == 0 { do armLiteral(14,width); }
-    // X15 = 1 - maximum line length.
-    when dynamic { do word32(0x9280_000f + (rowBytes-2)*32); }
+    // A power-of-two expansion can use a shifted subtract from
+    // the input pointer. Other widths keep 1 - rowBytes in X15.
+    shifted = dynamic and ((rowBytes-1) & (rowBytes-2)) == 0;
+    when dynamic and !shifted { do word32(0x9280_000f + (rowBytes-2)*32); }
     readHead = position();
     when n == 1 { do armReadSome(count); }
     when n != 1 and isWindows() {
@@ -311,16 +312,21 @@ armLineMap(n,width,variable:bool,separator) = {
         do armLiteral(10,n);
         do armPinLoop(73,19,10,3,false,isDarwin());
     }
-    do word32(0x3500_0083);
-    do word32(0x5280_0000);
+    // A single read already returns the count in W0, including
+    // zero at EOF. Fixed rows consume it in the first SUBS.
+    src = { n == 1 => 0; 3; };
+    when n == 1 { do word32(0x3500_0060); }
+    when n != 1 { do word32(0x3500_0083); do word32(0x5280_0000); }
     do armExit();
     when width == 1 { do word32(0xaa13_03e9); }
     when width > 1 {
         when dynamic {
             // Round n up to 16, then allocate only the expansion
             // plus a vector of padding. The maximum is one page.
-            do word32(0x1100_3c69); do word32(0x121c_6d29);
-            do word32(0x9b0f_4d29); do word32(0xd100_4129);
+            do word32(0x1100_3c09); do word32(0x121c_6d29);
+            when shifted { do word32(0xcb09_0269 + armBitIndex(rowBytes-1)*1024); }
+            when !shifted { do word32(0x9b0f_4d29); }
+            do word32(0xd100_4129);
             do word32(0x9100_013f);
         }
         when n == 1 and !dynamic { do word32(0x9100_03e9 + extra*1024); }
@@ -328,15 +334,26 @@ armLineMap(n,width,variable:bool,separator) = {
         when isWindows() and separator == 0 { do armLiteral(14,width); }
         do word32(0xaa13_03ec);
     }
-    when separator != 0 { do armDigitRows(width,separator); }
-    when separator == 0 { do armRegularRows(width,variable); }
+    when separator != 0 { do armDigitRows(width,separator,src); }
+    when separator == 0 { do armRegularRows(width,variable,src); }
     when isWindows() {
         do word32(0x4b09_01b4); do word32(0xaa09_03f6);
         do armTransferLoop(79);
     }
-    when !isWindows() {
-        do word32(0x4b09_01aa);
-        do armPinLoop(79,9,10,11,false,isDarwin());
+    when isLinux() {
+        do word32(0x4b09_01a2);
+        do armPinLinux(79,9,2,11,false);
+    }
+    when isDarwin() {
+        // X9 and X13 are already the start and end. Keep the current
+        // pointer, including across short writes, and reload X1 on EINTR.
+        again = position();
+        do word32(0xaa09_03e1);
+        do word32(0x4b09_01a2);
+        do armPinSyscall(79,again);
+        do word32(0x8b00_0129);
+        do word32(0xeb0d_013f);
+        do word32(0x5500_0003 - (position()-again)*8);
     }
     do word32(0x1400_0000 | ((readHead -% position()) >> 2 & 0x03ff_ffff));
     0;

@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert"
 import { readFileSync as read, existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { createHash } from "node:crypto"
-import { spawnSync } from "node:child_process"
+import { runChild } from "./child.mjs"
 import { wasmRunner } from "../web/wasm-transport.mjs"
 import { openCompiler, joinSources, mayUseStandard, standardHeader, targets } from "../web/compiler.mjs"
 import { openSession, openWorkerSession } from "../web/session.mjs"
@@ -91,7 +91,7 @@ export async function verifyStdlib({directCompile, seedCompile, selfWasm, format
     if (existsSync(host)) {
       const header=standardHeader(options.stdlib)
       const input=Buffer.concat([header,Buffer.from("?"),joinSources(Array.isArray(source)?source:[source])])
-      const result=spawnSync(host,[],{input})
+      const result=runChild(host,[],input)
       assert.equal(result.status,65)
       assert.equal(result.stdout.toString().trim(),message)
     }
@@ -171,7 +171,7 @@ export async function verifyStdlib({directCompile, seedCompile, selfWasm, format
       }
       if (existsSync(host)) {
         const input = Buffer.concat([standardHeader(stdlib),Buffer.from((release?"R":"")+tag),joinSources(core)])
-        const result = spawnSync(host, [], {input})
+        const result = runChild(host, [], input)
         assert.equal(result.status,0)
         assert.deepEqual(result.stdout,Buffer.from(combined))
       }

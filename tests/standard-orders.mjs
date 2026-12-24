@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert"
-import { spawnSync } from "node:child_process"
+import { runChild } from "./child.mjs"
 import { existsSync } from "node:fs"
 import { joinSources, projectPaths, standardHeader, targets } from "../web/compiler.mjs"
 import { machine } from "./isa/host.mjs"
@@ -23,7 +23,7 @@ export async function verifyStandardOrders({compile, execute, stdlib, code, host
       const image=Buffer.from(compile(csv,name,{stdlib,release}))
       if (existsSync(host)) {
         const input=Buffer.concat([standardHeader(stdlib),Buffer.from((release?"R":"")+tag),joinSources(csv)])
-        const result=spawnSync(host,[],{input})
+        const result=runChild(host,[],input)
         assert.equal(result.status,0,name)
         assert(result.stdout.equals(image),name+" native compiler mismatch")
       }

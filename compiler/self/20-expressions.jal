@@ -158,7 +158,11 @@ invoke(id, skip, start) = {
     inputs = mem[1184:le32];
     edits = mem[1188:le32];
     when target()=='Q' { do qCallee(id); }
-    count = argumentsFrom(signature, skip);
+    count = {
+        skip != 0 and mem[1276] == 1 and directory() != 0 and mem[204] == 0
+            and transition(id) => methodArguments(id,signature,skip);
+        argumentsFrom(signature,skip);
+    };
     do callEffects(id);
     do finishArguments(held, exclusive, inputs, edits);
     kind(id) == 11 => {
@@ -262,12 +266,50 @@ scalarKey(start, region) = {
     accessLimit(operand(prior + 5), opcode(prior + 5)) > bufferSize(region) => region;
     region | 32768;
 }
+// A short subscript cannot change the expression type or contain
+// another access. Retain the scanner's number position, the expression
+// depth limit and all range and borrow checks. Other spellings leave
+// the input untouched for the full expression parser.
+decimalIndex() = {
+    first = cursor();
+    digit = mem[first] -% '0';
+    digit >= 10 or mem[8676:le32] != 0 or target() == 'Q' => 0;
+    end [at=first+%1, v=digit] = {
+        c = mem[at];
+        c == ']' => {
+            nesting() >= 128 => failDepth();
+            mem[23076:le32] -> first;
+            mem[148:le32] -> v;
+            mem[144:le32] -> ']';
+            mem[128:le32] -> at+%1;
+            do emit(105,v);
+            do advance();
+            1;
+        }
+        d = c -% '0';
+        d > 9 or at -% first >= 9 => 0;
+        next at+%1,v*%10+%d;
+    };
+    end;
+}
 // Below 65536 is a byte, bit 16 marks an integer, bit 17 a whole
 // row and bit 18 a checked pair of slice endpoints.
 parseIndex(id) = {
     region = bufferOwner(id);
     type = elementType(region);
     start = here();
+    token() == '[' and type <= 2 and decimalIndex() != 0 => {
+        when mem[1276] == 1 and directory() != 0 and mem[204] == 0 {
+            cache = directory()+Layout.patchStart;
+            mem[cache+Reuse.digits:le32] -> mem[23076:le32];
+            mem[cache+Reuse.instruction:le32] -> start;
+            mem[cache+Reuse.bufferId:le32] -> id;
+        }
+        do offsetIndex(id, 1);
+        key = scalarKey(start, region);
+        type == 1 => key + 65536;
+        key;
+    }
     do need('[');
     do requireInt(expression());
     token() == '.' and mem[cursor()] == '.' => {
@@ -371,6 +413,37 @@ byteRange(op) = {
     }
     when op == 79 { do checkView(id); }
     emit(op, memoryKey(bufferOwner(id)));
+}
+receiverProjection(id,member,count) = {
+    frame = slot(member);
+    kind(member) != 3 and kind(member) != 9 or fallible(member) or transition(member)
+        or !pureFunction(member) or (flags(member) & 255) != count
+        or frame >= slot(functionName()) or opcode(frame) != 70 or operand(frame) != count << 8
+        or (mem[cursor():le32] & 65535) != le"()" => 0;
+    at = { opcode(frame+5) == 78 => frame+10; frame+5; };
+    arg = operand(at);
+    opcode(at) != 103 or arg < 129 or arg > 128 + count or !simpleResult(at+5,count) => 0;
+    offset = 128 + count - arg;
+    index = { slot(id) > 128 => slot(id) - offset; slot(id) + offset; };
+    mem[128:le32] -> cursor() + 2;
+    mem[144:le32] -> ')';
+    do advance();
+    do callEffects(member);
+    do emit(103,index);
+    checkedCall(member,resultType(member));
+}
+readBoundObject(id,type) = {
+    target() != 'Q' and target() != 'D'
+        and mem[208:le32] == 0 and here() + 5*flags(type) <= mem[8408:le32] => {
+        start = here();
+        member = methodName(type,false);
+        projected = receiverProjection(id,member,flags(type));
+        projected != 0 => projected;
+        do receiverSlots(id,type);
+        do invoke(member,flags(type),start);
+        managedCall(start,checkedCall(member,resultType(member)));
+    }
+    receiverSlots(id,type);
 }
 // Selecting from a computed record evaluates the call just once. Peel
 // later fields off the stack before saving the selected one, if necessary.

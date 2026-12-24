@@ -1,0 +1,379 @@
+xPinPairMask(value) = {
+    when value == 255 { do word16(0xb60f); do byte8(0xc0); }
+    when value == 65535 { do word16(0xb70f); do byte8(0xc0); }
+    when value != 255 and value != 65535 { do byte8(0x25); do word32(value); }
+    0;
+}
+// Update a wrapping two-limb accumulator in place. Both limbs of
+// the old pair are read before replacement by the source expression.
+// Read the added value first in case it aliases either limb. A
+// temporary record can be dropped only if no other use observes it.
+xPinPairUpdate(at,hi,prior) = {
+    at+35 > here() or opcode(at+10) != 105 or opcode(at+15) != 103 => 0;
+    mask = opcode(at+20) == 105;
+    callAt = { mask => at+30; at+20; };
+    callAt+15 > here() or mask and !scanOp(at,5,38,0) or opcode(callAt) != 99
+        or opcode(callAt+5) != 115 or opcode(callAt+10) != 115 => 0;
+    lo = operand(at+5);
+    hi == 0 or hi > 128 or lo == 0 or lo > 128 or hi == lo
+        or !pairAddAccumulates(operand(callAt)) => 0;
+    temp = operand(callAt+10);
+    relay = temp != hi or operand(callAt+5) != lo;
+    when relay {
+        callAt+35 > here() or temp == 0 or temp >= 128 or operand(callAt+5) != temp+1
+            or !scanOp(callAt,3,103,temp) or !scanOp(callAt,4,103,temp+1)
+            or !scanOp(callAt,5,115,lo) or !scanOp(callAt,6,115,hi)
+            or !flowPrivate(callAt+5,callAt+25,temp,2) => 0;
+    }
+    last = { relay => callAt+30; callAt+10; };
+    count = (last-at)/5;
+    each i < count { following(at+i*5) == 0 => 0; }
+    when prior == 0 or prior != operand(at+15) { do xLocal(0x8b,0,operand(at+15)); }
+    when mask {
+        do xPinPairMask(operand(at+20));
+    }
+    do xLocal(0x01,0,lo);
+    upper = operand(at+10);
+    when upper +% 128 < 256 { do xLocal(0x83,2,hi); do byte8(upper); }
+    when upper +% 128 >= 256 { do xLocal(0x81,2,hi); do word32(upper); }
+    count;
+}
+xPinRecord(at) = {
+    op = following(at);
+    op == 86 => xPinListPair(at,operand(at),false);
+    op != 103 => false;
+    count = xPinPairUpdate(at,operand(at),0);
+    count == 0 => false;
+    do combine(count);
+    true;
+}
+
+// x64 keeps ordinary locals in their existing homes. Use the same
+// straight-line proof as the Arm window, then emit just the header.
+// A complete match advances by whole periods, leaving the final step
+// to the original body so even its non-recurrent outputs remain exact.
+// No cached state crosses the loop exit or a new function invocation.
+// Multiply a full period's contribution by EAX. Keep EDX (the
+// desired phase) and RSI (the matching cell) intact during the scan.
+// XOR composes by parity. ADD and SUB use the same modular delta.
+xPinCycleSum(lo,hi) = {
+    lo == 0 => 0;
+    hi != 0 => {
+        do xLocal(0x8b,1,hi);
+        do word32(0x20e1_c148);
+        do xLocal(0x8b,7,lo);
+        do word16(0x0948); do byte8(0xf9);
+        do word32(0x084e_2b48);
+        word32(0xc8af_0f48);
+    }
+    do xLocal(0x8b,1,lo);
+    mem[Window.reduction] == 94 => {
+        do word16(0xe083); do byte8(1);
+        do word16(0xd8f7);
+        do word16(0x4e33); do byte8(8);
+        word16(0xc823);
+    }
+    do word16(0x4e2b); do byte8(8);
+    do word16(0xaf0f); byte8(0xc8);
+}
+xPinCycleHeader(at,cur,bound,exit,bits) = {
+    lo = mem[Window.low];
+    hi = mem[Window.high];
+    state = mem[Window.state];
+    slots = { hi != 0 => 128; lo != 0 => 32; 64; };
+    scale = { lo == 0 => 3; 4; };
+    bytes = slots << scale;
+    // No edge from outside the loop may bypass initialization. Retarget
+    // only its unique back edge to the instruction after REP STOSD.
+    do word16(0x8148); do byte8(0xec); do word32(bytes);
+    do word16(0xc031); do byte8(0xb9); do word32(bytes/4);
+    do word16(0x8948); do byte8(0xe7); do word16(0xabf3);
+    do word16(0x0ceb);
+    finish = position();
+    do word16(0x8148); do byte8(0xc4); do word32(bytes);
+    do xJump(16,exit);
+    probe = position();
+    mem[labelBase()+at:le32] -> probe;
+    do xLocal(0x8b,0,cur); do xLocal(0x3b,0,bound);
+    do xPinBack(0x73,finish);
+    // Test AL when the phase fits a byte. Keep the hot path to a
+    // single index load, a bound, and a phase check.
+    when bits <= 8 { do byte8(0xa8); do byte8((1<<bits)-1); }
+    when bits > 8 { do byte8(0xa9); do word32((1<<bits)-1); }
+    do word16(0x850f); skip = position(); do word32(0);
+    do word16(0xc789);
+    do xLocal(0x8b,1,state);
+    do word16(0xc889); do word16(0xe8c1); do byte8(16);
+    do word16(0xc831);
+    do word16(0xc069); do word32(0x9e37_79b1);
+    do word16(0xe8c1); do byte8(32-armBitIndex(slots));
+    do word16(0xe0c1); do byte8(scale);
+    do word32(0x0434_8d48);
+    do word16(0x168b); do word16(0xd285);
+    do word16(0x74); empty = position()-1;
+    do word16(0x4e3b); do byte8(4);
+    do word16(0x74); same = position()-1;
+    // On collision, replace progressively fewer samples. The entire
+    // state in ECX, never just its hash, determines a match.
+    do word16(0xf889); do word16(0xd8f7); do word16(0xf821);
+    do word16(0xfa89); do word16(0xeac1); do byte8(armBitIndex(slots)+1);
+    do word16(0xd039); do word16(0x76); keep = position()-1;
+    do xPinJump(empty);
+    do word16(0x3e89); do word16(0x4e89); do byte8(4);
+    when lo != 0 { do xLocal(0x8b,0,lo); do word16(0x4689); do byte8(8); }
+    when hi != 0 { do xLocal(0x8b,0,hi); do word16(0x4689); do byte8(12); }
+    do xPinJump(keep);
+    do byte8(0xe9); saved = position(); do word32(0);
+    do xPinJump(same);
+    // Let m be the matched index. P=cur-m, K=(bound-1-m)/P.
+    // EAX=K, EDX=m+remainder. The latter lies in [m,cur).
+    do word16(0xd729);
+    do xLocal(0x8b,0,bound);
+    do word16(0x062b);
+    do word16(0xe883); do byte8(1);
+    do word16(0xd231); do word16(0xf7f7);
+    do word16(0x1603);
+    do word16(0xaf0f); do byte8(0xf8);
+    do xLocal(0x89,7,cur);
+    do xPinCycleSum(lo,hi);
+    // Scan for the last checkpoint t in [m,EDX]. RSI starts at m.
+    // This also excludes empty cells, even for a nonzero lower bound.
+    do word16(0x8948); do byte8(0xe7);
+    do byte8(0xb8); do word32(slots);
+    lookup = position();
+    do word16(0x8b44); do byte8(0x07);
+    do word16(0x3b44); do byte8(0xc2);
+    do word16(0x0877);
+    do word16(0x3b44); do byte8(0x06);
+    do word16(0x0376);
+    do word16(0x8948); do byte8(0xfe);
+    do word16(0x8348); do byte8(0xc7); do byte8(1<<scale);
+    do word16(0xe883); do byte8(1);
+    do xPinBack(0x75,lookup);
+    // Resume at t+K*P with state(t) and sum(t) plus the contribution.
+    do word16(0x068b);
+    do xLocal(0x01,0,cur);
+    do word16(0x468b); do byte8(4);
+    do xLocal(0x89,0,state);
+    when lo != 0 {
+        when hi != 0 { do byte8(0x48); }
+        when mem[Window.reduction] == 94 { do word16(0x4e33); }
+        when mem[Window.reduction] != 94 { do word16(0x4e03); }
+        do byte8(8);
+        do xLocal(0x89,1,lo);
+        when hi != 0 {
+            do word32(0x20e9_c148);
+            do xLocal(0x89,1,hi);
+        }
+    }
+    do image32(saved,position()-saved-4);
+    do image32(skip,position()-skip-4);
+    do combine(3);
+    probe;
+}
+
+// Keep the recurrence in EDX, the induction variable in R11D and
+// an optional reduction in R10. A checkpoint, an exit and the
+// initial entry are the only places where these locals need a home.
+// The earlier window proof covers the list owner and every method.
+// Require a single lookup with private projections, no extra uses, and
+// a transition that consumes the current state and the masked index.
+xPinCycleLookup(at,cur,exit) = {
+    state = mem[Window.state];
+    first = at+20;
+    // AND and OR need no saved column in the checkpoint table.
+    // Recover their destination as well as the exact reduction span.
+    tail = armPinCycleSum(first,exit-10);
+    when mem[Window.low] != 0 {
+        source = { mem[Window.high] == 0 => tail+5; tail+15; };
+        opcode(source) == 130 and (operand(source) & 255) != state => 0;
+        opcode(source) != 130 and !scanOp(source,0,103,state) => 0;
+    }
+    p [q=first] = {
+        q+75 > tail => 0;
+        opcode(q) == 115 => q+5;
+        next q+5;
+    };
+    p == 0 or !scanOp(p,0,103,operand(p-5)) or opcode(p+5) != 86
+        or opcode(p+30) != 75 or !scanOp(p,11,103,state) => 0;
+    end = armPinFinal(p+65);
+    end+5 != tail or !scanOp(end,0,115,state) => 0;
+    a = operand(p+40);
+    b = operand(p+35);
+    idx = operand(p-5);
+    !flowPrivate(p-5,p+65,a,1) or !flowPrivate(p-5,p+65,b,1)
+        or idx != a and idx != b and !flowPrivate(p-5,p+65,idx,1) => 0;
+    mem[Window.spareKey] -> 1;
+    arms = xPinRoleAccess(p,a,b);
+    arms == 0 or !xPinRoleValue(first,p-5,0,cur,false) => 0;
+    p;
+}
+// Both paths must commit the same reduction and stop at the first
+// bound or phase boundary. Only the identity and contents of the
+// receiver can be reused. EAX always holds a newly evaluated answer.
+xPinCycleAdvance(tail,bound,bits,body) = {
+    lo = mem[Window.low];
+    hi = mem[Window.high];
+    do word16(0xc289);
+    when lo != 0 {
+        mask = { hi == 0 => tail+10; tail+20; };
+        when opcode(mask) == 105 { do xPinPairMask(operand(mask)); }
+        when hi != 0 { do word16(0x0149); do byte8(0xc2); }
+        when hi == 0 { do xRegPair(3+8*xPinRoleOp(mem[Window.reduction]),10,0); }
+    }
+    do word16(0xff41); do byte8(0xc3);
+    do byte8(0x44); do xLocal(0x3b,3,bound);
+    when bits != 0 { do word16(0x73); }
+    last = position()-1;
+    when bits != 0 and bits <= 8 { do word16(0xf641); do byte8(0xc3); do byte8((1<<bits)-1); }
+    when bits > 8 { do word16(0xf741); do byte8(0xc3); do word32((1<<bits)-1); }
+    condition = { bits == 0 => 2; 5; };
+    short = position()-body <= 126;
+    when short { do xPinBack(0x70+condition,body); }
+    when !short { do word16(0x800f+condition*256); do word32(body -% position() -% 4); }
+    when bits != 0 { do xPinJump(last); }
+    0;
+}
+// Same unit-step phase proof as armPinRunPlan, using the original
+// instructions here because the x64 register loop has no staged body.
+// The lookup proof already guarantees an immutable receiver and an
+// exact contribution of the new state to the reduction.
+xPinRunPlan(first,p,cur,call,tail,bits) = {
+    state = mem[Window.state];
+    bits > 11 or mem[Window.high] == 0 or opcode(tail+20) != 105 => 0;
+    width = { operand(tail+20) == 255 => 8; operand(tail+20) == 65535 => 16; 0; };
+    width < bits => 0;
+    method = operand(call);
+    !scanOp(method,0,70,512) or !scanOp(method,1,103,129) or !scanOp(method,2,103,130)
+        or opcode(method+15) != 43 or opcode(method+20) != 82 => 0;
+    !scanOp(call-10,0,103,131) or !scanOp(call-5,0,103,129) => 0;
+    !scanOp(p-25,0,103,cur) or opcode(p-20) != 94
+        or opcode(p-15) != 105 or operand(p-15) >= (1<<bits)
+        or opcode(p-10) != 38 or !scanOp(first,0,103,state) => 0;
+    p == first+30 => 31*256+width;
+    shift = operand(first+5);
+    p != first+50 or opcode(first+5) != 105 or shift < bits or shift > 31
+        or opcode(first+10) != 6 or !scanOp(first,3,103,state) or opcode(first+20) != 94 => 0;
+    shift*256+width;
+}
+// At a phase-aligned i, v must be a multiple of n/2. ESI holds
+// the verified zero tag. The overflow count is max(0,r+n+1-m).
+// Leave a final partial or full phase for the ordinary exit path.
+xPinRunAdd(plan,bound,bits) = {
+    n = 1<<bits;
+    width = plan & 255;
+    do xRegImm(7,7,1); do word16(0x75); step = position()-1;
+    do word16(0xc28b); do word16(0xc003); do xRegPair(0x0b,0,11);
+    do xRegImm(0,4,n-1); do word16(0x75); partial = position()-1;
+    do xLocal(0x8b,1,bound); do xRegPair(0x2b,1,11);
+    do xRegImm(1,7,n); do word16(0x76); short = position()-1;
+    do word16(0xc28b); do xRegImm(0,0,n-1); do word16(0xc233);
+    do word16(0xe8c1); do byte8(plan>>8); do word16(0x75); changed = position()-1;
+    load = { width == 8 => 0xb60f; 0xb70f; };
+    do word16(load); do byte8(0xc2);
+    do word16(0xc88b); do xRegImm(1,0,n+1); do xRegImm(1,5,1<<width);
+    do word16(0x420f); do byte8(0xce);
+    do word16(0xc003); do xRegImm(0,0,n+1);
+    do word16(0xe0c1); do byte8(bits-1);
+    do word16(0xe1c1); do byte8(width);
+    do word16(0xc12b); do word16(0x0149); do byte8(0xc2);
+    do xRegImm(2,0,n); do xRegImm(11,0,n);
+    do byte8(0xe9); finish = position(); do word32(0);
+    do xPinJump(step); do xPinJump(partial); do xPinJump(short); do xPinJump(changed);
+    finish;
+}
+xPinCycleBody(at,cur,bound,exit,bits,probe) = {
+    p = xPinCycleLookup(at,cur,exit);
+    p == 0 => 0;
+    state = mem[Window.state];
+    hi = mem[Window.high];
+    lo = mem[Window.low];
+    arms = mem[DoubleFrame.count:le32];
+    do byte8(0x44); do xLocal(0x8b,3,cur);
+    empty = {
+        bits != 0 => 0;
+        do byte8(0x44); do xLocal(0x3b,3,bound);
+        do word16(0x830f); do word32(0); position()-4;
+    };
+    do xLocal(0x8b,2,state);
+    // The high half of R10 counts carries, independent of the old
+    // high word. Even UINT32_MAX more u32s cannot overflow this sum.
+    when lo != 0 { do byte8(0x44); do xLocal(0x8b,2,lo); }
+    tail = armPinFinal(p+65)+5;
+    // Try the first method at phase entry. R9D remembers a checked
+    // index private to this phase. The first nonzero tag rejoins the
+    // ordinary selector, which has no repeated-index test. Restrict
+    // the extra path to short expressions and at least four choices.
+    owner = operand(p+30);
+    frame = operand(p+60);
+    firstCall = {
+        bits == 0 or arms < 4 or mem[Window.spareKey] == 0 or p-at > 85 => 0;
+        call [q=frame+25] = { opcode(q) == 103 => next q+5; q; };
+        method = operand(call);
+        each j in 1..6 { opcode(method+5*j) == 82 => call; }
+        0;
+    };
+    ordinary := 0;
+    advanced := 0;
+    done := 0;
+    when firstCall != 0 {
+        do xRegImm(9,1,0xffff_ffff);
+        again = position();
+        do xPinRoleValue(at+20,p-5,0,cur,true);
+        // Check length first. UINT32_MAX must trap even if the
+        // previous-index register has just been invalidated.
+        do xPinPairBounds(owner);
+        do xRegPair(0x3b,0,9);
+        plan = xPinRunPlan(at+20,p,cur,firstCall,tail,bits);
+        when plan == 0 { do word16(0x74); }
+        when plan != 0 { do word16(0x840f); do word32(0); }
+        same = position();
+        do xRegPair(0x8b,9,0);
+        do xPinIndexedPair(owner,arms);
+        do word16(0xf789); do word32(0x20ee_c148);
+        do word16(0xf685);
+        do word16(0x850f); other = position(); do word32(0);
+        ordinary -> other;
+        when plan != 0 {
+            finishAt = xPinRunAdd(plan,bound,bits);
+            advanced -> finishAt;
+            do image32(same-4,position()-same);
+        }
+        when plan == 0 { do xPinJump(same-1); }
+        do xPinRoleValue(operand(firstCall)+5,firstCall,0,0,true);
+        do xPinCycleAdvance(tail,bound,bits,again);
+        do byte8(0xe9); ready = position(); do word32(0);
+        done -> ready;
+    }
+    body = position();
+    do xPinRoleValue(at+20,p-5,0,cur,true);
+    do xPinPairBounds(owner);
+    do xPinIndexedPair(owner,arms);
+    do word16(0xf789); do word32(0x20ee_c148);
+    when ordinary != 0 { do image32(ordinary,position()-ordinary-4); }
+    do xPinRoleMethods(frame,arms,true);
+    do xPinCycleAdvance(tail,bound,bits,body);
+    when done != 0 { do image32(done,position()-done-4); }
+    when advanced != 0 { do image32(advanced,position()-advanced-4); }
+    when lo != 0 { do byte8(0x44); do xLocal(0x89,2,lo); }
+    when hi != 0 {
+        do word32(0x20ea_c149);
+        // Add the constant high word once per completed step. The
+        // original index remains in its local until this block ends.
+        upper = operand(tail+10);
+        when upper != 0 {
+            do xRegPair(0x8b,1,11);
+            do xLocal(0x2b,1,cur);
+            when upper != 1 and upper +% 128 < 256 { do word16(0xc96b); do byte8(upper); }
+            when upper +% 128 >= 256 { do word16(0xc969); do word32(upper); }
+            do xRegPair(0x03,10,1);
+        }
+        do byte8(0x44); do xLocal(0x01,2,hi);
+    }
+    do byte8(0x44); do xLocal(0x89,3,cur);
+    do xLocal(0x89,2,state);
+    when bits != 0 { do byte8(0xe9); do word32(probe -% position() -% 4); }
+    when bits == 0 { do image32(empty,position()-empty-4); }
+    do combine((exit-at)/5-1);
+    1;
+}

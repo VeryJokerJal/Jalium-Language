@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -15,6 +16,25 @@ import measure  # noqa: E402
 import score_dynamic as gate  # noqa: E402
 
 
+class LocalInputs(unittest.TestCase):
+    def test_live_sizes_does_not_need_saved_measurements(self):
+        with patch.object(gate, "EVIDENCE", ROOT / "tests" / "no-such-baseline"), \
+                patch.object(sys, "argv", ["score_dynamic.py", "--check", "sizes", "--stdin"]), \
+                patch.object(sys, "stdin", io.StringIO("{}\n")):
+            with self.assertRaisesRegex(ValueError, "incomplete dynamic image matrix"):
+                gate.main()
+
+    def test_missing_baseline(self):
+        errors = io.StringIO()
+        with patch.object(gate, "EVIDENCE", ROOT / "tests" / "no-such-baseline"), \
+                patch.object(sys, "argv", ["score_dynamic.py"]), redirect_stderr(errors):
+            with self.assertRaises(SystemExit) as failure:
+                gate.main()
+        self.assertEqual(failure.exception.code, 2)
+        self.assertIn("missing local baseline", errors.getvalue())
+
+
+@unittest.skipUnless(gate.EVIDENCE.is_file(), "requires local docs/performance.json")
 class PerformanceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

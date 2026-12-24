@@ -113,7 +113,7 @@ Rust는 `rustc -O`, C#은 .NET 10 NativeAOT로 빌드했으며 네이티브 링�
 
 빌드 3회와 실행 35회의 중앙값입니다. 실행 시간에는 시작, 입출력, 종료가 포함됩니다. RSS는 개별 프로세스의 최댓값이며 동시 실행 프로세스를 합산하지 않습니다. 파일 크기에서 공유 라이브러리는 제외합니다. 결과는 이 작업에만 해당합니다.
 
-[측정 방법 및 재현 절차](docs/native-scale.md) · [빌드 데이터](docs/native-scale.jsonl) · [실행 재측정 데이터](docs/native-runtime.jsonl) · [벤치마크 코드](benchmarks/native_scale.py)
+[측정 방법 및 재현 절차](docs/native-scale.md) · [빌드 요약](docs/native-scale-summary.jsonl) · [실행 재측정 요약](docs/native-runtime-summary.jsonl) · [벤치마크 코드](benchmarks/native_scale.py)
 
 ## 대규모 프로젝트 빌드 성능
 
@@ -145,7 +145,7 @@ Apple M6, 메모리 16 GiB, macOS 27.4 ARM64에서 측정한 기록입니다. �
 
 ![macOS ARM64 / Wasm · MiB · project 34.05 / 33.95 · objects 34.11 / 33.95 · proposals 32.50 / 32.34 · reels 38.48 / 38.66](docs/assets/rss-1m.svg)
 
-[명령줄 측정 기록](docs/cpp.md#完整命令行) · [빌드 원본 데이터](docs/performance.json) · [100만 줄 측정 결과 및 재현 방법](docs/validation.md#当前百万行压力测试)
+[명령줄 측정 기록](docs/cpp.md#完整命令行) · [컴파일 결과표](docs/compile-matrix.jsonl) · [100만 줄 측정 결과 및 재현 방법](docs/validation.md#当前百万行压力测试)
 
 ## 같은 작업으로 비교한 Jalium과 C++
 
@@ -163,7 +163,7 @@ Jalium의 빌드 시간은 각각 **44%, 16% 짧았습니다**. Jalium은 테이
 
 파이프 입출력을 포함한 왕복 시간 중앙값은 두 작업 모두 C++이 더 낮았습니다. 작은 차이는 시스템 스케줄링에 따라 달라질 수 있습니다. 이 결과는 두 작업에만 해당합니다.
 
-[측정 방법](docs/cpp.md) · [원본 데이터](docs/performance.json) · [플랫폼별 검증](docs/stdlib-m17.md)
+[측정 방법](docs/cpp.md) · [재측정 절차](docs/cpp.md#复测) · [플랫폼별 검증](docs/stdlib-m17.md)
 
 ## 더 알아보기
 

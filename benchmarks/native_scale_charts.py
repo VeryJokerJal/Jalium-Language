@@ -14,7 +14,12 @@ import native_scale as scale
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--check", action="store_true", help="verify original data, SVGs and README labels")
 parser.add_argument("--batch", action="store_true", help="render only the separate 256-input chart")
+parser.add_argument("--summary-only", action="store_true",
+                    help="check chart labels and SVGs from published medians without replaying samples")
 args = parser.parse_args()
+if args.summary_only:
+    args.check = True
+    print("Checking published medians only. No raw measurements were replayed.")
 readmes = {Path(name): Path(name).read_text() for name in
            ("README.md", "README.zh-CN.md", "README.ja.md", "README.ko.md")}
 
@@ -22,7 +27,11 @@ languages = ['Jalium', 'C', 'C++', 'Go', 'Rust', 'C#']
 sizes = [100000, 1000000]
 
 
-def index(path, keys, expected):
+def index(path, keys, expected, *, summary=False):
+    if summary or args.summary_only:
+        path = path.replace(".jsonl", "-summary.jsonl")
+    if not Path(path).is_file():
+        parser.error(f"Missing {path}. Restore local runs or use --summary-only.")
     data = {}
     for row in map(json.loads, Path(path).read_text().splitlines()):
         address = tuple(row[k] for k in keys)
@@ -57,16 +66,26 @@ def read_runtime(path, original, current):
         (n, lang, mode) for n in sizes for lang in languages+["old"] for mode in ("fixed", "fresh")
     })
     for (n, lang, mode), trial in trials.items():
-        check_samples(trial["samples"], 35, (n, lang, mode))
-        times = sorted(ms for ms, _ in trial["samples"])
+        if args.summary_only:
+            if trial["runs"] != 35 or not (0 < trial["median"] <= trial["p95"] < math.inf):
+                raise ValueError(f"invalid runtime summary in {path}")
+        else:
+            check_samples(trial["samples"], 35, (n, lang, mode))
+            times = sorted(ms for ms, _ in trial["samples"])
+            if median(times) != trial["median"] or times[math.ceil(0.95*len(times))-1] != trial["p95"]:
+                raise ValueError(f"inconsistent samples in {path}")
+            trial["runs"] = len(times)
+            trial["median_rss_bytes"] = median(rss for _, rss in trial.pop("samples"))
         product = image(trial, runtime=True)
-        if (median(times) != trial["median"] or times[math.ceil(0.95*len(times))-1] != trial["p95"]
-                or product != image(trials[n, lang, "fixed"], runtime=True)):
+        if product != image(trials[n, lang, "fixed"], runtime=True):
             raise ValueError(f"inconsistent {path} record for {lang} {mode} at {n} lines")
         if lang == "old" and product != image(original[n, "Jalium"]):
             raise ValueError(f"original Jalium binary mismatch at {n} lines")
         if lang == "Jalium" and current and product != image(current[n, lang]):
             raise ValueError(f"current Jalium binary mismatch at {n} lines")
+    if args.check and not args.summary_only:
+        if trials != index(path, ("lines", "language", "mode"), trials.keys(), summary=True):
+            raise ValueError(f"stale runtime summary for {path}")
     return {(n, lang): row for (n, lang, mode), row in trials.items() if mode == "fixed"}
 
 
@@ -89,22 +108,35 @@ for n in sizes:
         for series in ([records, current] if args.check else [records]):
             row = series[n, lang]
             image(row)
-            check_samples(row["build_ms_rss_bytes"], 3, (n, lang, "build"))
-            check_samples(row["run_ms_rss_bytes"], 7, (n, lang, "run"))
+            for stage, count in (("build", 3), ("run", 7)):
+                if args.summary_only:
+                    if row[stage+"_count"] != count or not (0 < row[stage+"_median_ms"] < math.inf):
+                        raise ValueError(f"invalid {stage} summary for {lang} at {n} lines")
+                else:
+                    samples = row.pop(stage+"_ms_rss_bytes")
+                    check_samples(samples, count, (n, lang, stage))
+                    row[stage+"_median_ms"] = median(ms for ms, _ in samples)
+                    row[stage+"_median_rss_bytes"] = median(rss for _, rss in samples)
+                    row[stage+"_count"] = len(samples)
             if (row["input_hex"] != data.hex() or row["output_sha256"] != answer
                     or row["command"] != scale.COMMANDS[lang]
                     or args.check and (row["source_bytes"], row["source_sha256"]) != expected):
                 raise ValueError(f"invalid benchmark data for {lang} at {n} lines")
 
 
+if args.check and not args.summary_only:
+    for path, series in (("docs/native-scale.jsonl", records), ("docs/native-scale-current.jsonl", current)):
+        if series != index(path, ("lines", "language"), pairs, summary=True):
+            raise ValueError(f"stale build summary for {path}")
+
+
 def metric(row, key):
     trial = runtime[row['lines'], row['language']]
     if key == 'size':
         return trial['size']/1024
-    samples = row['build_ms_rss_bytes'] if key.startswith('build') else trial['samples']
-    if key.endswith('rss'):
-        return median(x[1] for x in samples)/1048576
-    return median(x[0] for x in samples)
+    if key.startswith('build'):
+        return row['build_median_rss_bytes']/1048576 if key.endswith('rss') else row['build_median_ms']
+    return trial['median_rss_bytes']/1048576 if key.endswith('rss') else trial['median']
 
 
 def render(key, unit, precision, *, batch=False):

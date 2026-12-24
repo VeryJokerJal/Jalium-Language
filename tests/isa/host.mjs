@@ -9,7 +9,7 @@ const KiB = 1024
 const MiB = KiB * KiB
 const two32 = 2 ** 32
 
-function layout(target, image) {
+function layout(target, image, maxBytes) {
   const [os, cpu] = target.split("-")
   const u32 = offset => image.readUInt32LE(offset)
   const u64 = offset => u32(offset) + u32(offset+4)*two32
@@ -47,22 +47,23 @@ function layout(target, image) {
   assert(code, "entry outside executable segment")
   let end=0
   for(const [at,len,file,n,flags] of regions.sort((a,b)=>a[0]-b[0])) {
-    assert(at>=end && n<=len && file+n<=image.length && at+len<=128*MiB)
+    assert(at>=end && n<=len && file+n<=image.length && at+len<=maxBytes)
     assert.notEqual(flags&6,6)
     end=at+len
   }
   return {base,entry,os,cpu,regions,imports,end, start:base+code[0],limit:base+code[0]+code[3]}
 }
 
-export function machine(target, image) {
-  const map=layout(target,image)
+export function machine(target, image, {large=false}={}) {
+  const maxBytes=(large?1600:128)*MiB
+  const map=layout(target,image,maxBytes)
   const {base,entry,os,cpu,regions,imports,end}=map
   // Reserve simulator space for a Linux x64 anonymous mapping. Its pages
   // become writable only after the image actually requests them.
   const anonymous=Math.ceil(end/4096)*4096+4096
   const mappedSize=target==="linux-x64" && entry-base>=176 && entry-base<256 &&
     image.readUIntLE(entry-base,3)===0xbeff31 ? image.readUInt32LE(entry-base+3) : 0
-  if(mappedSize)assert(anonymous+mappedSize<=128*MiB)
+  if(mappedSize)assert(anonymous+mappedSize<=maxBytes)
   const stack=anonymous+(mappedSize ? Math.ceil(mappedSize/4096)*4096+4096 : 0)
   const ram = new Uint8Array(stack+2*MiB)
   const view = new DataView(ram.buffer)

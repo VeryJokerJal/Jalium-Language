@@ -1,0 +1,704 @@
+// xRelax tags short jumps in the high bit after its first layout.
+histogramEdge(p,op,dest) = opcode(p) == op and (operand(p) & 0x7fff_ffff) == dest;
+
+// Several counts over the same immutable byte range can share a
+// 256-bin histogram. Accept only an outer loop starting at zero with
+// an invariant inner extent, and a single observable result per query.
+// The original query read, output and both bounds checks stay in place.
+histogramPlan(at,after,cur,key,high,count) = {
+    at < 80 or cur < 5 or inRegisterFrame() or mem[8705] != 0 or directory() != 0 or cAbiMode()
+        or mem[1144:le32] != 0 or tcpUsed() != 0 or nativeTables() => 0;
+    indexed = opcode(at-40) == 108;
+    outer = { indexed => at-65; at-50; };
+    k = { indexed => cur-4; cur-3; };
+    k < 2 or key != cur-3 or high != cur-1 or count != cur-2
+        or outer < mem[8472:le32]+15 or after+35 >= here()
+        or !scanOp(outer-10,0,105,0) or !scanOp(outer-5,0,115,k)
+        or !scanOp(outer,0,103,k) or !scanOp(outer,1,103,k-1)
+        or !scanOp(outer,2,60,0) or opcode(outer+15) != 90 => 0;
+    when indexed {
+        !scanOp(outer,4,103,k) or opcode(outer+25) != 108 or !memoryOwner(outer+25)
+            or !scanOp(outer,6,115,key) => 0;
+    }
+    // The inner limit is a literal, outer invariant local or parameter.
+    source = at-20;
+    !scanOp(at-30,0,105,0) or !scanOp(at-25,0,115,count)
+        or opcode(source) != 105 and opcode(source) != 103
+        or opcode(source) == 103 and operand(source) >= k-1 and operand(source) <= 128
+        or !scanOp(source,1,115,high) or !scanOp(source,2,105,0) or !scanOp(source,3,115,cur) => 0;
+    out = after+10;
+    printed = scanOp(out,0,103,count) and scanOp(out,1,113,0);
+    back = { printed => out+10; out+15; };
+    when !printed {
+        !scanOp(out,0,103,k) or !scanOp(out,1,103,count)
+            or opcode(out+10) != 112 or !memoryOwner(out+10) => 0;
+    }
+    !scanOp(back,0,65,k+256) or !histogramEdge(back+5,74,outer)
+        or !histogramEdge(outer+15,90,back+10) => 0;
+    // No jump may skip construction on the first request or enter
+    // after a mutation. Inspect this frame only on a complete match.
+    each i in mem[8472:le32]/5+1..frameEnd(mem[8472:le32])/5 {
+        p = 5*i;
+        when opcode(p) == 74 or opcode(p) == 90 {
+            dest = operand(p) & 0x7fff_ffff;
+            when dest > outer-10 and dest < back+10 {
+                p != back+5 and p != at+15 and p != at+40 and p != after+5 => 0;
+            }
+        }
+    }
+    k;
+}
+
+// Test a complete 256-byte block only after two equal bytes. On a
+// mismatch X8 must still point at the original block. On success add
+// 256 to one bin. Four loads cover all bytes including the last lane.
+armHistogramBlock() = {
+    block = position();
+    do word32(0x7104_00df);
+    short = position(); do word32(0);
+    do armLiteral(7,256);
+    do word32(0x3940_0100); do word32(0x3940_0501); do word32(0x6b01_001f);
+    mixed = position(); do word32(0);
+    do word32(0x4e01_0c07); do word32(0xaa08_03e1); do armLiteral(2,4);
+    do word32(0x4f00_0404);
+    check = position();
+    do word32(0x4cdf_2020);
+    each i < 4 { do word32(0x6e27_1c00+i*33); }
+    do word32(0x4ea1_1c00); do word32(0x4ea3_1c42);
+    do word32(0x4ea2_1c00); do word32(0x4ea0_1c84);
+    do word32(0x7100_0442); do word32(0x5500_0001-(position()-check)*8);
+    do word32(0x6e30_a884); do word32(0x1e26_0081);
+    mismatch = position(); do word32(0);
+    do word32(0xb860_592d); do word32(0x1104_01ad); do word32(0xb820_592d);
+    do word32(0x9104_0108); do word32(0x5104_00c6);
+    do word32(0x1800_0000-(position()-block)/4);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do word32(0x7100_20df);
+    tail = position(); do word32(0);
+    do word32(0x121d_70c7);
+    do image32(mixed,0x5400_0001+(position()-mixed)*8);
+    do image32(mismatch,0x3500_0001+(position()-mismatch)*8);
+    do word32(0x4b07_00c6);
+    tail;
+}
+
+// Each bank receives every fourth byte. Repeated input values do not
+// serialize all the increments on a single counter. Full-width loads
+// of the four counters precede the stores only across distinct banks.
+armHistogramBuild(owner,op) = {
+    do armAddress(8,bufferBase(owner));
+    do word32(0x2a04_03e6);
+    armHistogramCount(op);
+}
+
+// The batch worker owns only the short tail of a file. Skip the
+// speculative prefix and 256-byte run probe so a failed probe cannot
+// reload the same bytes. The four independent banks remain unchanged.
+armHistogramShortBlock() = {
+    do word32(0x7100_20df);
+    tail = position(); do word32(0);
+    do word32(0x121d_70c7);
+    do word32(0x4b07_00c6);
+    tail;
+}
+
+// X8 points to exactly W6 readable bytes. X9 addresses four private
+// banks. The leaf uses only volatile registers and leaves X9 intact.
+armHistogramCount(op) = {
+    do word32(0x4f00_0400); do word32(0xaa09_03ea);
+    do armLiteral(7,128);
+    do word32(0xac81_0140); do word32(0x7100_04e7); do word32(0x54ff_ffc1);
+    do word32(0x9110_012a); do word32(0x9120_012b); do word32(0x9130_012c);
+    block = position();
+    tail = { op == 0 => armHistogramShortBlock(); armHistogramBlock(); };
+    batch = position();
+    each j < 2 {
+        each i < 4 { do word32(0x3940_0100 + j*4096 + i*1025); }
+        each i < 4 { do word32(0xb860_592d + i*65569); }
+        each i < 4 { do word32(0x1100_05ad + i*33); }
+        each i < 4 { do word32(0xb820_592d + i*65569); }
+    }
+    do word32(0x9100_2108); do word32(0x7100_20e7);
+    do word32(0x5500_0001-(position()-batch)*8);
+    do word32(0x1800_0000-(position()-block)/4);
+    do image32(tail,0x5400_0003+(position()-tail)*8);
+    do word32(0x3400_00e6);
+    do word32(0x3840_1500); do word32(0xb860_592d); do word32(0x1100_05ad); do word32(0xb820_592d);
+    do word32(0x7100_04c6); do word32(0x54ff_ff61);
+    // Merge four bins at once into the first bank. No count exceeds n.
+    do armLiteral(6,64);
+    // A batch worker (op 0) publishes only its final 1 KiB to X4.
+    when op == 0 { do word32(0x3cc1_0520); }
+    when op != 0 { do word32(0x3dc0_0120); }
+    do word32(0x3cc1_0541); do word32(0x3cc1_0562); do word32(0x3cc1_0583);
+    do word32(0x4ea1_8400); do word32(0x4ea3_8442); do word32(0x4ea2_8400);
+    when op == 0 { do word32(0x3c81_0480); }
+    when op != 0 { do word32(0x3c81_0520); }
+    do word32(0x7100_04c6); do word32(0x54ff_fee1);
+    op == 0 => 0;
+    do word32(0xd110_0129);
+    // < and >= use an exclusive prefix. <= and > use an inclusive one.
+    when op != 1 and op != 2 {
+        do armLiteral(6,256); do armLiteral(7,0);
+        do word32(0xb940_0120);
+        when op == 3 or op == 62 { do word32(0x0b00_00e7); }
+        do word32(0xb800_4527);
+        when op == 60 or op == 4 { do word32(0x0b00_00e7); }
+        do word32(0x7100_04c6); do word32(0x54ff_ff81); do word32(0xd110_0129);
+    }
+    0;
+}
+
+reserveHistogram(end) = { mem[192:le32] -> end; 0; }
+
+// The first 4096 bytes are also used by serial scans. After the
+// 64-byte dispatch context come up to 512 range records, 2048 jobs
+// and 2048 compact results. With 1 MiB jobs even the largest legal
+// buffer needs at most 1536 full jobs plus one tail per range.
+armHistogramBatchEnd(area) = area+4160+512*16+2048*(16+1024);
+
+histogramArea() = {
+    end = mem[1148:le32];
+    area = (end+63) & 0xffff_ffc0;
+    mem[Layout.dispatchSlot:le32] == area+4112 and (capacity() == area+4160+128*4096
+        or capacity() == armHistogramBatchEnd(area)) => area;
+    area+4096 > Layout.dataLimit or capacity() != end and capacity() != area+4096 => 0;
+    do reserveHistogram(area+4096);
+    area;
+}
+
+// W4 = validated n, W5 = byte key or ordinal. For small batches keep
+// the normal SIMD scans. For a large batch build on query zero only.
+// The 4 KiB scratch area is private to this executable and cannot be
+// live across a call. Every re-entry starts by clearing all four banks.
+armHistogram(at,after,cur,key,high,count,owner,op) = {
+    bufferSize(owner) < 1024 => 0;
+    k = histogramPlan(at,after,cur,key,high,count);
+    k == 0 => 0;
+    area = histogramArea();
+    area == 0 => 0;
+    do armLocal(103,k-1,2);
+    do word32(0x7100_c05f);
+    few = position(); do word32(0);
+    do word32(0x7110_009f);
+    small = position(); do word32(0);
+    wide = position();
+    when k == key { do word32(0x7104_005f); do word32(0); }
+    do armLocal(103,k,2);
+    do armAddress(9,area);
+    ready = position(); do word32(0);
+    do armHistogramBuild(owner,op);
+    do image32(ready,0x3500_0002+(position()-ready)*8);
+    do word32(0xb865_5927);
+    when op == 2 or op == 4 or op == 62 { do word32(0x4b07_0087); }
+    done = position(); do word32(0);
+    do image32(few,0x5400_0003+(position()-few)*8);
+    do image32(small,0x5400_0003+(position()-small)*8);
+    when k == key { do image32(wide+4,0x5400_0008+(position()-wide-4)*8); }
+    done;
+}
+
+// x64 keeps the verified length in EDX. RSI walks the input and RDI
+// addresses the four banks. No vector extension or runtime call is needed.
+xHistogramCount(area,op,table,checked:bool) = {
+    do word16(0xc031); do byte8(0xb9); do word32(1024);
+    do word16(0x8d49); do byte8(0xbf); do word32(area);
+    do byte8(0xfc); do word16(0xabf3);
+    do word16(0x8d49); do byte8(0xbf); do word32(area);
+    do word16(0xd189);
+    batch = position();
+    each i < 4 {
+        do word32(0x0046_b60f+i*0x100_0000);
+        do word16(0x84ff); do byte8(0x87); do word32(1024*i);
+    }
+    do word32(0x04c6_8348);
+    do xRegImm(1,5,4); do xRegImm(1,7,4);
+    do byte8(0x73); do byte8(batch-%position()-%1);
+    do word16(0xc985);
+    do byte8(0x74); tail = position(); do byte8(0);
+    do word16(0xb60f); do byte8(6);
+    do word16(0x04ff); do byte8(0x87);
+    do word16(0xff48); do byte8(0xc6);
+    do word16(0xc9ff); do byte8(0x75); do byte8(tail-%position());
+    do xPinJump(tail);
+    // ECX is zero on both exits. ESI is the running prefix when needed.
+    do word16(0xf631);
+    merge = position();
+    do word16(0x048b); do byte8(0x8f);
+    each i in 1..4 { do word16(0x8403); do byte8(0x8f); do word32(1024*i); }
+    when op == 3 or op == 62 { do word16(0xc601); }
+    when op == 0 {
+        // Update a possibly nonzero table, folding the fourth bank
+        // directly into the destination rather than copying it again.
+        do word32(0x8f84_0341); do word32(table);
+        when checked { do xTrap(71,2); }
+        do word32(0x8f84_8941); do word32(table);
+    }
+    when op != 0 {
+        when op == 1 or op == 2 { do word16(0x0489); }
+        when op != 1 and op != 2 { do word16(0x3489); }
+        do byte8(0x8f);
+    }
+    when op == 60 or op == 4 { do word16(0xc601); }
+    do word16(0xc1ff); do xRegImm(1,7,256);
+    do byte8(0x72); byte8(merge-%position()-%1);
+}
+
+xHistogramBuild(owner,area,op) = {
+    do word16(0x8d49); do byte8(0xb7); do word32(bufferBase(owner));
+    xHistogramCount(area,op,0,false);
+}
+
+xHistogram(at,cur) = {
+    cur < 5 or at+90 >= here() or opcode(at+25) != 108 or !memoryOwner(at+25)
+        or !scanOp(at,1,103,cur-1) or !scanOp(at,2,60,0) or !scanOp(at,4,103,cur)
+        or !scanOp(at,6,103,cur-3) => 0;
+    owner = operand(at+25);
+    op = opcode(at+35);
+    bufferSize(owner) < 1024 or armPinRowCompare(op) == 0 or operand(at+35) != 0 => 0;
+    count = cur-2;
+    direct = scanOp(at,9,65,256+count);
+    when !direct {
+        !scanOp(at,9,103,count) or !scanOp(at,10,105,1)
+            or !scanOp(at,11,141,0) or !scanOp(at,12,115,count) => 0;
+    }
+    after = { direct => at+50; at+65; };
+    !histogramEdge(at+15,90,after+10) or !histogramEdge(at+40,90,after)
+        or !scanOp(after,0,65,256+cur) or !histogramEdge(after+5,74,at) => 0;
+    key = cur-3;
+    k = histogramPlan(at,after,cur,key,cur-1,count);
+    k == 0 => 0;
+    area = histogramArea();
+    area == 0 => 0;
+    do xLocal(0x8b,0,k-1); do xRegImm(0,7,48);
+    do word16(0x820f); few = position(); do word32(0);
+    wide := 0;
+    when k == key {
+        do xRegImm(0,7,256); do word16(0x870f);
+        site = position(); wide -> site; do word32(0);
+    }
+    do xLocal(0x8b,2,cur-1); do xRegImm(2,7,1024);
+    do word16(0x820f); small = position(); do word32(0);
+    do xRegImm(2,7,bufferSize(owner));
+    do word16(0x870f); outside = position(); do word32(0);
+    do xLocal(0x8b,0,k); do word16(0xc085);
+    do word16(0x850f); ready = position(); do word32(0);
+    do xHistogramBuild(owner,area,op);
+    do image32(ready,position()-ready-4);
+    do xLocal(0x8b,0,key); do word32(0x8784_8b41); do word32(area);
+    invert = op == 2 or op == 4 or op == 62;
+    when invert { do word16(0xd189); do word16(0xc129); do xLocal(0x89,1,count); }
+    when !invert { do xLocal(0x89,0,count); }
+    do xLocal(0x89,2,cur);
+    // The original guard exits immediately after lookup. Invalid ranges
+    // and small batches keep the original scalar loop and fault order.
+    do image32(few,position()-few-4);
+    when wide != 0 { do image32(wide,position()-wide-4); }
+    do image32(small,position()-small-4);
+    do image32(outside,position()-outside-4);
+    setLabel(at,position());
+}
+
+// Only large, standalone Darwin executables use a libSystem import.
+// Bind _dispatch_apply_f at the context's third word pair in __DATA.
+// Library ordinal 1, pointer, segment 2. The remaining bind bytes are zero.
+armHistogramBind() = {
+    do word32(0x645f_4011); do word32(0x6170_7369);
+    do word32(0x5f68_6374); do word32(0x6c70_7061);
+    do word32(0x0066_5f79);
+    do byte8(0x51); do byte8(0x72);
+    do uleb(mem[Layout.dispatchSlot:le32]);
+    byte8(0x90);
+}
+
+// X9 is the accumulator, X10 the next table and W7 the positive
+// number remaining. Single-range workers leave three extra banks.
+armHistogramReduce(sparse:bool) = {
+    task = position();
+    do word32(0xaa09_03eb); do armLiteral(6,16);
+    do word32(0xad40_0540); do word32(0xad41_0d42);
+    do word32(0xad40_1564); do word32(0xad41_1d66);
+    each i < 4 { do word32(0x4ea4_8400+i*65569); }
+    do word32(0xad00_0560); do word32(0xad01_0d62);
+    do word32(0x9101_014a); do word32(0x9101_016b);
+    do word32(0x7100_04c6); do word32(0x54ff_fe61);
+    when sparse { do word32(0x9130_014a); }
+    do word32(0x7100_04e7);
+    do word32(0x5500_0001-(position()-task)*8);
+    0;
+}
+
+// Dispatch once per range. The callback receives (context, rank) and
+// partitions at floor(n*rank/128) using 64-bit products. All tasks write
+// disjoint, cache-line aligned banks. dispatch_apply_f joins before the
+// first task's results are reused. No stack address escapes the caller.
+armHistogramParallel(area) = {
+    context = area+4096;
+    mem[Layout.dispatchSlot:le32] -> context+16;
+    when capacity() < context+64+128*4096 { do reserveHistogram(context+64+128*4096); }
+    do word32(0xa9bf_7be4);
+    do word32(0x7142_00df);
+    serial = position(); do word32(0);
+    do armAddress(2,context);
+    do word32(0xf900_0048); do word32(0xb900_0846); do word32(0xf940_0850);
+    do armLiteral(0,128); do armLiteral(1,0);
+    callback = position(); do word32(0);
+    do word32(0xd63f_0200);
+    // Reduce 127 arrays into the first, 16 counters at a time.
+    do armAddress(9,context+64);
+    do word32(0x9140_052a); do armLiteral(7,127);
+    do armHistogramReduce(true);
+    done = position(); do word32(0);
+    // ADR X3,callback. Both labels are word aligned.
+    do image32(callback,0x1000_0003+(position()-callback)*8);
+    do word32(0xf940_0008); do word32(0xb940_0806);
+    do word32(0x9101_0009); do word32(0x8b01_3129);
+    do word32(0x9b01_7cc7); do word32(0xd347_fce7); do word32(0x8b07_0108);
+    do word32(0x9100_0421); do word32(0x9b01_7cc6); do word32(0xd347_fcc6);
+    do word32(0x4b07_00c6);
+    leaf = position();
+    do armHistogramCount(1);
+    do word32(0xd65f_03c0);
+    // Below 512 KiB call the very same leaf without a dispatch.
+    do image32(serial,0x5400_0003+(position()-serial)*8);
+    do armAddress(9,area);
+    do word32(0x9800_0000-(position()-leaf)/4);
+    do image32(done,0x1400_0000+(position()-done)/4);
+    word32(0xa8c1_7be4);
+}
+
+// Recognize a single fixed u32 table increment indexed by an immutable
+// byte. Both loads must use the same owner and exact induction variable.
+// No recoverable overflow or intervening observable effects are allowed.
+histogramUpdatePlan(at,cur) = {
+    cur < 2 or cur > 128 or at+70 >= here() or !scanOp(at,1,103,cur-1)
+        or !scanOp(at,2,60,0) or !histogramEdge(at+15,90,at+70)
+        or !scanOp(at,4,103,cur) or opcode(at+25) != 108 or !memoryOwner(at+25)
+        or !scanOp(at,6,103,cur) or !scanOp(at,7,108,operand(at+25))
+        or opcode(at+40) != 111 or !memoryOwner(at+40)
+        or !scanOp(at,9,105,1) or !scanOp(at,10,43,0) and !scanOp(at,10,141,0)
+        or !scanOp(at,11,112,operand(at+40)) or !scanOp(at,12,65,cur+256)
+        or !histogramEdge(at+65,74,at) => 0;
+    inRegisterFrame() or mem[8705] != 0 or directory() != 0 or cAbiMode()
+        or mem[1144:le32] != 0 or tcpUsed() != 0 or nativeTables() => 0;
+    owner = operand(at+25);
+    table = operand(at+40);
+    size = bufferSize(owner);
+    size < 1024 or bufferSize(table) < 256 => 0;
+    each i in 1..14 { mem[labelBase()+4+at+5*i] == 1 => 0; }
+    histogramArea();
+}
+
+xHistogramUpdate(at,cur) = {
+    mem[8707] > 2 => 0;
+    area = histogramUpdatePlan(at,cur);
+    area == 0 => 0;
+    owner = operand(at+25);
+    do xLocal(0x8b,2,cur-1);
+    do xRegImm(2,7,bufferSize(owner));
+    do word16(0x870f); outside = position(); do word32(0);
+    do xLocal(0x8b,0,cur); do word16(0xc229);
+    do word16(0x860f); empty = position(); do word32(0);
+    do xRegImm(2,7,1024);
+    do word16(0x820f); small = position(); do word32(0);
+    do word32(0x07b4_8d49); do word32(bufferBase(owner));
+    do xHistogramCount(area,0,bufferBase(operand(at+40)),opcode(at+50) == 141);
+    do xLocal(0x8b,2,cur-1); do xLocal(0x89,2,cur);
+    do image32(outside,position()-outside-4);
+    do image32(empty,position()-empty-4);
+    do image32(small,position()-small-4);
+    setLabel(at,position());
+}
+
+// Only reorder private byte counts. Keep all user stores, checks, calls
+// and control flow at their original sites. Inspect callees too, since
+// they can write global buffers or reuse the one dispatch context.
+armHistogramStable(at,outer,owner) = {
+    end = frameEnd(entry());
+    each i < here()/5 {
+        p = 5*i;
+        op = opcode(p);
+        arg = operand(p);
+        !armStreamSafe(op,arg,owner) => false;
+        op == 73 and (p <= entry() or p >= outer) => false;
+        op == 99 and p != 0 and arg == entry() => false;
+        // An earlier input cannot be revisited during a batch.
+        (op == 74 or op == 90) and p >= outer and p < end and arg < outer => false;
+        // Another update loop would have its own parallel scratch lifetime.
+        op == 108 and p != at+25 and p+15 < here() and opcode(p+5) == 103
+            and opcode(p+10) == 108 and opcode(p+15) == 111 => false;
+    }
+    true;
+}
+
+// The source-level loop is each f < count { hi = ends[f];
+// ... each i in lo..hi { ... } ... lo -> hi; }. Accept both a fixed u32
+// vector and little-endian offsets embedded in a fixed byte directory.
+armHistogramOuter(at,cur,owner) = {
+    mem[8472:le32] != entry() or at < entry()+60 or opcode(at-20) != 103
+        or opcode(at-15) != 103 or !scanOp(at-10,0,115,cur-1) or !scanOp(at-5,0,115,cur) => 0;
+    lo = operand(at-20);
+    hi = operand(at-15);
+    each i in entry()/5+3..at/5 {
+        p = 5*i;
+        when opcode(p) == 103 and opcode(p+15) == 90 {
+            f = operand(p);
+            end = operand(p+15);
+            when f > 1 and f < cur and end >= at+90 and end <= frameEnd(entry())
+                and scanOp(p-10,0,105,0) and scanOp(p-5,0,115,f)
+                and scanOp(p,1,103,f-1) and scanOp(p,2,60,0)
+                and scanOp(end-20,0,103,hi) and scanOp(end-15,0,115,lo)
+                and scanOp(end-10,0,65,f+256) and histogramEdge(end-5,74,p) {
+                words = scanOp(p,4,103,f) and opcode(p+25) == 111 and memoryOwner(p+25)
+                    and scanOp(p,6,115,hi);
+                bytes = p+55 <= at-20 and scanOp(p,4,105,4) and scanOp(p,5,103,f)
+                    and scanOp(p,6,143,0) and opcode(p+35) == 105 and scanOp(p,8,141,0)
+                    and opcode(p+45) == 111 and operand(p+45) < bufferCount()
+                    and !isList(operand(p+45)) and stride(operand(p+45)) == 1
+                    and bufferSize(operand(p+45)) >= 8
+                    and operand(p+35) <= bufferSize(operand(p+45))-8 and scanOp(p,10,115,hi);
+                (words or bytes) and armHistogramStable(at,p,owner) => p;
+            }
+        }
+    }
+    0;
+}
+
+// A freshly cleared histogram is a sufficient statistic for any later
+// sum of a pure function of the same bytes. Prove that every execution
+// enters at the clear. A jump to the start of the prelude is harmless.
+armHistogramFresh(at,cur,table,last) = {
+    at < 85 => false;
+    first = at-85;
+    p = first+20;
+    !scanOp(first,0,105,256) or !scanOp(first,1,115,cur-1)
+        or !scanOp(first,2,105,0) or !scanOp(first,3,115,cur)
+        or !scanOp(p,0,103,cur) or !scanOp(p,1,103,cur-1)
+        or !scanOp(p,2,60,0) or !histogramEdge(p+15,90,p+45)
+        or !scanOp(p,4,103,cur) or !scanOp(p,5,105,0)
+        or !scanOp(p,6,112,table) or !scanOp(p,7,65,cur+256)
+        or !histogramEdge(p+40,74,p) => false;
+    frame = mem[8472:le32];
+    first <= frame => false;
+    each i in frame/5+1..frameEnd(frame)/5 {
+        site = 5*i;
+        when opcode(site) == 74 or opcode(site) == 90 {
+            dest = operand(site);
+            when dest > first and dest < last {
+                site != p+15 and site != p+40 and site != at+15
+                    and site != at+65 and site != last-5 => false;
+            }
+        }
+    }
+    true;
+}
+
+// A freshly cleared destination needs neither an intermediate 1 KiB
+// accumulator nor a final checked read-modify-write. Keep sixteen columns
+// in registers through all jobs, then store each final bin exactly once.
+// Even a single bin holding the whole range cannot exceed dataLimit.
+armHistogramPublish(table) = {
+    do armAddress(10,bufferBase(table)); do armLiteral(5,16);
+    columns = position();
+    do word32(0xaa09_03e8); do word32(0x2a07_03e6);
+    do word32(0xad40_0500); do word32(0xad41_0d02);
+    do word32(0x7100_04c6); do word32(0x5400_0140);
+    do word32(0x9110_0108);
+    do word32(0xad40_1504); do word32(0xad41_1d06);
+    each i < 4 { do word32(0x4ea4_8400+i*65569); }
+    do word32(0x7100_04c6); do word32(0x54ff_ff01);
+    do word32(0xad00_0540); do word32(0xad01_0d42);
+    do word32(0x9101_014a); do word32(0x9101_0129);
+    do word32(0x7100_04a5);
+    word32(0x5500_0001-(position()-columns)*8);
+}
+
+// Three of the existing workers advise interleaved 1 MiB spans while
+// the others count. No barrier or extra dispatch. Advice never supplies
+// a byte to the computation, and failures leave the usual reads intact.
+armHistogramMapped(owner) = {
+    size = bufferSize(owner);
+    size < 1048576 or ((bufferBase(owner) | size) & 16383) != 0 => false;
+    site = armStreamSingle(owner);
+    site >= 10 and scanOp(site-10,0,105,0) and scanOp(site-5,0,105,size);
+}
+
+armHistogramAdvise() = {
+    // X0 = context, X1 = job. X12/X13 survive Darwin madvise(2).
+    do word32(0xf100_0c3f);
+    other = position(); do word32(0);
+    do word32(0xaa00_03ec); do word32(0xaa01_03ed);
+    do word32(0xa942_1407); do word32(0x8b01_50e8); do word32(0x8b05_00e5);
+    do word32(0x52a0_0209); do word32(0xeb05_011f);
+    beyond = position(); do word32(0);
+    // Clamp the final request to the last validated file boundary.
+    block = position();
+    do word32(0xaa08_03e0); do word32(0xcb08_00a1);
+    do word32(0xeb09_003f); do word32(0x9a89_3021);
+    do word32(0xd280_0062); do word32(0xd280_0970); do word32(0xd400_1001);
+    do word32(0x914c_0108); do word32(0xeb05_011f);
+    do word32(0x5500_0003-(position()-block)*8);
+    do word32(0xaa0c_03e0); do word32(0xaa0d_03e1);
+    do image32(other,0x5400_0002+(position()-other)*8);
+    image32(beyond,0x5400_0002+(position()-beyond)*8);
+}
+
+// One dispatch over every range. The context holds the import at +16,
+// valid range count at +24, next consumer at +28 and optional mapped
+// base and length at +32 and +40. Each 16-byte range
+// records (lo,hi,firstJob,afterJob). Each job holds (pointer,length).
+// W3/W4 are the actual bounds. A failed guard invalidates the batch
+// before the original per-range path borrows the same scratch.
+armHistogramBatch(outer,owner,area,direct,at) = {
+    do reserveHistogram(armHistogramBatchEnd(area));
+    f = operand(outer);
+    words = opcode(outer+20) == 103;
+    index = { words => operand(outer+25); operand(outer+45); };
+    skip = { words => 0; operand(outer+35); };
+    count = { words => bufferSize(index); (bufferSize(index)-skip)/4; };
+    limit = { count < 512 => count; 512; };
+    mapped = armHistogramMapped(owner);
+    lastUse = { mapped => armHistogramLastUse(at,outer,owner,index); 0; };
+    retire = lastUse != 0;
+    do armLocal(103,f,5); do armLocal(103,f-1,6);
+    do armAddress(9,area+4096);
+    resume = position(); do word32(0);
+    do word32(0x2903_7d3f);
+    nonzero = position(); when retire { do word32(0); }
+    do word32(0x7100_08df);
+    few = position(); do word32(0);
+    do armCompareLimit(6,limit);
+    many = position(); do word32(0);
+    do armAddress(10,bufferBase(index)+skip);
+    do armAddress(11,bufferBase(owner)); do armLiteral(16,bufferSize(owner));
+    do word32(0x9101_012c); do word32(0x9140_098d);
+    do armLiteral(14,0); do armLiteral(17,0); do armLiteral(7,1048576);
+    do word32(0x2a06_03e0);
+    do word32(0x1280_0008);
+    // X10 reads only validated directory slots. W14 advances monotonically
+    // through the fixed input and cannot pass W16, its declared size.
+    file = position();
+    do word32(0xb840_454f); do word32(0x6b0e_01ff);
+    unordered = position(); do word32(0);
+    do word32(0x6b10_01ff);
+    outside = position(); do word32(0);
+    do word32(0x2900_3d8e); do word32(0xb900_0991);
+    do armHistogramDeltaRange();
+    job = position();
+    do word32(0x8b0e_0161); do word32(0x4b0e_01e2);
+    do word32(0x6b07_005f); do word32(0x1a87_3042);
+    do word32(0xf900_01a1); do word32(0x2901_15a2); do word32(0x9100_41ad);
+    do word32(0x1100_0631); do word32(0x0b02_01ce); do word32(0x6b0f_01df);
+    do word32(0x5500_0001-(position()-job)*8);
+    do armHistogramDeltaTag();
+    do word32(0xb900_0d91); do word32(0x9100_418c); do word32(0x7100_0400);
+    do word32(0x5500_0001-(position()-file)*8);
+    do word32(0x7142_01df);
+    small = position(); do word32(0);
+    when mapped { do word32(0xa902_392b); }
+    do word32(0xb900_1926);
+    do word32(0xa9be_7be4); do word32(0xa901_27e3);
+    when retire { do armHistogramResetPages(); }
+    do word32(0x2a11_03e0); do armLiteral(1,0);
+    do word32(0xaa09_03e2); do word32(0xf940_0930);
+    callback = position(); do word32(0);
+    do word32(0xd63f_0200);
+    do word32(0xa941_27e3); do word32(0xa8c2_7be4); do armLiteral(5,0);
+    // Never reuse a destructively reduced row twice. Even if the program
+    // changes a directory entry, only matching intervals can consume it.
+    do image32(resume,0x3500_0005+(position()-resume)*8);
+    do word32(0x2943_1d26); do word32(0x6b06_00bf);
+    missing = position(); do word32(0);
+    do word32(0x6b07_00bf);
+    stale = position(); do word32(0);
+    do word32(0x8b05_112a); do word32(0x2948_0540);
+    do word32(0x6b03_001f); do word32(0x7a44_0020);
+    changed = position(); do word32(0);
+    do word32(0x1100_04e7); do word32(0xb900_1d27);
+    do word32(0x2949_0540); do word32(0x9101_0129);
+    do word32(0x9140_2929); do word32(0x8b00_2929);
+    do word32(0x4b00_0027);
+    when direct != 0 { do armHistogramPublish(direct-1); }
+    when direct == 0 {
+        do word32(0x7100_04e7);
+        one = position(); do word32(0);
+        do word32(0x9110_012a); do armHistogramReduce(false);
+        do image32(one,0x5400_0000+(position()-one)*8);
+    }
+    done = position(); do word32(0);
+    // Private banks on the worker stack. Only one reduced table per job
+    // crosses cores, and no worker can touch any user-visible table.
+    worker = position();
+    when mapped { do armHistogramAdvise(); }
+    do word32(0x9101_0000); do word32(0x9140_0800); do word32(0x8b01_1002);
+    do word32(0xf940_0048); do word32(0xb940_0846);
+    do word32(0x9140_2000); do word32(0x8b01_2804);
+    // Small tails do not amortize clearing and projecting 65536 pairs.
+    do word32(0x7141_00df);
+    smallJob = position(); do word32(0);
+    pair = position();
+    do armHistogramPairs();
+    useSite = { position() != pair => lastUse; 0; };
+    do image32(smallJob,0x5400_0003+(position()-smallJob)*8);
+    do word32(0xd140_07ff); do word32(0x9100_03e9);
+    do armHistogramCount(0);
+    do word32(0x9140_07ff); do word32(0xd65f_03c0);
+    do armHistogramCallback(at,useSite,callback,worker);
+    // The directory already rejects empty intervals. Also require the
+    // actual origin to be zero so there can be no later fallback.
+    when retire { do image32(nonzero,0x3500_0003+(position()-nonzero)*8); }
+    do image32(few,0x5400_0003+(position()-few)*8);
+    do image32(many,0x5400_0008+(position()-many)*8);
+    do image32(unordered,0x5400_0009+(position()-unordered)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do image32(small,0x5400_0003+(position()-small)*8);
+    do image32(missing,0x5400_0002+(position()-missing)*8);
+    do image32(stale,0x5400_0001+(position()-stale)*8);
+    do image32(changed,0x5400_0001+(position()-changed)*8);
+    do word32(0x2903_7d3f); do word32(0x4b03_0086);
+    done;
+}
+
+armHistogramUpdate(at,cur) = {
+    area = histogramUpdatePlan(at,cur);
+    area == 0 => 0;
+    owner = operand(at+25);
+    table = operand(at+40);
+    size = bufferSize(owner);
+    do armLocal(103,cur,3); do armLocal(103,cur-1,4);
+    do word32(0x6b03_0086);
+    empty = position(); do word32(0);
+    do armCompareLimit(4,size);
+    outside = position(); do word32(0);
+    parallel = isDarwin() and size >= 524288 and area+4160+128*4096 <= Layout.dataLimit;
+    fused := 0;
+    direct := 0;
+    when parallel and armHistogramBatchEnd(area) <= Layout.dataLimit {
+        outer = armHistogramOuter(at,cur,owner);
+        when outer != 0 {
+            when armHistogramFresh(at,cur,table,at+70) { direct -> table+1; }
+            site = armHistogramBatch(outer,owner,area,direct,at);
+            fused -> site;
+        }
+    }
+    do word32(0x7110_00df);
+    short = position(); do word32(0);
+    do armAddress(8,bufferBase(owner)); do word32(0x8b03_0108);
+    when parallel { do armHistogramParallel(area); }
+    when !parallel { do armAddress(9,area); do armHistogramCount(1); }
+    when fused != 0 and direct == 0 { do image32(fused,0x1400_0000+(position()-fused)/4); }
+    // The table need not start at zero. Counts only increase, so a
+    // checked bin overflows iff its single final addition carries.
+    do armAddress(10,bufferBase(table)); do armLiteral(6,256);
+    merge = position();
+    do word32(0xb840_4520); do word32(0xb940_0141); do word32(0x2b00_0021);
+    when opcode(at+50) == 141 { do armTrap(71,0x5400_0002,0x5400_0003); }
+    do word32(0xb800_4541); do word32(0x7100_04c6);
+    do word32(0x5500_0001-(position()-merge)*8);
+    when direct != 0 { do image32(fused,0x1400_0000+(position()-fused)/4); }
+    do armLocal(115,cur,4);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    setLabel(at,position());
+}

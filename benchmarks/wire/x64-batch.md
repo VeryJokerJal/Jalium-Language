@@ -38,7 +38,7 @@ C++ 的 [16 路和 32 路实现](batches-x64.cpp)分别使用 SSSE3 和 AVX2，�
 
 ## 复核与重测
 
-使用[原始记录](x64-batch.json.gz)可在其他主机校验统计。加上 `--current` 时需先构建当前主机编译器、Wasm 和 Linux x64 交叉编译器。验证器重新生成三个 Jalium 映像核对摘要，`--replay` 用原种子重建每次输入和输出。复核不会执行存档中的程序。加上 `--goals` 时，中位加速未达 100 倍或未快于最佳 C++ 会返回 1，证据校验失败返回 2。
+使用原始记录（本地 `x64-batch.json.gz`）可在其他主机校验统计。加上 `--current` 时需先构建当前主机编译器、Wasm 和 Linux x64 交叉编译器。验证器重新生成三个 Jalium 映像核对摘要，`--replay` 用原种子重建每次输入和输出。复核不会执行存档中的程序。加上 `--goals` 时，中位加速未达 100 倍或未快于最佳 C++ 会返回 1，证据校验失败返回 2。
 
 ```sh
 python3 -IB benchmarks/verify.py benchmarks/wire/x64-batch.json.gz --current --replay --goals

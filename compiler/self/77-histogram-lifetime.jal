@@ -1,0 +1,127 @@
+// An immutable array may still be read later. Retire pages only when
+// every possible observation belongs to this one histogram. The guards
+// on a normal batch allow a fallback to the input on the next range.
+// Prove that the guards cannot fail after a successful first dispatch.
+// Return the last loop head. A later sum is only a candidate until the
+// projection actually replaces it. Zero disables the transformation.
+armHistogramLastUse(at,outer,owner,index) = {
+    bufferSize(owner) < 33554432 or index == owner => 0;
+    f = operand(outer);
+    lo = operand(at-20);
+    hi = operand(at-15);
+    lo == 0 or lo >= f-1 or hi <= f or hi >= operand(at)-1 => 0;
+    assign = { opcode(outer+20) == 103 => outer+30; outer+50; };
+    last = operand(outer+15);
+    end = frameEnd(entry());
+    consumer := at;
+    each i < here()/5 {
+        p = i*5;
+        op = opcode(p);
+        arg = operand(p);
+        // armHistogramStable already ruled out aliases and unknown
+        // accesses in every callee. Inspect both loads in the update.
+        // Bit 15 can reuse a preceding subscript check, and the upper
+        // byte can encode a field. Neither changes the buffer number.
+        region = arg & 255;
+        region == owner and (op == 79 or op == 111) => 0;
+        when region == owner and op == 108 and p != at+25 and p != at+35 {
+            consumer != at or p < at+100 or p >= last or opcode(p-30) != 103 => 0;
+            consumer -> p-30;
+        }
+        region == index and (op == 112 or op == 118) and (p <= entry() or p >= outer) => 0;
+        when p >= outer and p < last {
+            op == 115 and (arg == f or arg == f-1 or arg == lo and p != last-15
+                or arg == hi and p != assign) => 0;
+            when op == 65 {
+                slotNo = arg & 255;
+                slotNo == lo or slotNo == hi or slotNo == f-1 or slotNo == f and p != last-10 => 0;
+            }
+        }
+        when p > entry() and p < end and (op == 74 or op == 90) {
+            dest = arg & 0x7fff_ffff;
+            // No entry into the middle of a range, skipped count,
+            // bypassed lo assignment, second count or outer re-entry.
+            p >= outer and dest <= outer and p != last-5 => 0;
+            when dest > outer and dest < last {
+                p < outer or p >= last or dest <= assign or dest > last-20 => 0;
+                p < at-20 and dest > at-20 => 0;
+                p >= at+70 and dest < at+70 => 0;
+            }
+        }
+    }
+    consumer;
+}
+
+// Default to the ordinary callback. A failed or disabled optimization
+// of the subsequent sum must leave the array accessible. Only an exact
+// producer/consumer match can redirect the earlier dispatch.
+armHistogramCallback(at,consumer,callback,worker) = {
+    do image32(callback,0x1000_0003+(worker-callback)*8);
+    consumer == 0 => 0;
+    consumer == at => {
+        do image32(callback,0x1000_0003+(position()-callback)*8);
+        armHistogramRetire(worker);
+    }
+    mem[HistogramPatch.source:le32] -> at;
+    mem[HistogramPatch.consumer:le32] -> consumer;
+    mem[HistogramPatch.callback:le32] -> callback;
+    mem[HistogramPatch.worker:le32] -> worker;
+    0;
+}
+
+armHistogramCommit(source,at) = {
+    mem[HistogramPatch.source:le32] != source or mem[HistogramPatch.consumer:le32] != at => 0;
+    mem[HistogramPatch.source:le32] -> 0;
+    callback = mem[HistogramPatch.callback:le32];
+    // Keep the existing callback if ADR would exceed its signed range.
+    position()+4 < callback or position()+4-callback >= 1048576 => 0;
+    skip = position(); do word32(0);
+    do image32(callback,0x1000_0003+(position()-callback)*8);
+    do armHistogramRetire(mem[HistogramPatch.worker:le32]);
+    image32(skip,0x1400_0000+(position()-skip)/4);
+}
+
+// Reuse the idle serial scratch. There are at most 2048 jobs and
+// one 32-bit completion count for each group of 32 consecutive jobs.
+armHistogramResetPages() = {
+    do word32(0xd140_0520); do word32(0x5280_0081);
+    each i < 4 { do word32(0xa881_7c1f); }
+    do word32(0x7100_0421); word32(0x54ff_ff61);
+}
+
+// The callback argument is an ordinal, not necessarily a consumer.
+// Large leaders publish completion for themselves and all their peers
+// after returning from the kernel. Short jobs always own their input.
+armHistogramRetire(count) = {
+    do word32(0xa9be_7bfd); do word32(0x9100_03fd); do word32(0xa901_07e0);
+    do word32(0x9800_0000-(position()-count)/4);
+    do word32(0xa941_27ec); do word32(0xa8c2_7bfd);
+    // X12 = immutable jobs, X13 = completion counts. W9 is the index,
+    // W10 the number of remaining peers and W11 their stride.
+    do word32(0xd140_058d); do word32(0x9101_018c); do word32(0x9140_098c);
+    do word32(0x8b09_118e); do word32(0x2941_2dce); do word32(0x5280_000a);
+    do word32(0x7141_01df); do word32(0x5400_00a3);
+    do word32(0x5310_7d6a); do word32(0x1200_3d6b); do word32(0x3500_004a);
+    follower = position(); do word32(0);
+    own = position();
+    do word32(0x5305_7d2e); do word32(0x8b0e_09af);
+    // LDAXR / STLXR orders every previous reader before the 32nd.
+    // An incomplete last group remains available until process exit.
+    do word32(0x885f_fde6); do word32(0x1100_04c6);
+    do word32(0x8807_fde6); do word32(0x35ff_ffa7);
+    do word32(0x7100_80df);
+    unfinished = position(); do word32(0);
+    // Round inward. A boundary page may belong to another live group.
+    // Darwin mprotect(PROT_NONE) retains the address reservation.
+    // Failure is harmless. The computation is already complete.
+    do word32(0x8b0e_258e); do word32(0xf940_01c0); do word32(0xa95f_09c1);
+    do word32(0x8b22_4021); do word32(0x9272_c421); do word32(0x5287_ffe3);
+    do word32(0x8b03_0000); do word32(0x9272_c400); do word32(0xeb00_0021);
+    do word32(0x5400_0089); do word32(0xd280_0002);
+    do word32(0xd280_0950); do word32(0xd400_1001);
+    do image32(unfinished,0x5400_0001+(position()-unfinished)*8);
+    do word32(0x0b0b_0129); do word32(0x7100_054a);
+    do word32(0x5500_0002-(position()-own)*8);
+    do image32(follower,0x3500_000b+(position()-follower)*8);
+    word32(0xd65f_03c0);
+}

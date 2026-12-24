@@ -19,7 +19,13 @@ import development
 from community import compute, scale_c
 
 
+def requires_records(*paths):
+    missing = [str(p) for p in paths if not (BENCH / p).is_file()]
+    return unittest.skipIf(bool(missing), "missing local measurements: " + ", ".join(missing))
+
+
 class ReportSelection(unittest.TestCase):
+    @requires_records("results-native.json.gz", "results.json")
     def test_default_and_legacy(self):
         cmd = [sys.executable, "-IB", str(BENCH / "verify.py")]
         reports = []
@@ -29,6 +35,13 @@ class ReportSelection(unittest.TestCase):
             self.assertEqual(json.loads(result), verify.evaluate(data))
             reports.append(data["compiler"]["native"])
         self.assertNotEqual(*reports)
+
+    def test_missing_report(self):
+        result = subprocess.run([sys.executable, "-IB", BENCH / "verify.py", BENCH / "not-a-report"],
+                                capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("missing local report", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
     def test_read_report(self):
         raw = b'{"items":[1,2]}'
@@ -43,13 +56,15 @@ class ReportSelection(unittest.TestCase):
                 verify.read_report(path)
 
 
+@requires_records("development.json.gz")
 class PairedDevelopment(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.data = verify.read_report(BENCH / "development.json.gz")
 
+    @requires_records("results-native.json.gz", "wire/x64-batch.json.gz")
     def test_paired_replay(self):
-        self.assertEqual(self.data["previous_revision"], development.REVISION)
+        self.assertIn(self.data["previous_revision"], (development.REVISION, development.LEGACY_REVISION))
         runs = self.data["runs"]
         results = development.check(runs)
         self.assertEqual(len(results), 12)
@@ -97,6 +112,8 @@ class PairedDevelopment(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, message):
                     development.check_run(updated)
 
+
+class DevelopmentOptions(unittest.TestCase):
     def test_previous_requires_an_executable_and_a_jalium_variant(self):
         command = [sys.executable, "-IB", ROOT / "tools/compare_dynamic.py",
                    "--cxx", ROOT / "tests/no-such-compiler", "--lines", "2000", "--previous"]
@@ -114,6 +131,18 @@ class PairedDevelopment(unittest.TestCase):
 
 
 class CompilationSamples(unittest.TestCase):
+    def test_scale_reference(self):
+        records = json.loads((BENCH / "community/scale-summary.json").read_bytes())
+        self.assertEqual([item["lines"] for item in records], [100000, 1000000])
+        for item in records:
+            self.assertEqual(sorted(bytes.fromhex(item["input_hex"])), list(range(256)))
+            for key in ("source_sha256", "binary_sha256", "output_sha256"):
+                self.assertEqual(len(bytes.fromhex(item[key])), 32)
+        archive = BENCH / "community/samples.json.gz"
+        if archive.is_file():
+            measured = [r for r in verify.read_report(archive)["scale"] if r["language"] == "Jalium"]
+            self.assertEqual(records, [{k: row[k] for k in records[0]} for row in measured])
+
     def test_only_reels_requires_the_example(self):
         with patch.object(Path, "read_bytes", side_effect=FileNotFoundError) as read:
             for kind in ("project", "objects", "proposals"):
@@ -123,6 +152,9 @@ class CompilationSamples(unittest.TestCase):
                 list(compare.stages("reels", 10000))
             read.assert_called_once()
 
+    @requires_records("results-native.json.gz", "community/samples.json.gz",
+                      "scalar-linux-arm64.jsonl", "scalar-macos-arm64.jsonl",
+                      "wasm-batch.jsonl", "scalar-edits.jsonl")
     def test_shared_build_and_workloads(self):
         # Timing sessions run separately. Each one must identify the host
         # compiler that actually produced its programs.
@@ -177,6 +209,7 @@ class CompilationSamples(unittest.TestCase):
                     answers.add(r["answers_sha256"])
             self.assertEqual(len(answers), 1)
 
+    @requires_records("community/scale-c11.json", "community/samples.json.gz")
     def test_optimized_c_scale(self):
         data = verify.read_report(BENCH / "community/scale-c11.json")
         base = verify.read_report(BENCH / "community/samples.json.gz")
@@ -199,6 +232,7 @@ class CompilationSamples(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     scale_c.check(altered, base)
 
+    @requires_records("community/compute.json.gz", "community/samples.json.gz")
     def test_resident_community(self):
         path = BENCH / "community/compute.json.gz"
         measured = compute.check_archive(path)
@@ -218,6 +252,7 @@ class CompilationSamples(unittest.TestCase):
                     for position in range(6):
                         self.assertEqual(sum(s["order"][position] == key for s in samples), 5)
 
+    @requires_records("community/compute.json.gz")
     def test_reject_bad_community_samples(self):
         path = BENCH / "community/compute.json.gz"
         record = json.loads(gzip.decompress(path.read_bytes()))["linux-arm64"]
@@ -241,6 +276,7 @@ class CompilationSamples(unittest.TestCase):
                 with self.assertRaises((ValueError, RuntimeError)):
                     compute.verify_record(data)
 
+    @requires_records("results-native.json.gz")
     def test_import_timings(self):
         data = json.loads(gzip.decompress((BENCH / "results-native.json.gz").read_bytes()))
         rows = data["imports"]
@@ -277,6 +313,7 @@ class CompilationSamples(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "samples"):
             verify.check_imports(rows, targets, compiler)
 
+    @requires_records("results-native.json.gz")
     def test_every_round_counts(self):
         data = json.loads(gzip.decompress((BENCH / "results-native.json.gz").read_bytes()))
         comparison = verify.evaluate(data)
@@ -298,12 +335,14 @@ class CompilationSamples(unittest.TestCase):
                     verify.evaluate(partial)
 
 
+@requires_records("wire/x64-batch.json.gz")
 class X64Batches(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.path = BENCH / "wire/x64-batch.json.gz"
         cls.data = json.loads(gzip.decompress(cls.path.read_bytes()))
 
+    @requires_records("benchlang/dispatch.json.gz")
     def test_measured_batches(self):
         build = self.data["builds"]["resident"]
         dispatch = json.loads(gzip.decompress(REPORT.read_bytes()))["platforms"]["linux-x64"]
@@ -352,6 +391,7 @@ class X64Batches(unittest.TestCase):
                     verify.verify_x64_batch(invalid)
 
 
+@requires_records("benchlang/dispatch.json.gz")
 class DispatchReports(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -416,6 +456,7 @@ class DispatchReports(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     verify.verify_dispatch(bad)
 
+    @requires_records("results-native.json.gz", "wire/transport-native.json")
     def test_agreement_between_archives(self):
         data = json.loads(gzip.decompress((BENCH / "results-native.json.gz").read_bytes()))
         self.assertEqual(data["cycle"], self.data["platforms"]["macos-arm64"])

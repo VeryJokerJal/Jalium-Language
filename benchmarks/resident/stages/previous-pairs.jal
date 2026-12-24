@@ -1,0 +1,122 @@
+// Project a 256 x 256 pair histogram onto both byte axes. The low
+// byte selects a column, the high byte a row. X4 already includes the
+// unpaired tail and carries. Each pair must contribute twice, including
+// on the diagonal. X9 ends at the eight extra zero-pair counters.
+armHistogramProject() = {
+    do armLiteral(5,0);
+    row = position();
+    do word32(0xaa04_03ea);
+    do word32(0x4f00_0404); do word32(0x4f00_0405); do armLiteral(6,16);
+    // Add 16 widened bytes to the columns and sum the same lanes
+    // into W5's row via UADALP. No intermediate exceeds the job size.
+    do word32(0xad40_0540); do word32(0xad41_0d42); do word32(0x3cc1_0530);
+    do word32(0x2f08_a606); do word32(0x6f08_a607);
+    do word32(0x2e66_1000); do word32(0x6e66_1021);
+    do word32(0x2e67_1042); do word32(0x6e67_1063);
+    do word32(0x6e60_68c4); do word32(0x6e60_68e5);
+    do word32(0xad00_0540); do word32(0xad01_0d42);
+    do word32(0x9101_014a); do word32(0x7100_04c6); do word32(0x54ff_fe21);
+    do word32(0x4ea5_8484); do word32(0x4eb1_b884); do word32(0x1e26_0080);
+    do word32(0xb865_7881); do word32(0x0b00_0021); do word32(0xb825_7881);
+    do word32(0x1100_04a5); do word32(0x7104_00bf);
+    do word32(0x5500_0001-(position()-row)*8);
+    do word32(0xb940_0080); do armLiteral(1,8);
+    do word32(0x3840_1522); do word32(0x0b02_0400);
+    do word32(0x7100_0421); do word32(0x54ff_ffa1);
+    word32(0xb900_0080);
+}
+
+// X7 already holds the first word. Striped increments use X1 for
+// the remapped index. Direct increments can use the raw key in X0.
+// Both preserve it until the carry test has completed.
+armHistogramGroup(striped:bool) = {
+    indexBits = { striped => 65536; 0; };
+    each i < 32 {
+        when i != 0 and (i & 3) == 0 { do word32(0xf940_0107+i*256); }
+        do word32(0xd340_3ce0+(i & 3)*0x10_4000);
+        when striped {
+            do word32(0x7100_001f); do word32(0x1a8a_1001+(i & 7)*65536);
+        }
+        do word32(0x3860_6922+indexBits); do word32(0x1100_0442); do word32(0x3820_6922+indexBits);
+        do word32(0);
+    }
+    0;
+}
+
+// One load after each four increments. Patch the last instruction of
+// each increment to TBNZ W2,#8,stub. On wrap add 256 per byte and
+// resume immediately after that precise store, including at a word end.
+armHistogramCarries(first,step,carry) = {
+    each i < 32 {
+        test = first+4*(i/4)+step*(i+1)-4;
+        do image32(test,0x3740_0002+(position()-test)*8);
+        do word32(0x9800_0000-(position()-carry)/4);
+        do word32(0x1800_0000-(position()-test-4)/4);
+    }
+    0;
+}
+
+// X8 = input, W6 = length (at least 256 KiB), X4 = job output.
+// One indexed increment covers two bytes. Keep the temporary table
+// private to this call. Only a 1 KiB result survives the callback.
+armHistogramPairs() = {
+    do word32(0xa9bf_7bfd); do word32(0x9100_03fd);
+    do word32(0xd140_43ff); do word32(0xd102_03ff); do word32(0x9100_03e9);
+    do word32(0x4f00_0400); do word32(0xaa04_03ea); do armLiteral(0,16);
+    each i < 2 { do word32(0xac81_0140); }
+    do word32(0x7100_0400); do word32(0x54ff_ffa1);
+    do word32(0xaa09_03ea); do armLiteral(0,513);
+    each i < 4 { do word32(0xac81_0140); }
+    do word32(0x7100_0400); do word32(0x54ff_ff61);
+    // Spread the common 00 00 pair across eight independent counters.
+    do armLiteral(10,65536);
+    each i in 1..8 { do word32(0x1100_014a+i*1025); }
+    do word32(0x5101_00c6);
+    block = position();
+    do word32(0xf940_0107);
+    // Test for a repeated byte with EOR X0,X7,X7,ROR #8. Delay the
+    // remaining 56-byte check until all eight leading bytes agree.
+    do word32(0xcac7_20e0);
+    uniform = position(); do word32(0);
+    // UMINV over the 32 halfwords. A nonzero minimum proves there
+    // is no 00 00 key, saving a compare and a select on every pair.
+    do word32(0x4c40_2100); do word32(0x6e61_6c00); do word32(0x6e63_6c42);
+    do word32(0x6e62_6c00); do word32(0x6e71_a800); do word32(0x1e26_0000);
+    dense = position(); do word32(0);
+    mixed = position();
+    do armHistogramGroup(true);
+    nextBlock = position();
+    do word32(0x9101_0108); do word32(0x7101_00c6);
+    do word32(0x5500_0002-(position()-block)*8);
+    do word32(0x1101_00c6);
+    // Last 0..63 bytes. Never read beyond the end of this job.
+    do word32(0x3400_00e6); do word32(0x3840_1500);
+    do word32(0xb860_7882); do word32(0x1100_0442); do word32(0xb820_7882);
+    do word32(0x7100_04c6); do word32(0x54ff_ff61);
+    do armHistogramProject();
+    do word32(0x9100_03bf); do word32(0xa8c1_7bfd); do word32(0xd65f_03c0);
+    // Verify every byte before collapsing a run. A mismatch resumes
+    // with X7 and X8 unchanged, including a mismatch at byte 63.
+    do image32(uniform,0xb400_0000+(position()-uniform)*8);
+    do word32(0x4c40_2100); do word32(0x4e08_0ce4);
+    each i < 4 { do word32(0x6e24_1c00+i*33); }
+    do word32(0x4ea1_1c00); do word32(0x4ea3_1c42); do word32(0x4ea2_1c00);
+    do word32(0x6e30_a800); do word32(0x1e26_0000);
+    do word32(0x3600_0000-(position()-mixed)*8);
+    do word32(0x1200_1ce0); do word32(0xb860_7881);
+    do word32(0x1101_0021); do word32(0xb820_7881);
+    do word32(0x1800_0000-(position()-nextBlock)/4);
+    carry = position();
+    // W0 still contains the unmodified key, including zero. Apply the
+    // two carries in order so equal low and high bytes both count.
+    do word32(0x1200_1c01); do word32(0x5308_7c00);
+    do word32(0xb861_7882); do word32(0x1104_0042); do word32(0xb821_7882);
+    do word32(0xb860_7882); do word32(0x1104_0042); do word32(0xb820_7882);
+    do word32(0xd65f_03c0);
+    do armHistogramCarries(mixed,28,carry);
+    direct = position();
+    do image32(dense,0x3500_0000+(direct-dense)*8);
+    do armHistogramGroup(false);
+    do word32(0x1800_0000-(position()-nextBlock)/4);
+    armHistogramCarries(direct,20,carry);
+}

@@ -450,7 +450,7 @@ linkRelease() = {
     mem[8388:le32] -> 0;
     mem[23140:le32] -> 0;
     directory() != 0 => linkShared();
-    when !isWasm() { do nativeGuards(); }
+    when !isWasm() { do nativeGuards(); do fuseMemoryLoops(); }
     do markFunctions();
     each i < bufferCount() { mem[1292 + 16 * i:le32] -> 0; }
     size = placeFunctions();
@@ -473,8 +473,8 @@ linkRelease() = {
                 when (pair >> 8) < 32 { mem[1292 + 16 * (pair >> 8):le32] -> 1; }
                 when (pair & 255) != 32 { mem[1292 + 16 * (pair & 31):le32] -> 1; }
             }
-            when op == 86 or op == 88 or op == 123 or op == 75 or op == 68 or op == 73 or op == 152 or op == 79 or op == 108 or op == 118 or op == 111 or op == 112 {
-                index = operand(at) & 255;
+            when memoryReference(op) {
+                index = operand(at) & 191;
                 when index < 32 { mem[1292 + 16 * index:le32] -> 1; }
             }
             // A native branch can cross folded instructions. A removed

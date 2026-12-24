@@ -81,7 +81,7 @@ python3 -IB tools/release-stdlib.py bin/releases/Std2-M9
 python3 -IB tests/stdlib-release.py bin/releases/Std2-M9
 ```
 
-[测量记录](stdlib-m9-measurements.json)保留工具链散列、各次耗时、内存与八个目标的产物大小。WebKit 和只读沙箱检查使用 macOS。测量时另有编译任务运行，耗时不宜用于推断性能变化。发布脚本会校验包与订单程序的实际内容，重新测量后应先核对结果再更新记录。
+[测量汇总](stdlib-m9-summary.json)保留工具链散列、各次耗时、内存与八个目标的产物大小。WebKit 和只读沙箱检查使用 macOS。测量时另有编译任务运行，耗时不宜用于推断性能变化。发布脚本会校验包与订单程序的实际内容，重新测量后应先核对结果再更新记录。
 
 | 输入 | 开发版 Wasm 字节 | 发布版 Wasm 字节 |
 | --- | ---: | ---: |

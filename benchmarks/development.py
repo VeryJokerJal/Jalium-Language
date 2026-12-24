@@ -27,7 +27,9 @@ from score_dynamic import check_digest, positive, raw_record, read_rows, require
 HOSTS = ("macos-arm64", "linux-arm64", "linux-x64")
 MODES = ("dynamic", "dependent")
 SIZES = (10000, 30000)
-REVISION = "bb9bb94b10fc7b4ad74cdfda07ef4539cc0e8ed4"
+REVISION = "793ef29e05b045b1f6e34c1bd68f4d52ae43a981"
+# The same compiler before the measurement archives were removed from Git.
+LEGACY_REVISION = "bb9bb94b10fc7b4ad74cdfda07ef4539cc0e8ed4"
 PREVIOUS = {
     "macos-arm64": "3c3a5a4b84bed565f9c8dac1949fbeab5679260d11ff9fdb1e5e3634c433e7a9",
     "linux-arm64": "5861519e7f0ce3c9c69dacddfd1b2cf4931225a76bae5066adf25fe4db65d4f4",
@@ -187,9 +189,11 @@ def main():
             with path.open() as stream:
                 runs.append(read_rows(stream))
     else:
+        if not opts.archive.is_file():
+            parser.error(f"missing local archive {opts.archive}. Pass --archive or provide run files.")
         with gzip.open(opts.archive, "rt") as stream:
             data = json.load(stream)
-        require(data["previous_revision"] == REVISION and data["schema"] == 1, "wrong baseline")
+        require(data["previous_revision"] in (REVISION, LEGACY_REVISION) and data["schema"] == 1, "wrong baseline")
         runs = data["runs"]
     result = check(runs, current=opts.current, previous=opts.previous)
     if opts.save:

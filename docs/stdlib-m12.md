@@ -93,4 +93,4 @@ python3 -IB tests/stdlib-release.py bin/releases/Std2-M12
 
 [数据测试](../tests/data.mjs)对八个目标分别比较调试和发布模式的种子编译器与自举编译器产物，六个原生目标接入指令模拟器，注入短传输和平台目录记录。macOS ARM64、macOS 系统脚本和 Node 实际操作本地临时目录。Linux ARM64 与 x64 另在容器内复测文件写入、定位、复制、目录和分阶段保存。WebKit Worker 验证默认拒绝写入，再显式授予内存文件适配器，以每次最多读 2 字节、写 3 字节运行示例。未向浏览器授予本机磁盘权限。Windows 两种架构与 Intel Mac 未在对应系统上运行。磁盘满、权限撤回、刷新失败与取消通过适配器注入。
 
-[实测数据](stdlib-m12-measurements.json)记录包大小、编译器摘要和目标产物。数据示例发布版为 Wasm 16,327 字节、macOS ARM64 33,188 字节，未达到 10 KB。重新测量使用 `python3 -IB tools/measure-stdlib.py`，确认后更新测量文件，再用 `python3 -IB tools/release-stdlib.py 新目录` 生成分发包。
+[测量汇总](stdlib-m12-summary.json)记录包大小、编译器摘要和目标产物。数据示例发布版为 Wasm 16,327 字节、macOS ARM64 33,188 字节，未达到 10 KB。重新测量使用 `python3 -IB tools/measure-stdlib.py`，确认后更新测量文件，再用 `python3 -IB tools/release-stdlib.py 新目录` 生成分发包。

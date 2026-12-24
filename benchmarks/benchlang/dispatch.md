@@ -18,7 +18,7 @@
 | macOS ARM64 | 1.62 | 49 / 51 | 0 / 51 | 83.03 | 18 / 51 |
 | Linux x64（转译） | 380.30 | 51 / 51 | 51 / 51 | 80.88 | 18 / 51 |
 
-旧版来自 [`bb9bb94`](https://github.com/VeryJokerJal/Jalium-Language/commit/bb9bb94b10fc7b4ad74cdfda07ef4539cc0e8ed4)。旧版 ARM64 已支持检查点。同源对照用 `--cycle-control` 关闭检查点，依赖检查点的接收者复用和分段求和也一并关闭。两种比值都用总耗时相除。45 项验收只用原生 macOS 的关闭检查点对照判断百倍目标。不同平台的比值、个别输入的加速和其他应用的时间分开报告。
+旧版来自 [`793ef29`](https://github.com/VeryJokerJal/Jalium-Language/commit/793ef29e05b045b1f6e34c1bd68f4d52ae43a981)。旧版 ARM64 已支持检查点。同源对照用 `--cycle-control` 关闭检查点，依赖检查点的接收者复用和分段求和也一并关闭。两种比值都用总耗时相除。45 项验收只用原生 macOS 的关闭检查点对照判断百倍目标。不同平台的比值、个别输入的加速和其他应用的时间分开报告。
 
 ## 连续重复和其他输入
 
@@ -53,7 +53,7 @@ Linux x64（转译） 与各组最快 C++ 相比，种子 0 的 3 次请求合�
 - Linux x64（转译） 使用 g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0，编译参数为 `-std=c++20 -O3 -march=native -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -s -Wl,--gc-sections`。
 - 各进程保持常驻，不固定 CPU 核心，不清空系统缓存。随机数种子为 `20261222`。相同进程依次处理多次请求，每次清空列表并从新种子开始。跨请求复用计算结果会使该对照失效。
 
-[逐次原始记录](dispatch.json.gz)含每个程序的文件摘要、构建选项、种子、执行顺序、答案和计时。第一条命令从记录重算汇总。第二条需本版工具链和 Node，重新构建各目标的 Jalium 程序，并用独立参考算法核对所有不同的请求。第三条在当前主机重新采样，需要相同架构的旧版编译器及 C++20 工具链。
+逐次原始记录（本地 `dispatch.json.gz`）含每个程序的文件摘要、构建选项、种子、执行顺序、答案和计时。第一条命令从记录重算汇总。第二条需本版工具链和 Node，重新构建各目标的 Jalium 程序，并用独立参考算法核对所有不同的请求。第三条在当前主机重新采样，需要相同架构的旧版编译器及 C++20 工具链。
 
 ```sh
 python3 -IB benchmarks/verify.py benchmarks/benchlang/dispatch.json.gz

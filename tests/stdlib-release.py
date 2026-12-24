@@ -37,7 +37,7 @@ def extract(src, dest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--measurements", type=Path, default=ROOT / "docs/stdlib-m13-measurements.json")
+    parser.add_argument("--measurements", type=Path, default=ROOT / "docs/stdlib-m13-summary.json")
     args = parser.parse_args()
     dist = args.directory.resolve()
     measurements = args.measurements.resolve()

@@ -1,0 +1,347 @@
+// Four independent vectors per trip. X7..X9 advance through the inputs,
+// X10 through the output. V0..V7 hold data, V16..V19 partial sums and
+// V20..V30 broadcasts. Neither the entry slots nor W11..W17 are scratch.
+armStreamPointer(reg,owner) = {
+    do armAddress(reg,bufferBase(owner));
+    shift = { stride(owner) == 4 => 2048; 0; };
+    word32(0x8b03_0000 + shift + reg*33);
+}
+armStreamLoad(ptr,reg,widen:bool) = {
+    !widen => {
+        do word32(0xad40_0400 + ptr*32 + reg*1025);
+        do word32(0xad41_0c02 + ptr*32 + reg*1025);
+        word32(0x9101_0000 + ptr*33);
+    }
+    // Load just sixteen bytes. Widen high halves first to permit
+    // aliasing the lower source and destination registers.
+    do word32(0x3cc1_0400 + ptr*32 + reg);
+    do word32(0x6f08_a402 + reg*33);
+    do word32(0x2f08_a400 + reg*33);
+    each i < 2 {
+        do word32(0x6f10_a401 + (reg+i*2)*33);
+        do word32(0x2f10_a400 + (reg+i*2)*33);
+    }
+    0;
+}
+armStreamMask(p) = scanOp(p,0,105,255) and scanOp(p,1,38,0);
+// For a wrapping sum, pull loop-invariant affine operations out of the
+// reduction, even across one XOR or OR by a low-byte mask c. With y=ax+b,
+// sum(y XOR c) = a*sum(x) + n*(b+c) - 2*sum(y AND c) modulo 2^32.
+// OR subtracts the intersection only once. Only the low byte of y is
+// needed per element. The full coefficients are applied to the totals.
+armStreamSplit(first,last) [p=first+10,pivot=0] = {
+    p == last => { pivot == 0 => last; pivot; };
+    p+10 > last or opcode(p) != 103 and opcode(p) != 105 => 0;
+    op = opcode(p+5);
+    op == 42 or op == 43 or op == 45 => next p+10,pivot;
+    pivot != 0 or op != 94 and op != 124 or opcode(p) != 105 or operand(p) > 255 => 0;
+    next p+10,p;
+}
+armStreamCoefficients(first,last) = {
+    do armLiteral(0,1); do armLiteral(1,0);
+    each i < (last-first)/10 {
+        p = first+10*i;
+        op = opcode(p+5);
+        when opcode(p) == 105 { do armLiteral(6,operand(p)); }
+        when opcode(p) == 103 { do armLocal(103,operand(p),6); }
+        when op == 42 { do word32(0x1b06_7c00); do word32(0x1b06_7c21); }
+        when op == 43 { do word32(0x0b06_0021); }
+        when op == 45 { do word32(0x4b06_0021); }
+    }
+    0;
+}
+armStreamReduce4(reg,dest) = {
+    do word32(0x4ea2_8400+reg*65569);
+    do word32(0x4ea3_8421+reg*65569);
+    do word32(0x4ea1_8400+reg*65569);
+    do word32(0x4eb1_b800+reg*33);
+    word32(0x1e26_0000+reg*32+dest);
+}
+armStreamProjected(first,last,pivot,state) = {
+    do armStreamPointer(7,operand(first+5));
+    do armStreamCoefficients(first+10,pivot);
+    when pivot != last {
+        do word32(0x4e01_0c14); do word32(0x4e01_0c35);
+        do armLiteral(6,operand(pivot)); do word32(0x4e01_0cd6);
+        each i < 4 { do word32(0x4f00_0418+i); }
+    }
+    each i < 4 { do word32(0x4f00_0410+i); }
+    do word32(0x4f00_e43f);
+    batch = position();
+    do armStreamLoad(7,0,false);
+    each i < 4 {
+        // Keep the input for the raw sum. Accumulate x*a into a copy
+        // of the bias so the low-byte path needs only one arithmetic op.
+        when pivot != last {
+            do word32(0x4eb5_1ea4+i);
+            do word32(0x4e34_9404+i*33);
+            do word32(0x4e36_1c84+i*33);
+            do word32(0x6e9f_9498+i*33);
+        }
+        do word32(0x6e9f_9410+i*33);
+    }
+    do armStreamNext(batch,64);
+    do word32(0x4b05_0087); do word32(0x4b03_00e7);
+    do armStreamReduce4(16,8);
+    when pivot != last { do word32(0x1100_0021+operand(pivot)*1024); }
+    do word32(0x1b00_7d08); do word32(0x1b07_2028);
+    when pivot != last {
+        do armStreamReduce4(24,9);
+        shift = { opcode(pivot+5) == 94 => 1024; 0; };
+        do word32(0x4b09_0108+shift);
+        when pivot+10 < last {
+            do armStreamCoefficients(pivot+10,last);
+            do word32(0x1b00_7d08); do word32(0x1b07_2028);
+        }
+    }
+    do armLocal(103,state,6);
+    do word32(0x0b08_00c6);
+    armLocal(115,state,6);
+}
+
+// Collapse adjacent literal affine operations in Z/256Z, including
+// intervening byte stores. Pack the consumed length and the two bytes.
+armStreamAffine(p,last) [q=p,scale=1,bias=0] = {
+    when q+10 <= last and opcode(q) == 105 {
+        c = operand(q) & 255;
+        op = opcode(q+5);
+        op == 42 => next q+10,(scale*c)&255,(bias*c)&255;
+        op == 43 => next q+10,scale,(bias+c)&255;
+        op == 45 => next q+10,scale,(bias-%c)&255;
+        op == 38 and c == 255 => next q+10,scale,bias;
+    }
+    q-p < 20 => 0;
+    ((q-p)<<16) | (bias<<8) | scale;
+}
+armStreamNext(batch,step) = {
+    do word32(0x5100_00a5+step*1024);
+    do word32(0x7100_00bf+step*1024);
+    word32(0x5500_0002-(position()-batch)*8);
+}
+
+armStreamBody(first,last,index,bytes:bool,setup:bool) = {
+    ptr := 7;
+    invariant := 20;
+    run [p=first] = {
+        p >= last => 0;
+        affine = { bytes and opcode(p) == 105 => armStreamAffine(p,last); 0; };
+        when affine != 0 {
+            each i < 2 {
+                value = (affine>>(i*8)) & 255;
+                when value != 1-i {
+                    when setup { do armSplatByte(invariant,value); }
+                    when !setup {
+                        bits = { i == 0 => 0x4e20_9c00; 0x4e20_8400; };
+                        each j < 4 { do word32(bits+invariant*65536+j*33); }
+                    }
+                    invariant -> invariant+1;
+                }
+            }
+        }
+        affine != 0 => next p+(affine>>16);
+        op = opcode(p);
+        arg = operand(p);
+        load = op == 108 or op == 111;
+        scalar = op == 105 or op == 103 and arg != index;
+        when load {
+            when setup { do armStreamPointer(ptr,arg); }
+            when !setup {
+                reg = { ptr == 7 => 0; 4; };
+                do armStreamLoad(ptr,reg,!bytes and op == 108);
+            }
+            ptr -> ptr+1;
+        }
+        when scalar and (!bytes or !armStreamMask(p)) {
+            when setup {
+                when op == 105 { do armLiteral(6,arg); }
+                when op == 103 { do armLocal(103,arg,6); }
+                dup = { bytes => 0x4e01_0cc0; 0x4e04_0cc0; };
+                do word32(dup+invariant);
+            }
+            invariant -> invariant+1;
+        }
+        when !setup and memoryWord(op) and (!bytes or !armStreamMask(p-5)) {
+            rhs = opcode(p-5);
+            other = rhs == 108 or rhs == 111;
+            // Low bits of these operations depend only on low input
+            // bits. A byte sink can discard high bits at every step.
+            base = armPinRowMath(op);
+            bits = { bytes and (op == 42 or op == 43 or op == 45) => base-0x80_0000; base; };
+            each j < 4 {
+                reg = { other => 4+j; invariant-1; };
+                do word32(bits + reg*65536 + j*33);
+            }
+        }
+        next p+5;
+    };
+    run;
+}
+armStreamAccumulate(bytes:bool,checked:bool) = {
+    each i < 4 {
+        when bytes and isDarwin() { do word32(0x6e9f_9410 + i*33); }
+        when bytes and !isDarwin() {
+            do word32(0x6e20_2800+i*33); do word32(0x6e60_6810+i*33);
+        }
+        when !bytes and checked { do word32(0x6ea0_6810+i*33); }
+        when !bytes and !checked { do word32(0x4ea0_8610+i*65569); }
+    }
+    0;
+}
+armStreamTotal(state,bytes:bool,checked:bool) = {
+    do armLocal(103,state,6);
+    when checked and !bytes {
+        // Each pair sum fits u64, even with a full arena of UINT32_MAX.
+        each i < 4 {
+            do word32(0x5ef1_ba10+i*33);
+            do word32(0x9e66_0207+i*32);
+            do word32(0x8b07_00c6);
+        }
+    }
+    when !checked or bytes {
+        // Checked byte reductions cover at most 2^24 bytes per lane.
+        // For wrapping sums the low 32 bits suffice at every step.
+        do word32(0x4eb2_8610); do word32(0x4eb3_8631); do word32(0x4eb1_8610);
+        do word32(0x6eb0_3a10); do word32(0x9e66_0207); do word32(0x8b07_00c6);
+    }
+    when checked {
+        do word32(0xeb26_40df);
+        do armTrap(71,0x5400_0001,0x5400_0000);
+    }
+    armLocal(115,state,6);
+}
+
+// Emit a vector prefix, then let normal code generation handle the
+// original scalar loop. Empty, short and invalid ranges go straight to
+// that loop. In particular, a bad endpoint keeps the exact fault order.
+armStreamPrefix(at,index) = {
+    end = memoryLoop(at,index);
+    end == 0 or mem[8705] != 0 => 0;
+    each i in 1..(end-at)/5 { mem[labelBase()+4+at+5*i] == 1 => 0; }
+    sink = end-15;
+    sum = opcode(sink) == 115;
+    last = { sum => sink-5; sink; };
+    first = at+25;
+    limit := Layout.dataLimit;
+    inputs := 0;
+    constants := 0;
+    narrow := true;
+    each i in first/5..last/5 {
+        p = i*5;
+        op = opcode(p);
+        arg = operand(p);
+        when op == 108 or op == 111 {
+            inputs -> inputs+1;
+            when op == 111 { narrow -> false; }
+            extent = bufferSize(arg); when extent < limit { limit -> extent; }
+        }
+        when op == 105 or op == 103 and arg != index { constants -> constants+1; }
+    }
+    output = operand(sink);
+    when !sum { extent = bufferSize(output); when extent < limit { limit -> extent; } }
+    limit < 128 or inputs > 3 or constants > 11 or !narrow and opcode(sink) == 118 => 0;
+    checked = sum and opcode(last) == 141;
+    // Wider checked ranges must use the u64 pair sums from the start.
+    bytes = narrow and (opcode(sink) == 118 or sum and armStreamMask(last-10)
+        and (!checked or limit <= 64*Layout.MiB));
+    pivot = {
+        isDarwin() and sum and !checked and !bytes and narrow and inputs == 1 => armStreamSplit(first,last);
+        0;
+    };
+    step = { bytes or pivot != 0 => 64; 16; };
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do armCompareLimit(4,limit);
+    outside = position(); do word32(0);
+    do word32(0x7100_00bf+step*1024);
+    short = position(); do word32(0);
+    when pivot != 0 { do armStreamProjected(first,last,pivot,output); }
+    when pivot == 0 {
+        do armStreamBody(first,last,index,bytes,true);
+        when !sum { do armStreamPointer(10,output); }
+        when sum {
+            each i < 4 { do word32(0x4f00_0410+i); }
+            when bytes and isDarwin() { do word32(0x4f00_e43f); }
+        }
+        batch = position();
+        do armStreamBody(first,last,index,bytes,false);
+        when sum { do armStreamAccumulate(bytes,checked); }
+        when !sum { do word32(0x4c9f_2140); }
+        do armStreamNext(batch,step);
+        when sum { do armStreamTotal(output,bytes,checked); }
+    }
+    do word32(0x4b05_0083);
+    do armLocal(115,index,3);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    // The scalar back edge must not pay the vector setup for every tail element.
+    setLabel(at,position());
+}
+
+// Opt-in stable regular-file input. Only replace complete 16 KiB pages
+// within a known fixed byte buffer. The rest of __DATA (including
+// the dyld slot), the stack and text must remain entirely untouched.
+// Non-regular, short or unaligned input uses the usual read-to-EOF loop.
+armStreamFile(at,first) = {
+    following(at) != 105 or following(at+5) != 73 or inRegisterFrame()
+        or mem[8705] != 0 or cAbiMode() => false;
+    key = operand(at+10);
+    key < 64 or key >= 64+bufferCount() => false;
+    owner = key-64;
+    last = operand(at+5);
+    isList(owner) or stride(owner) != 1 or last > bufferSize(owner) or first >= last => false;
+    start = bufferBase(owner)+first;
+    n = last-first;
+    n < 1048576 or ((start | n) & 16383) != 0 => false;
+    do combine(2);
+    do armSpill();
+    do armAddress(9,start); do armLiteral(10,n);
+    // Darwin fstat64(0,sp), st_mode at 4 and st_size at 96.
+    do word32(0xd102_43ff); do word32(0xd280_0000); do word32(0x9100_03e1);
+    do word32(0xd280_2a70); do word32(0xd400_1001);
+    failed = position(); do word32(0);
+    do word32(0x7940_0beb); do word32(0x1214_0d6b); do word32(0x7140_217f);
+    pipe = position(); do word32(0);
+    do word32(0xf940_33eb);
+    // lseek(0,0,SEEK_CUR). Test the remaining length without adding
+    // to the offset, including for files larger than four GiB.
+    do word32(0xd280_0000); do word32(0xd280_0001); do word32(0xd280_0022);
+    do word32(0xd280_18f0); do word32(0xd400_1001);
+    seekError = position(); do word32(0);
+    do word32(0xf240_341f);
+    unaligned = position(); do word32(0);
+    do word32(0xeb00_016b);
+    beyond = position(); do word32(0);
+    do word32(0xeb0a_017f);
+    short = position(); do word32(0);
+    // Only a provably immutable input may share read-only file pages.
+    // Writable buffers keep copy-on-write, even for an O_RDWR source.
+    do word32(0xaa00_03e5); do word32(0xaa09_03e0); do word32(0xaa0a_03e1);
+    shared = armStreamSingle(owner) == at+10;
+    when shared { do word32(0xd280_0022); do word32(0xd280_0223); }
+    when !shared { do word32(0xd280_0062); do word32(0xd280_0243); }
+    do word32(0xd280_0004);
+    do word32(0xd280_18b0); do word32(0xd400_1001);
+    unavailable = position(); do word32(0);
+    do word32(0x9102_43ff);
+    do word32(0xd280_0000); do word32(0xaa0a_03e1); do word32(0xd280_0022);
+    do word32(0xd280_18f0); do word32(0xd400_1001);
+    advanced = position(); do word32(0);
+    do armLiteral(0,73); do armExit();
+    do image32(advanced,0x5400_0003+(position()-advanced)*8);
+    do word32(0x2a0a_03e3);
+    done = position(); do word32(0);
+    do image32(failed,0x5400_0002+(position()-failed)*8);
+    do image32(pipe,0x5400_0001+(position()-pipe)*8);
+    do image32(seekError,0x5400_0002+(position()-seekError)*8);
+    do image32(unaligned,0x5400_0001+(position()-unaligned)*8);
+    do image32(beyond,0x5400_0003+(position()-beyond)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do image32(unavailable,0x5400_0002+(position()-unavailable)*8);
+    do word32(0x9102_43ff);
+    do armPinLoop(73,9,10,3,false,true);
+    do image32(done,0x1400_0000+(position()-done)/4);
+    do armReadResult();
+    true;
+}

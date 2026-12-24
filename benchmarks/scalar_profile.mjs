@@ -1,7 +1,7 @@
 // Rebuild the precise scale workloads for every native ISA. These are
 // instruction counts in the project simulator, never elapsed times.
 // From the repository root run node benchmarks/scalar_profile.mjs
-// to use this release's community samples. For a historical run, supply
+// to use this release's input and binary digests. For a historical run, supply
 // a matching pair of compiler path and native_scale.py JSONL sample path.
 // --stress checks two non-periodic alternatives at each size.
 // --layouts replays the same arithmetic with fewer or no function calls.
@@ -10,7 +10,6 @@ import { strict as assert } from "node:assert"
 import { execFile, execFileSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { gunzipSync } from "node:zlib"
 import { machine } from "../tests/isa/host.mjs"
 import { openCompiler, standardHeader, targets } from "../web/compiler.mjs"
 
@@ -34,7 +33,7 @@ else if (option?.startsWith("--") && !["--imports","--layouts"].includes(option)
 else {
   const records = process.argv[3]
     ? readFileSync(process.argv[3],"utf8").trim().split("\n").map(row => JSON.parse(row))
-    : JSON.parse(gunzipSync(readFileSync("benchmarks/community/samples.json.gz")).toString("utf8")).scale
+    : JSON.parse(readFileSync("benchmarks/community/scale-summary.json","utf8"))
   const samples = records.filter(row => row.language === "Jalium")
   assert.deepEqual(samples.map(x=>x.lines),[100000,1000000])
   for(const sample of samples) {

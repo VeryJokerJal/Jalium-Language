@@ -1,0 +1,127 @@
+// Each of two disjoint 128-column panels fits in v16..v31. A column
+// contributes at most 256*255, a partial row at most 128*255. Accumulate
+// both from the same vector and widen only at the final output. The
+// diagonal contributes once to each axis, as required for equal bytes.
+armHistogramProject() = {
+    do armLiteral(3,2);
+    do word32(0xaa04_03e7);
+    panel = position();
+    each i < 16 { do word32(0x4f00_8410+i); }
+    do armLiteral(5,0);
+    row = position();
+    each i < 4 { do word32(0xad40_0520+i*0x1_0802); }
+    each i < 8 {
+        do word32(0x2e20_1210+i*0x1_0042);
+        do word32(0x6e20_1231+i*0x1_0042);
+    }
+    each i < 4 {
+        do word32(0x6e20_2800+i*33); do word32(0x6e20_6880+i*33);
+    }
+    do word32(0x4e61_8400); do word32(0x4e63_8442); do word32(0x4e62_8400);
+    do word32(0x4e71_b800); do word32(0x1e26_0000);
+    do word32(0xb865_7881); do word32(0x0b00_0021); do word32(0xb825_7881);
+    do word32(0x9104_0129); do word32(0x1100_04a5); do word32(0x7104_00bf);
+    do word32(0x5500_0001-(position()-row)*8);
+    // Commit each column once, including the partial rows, tails and
+    // any carries that the worker already put in the output.
+    each i < 16 {
+        do word32(0xad40_04e0);
+        do word32(0x2e70_1000+i*65536); do word32(0x6e70_1021+i*65536);
+        do word32(0xac81_04e0);
+    }
+    do word32(0xd140_4129); do word32(0x9102_0129); do word32(0x7100_0463);
+    word32(0x5500_0001-(position()-panel)*8);
+}
+
+// Spread zero pairs onto eight diagonal keys, one per SIMD lane.
+// A real occurrence of any of these keys is legal. Keep the number
+// of substitutions in signed-widened masks in v16/v17. Subtract just
+// the substitutions (twice per key) modulo 2^32 before projecting and
+// give them back to bin zero. No extra table, per-key branch or reload.
+armHistogramUnbias() = {
+    do word32(0x910e_008a); do word32(0xad40_0540);
+    do word32(0x4f21_5610); do word32(0x4f21_5631);
+    do word32(0x6eb0_8400); do word32(0x6eb1_8421); do word32(0xad00_0540);
+    do word32(0x4eb1_8610); do word32(0x4eb1_ba10); do word32(0x1e26_0200);
+    do word32(0xb940_0081); do word32(0x0b00_0021); word32(0xb900_0081);
+}
+
+// X8 = input, W6 = length (at least 256 KiB), X4 = job output.
+// X9 points to exactly 65536 private bytes. Only X4 survives this call.
+armHistogramPairs() = {
+    do armHistogramDeltaEnter();
+    normal = position();
+    do word32(0xa9bf_7bfd); do word32(0x9100_03fd);
+    do word32(0xd140_43ff); do word32(0x9100_03e9);
+    do word32(0x4f00_0400); do word32(0xaa04_03ea); do armLiteral(0,16);
+    each i < 2 { do word32(0xac81_0140); }
+    do word32(0x7100_0400); do word32(0x54ff_ffa1);
+    do word32(0xaa09_03ea); do armLiteral(0,512);
+    each i < 4 { do word32(0xac81_0140); }
+    do word32(0x7100_0400); do word32(0x54ff_ff61);
+    keys = position(); do word32(0);
+    do word32(0x4f00_0410); do word32(0x4f00_0411);
+    do word32(0x5101_00c6);
+    block = position();
+    // Two LDPs supply the run check, zero masks and every increment.
+    do word32(0xad40_0500); do word32(0xad41_0d02);
+    compare = position(); do word32(0);
+    do word32(0x4e08_3c05); do word32(0xcac5_40a0);
+    repeating = position(); do word32(0);
+    mixed = position();
+    each i < 4 {
+        do word32(0x4e60_9814+i*33); do word32(0x6eb4_1ce0+i*65537);
+    }
+    do word32(0x4e75_8685); do word32(0x4e77_86c6); do word32(0x4e66_84a5);
+    do word32(0x0e65_3210); do word32(0x4e65_3231);
+    first = position();
+    each i < 32 {
+        do word32(0x0e02_3c00+(i & 7)*262144+(i/8)*32);
+        do word32(0x3860_6922); do word32(0x1100_0442); do word32(0x3820_6922);
+        do word32(0);
+    }
+    nextBlock = position();
+    do word32(0x9101_0108); do word32(0x7101_00c6);
+    do word32(0x5500_0002-(position()-block)*8);
+    do word32(0x1101_00c6);
+    do word32(0x3400_00e6); do word32(0x3840_1500);
+    do word32(0xb860_7882); do word32(0x1100_0442); do word32(0xb820_7882);
+    do word32(0x7100_04c6); do word32(0x54ff_ff61);
+    do armHistogramUnbias();
+    do armHistogramProject();
+    do word32(0x9100_03bf); do word32(0xa8c1_7bfd);
+    finish = position(); do word32(0); do word32(0xd65f_03c0);
+    // TBNZ W2,#8 after each store. Resume at the next increment.
+    // W0 holds the physical key. The same compensation applies even
+    // when real and remapped occurrences cross a carry together.
+    carry = position();
+    do word32(0x1200_1c01); do word32(0x5308_7c00);
+    do word32(0xb861_7882); do word32(0x1104_0042); do word32(0xb821_7882);
+    do word32(0xb860_7882); do word32(0x1104_0042); do word32(0xb820_7882);
+    do word32(0xd65f_03c0);
+    each i < 32 {
+        test = first+20*i+16;
+        do image32(test,0x3740_0002+(position()-test)*8);
+        do word32(0x9800_0000-(position()-carry)/4);
+        do word32(0x1800_0000-(position()-test-4)/4);
+    }
+    // Four equal halfwords are only a hint. Compare all four loaded
+    // vectors before counting a 32-pair run, including unequal bytes.
+    do image32(repeating,0xb400_0000+(position()-repeating)*8);
+    do word32(0x4e08_0cb8);
+    each i < 4 { do word32(0x6e38_1c19+i*33); }
+    do word32(0x4eba_1f39); do word32(0x4ebc_1f7b); do word32(0x4ebb_1f39);
+    do word32(0x6e30_ab39); do word32(0x1e26_0320);
+    do word32(0x3600_0000-(position()-mixed)*8);
+    do word32(0x9240_1ca0); do word32(0xd348_3ca5);
+    do word32(0xb860_7881); do word32(0x1100_8021); do word32(0xb820_7881);
+    do word32(0xb865_7881); do word32(0x1100_8021); do word32(0xb825_7881);
+    do word32(0x1800_0000-(position()-nextBlock)/4);
+    // LDR Q7, literal. Keys are 0xe0e0 through 0xe7e7. Each lane's
+    // two projected contributions go to a single output word.
+    do image32(keys,0x9c00_0007+(position()-keys)*8);
+    do word32(0xe1e1_e0e0); do word32(0xe3e3_e2e2);
+    do word32(0xe5e5_e4e4); do word32(0xe7e7_e6e6);
+    do armHistogramDeltaCompare(compare);
+    armHistogramDeltaFinish(finish,normal);
+}

@@ -7,7 +7,7 @@
 | 新通过 | Linux 三项管道计时与最快 C++ 对比 | 3 / 3 项领先 |
 | 新通过 | [角色派发耗时低于最快的 C++ 对照](benchlang/dispatch.md) | 51 次合计 107.490 ms，最快 C++ 为 167.492 ms |
 
-[本轮样本](results-native.json.gz)和[历史样本](results.json)可独立复算。处理 256 条完整记录计入 45 项。处理 256 个单字节输入、[开发版处理 256 个整数](development.md)、[社区 17 关](community/README.md)和 [Linux x64 转译测试](wire/x64-batch.md)各自单列。不同轮次会受到系统负载和调度影响。
+本轮样本（本地 `results-native.json.gz`）和历史样本（本地 `results.json`）可独立复算。处理 256 条完整记录计入 45 项。处理 256 个单字节输入、[开发版处理 256 个整数](development.md)、[社区 17 关](community/README.md)和 [Linux x64 转译测试](wire/x64-batch.md)各自单列。不同轮次会受到系统负载和调度影响。
 
 并发全量编译的计分组 1,440 次均低于 100 ms。同一编译器[再做一组](#首次启动对编译时间的影响)时有 2 次超时。计分组达标，重复测量仍有波动。
 
@@ -56,7 +56,7 @@
 | macOS | 100,000 | 16,676 | 33,592 | 1.130000 |
 | macOS | 1,000,000 | 16,676 | 33,592 | 1.137000 |
 
-空进程只在固定输入组另测，不从时间里扣除。Linux C++ 使用静态入口和直接系统调用。macOS C++ 使用系统入口和无缓冲读写。[Linux 样本](scalar-linux-arm64.jsonl)和[macOS 样本](scalar-macos-arm64.jsonl)均含构建参数和逐次记录。两端 C++ 都使用 `-std=c++20 -O3 -flto -mcpu=native -fno-rtti -fno-exceptions -fno-stack-protector -fno-asynchronous-unwind-tables`，两平台的常量求值、链接和架构选项见[测量脚本](scalar_compare.py)。
+空进程只在固定输入组另测，不从时间里扣除。Linux C++ 使用静态入口和直接系统调用。macOS C++ 使用系统入口和无缓冲读写。Linux 样本（本地 `scalar-linux-arm64.jsonl`）和macOS 样本（本地 `scalar-macos-arm64.jsonl`）均含构建参数和逐次记录。两端 C++ 都使用 `-std=c++20 -O3 -flto -mcpu=native -fno-rtti -fno-exceptions -fno-stack-protector -fno-asynchronous-unwind-tables`，两平台的常量求值、链接和架构选项见[测量脚本](scalar_compare.py)。
 
 ```sh
 python3 -IB benchmarks/scalar_compare.py --check benchmarks/scalar-linux-arm64.jsonl --current --table
@@ -81,7 +81,7 @@ python3 -IB benchmarks/scalar_compare.py --check benchmarks/scalar-macos-arm64.j
 
 与同一份 `cpp-planes` 程序相比，Jalium 的管道中位数低 35.374 µs，P95 高 44.917 µs。管道计时包含整批输入输出的传输开销。
 
-另用[管道对照](wire/transport-native.json)逐批重放同样的 35 组输入。每条只打印首个整数，整批中位数为 0.847500 ms。完整任务达到同源对照 100 倍的预算为 0.409203 ms。输出长度和计算量不同，管道对照只用于估计开销，未从总耗时中扣除。
+另用管道对照（本地 `wire/transport-native.json`）逐批重放同样的 35 组输入。每条只打印首个整数，整批中位数为 0.847500 ms。完整任务达到同源对照 100 倍的预算为 0.409203 ms。输出长度和计算量不同，管道对照只用于估计开销，未从总耗时中扣除。
 
 独立常驻测试使用每轮 12 批、每批 192 条。本版每条 1.324 µs，最快的 C++ 为 1.469 µs。与关闭优化的同源程序相比，中位数提速 111.21 倍，最低 33.37 倍，共 10 / 11 轮达到百倍。另测 14 种通道与进程数的组合。3 进程的管道组每条用时比 `cpp-planes` 多 0.669 ns（0.027%）。七轮中位数决定计分，接近的结果在复测时可能互换。
 
@@ -123,7 +123,7 @@ Jalium 在 13 / 14 个组合中用时更少。计分要求所有组合都领先�
 
 ### 首条请求与后续请求的指令数
 
-用 [bb9bb94](https://github.com/VeryJokerJal/Jalium-Language/commit/bb9bb94b10fc7b4ad74cdfda07ef4539cc0e8ed4) 和本版编译器分别生成同一份发布程序。每份程序从入口开始，分别处理一、二、三次内容相同的请求后退出。每次都核对完整输出和退出码。用两次总数减一次总数，得到追加一次请求的成本，并检查第三次增量完全相同。单条请求输入 23,688 字节，批量请求含 16 条记录和两次握手。16 条用于核对指令，前面的计时每批包含 256 条。
+用 [793ef29](https://github.com/VeryJokerJal/Jalium-Language/commit/793ef29e05b045b1f6e34c1bd68f4d52ae43a981) 和本版编译器分别生成同一份发布程序。每份程序从入口开始，分别处理一、二、三次内容相同的请求后退出。每次都核对完整输出和退出码。用两次总数减一次总数，得到追加一次请求的成本，并检查第三次增量完全相同。单条请求输入 23,688 字节，批量请求含 16 条记录和两次握手。16 条用于核对指令，前面的计时每批包含 256 条。
 
 | 请求 | 目标 | 首次运行指令 | 首次减少 | 每次追加指令 | 文件字节 |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -150,7 +150,7 @@ Jalium 在 13 / 14 个组合中用时更少。计分要求所有组合都领先�
 箭头从旧版指向本版，相同时只写一个数。首次运行包含初始化、计算、模拟读写和退出。macOS ARM64 在首次还原常量时节省最多。x64 另测关闭 SSSE3、PCLMULQDQ 和 POPCNT 的路径。Linux x64 加速路径每次追加单条请求减少 126,794 条指令，通用路径减少 94,630 条，文件增加 1,489 字节。Linux ARM64 同一成品还在关闭扩展的条件下复测。模拟器不计内核内部指令、调度和存储器等待，指令数不能直接换算成实际耗时。详见[生成条件](../docs/optimization.md#每次更新都读取新字节)和[计数脚本](wire/columns.py)。
 
 ```sh
-python3 -IB benchmarks/wire/columns.py --previous /path/to/bb9bb94/bin/jalc
+python3 -IB benchmarks/wire/columns.py --previous /path/to/793ef29/bin/jalc
 ```
 
 ## 管道和独立任务
@@ -237,7 +237,7 @@ python3 -IB benchmarks/wire/columns.py --previous /path/to/bb9bb94/bin/jalc
 | 已有编译器 | 30.474 | 1.932 | 1.589 | 26.721 | 28.079 | 16 / 16 | 6.36 |
 | 并发测试最慢一次 | 47.017 | 1.782 | 1.332 | 43.902 | 45.281 | — | 6.05 |
 
-新副本第一次启动仅 1 / 16 次低于 100 ms，最慢 420.178 ms。新副本与已有编译器的时间差主要出现在父进程写入管道的阶段。这段时间可能与子进程启动及读取数据重叠，无法归因于特定系统服务。分段中位数之和可能与总时间中位数不同。CPU 时间与各段重叠。原始记录在[归档](results-native.json.gz)的 `import_first_use` 和 `imports_installed`，复测时先准备 16 份独立且字节相同的可执行文件，把路径逐一传给 [imports.py](imports.py) 的 `--first-use`。
+新副本第一次启动仅 1 / 16 次低于 100 ms，最慢 420.178 ms。新副本与已有编译器的时间差主要出现在父进程写入管道的阶段。这段时间可能与子进程启动及读取数据重叠，无法归因于特定系统服务。分段中位数之和可能与总时间中位数不同。CPU 时间与各段重叠。原始记录在归档（本地 `results-native.json.gz`）的 `import_first_use` 和 `imports_installed`，复测时先准备 16 份独立且字节相同的可执行文件，把路径逐一传给 [imports.py](imports.py) 的 `--first-use`。
 
 动态工程 macOS ARM64 成品 16,676 字节，旧程序为它的 201.01 倍，减少 99.503%。矩阵里超过 10,000 字节的发布文件有 `macos-arm64 16676 B`。这里只统计生成的单个程序，完整交付包和安装后的所有文件还需独立计量。
 

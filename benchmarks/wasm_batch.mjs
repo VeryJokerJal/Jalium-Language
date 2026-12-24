@@ -16,7 +16,7 @@ const {values:options}=parseArgs({options:{
 if(options.replay && !options.check)throw Error("--replay requires --check and a sample file")
 const hash=bytes=>createHash("sha256").update(bytes).digest("hex")
 const rows=path=>readFileSync(path,"utf8").trim().split("\n").map(line=>JSON.parse(line))
-const charts=rows("docs/native-scale-current.jsonl").filter(r=>r.language==="Jalium")
+const charts=rows("docs/native-scale-current-summary.jsonl").filter(r=>r.language==="Jalium")
 assert.deepEqual(charts.map(c=>c.lines),[100000,1000000])
 const controls=options.cpp ? JSON.parse(readFileSync(0,"utf8")) : null
 const comparison=options.check ? rows(options.check) : null

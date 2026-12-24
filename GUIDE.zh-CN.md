@@ -35,7 +35,7 @@ main = {
 
 [编译器主体](compiler/self/)用 Jalium 编写。它可以直接生成 macOS、Linux、Windows 的 ARM64 与 x64 可执行文件，也可以生成 WebAssembly 和调用 macOS 自带执行环境的独立脚本。原生版和 Wasm 版都能从这份源码重建自己。机器码、J0 和 JAS 提供最初的构建入口，日常编译不需要解释运行编译器字节码。
 
-[第二阶段集成与发布验收 M17](docs/stdlib-m17.md)　[四项离线示例](examples/phase2/README.md)　[测量记录](docs/stdlib-m17-measurements.json)
+[第二阶段集成与发布验收 M17](docs/stdlib-m17.md)　[四项离线示例](examples/phase2/README.md)　[测量汇总](docs/stdlib-m17-summary.json)
 
 [控件库与桌面目录](docs/ui-controls.md)　[波形实验室](examples/ui/controls/main.jal)　[移动端与离线浏览器 M16](docs/stdlib-m16.md)　[材质、主题与动画 M15](docs/stdlib-m15.md)　[光谱透镜](examples/ui/prism/main.jal)　[UI 基础 M14](docs/stdlib-m14.md)　[山海明信片](examples/ui/postcard/main.jal)　[UI 渲染基础 M11](docs/stdlib-m11.md)　[海湾窗口示例](examples/ui/bay/main.jal)　[UI 扩展包索引](stdlib/Std.UI.index.json)
 
@@ -392,7 +392,7 @@ main = {
 
 [同源码动态测试](docs/cpp.md#用当前源码复跑单项优化)对照普通和紧凑镜像。四类可合并更新在 Wasm 进程内逐条调用提速 196.10～1,322.47 倍，模块减少 99.879～99.916%。相对旧版 Jalium，原生开发版每批 4,096 条时每条提速 1,420.24～8,942.15 倍，单条管道往返提速 4.69～14.40 倍。
 
-以下命令复核[已存读数](docs/performance.json)，最后一条在内存中重建对照编译器并重测四类工程。
+以下命令复核本地测量记录 `docs/performance.json`，最后一条在内存中重建对照编译器并重测四类工程。
 
 ```sh
 python3 -IB tools/score_dynamic.py --check matrix

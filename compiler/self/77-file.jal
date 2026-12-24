@@ -1,0 +1,35 @@
+// Direct accesses to other fixed buffers cannot change owner. Reject
+// views, copies, raw pointers and unknown operations even in callees.
+// Input operations need a separate lifetime check at each use site.
+armStreamSafe(op,arg,owner) = {
+    op == 112 or op == 118 => arg < bufferCount() and arg != owner;
+    op == 73 => arg < 96 and (arg & 63) < bufferCount();
+    op == 1 or op == 2 or op == 3 or op == 4 or op == 5 or op == 6
+        or op == 60 or op == 62 or memoryWord(op) or op >= 141 and op <= 143
+        or op == 65 or op == 70 or op == 74 or op == 79 or op == 82 or op == 90
+        or op == 99 or op == 100 or op == 103 or op == 105 or op == 108
+        or op == 111 or op == 113 or op == 115 or op == 120;
+}
+
+// Return the sole write to this buffer, a stable file read in main.
+// Re-entering the read could make its short-input fallback write into
+// an earlier mapping. Neither a back edge nor a call may revisit it.
+armStreamSingle(owner) = {
+    mem[8472:le32] != entry() => 0;
+    end = frameEnd(entry());
+    site := 0;
+    each i < here()/5 {
+        p = i*5;
+        op = opcode(p);
+        arg = operand(p);
+        !armStreamSafe(op,arg,owner) => 0;
+        when op == 73 and (arg & 63) == owner {
+            site != 0 or arg != 64+owner or p <= entry() or p >= end => 0;
+            site -> p;
+        }
+        op == 99 and p != 0 and arg == entry() => 0;
+        site != 0 and p < end and (op == 74 or op == 90)
+            and (arg & 0x7fff_ffff) <= site => 0;
+    }
+    site;
+}

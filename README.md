@@ -115,7 +115,7 @@ The two build charts retain the original measurements. Runtime, peak runtime RSS
 
 Medians of 3 builds and 35 runs. Runtime includes startup, I/O and exit. Peak RSS uses the largest process, without summing concurrent processes. File sizes exclude shared libraries. These results describe this workload only.
 
-[Method and reproduction](docs/native-scale.md) · [Build samples](docs/native-scale.jsonl) · [Runtime samples](docs/native-runtime.jsonl) · [Benchmark code](benchmarks/native_scale.py)
+[Method and reproduction](docs/native-scale.md) · [Build summary](docs/native-scale-summary.jsonl) · [Runtime summary](docs/native-runtime-summary.jsonl) · [Benchmark code](benchmarks/native_scale.py)
 
 ## Building large projects
 
@@ -147,7 +147,7 @@ Peak resident memory (RSS) of the compiler process alone reached **38.66 MiB**. 
 
 ![macOS ARM64 / Wasm · MiB · project 34.05 / 33.95 · objects 34.11 / 33.95 · proposals 32.50 / 32.34 · reels 38.48 / 38.66](docs/assets/rss-1m.svg)
 
-[CLI measurements](docs/cpp.md#完整命令行) · [Build samples](docs/performance.json) · [Million-line results and reproduction steps](docs/validation.md#当前百万行压力测试)
+[CLI measurements](docs/cpp.md#完整命令行) · [Compilation matrix](docs/compile-matrix.jsonl) · [Million-line results and reproduction steps](docs/validation.md#当前百万行压力测试)
 
 ## Jalium and C++ on the same workloads
 
@@ -165,7 +165,7 @@ Jalium took **44% and 16% less time** to build. Jalium generated its tables duri
 
 C++ had lower median latency in both cases, including pipe I/O. Scheduling can affect small differences. These results apply to the two workloads only.
 
-[Methodology](docs/cpp.md) · [Raw data](docs/performance.json) · [Platform tests](docs/stdlib-m17.md)
+[Methodology](docs/cpp.md) · [Reproduction steps](docs/cpp.md#复测) · [Platform tests](docs/stdlib-m17.md)
 
 ## Explore the project
 

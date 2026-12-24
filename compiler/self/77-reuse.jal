@@ -1,0 +1,75 @@
+// Compare the two loop preludes, including the different ordering for
+// an implicit zero origin. Don't allow a reused local slot to disguise
+// a change in either bound. Only scalar code may separate the stages.
+armHistogramSource(head,index,last,owner) [q=head-25] = {
+    q < mem[8472:le32]+155 or head-q > 320 => 0;
+    op = opcode(q);
+    op == 103 or op == 105 or op == 115 or memoryWord(op)
+        or op >= 141 and op <= 143 => next q-5;
+    op != 74 => 0;
+    at = q-65;
+    cur = operand(at);
+    opcode(at) != 103 or cur < 2 or cur > 128 or !scanOp(at,5,108,owner)
+        or !scanOp(at-5,0,115,cur) or !scanOp(head-5,0,115,index) => 0;
+    j = { opcode(at-15) == 115 => 1; 2; };
+    !scanOp(at-20,j,115,cur-1) or !scanOp(head-20,j,115,index-1) => 0;
+    each k < 2 {
+        d = { k == 0 => 20; j == 1 => 10; 15; };
+        tag = opcode(at-d);
+        slotNo = operand(at-d);
+        tag != 103 and tag != 105 or !scanOp(head-d,0,tag,slotNo) => 0;
+        when tag == 103 {
+            slotNo == 0 or slotNo <= 128 and (slotNo >= cur-1 or slotNo >= index-1) => 0;
+            each i in (q+5)/5..(head-20)/5 { scanOp(i*5,0,115,slotNo) => 0; }
+        }
+    }
+    histogramUpdatePlan(at,cur) == 0 or !armHistogramFresh(at,cur,operand(at+40),last) => 0;
+    at;
+}
+
+armHistogramReuse(at,index) = {
+    !isDarwin() or at < 175 or at+55 >= here() or opcode(at+30) != 108
+        or inRegisterFrame() or mem[8705] != 0 => false;
+    end = memoryLoop(at,index);
+    end == 0 or opcode(end-15) != 115 => false;
+    // memoryLoop proves a left-associated expression with a single
+    // accumulator. Require exactly one byte operand. The remaining
+    // operands can only be invariant locals and word literals.
+    each i in (at+35)/5..(end-20)/5 {
+        pos = i*5;
+        opcode(pos) == 108 or opcode(pos) == 111 => false;
+    }
+    source = armHistogramSource(at,index,end,operand(at+30));
+    source == 0 => false;
+    do armHistogramCommit(source,at);
+    state = operand(end-15);
+    do armAddress(9,bufferBase(operand(source+40)));
+    do armLocal(103,state,6); do armLiteral(5,0);
+    bin = position();
+    do word32(0x2a05_03e0);
+    each k < (end-at-55)/10 {
+        p = at+35+10*k;
+        when opcode(p) == 105 { do armLiteral(2,operand(p)); }
+        when opcode(p) == 103 { do armLocal(103,operand(p),2); }
+        op = opcode(p+5);
+        bits = {
+            op == 43 => 0x0b02_0000; op == 45 => 0x4b02_0000;
+            op == 42 => 0x1b02_7c00; op == 94 => 0x4a02_0000;
+            op == 124 => 0x2a02_0000; 0x0a02_0000;
+        };
+        do word32(bits);
+    }
+    // At most 1536 MiB times a u32, plus one u32, fits in X6.
+    // The checked additions are nonnegative and have no intervening
+    // effects. The final high word therefore detects any overflow.
+    do word32(0xb865_7921); do word32(0x9ba1_1806);
+    do word32(0x1100_04a5); do word32(0x7104_00bf);
+    do word32(0x5500_0001-(position()-bin)*8);
+    when opcode(end-20) == 141 {
+        do word32(0xeb26_40df);
+        do armTrap(71,0x5400_0001,0x5400_0000);
+    }
+    do armLocal(115,state,6);
+    do combine((end-at)/5-1);
+    true;
+}

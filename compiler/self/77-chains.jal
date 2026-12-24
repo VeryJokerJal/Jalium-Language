@@ -29,11 +29,20 @@ module Chain {
     rowSize = 48;
     limit = start + rowSize * 112;
 }
+// Native lowering has 512 unused bytes between the last chain row
+// and the image scratch. Store one deferred histogram callback here.
+module HistogramPatch {
+    source = Chain.limit;
+    consumer = source + 4;
+    callback = source + 8;
+    worker = source + 12;
+}
 chainReset() = {
     mem[Flow.fuel:le32] -> 65536;
     mem[Flow.visits:le32] -> 262144;
     mem[Chain.entries:le32] -> 0;
     mem[Chain.caller:le32] -> 0;
+    mem[HistogramPatch.source:le32] -> 0;
     0;
 }
 chainInitial(at, width) = {

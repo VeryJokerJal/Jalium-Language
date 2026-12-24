@@ -68,6 +68,8 @@ const extra = [
   ["raw:=7;a:=true;other:=i32(-8);writeBack(n)={raw->raw+n;a->!a;other->other+1;0;}main={do writeBack(read);assert !a;print raw;print other;0;}","14\n-7\n",0]
 ]
 const invalid = [
+  ["buffer b[1];main=read file;","expected into after read file"],
+  ["buffer b[8];main={v=b;n=read file into b[0..8];v[0]+n;}","read-only view conflicts"],
   ["buffer b[1];main=read once;","expected into after read once"],
   ["buffer b[8];receive() pure=read once into b[0..8];main=receive();","pure computation"],
   ["buffer b[8];main={v=b;n=read once into v[0..8];n;}","read-only binding"],

@@ -1000,6 +1000,8 @@ def main():
                         help="also rebuild explicit and wildcard edits against use Std (implies --current)")
     parser.add_argument("--goals", action="store_true", help="also fail on unmet performance goals")
     args = parser.parse_args()
+    if not args.file.is_file():
+        parser.error(f"missing local report {args.file}. Supply a JSON or gzipped JSON run.")
     try:
         data = read_report(args.file)
         if isinstance(data, dict) and data.get("format") == "jalium-dispatch/1":

@@ -1,0 +1,80 @@
+// Plan independent, 4096-byte-aligned archive members. The frequency
+// table doubles as the model for a byte Huffman code.
+buffer data[1073741824];
+buffer header[16384];
+buffer freq[256]:u32;
+buffer heap[257]:u32;
+buffer plan[266240];
+
+insert(n,value) [i=n] = {
+    i > 1 and heap[i/2] > value => {
+        heap[i] -> heap[i/2];
+        next i/2;
+    }
+    heap[i] -> value;
+    0;
+}
+pop(n) [i=1] = {
+    v = heap[n];
+    2*i < n => {
+        child = { 2*i+1 < n and heap[2*i+1] < heap[2*i] => 2*i+1; 2*i; };
+        heap[child] < v => {
+            heap[i] -> heap[child];
+            next child;
+        }
+        heap[i] -> v;
+        0;
+    }
+    heap[i] -> v;
+    0;
+}
+// Summing merge weights gives the exact number of encoded payload bits.
+// A single symbol needs no bits since the model stores its multiplicity.
+cost(n) [left=n,total=0] = {
+    left < 2 => total;
+    a = heap[1];
+    do pop(left);
+    b = heap[1];
+    do pop(left-1);
+    do insert(left-1,a+b);
+    next left-1,total+a+b;
+}
+main = {
+    h = read into header[0..header.size];
+    h != header.size => 65;
+    files = header[0:le32];
+    files == 0 or files > 256 => 65;
+    n = read file into data[0..data.size];
+    n != data.size => 65;
+    offset := 0;
+    lo := 0;
+    each f < files {
+        hi = header[4*f+4:le32];
+        hi <= lo or hi > n or hi-lo > 134217728 => 65;
+        each k < 256 { freq[k] -> 0; }
+        each i in lo..hi { freq[data[i]] -> freq[data[i]] + 1; }
+        row = f*1040;
+        used := 0;
+        each k < 256 {
+            w = freq[k];
+            plan[row+16+4*k:le32] -> w;
+            when w != 0 {
+                used -> used+1;
+                do insert(used,w);
+            }
+        }
+        bits = cost(used);
+        size = hi-lo;
+        coded = 1024+(bits+7)/8;
+        stored = { coded < size => coded; size; };
+        plan[row:le32] -> size;
+        plan[row+4:le32] -> bits;
+        plan[row+8:le32] -> stored;
+        plan[row+12:le32] -> offset;
+        offset -> offset + ((stored+4095) & 0xffff_f000);
+        lo -> hi;
+    }
+    lo != n => 65;
+    write from plan[0..files*1040];
+    0;
+}

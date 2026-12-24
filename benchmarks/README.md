@@ -1,9 +1,19 @@
 # Jalium 运行与编译对照
 
+仓库保留测试源码、输入清单、结果汇总和图表。逐轮计时、进程采样和压缩记录只保存在本地。下文标为“本地”的文件路径相对于各自的说明文档。复算历史记录需要原始文件，重新测量请使用对应脚本和新的输出路径。
+
+在仓库根目录执行以下命令可用汇总核对图表和 1 GiB 对照表。它们不会复算原始样本或重新计时。
+
+```sh
+python3 -IB benchmarks/native_scale_charts.py --summary-only
+python3 -B benchmarks/resident/alternatives/audit.py --summary-only
+```
+
 ## 按工作负载选择测试
 
 | 要测量的内容 | 入口 | 如何读结果 |
 | --- | --- | --- |
+| 1 GiB 连续数组 | [硬件计数器](resident/counters/README.md) · [算法与页面策略](resident/alternatives/README.md) · [历次归档规划](resident/README.md) | 两组真实文件，主实验筛选 328 种手调 C，后续确认重跑强对照。单列重复扫描、驻留内存与硬件事件 |
 | 社区 R01 至 R17 | [关卡与同机复测](community/README.md) | 区分报告 C 号 Kaula 和 C11 对照，另测每批 256 组动态输入 |
 | 十万行和百万行的全量构建 | [生成器](native_scale.py) | [编译时间、内存和产物大小](../docs/native-scale.md)按工程规模分组 |
 | 动态请求与响应 | [常驻进程](wire/resident.py) · [测试矩阵](wire/matrix.py) | [同任务对照](../docs/cpp.md)区分单条往返和批量计算 |
@@ -14,7 +24,7 @@
 
 ## 本地测量记录
 
-这轮编译器在 [45 项复测](retest.md)中通过 **35 项**。报告逐项列出上次未通过的 12 项、处理 256 条记录的时间，以及编译、内存和文件大小。复核工具默认读取[本轮样本](results-native.json.gz)，旧记录仍可按文件名指定。
+这轮编译器在 [45 项复测](retest.md)中通过 **35 项**。报告逐项列出上次未通过的 12 项、处理 256 条记录的时间，以及编译、内存和文件大小。复核工具默认读取本轮样本（本地 `results-native.json.gz`），旧记录仍可按文件名指定。
 
 - [256 个单字节输入](retest.md#每批-256-个单字节输入)分别测量完整进程和常驻管道，另有 [Wasm](#在同一进程内提交-256-个输入) 和[增量编辑](#修改计算后再次处理-256-个输入)的本轮记录。
 - [开发版 256 个整数](development.md)在同一份源码上轮换新旧编译器，比较独立输入、前后依赖、受检溢出和整批往返。
@@ -28,7 +38,7 @@ python3 -IB benchmarks/verify.py
 
 ### 历史基线
 
-要复算[历史样本](results.json)，运行 `python3 -IB benchmarks/verify.py benchmarks/results.json`。下方的[动态工程](#每条-23688-字节的动态工程)、整库导入和 benchLANG 整体比较使用原生编译器 `41233faa9ed7`（macOS ARM64）和 `91816de982f7`（Linux ARM64）。[历史验收](#历史样本中未通过的-12-项)通过 33 / 45 项。C++ 取同一任务下实测最快的候选。百倍提速另与保存的旧程序或关闭相关优化的同源程序比较。
+要复算历史样本（本地 `results.json`），运行 `python3 -IB benchmarks/verify.py benchmarks/results.json`。下方的[动态工程](#每条-23688-字节的动态工程)、整库导入和 benchLANG 整体比较使用原生编译器 `41233faa9ed7`（macOS ARM64）和 `91816de982f7`（Linux ARM64）。[历史验收](#历史样本中未通过的-12-项)通过 33 / 45 项。C++ 取同一任务下实测最快的候选。百倍提速另与保存的旧程序或关闭相关优化的同源程序比较。
 
 以下 256 个单字节输入的测试与独立的 benchLANG 分项计时不参与这 45 项评分。一次传入 256 条完整记录的历史结果见[整批时间](#一次处理-256-条完整记录)。
 
@@ -47,15 +57,15 @@ python3 -IB benchmarks/verify.py
 | 百万行 | 0 到 255 乱序 | 0.0946 ms | 0.1375 ms | 3.9413 ms | 41.67 倍 |
 | 百万行 | 每轮重新生成 | 0.0930 ms | 0.1260 ms | 3.9640 ms | 42.64 倍 |
 
-[35 轮记录](../docs/native-retest.jsonl)在同一台 Apple M6 上的 Linux ARM64 容器中采集。六种语言的程序和旧版 Jalium 轮换执行顺序，先预热一次。每个样本都核对全部输出。该次测量中 Jalium 有 140 / 140 批最快。两份 Jalium 可执行文件分别为 2,672 和 2,680 字节，和此前 README 复测的两个文件逐字节相同。跨次计时的差异包含调度波动。
+[35 轮记录](../docs/native-retest-summary.jsonl)在同一台 Apple M6 上的 Linux ARM64 容器中采集。六种语言的程序和旧版 Jalium 轮换执行顺序，先预热一次。每个样本都核对全部输出。该次测量中 Jalium 有 140 / 140 批最快。两份 Jalium 可执行文件分别为 2,672 和 2,680 字节，和此前 README 复测的两个文件逐字节相同。跨次计时的差异包含调度波动。
 
 ![Linux ARM64 上一次处理 256 个输入，进程中位数，单位毫秒。最后一行是旧版 Jalium。](../docs/assets/native-run-256.svg)
 
-[独立的原脚本测量](../docs/native-scale-current.jsonl)每个工程全量发布编译三次，运行七次。十万行和百万行的编译中位数分别为 5.430 和 24.605 ms，最高编译 RSS 为 13.13 和 25.34 MiB。进程运行中位数为 0.0892 和 0.1122 ms。计时从进程创建开始，保留启动及退出成本。
+[独立的原脚本测量](../docs/native-scale-current-summary.jsonl)每个工程全量发布编译三次，运行七次。十万行和百万行的编译中位数分别为 5.430 和 24.605 ms，最高编译 RSS 为 13.13 和 25.34 MiB。进程运行中位数为 0.0892 和 0.1122 ms。计时从进程创建开始，保留启动及退出成本。
 
-在[早期七轮记录](../docs/native-scale.jsonl)里，Jalium 的同一批输入用时为 1.2082 和 7.3717 ms。按未舍入的中位数计算，本次七轮测量的用时分别缩短到当时的 1/13.54 和 1/65.70。两次的源码、输入与输出摘要相符，系统负载可能不同。把旧程序也放进上面的 35 轮轮换测量，固定输入下分别快 9.73 倍和 58.08 倍。十万行生成 C++ 在本次七轮与 35 轮的中位数分别为 1.1518 和 0.5515 ms，表中的相对值只取同轮对照。
+在[早期七轮记录](../docs/native-scale-summary.jsonl)里，Jalium 的同一批输入用时为 1.2082 和 7.3717 ms。按未舍入的中位数计算，本次七轮测量的用时分别缩短到当时的 1/13.54 和 1/65.70。两次的源码、输入与输出摘要相符，系统负载可能不同。把旧程序也放进上面的 35 轮轮换测量，固定输入下分别快 9.73 倍和 58.08 倍。十万行生成 C++ 在本次七轮与 35 轮的中位数分别为 1.1518 和 0.5515 ms，表中的相对值只取同轮对照。
 
-图中生成的 C++ 使用逐项运算与 `g++ -O2`。[手写 C++](scalar_table.cpp)在编译期生成表，采用 `-O3`、LTO 和本机指令集。以下为[另做的 101 轮同场对照](../docs/scalar-comparison.jsonl)，单位均为微秒。进程时间包含启动至退出。常驻时间从发送一批输入到收齐最后一字节，每次只允许一批在途。
+图中生成的 C++ 使用逐项运算与 `g++ -O2`。[手写 C++](scalar_table.cpp)在编译期生成表，采用 `-O3`、LTO 和本机指令集。以下为另做的 101 轮同场对照（本地 `../docs/scalar-comparison.jsonl`），单位均为微秒。进程时间包含启动至退出。常驻时间从发送一批输入到收齐最后一字节，每次只允许一批在途。
 
 | Linux ARM64 | 输入 | Jalium 进程 | 手写 C++ 进程 | 空进程 | Jalium 常驻 | 手写 C++ 常驻 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -64,7 +74,7 @@ python3 -IB benchmarks/verify.py
 | 百万行 | 固定 | 84.291 | 84.792 | 79.875 | 14.792 | 14.916 |
 | 百万行 | 随机 | 81.833 | 83.209 | — | 14.958 | 14.750 |
 
-空程序只在固定输入组计时。Linux 上两者的进程耗时都接近空程序，换一批输入就可能改变先后顺序。[macOS ARM64](../docs/scalar-macos.jsonl) 百万行的固定输入常驻中位数分别为 4.000 和 4.250 µs，随机输入为 4.417 和 4.583 µs。这些时间保留了进程调度和管道开销。
+空程序只在固定输入组计时。Linux 上两者的进程耗时都接近空程序，换一批输入就可能改变先后顺序。macOS ARM64（本地 `../docs/scalar-macos.jsonl`） 百万行的固定输入常驻中位数分别为 4.000 和 4.250 µs，随机输入为 4.417 和 4.583 µs。这些时间保留了进程调度和管道开销。
 
 在 101 轮固定输入的同场测试中，旧版 Linux 程序的进程中位数分别为 835.541 和 5,420.583 µs。要让完整进程提速 100 倍，整批时间需要降到 8.355 和 54.206 µs。两者都低于这轮只运行 `main = 0;` 的时间。空程序的时间仅供参考，没有从测量中扣除。连续处理请求时可以复用已启动的程序或 [Wasm 实例](../docs/projects.md#一次提交-256-个字节)。
 
@@ -94,11 +104,11 @@ python3 -IB benchmarks/verify.py
 | windows-x64 | 3,584 / 3,584 | 1,306 / 1,307 | 3,112 / 3,128 | 19 / 19 | 6 / 6 |
 | windows-arm64 | 3,584 / 3,584 | 907 / 910 | 3,072 / 3,088 | 8 / 8 | 9 / 10 |
 
-相对 [bb9bb94](https://github.com/VeryJokerJal/Jalium-Language/commit/bb9bb94b10fc7b4ad74cdfda07ef4539cc0e8ed4)，每批减少的指令数为 macos-arm64 6 / 5 条，linux-arm64 7 / 6 条，windows-arm64 3 条。Linux ARM64 两份文件从 2,672 / 2,680 字节降到 2,648 / 2,664 字节。macOS ARM64 程序仍超过 10,000 字节。这里仅统计单个程序，完整交付和安装大小需要单独测量。实测耗时见[同场对照](retest.md#每批-256-个单字节输入)。
+相对 [793ef29](https://github.com/VeryJokerJal/Jalium-Language/commit/793ef29e05b045b1f6e34c1bd68f4d52ae43a981)，每批减少的指令数为 macos-arm64 6 / 5 条，linux-arm64 7 / 6 条，windows-arm64 3 条。Linux ARM64 两份文件从 2,672 / 2,680 字节降到 2,648 / 2,664 字节。macOS ARM64 程序仍超过 10,000 字节。这里仅统计单个程序，完整交付和安装大小需要单独测量。实测耗时见[同场对照](retest.md#每批-256-个单字节输入)。
 
 ### 复核采样和生成的机器码
 
-默认指令统计读取[社区样本](community/samples.json.gz)中的两组规模测试，核对源码、全部输出以及 Linux ARM64 程序的长度与摘要。在与本轮摘要匹配的环境中，`--current` 会核对两份 101 轮采样记录及本地生成的程序。该命令不会重新计时。历史对照和图表保留在[原版测量说明](../docs/native-scale.md)，需使用对应版本的编译器。
+默认指令统计读取[两组社区测试的输入和摘要](community/scale-summary.json)，核对源码、全部输出以及 Linux ARM64 程序的长度与摘要。在与本轮摘要匹配的环境中，`--current` 会核对两份 101 轮采样记录及本地生成的程序。该命令不会重新计时。历史对照和图表保留在[原版测量说明](../docs/native-scale.md)，需使用对应版本的编译器。
 
 ```sh
 python3 -IB benchmarks/scalar_compare.py --current --table --check benchmarks/scalar-linux-arm64.jsonl
@@ -109,7 +119,7 @@ node benchmarks/scalar_profile.mjs --stress
 node benchmarks/scalar_profile.mjs --imports
 ```
 
-`--layouts` 改变函数边界，`--stress` 改变加数、掩码和运算位置，`--imports` 比较未调用的库对产物的影响。要复核旧版机器码，可执行 `node benchmarks/scalar_profile.mjs /path/to/bb9bb94/bin/jalc docs/native-scale-current.jsonl`。
+`--layouts` 改变函数边界，`--stress` 改变加数、掩码和运算位置，`--imports` 比较未调用的库对产物的影响。要复核旧版机器码，可执行 `node benchmarks/scalar_profile.mjs /path/to/793ef29/bin/jalc docs/native-scale-current.jsonl`。
 
 ### 在本机重测
 
@@ -134,9 +144,9 @@ python3 -IB benchmarks/scalar_compare.py --table --rounds 101 --long-rounds 9
 | 1,000,000 | 固定输入 ns | 115.88 | 153.65 | 119.79 | 整行 SIMD | Jalium |
 | 1,000,000 | 随机输入 ns | 115.23 | 163.73 | 119.14 | 整行 SIMD | Jalium |
 
-[本轮两组样本](wasm-batch.jsonl)来自 macOS ARM64、Node 26.11.1 和 [WASI SDK 28](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-28) 的 Clang 和 LLD 21.1.4。C++ 使用 `--target=wasm32 -std=c++20 -O3 -flto -fno-exceptions -fno-rtti -nostdlib`，SIMD 额外启用 `-msimd128`。源码、链接参数和摘要见[对照构建脚本](wasm_cpp.py)与原始样本。Jalium 的十万行和百万行模块分别为 1,519 和 1,519 字节，另有 3,280 字节的宿主源码。未测浏览器打包或安装大小。
+本轮两组样本（本地 `wasm-batch.jsonl`）来自 macOS ARM64、Node 26.11.1 和 [WASI SDK 28](https://github.com/WebAssembly/wasi-sdk/releases/tag/wasi-sdk-28) 的 Clang 和 LLD 21.1.4。C++ 使用 `--target=wasm32 -std=c++20 -O3 -flto -fno-exceptions -fno-rtti -nostdlib`，SIMD 额外启用 `-msimd128`。源码、链接参数和摘要见[对照构建脚本](wasm_cpp.py)与原始样本。Jalium 的十万行和百万行模块分别为 1,519 和 1,519 字节，另有 3,280 字节的宿主源码。未测浏览器打包或安装大小。
 
-用同一模块逐字节经过 JS，随机输入每批中位数分别为 8.032 和 8.880 µs。使用原缓冲接口分别为 4.140 和 4.748 µs。对应的[历史采样](../docs/wasm-batch.jsonl)保留原始编译器摘要。
+用同一模块逐字节经过 JS，随机输入每批中位数分别为 8.032 和 8.880 µs。使用原缓冲接口分别为 4.140 和 4.748 µs。对应的历史采样（本地 `../docs/wasm-batch.jsonl`）保留原始编译器摘要。
 
 第一条命令复算构建、输入、参考答案和计时统计。第二条从指定工具链重建 C++，重放所有程序，复核每一份输出。最后一条重新计时，生成独立的 JSONL 数据。
 
@@ -157,7 +167,7 @@ python3 -IB benchmarks/wasm_cpp.py --cxx "$WASI_SDK_PATH/bin/clang++" | node ben
 | 1,000,000 | 无 | 9 | 21.275 | 5.244 | 17.84 | 17.84 |
 | 1,000,000 | `use Std;` | 9 | 30.200 | 13.043 | 18.08 | 18.08 |
 
-[本轮 32 个编辑会话](scalar-edits.jsonl)均在 macOS ARM64 发起，各行取八个输出目标的最大值。每次编辑后都重新编译全量程序并核对完整字节，再执行 256 个输入。连同首版，共验证 1,776 份程序、454,656 行输出。百万行属于压力测试。[历史会话](../docs/scalar-edits.jsonl)使用当时记录的编译器。
+本轮 32 个编辑会话（本地 `scalar-edits.jsonl`）均在 macOS ARM64 发起，各行取八个输出目标的最大值。每次编辑后都重新编译全量程序并核对完整字节，再执行 256 个输入。连同首版，共验证 1,776 份程序、454,656 行输出。百万行属于压力测试。历史会话（本地 `../docs/scalar-edits.jsonl`）使用当时记录的编译器。
 
 ```sh
 python3 -IB benchmarks/scalar_edits.py --check benchmarks/scalar-edits.jsonl
@@ -169,7 +179,7 @@ python3 -IB benchmarks/scalar_edits.py --lines 1000000 --edits 9 --std
 
 ## 每条 23,688 字节的动态工程
 
-以下各节记录的是[历史样本](results.json)中的测量结果。使用最新工具链时请看[本轮复测](retest.md)，其中也列出下面 12 项的最新结果。
+以下各节记录的是历史样本（本地 `results.json`）中的测量结果。使用最新工具链时请看[本轮复测](retest.md)，其中也列出下面 12 项的最新结果。
 
 [工程生成器](../tools/compare_wire.py)生成 100,000 行源码。每项对象更新都读取一个新的输入字节，整条记录只产生一个结果。运行时再生成输入，使用独立的逐项计算核对答案。下表对每个指标分别选取实测最好的 C++ 候选。各项可能属于不同实现。
 
@@ -196,7 +206,7 @@ python3 -IB benchmarks/scalar_edits.py --lines 1000000 --edits 9 --std
 
 管道包含整批收发和格式化。输入就绪测试在计时前读入数据，计时后传回答案。与保留单条优化、关闭跨记录向量化的版本相比，批处理的中位数快 2.53 倍。
 
-[独立管道对照](wire/transport.py)用相同的 35 组输入读完整批记录，每条仅打印首个整数。整批中位数 0.900375 ms，完整任务的百倍预算为 0.411031 ms。[测量记录](wire/transport.json)只用于定位开销，不计入评分。
+[独立管道对照](wire/transport.py)用相同的 35 组输入读完整批记录，每条仅打印首个整数。整批中位数 0.900375 ms，完整任务的百倍预算为 0.411031 ms。测量记录（本地 `wire/transport.json`）只用于定位开销，不计入评分。
 
 管道对照使用相同的读写方式和批次划分。首个整数与完整答案的十进制位数可能不同。该结果展示当前路径的开销，不能推导出所有管道实现的速度下限。
 
@@ -221,7 +231,7 @@ macOS 上要比较保存的旧程序，可在第一条命令中加 `--saved-cont
 
 本节为归档的 15 轮独立测量。下方 `--check` 使用采样时的编译器和库包。[下一节](#benchlang-整体耗时)给出当时的整程序结果，最新数据见[整程序复测](retest.md#benchlang-完整进程)。
 
-[分项计时器](benchlang/steps.py)保留[同一组计算和输入](benchlang/run.py)，给两种语言的入口加入相同的等待和应答。每次只发一个开始字节，收齐这项计算的十进制答案后再进行下一项。核对答案、退出时间和首个就绪信号都在计时之外。每份程序预热一轮，轮换执行 15 轮。表中为[中位数](../docs/benchlang-steps.jsonl)，单位均为微秒。每项 C++ 取本机优化和另加 LTO 与循环展开两种构建的较快中位数。短任务的管道开销占比较高。
+[分项计时器](benchlang/steps.py)保留[同一组计算和输入](benchlang/run.py)，给两种语言的入口加入相同的等待和应答。每次只发一个开始字节，收齐这项计算的十进制答案后再进行下一项。核对答案、退出时间和首个就绪信号都在计时之外。每份程序预热一轮，轮换执行 15 轮。表中为中位数（本地 `../docs/benchlang-steps.jsonl`），单位均为微秒。每项 C++ 取本机优化和另加 LTO 与循环展开两种构建的较快中位数。短任务的管道开销占比较高。
 
 | 任务 | macOS ARM64 Jalium | macOS ARM64 C++ | Linux ARM64 Jalium | Linux ARM64 C++ |
 | --- | ---: | ---: | ---: | ---: |
@@ -346,7 +356,7 @@ python3 -IB benchmarks/imports.py --target all --edits 51 --require-limits
 
 输入已就绪时，七种进程数的中位数均快于 C++。管道有五种更快，3 进程和 8 进程分别慢约 2.7% 和 2.2%。单条管道的 macOS 和 Linux 成品与上版各自逐字节相同。预取指令仅出现在满足条件的[批处理代码](../compiler/self/78-row-batches.jal)。
 
-按 [采样记录](results.json) 中 `wide.trials` 的七组种子重新生成数据，在相同进程数下让版本 A（`4979b1f35d30`）和版本 B（`41233faa9ed7`）轮换先后顺序，核对每条输出。[同输入对照](wire/paired.json)记录每轮 4,608 条的总用时，按批次分配给各进程。表中是整轮用时中位数除以总条数，单位为纳秒。此次对照只衡量内存批处理，不计入 45 项评分。
+按 采样记录（本地 `results.json`） 中 `wide.trials` 的七组种子重新生成数据，在相同进程数下让版本 A（`4979b1f35d30`）和版本 B（`41233faa9ed7`）轮换先后顺序，核对每条输出。同输入对照（本地 `wire/paired.json`）记录每轮 4,608 条的总用时，按批次分配给各进程。表中是整轮用时中位数除以总条数，单位为纳秒。此次对照只衡量内存批处理，不计入 45 项评分。
 
 | 进程数 | A 每条 | B 每条 | A 用时 / B 用时 | B 更快的轮数 |
 | ---: | ---: | ---: | ---: | ---: |
@@ -368,7 +378,7 @@ python3 -IB benchmarks/wire/resident.py --batch 192 --workers 1 2 3 4 6 8 12 --r
 
 ## 历史样本中未通过的 12 项
 
-下表保留[历史归档](results.json)的判定。[新一轮 12 项复测](retest.md#上次未通过的-12-项)按相同条件逐项对照。
+下表保留历史归档（本地 `results.json`）的判定。[新一轮 12 项复测](retest.md#上次未通过的-12-项)按相同条件逐项对照。
 
 归档与此前一次测试相比，状态表遍历达到要求，另外 11 项仍未过。遍历总用时从 1.464 ms 变为 1.564 ms，最快 C++ 从 1.426 ms 变为 1.582 ms。当时的相对领先约 1.1%，还不能说明绝对耗时有改善。Linux 单条往返当时与 C++ 打平，新增一项未过。两轮使用各自的运行时输入和计时，评分没有跨轮选优。
 
@@ -391,7 +401,7 @@ python3 -IB benchmarks/wire/resident.py --batch 192 --workers 1 2 3 4 6 8 12 --r
 
 ## 复核动态工程、整库导入和 benchLANG
 
-[本轮复核命令](retest.md#环境与复核)使用本轮数据文件。以下命令复核[历史采样](results.json)。该文件保留实际输入种子、测量参数、构建摘要和计时。首节的 256 字节测量保存在各自的 JSONL 文件中，使用首节的命令复核。
+[本轮复核命令](retest.md#环境与复核)使用本轮数据文件。以下命令复核历史采样（本地 `results.json`）。该文件保留实际输入种子、测量参数、构建摘要和计时。首节的 256 字节测量保存在各自的 JSONL 文件中，使用首节的命令复核。
 
 ```sh
 python3 -IB benchmarks/verify.py benchmarks/results.json --replay

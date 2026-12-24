@@ -474,7 +474,10 @@ def main():
     else:
         if args.save:
             cli.error("pass raw JSON files when creating an archive")
-        data = json.loads(gzip.decompress((args.archive or ARCHIVE).read_bytes()))
+        archive = args.archive or ARCHIVE
+        if not archive.is_file():
+            cli.error(f"missing local archive {archive}. Pass --archive or provide run files.")
+        data = json.loads(gzip.decompress(archive.read_bytes()))
         if args.check_source:
             require(data["source_sha256"] == fingerprint(), "source tree changed since this run")
         runs = data["runs"]

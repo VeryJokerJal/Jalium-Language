@@ -478,6 +478,7 @@ fixedEndRange(at,arm:bool) = {
 // unsigned bound. The argument is fetched before the I/O can change it.
 // All three operations have to belong to the same straight-line block.
 literalRange(at, first, arm:bool) = {
+    arm and isDarwin() and armStreamFile(at,first) => true;
     use = following(at);
     dynamic = use == 103 and first == 0 and !inRegisterFrame();
     use != 105 and !dynamic => false;
@@ -1684,12 +1685,28 @@ nativeInstruction(at, arm:bool) = {
         and !inRegisterFrame() and wordMapStart(at, arg, arm) => 0;
     op == 103 and mark == 1 and mem[296:le32] == 0 and mem[8484:le32] < 9 and flowWordMap(at, arg, arm, target() == 119) => 0;
     op == 103 and mark == 1 and isRelease() and mem[296:le32] == 0
-        and (mem[8484:le32] < 9 and scanClear(at,arg,arm)
+        and (arm and mem[8484:le32] < 9 and armHistogramReuse(at,arg)
+            or mem[8484:le32] < 9 and scanClear(at,arg,arm)
             or arm and mem[8484:le32] < 9 and scanFold(at,arg)
             or byteSum(at, arg, arm) or !inRegisterFrame() and (arm and (fpRange(at,arg) or armPinLineLoop(at,arg) or armPinGather(at,arg) or scanLoop(at,arg))
             or adjacentPass(at,arg,arm) or scalarEach(at, arg, arm) or flowLoop(at, arg, arm)
-            or textBytes() >= 256 and wordMapLoop(at, arg, arm, 0)) or armPinWindow(at,arg)) => 0;
+            or textBytes() >= 256 and wordMapLoop(at, arg, arm, 0))) => 0;
+    // A wrapping increment also fits the generic register window.
+    // Emit the guarded aggregate before that window consumes the loop.
+    when op == 103 and mark == 1 and isRelease() and mem[296:le32] == 0 {
+        when arm and mem[8484:le32] < 9 and capacity() >= 1024 { do armHistogramUpdate(at,arg); }
+        armPinWindow(at,arg) => 0;
+    }
     op == 103 and isRelease() and textBytes() >= 1024 and lookupLoop(at, arg, arm) => 0;
+    when op == 103 and mark == 1 and isRelease() and mem[296:le32] == 0 and capacity() >= 1024 {
+        when arm and mem[8484:le32] < 9 {
+            do armStreamPrefix(at,arg);
+        }
+        when !arm and !inRegisterFrame() {
+            do xHistogramUpdate(at,arg);
+            do xHistogram(at,arg);
+        }
+    }
     op == 103 and offsetArgument(at, arg, arm) => 0;
     when op == 103 and mem[296:le32] == 0 {
         first = following(at);
@@ -1920,6 +1937,7 @@ nativeImage() = {
     // 8644..8663 contain five IAT heads, 8664 counts unresolved
     // label chains, 8668..8687 hold five optional shared I/O heads.
     mem[283] -> 1;
+    mem[Layout.dispatchSlot:le32] -> 0;
     mem[8664:le32] -> 0;
     when isWindows() { each i < 5 { mem[8644 + i * 4:le32] -> 0; } }
     when isRelease() { each i < 5 { mem[8668 + i * 4:le32] -> 0; } }

@@ -856,6 +856,10 @@ def main():
         parser.error("--development selects a paired native executable measurement")
     if args.max_bytes is not None and (not args.check or args.max_bytes < 1):
         parser.error("--max-bytes requires --check and a positive number")
+    # Live self-contained checks need no archived baseline.
+    standalone = args.stdin and args.check in ("matrix", "loops", "paired", "wrapping", "streams", "cpp", "sizes")
+    if not standalone and not EVIDENCE.is_file():
+        parser.error(f"missing local baseline {EVIDENCE}. See benchmarks/README.md.")
     if args.check == "matrix":
         rows = read_rows(sys.stdin) if args.stdin else json.loads(
             EVIDENCE.read_text(encoding="utf-8"))["compile_matrix"]["reference"]
@@ -880,7 +884,7 @@ def main():
         if not all(all(result["checks"].values()) for result in results):
             sys.exit(1)
         return
-    saved = json.loads(EVIDENCE.read_text(encoding="utf-8"))
+    saved = None if standalone else json.loads(EVIDENCE.read_text(encoding="utf-8"))
     if args.check in ("workers", "sizes"):
         if args.check == "workers":
             rows = read_rows(sys.stdin) if args.stdin else saved["workers"]

@@ -32,13 +32,13 @@ def archive(files, executables=()):
 
 def library(measurements):
     patterns = [
-        "docs/stdlib-m13.md", "docs/stdlib-m13-measurements.json",
-        "docs/stdlib-m12.md", "docs/stdlib-m12-measurements.json",
+        "docs/stdlib-m13.md", "docs/stdlib-m13-summary.json",
+        "docs/stdlib-m12.md", "docs/stdlib-m12-summary.json",
         "tests/tasks.jal", "tests/net*.jal", "tests/net.mjs", "tests/net-containers.py",
         "tests/isa/sockets.mjs", "tools/node-tcp.mjs",
         "tests/data*.jal", "tests/directory.jal", "tests/data.mjs", "tests/isa/data.mjs",
         "stdlib/Std.jalpkg", "stdlib/Std.index.json", "stdlib/*.jal", "stdlib/src/*.jal",
-        "stdlib/unicode/*.txt", "docs/stdlib.md", "docs/stdlib-release.md", "docs/stdlib-m9.md", "docs/stdlib-m9-measurements.json", "docs/stdlib-m10.md", "docs/stdlib-m10-measurements.json", "docs/language.md", "docs/stdlib-measurements.json",
+        "stdlib/unicode/*.txt", "docs/stdlib.md", "docs/stdlib-release.md", "docs/stdlib-m9.md", "docs/stdlib-m9-summary.json", "docs/stdlib-m10.md", "docs/stdlib-m10-summary.json", "docs/language.md", "docs/stdlib-summary.json",
         "examples/standard/**/*.jal", "examples/standard/*.jalproj",
         "examples/orders/**/*.jal", "examples/orders/*.jalproj",
         "tools/pack-stdlib.mjs", "tools/standard-*.mjs", "tools/graphemes.mjs",
@@ -169,7 +169,7 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--measurements", type=Path,
-                        default=ROOT / "docs/stdlib-m13-measurements.json",
+                        default=ROOT / "docs/stdlib-m13-summary.json",
                         help="pin the package and all 24 images to a measure-stdlib.py report")
     opts = parser.parse_args()
     subprocess.run(["node", "tools/pack-stdlib.mjs", "--check"], cwd=ROOT, check=True)

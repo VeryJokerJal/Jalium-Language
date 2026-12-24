@@ -96,7 +96,7 @@ R15 连续处理的各个对照中，Jalium 分别有 3 至 8 组领先。接近
 
 原有 256 组往返和连续流都计入管道传输。为观察计算部分，[独立测量](compute.py)把同一内层循环放大到 65,536 组。先把输入送到常驻子进程并等候就绪。计时从写入 1 字节触发信号前开始，到读完最后 16 字节结果为止。计时后再发送 1 字节，取回完整结果并逐字节核对。计时含触发、调度和短响应。表内每项用完整区间的中位数除以 256，单位为 **ns / 256 组**。它衡量批量吞吐，独立请求延迟见上表。
 
-| ARM64 | 关卡 | Jalium | bb9bb94 | C11 | C++20 | 手调 C11 | 手调 C++20 |
+| ARM64 | 关卡 | Jalium | 793ef29 | C11 | C++20 | 手调 C11 | 手调 C++20 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | macOS | R07 | 158.04 | 40,673.66 | 10,519.61 | 10,391.68 | 149.17 | 147.62 |
 | macOS | R08 | 54.53 | 3,588.22 | 1,403,041.02 | 1,408,131.59 | 61.69 | 68.60 |
@@ -119,7 +119,7 @@ R15 连续处理的各个对照中，Jalium 分别有 3 至 8 组领先。接近
 - 两个环境各测三关。每关六个程序，预热两轮、计时 30 轮，每轮轮换顺序，每六轮重新洗牌。每个位置各出现五次。各程序收到相同的运行时输入，合计 1,080 个计时样本。另测 144 次错误处理、截断、控制字节和二值行排序检查。没有移除慢样本。
 - [手调对照](optimized.h)由 C11 和 C++20 分别编译。R07 用 29 个比较器并行排序 16 行。R08 在进程启动时建立完整的 256 项结果表。R15 保留除零和溢出检查，每轮处理四对整数。两个普通对照分别以 C11 和 C++20 编译原始循环。
 - 本机 C 和 C++ 都用 `-O3 -pipe -mcpu=native`，另用 `-std=c11` 或 `-std=c++20 -fno-exceptions -fno-rtti`。macOS 链接用 `-Wl,-x`，Linux 用 `-s`。Jalium 两版都用发布模式。macOS 使用 Apple clang version 21.0.0 (clang-2100.5.3.3)，Linux 使用 gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 和 g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0。
-- [原始记录](compute.json.gz)含编译参数、二进制与源码摘要、随机种子、顺序、逐轮时间和输入输出摘要。此项独立记录，未并入单次 256 组的社区测试和[45 项验收](../retest.md)。
+- 原始记录（本地 `compute.json.gz`）含编译参数、二进制与源码摘要、随机种子、顺序、逐轮时间和输入输出摘要。此项独立记录，未并入单次 256 组的社区测试和[45 项验收](../retest.md)。
 
 ### 和最快实现逐轮比较
 
@@ -138,7 +138,7 @@ R15 连续处理的各个对照中，Jalium 分别有 3 至 8 组领先。接近
 
 ### 指令和栈空间
 
-用 [bb9bb94](https://github.com/VeryJokerJal/Jalium-Language/tree/bb9bb94b10fc7b4ad74cdfda07ef4539cc0e8ed4) 和本轮编译器分别编译完全相同的四份发布源码。下表列出旧版 → 本轮。R07、R08 和 R15 各处理 256 组输入，R15 双帧处理 512 对整数。栈峰值从入口栈指针算起。
+用 [793ef29](https://github.com/VeryJokerJal/Jalium-Language/tree/793ef29e05b045b1f6e34c1bd68f4d52ae43a981) 和本轮编译器分别编译完全相同的四份发布源码。下表列出旧版 → 本轮。R07、R08 和 R15 各处理 256 组输入，R15 双帧处理 512 对整数。栈峰值从入口栈指针算起。
 
 | Linux 目标 | 程序 | 文件字节 | 执行指令数 | 栈峰值字节 |
 | --- | --- | ---: | ---: | ---: |
@@ -160,11 +160,11 @@ R15 连续处理的各个对照中，Jalium 分别有 3 至 8 组领先。接近
 | ARM64 | 实现 | R15 墙钟 µs/批 | R15 用户态 µs/批 | 十进制输出 ms/批 | R15 字节 |
 | --- | --- | ---: | ---: | ---: | ---: |
 | macOS | Jalium | 1.570 | 0.336 | 0.605 | 16,676 |
-| macOS | bb9bb94 | 1.608 | 0.336 | 0.588 | 16,676 |
+| macOS | 793ef29 | 1.608 | 0.336 | 0.588 | 16,676 |
 | macOS | C11 | 1.590 | 0.349 | — | 33,552 |
 | macOS | 原样回传 | 1.572 | 0.214 | — | 16,676 |
 | Linux | Jalium | 2.986 | 0.343 | 0.330 | 524 |
-| Linux | bb9bb94 | 2.970 | 0.132 | 0.329 | 556 |
+| Linux | 793ef29 | 2.970 | 0.132 | 0.329 | 556 |
 | Linux | C11 | 3.024 | 0.239 | — | 67,496 |
 | Linux | Kaula | 2.963 | 0.237 | — | 78,464 |
 | Linux | 原样回传 | 2.964 | 0.140 | — | 420 |
@@ -201,7 +201,7 @@ R15 连续处理的各个对照中，Jalium 分别有 3 至 8 组领先。接近
 
 两个优化选项中，较快 C 版本的运行中位数与 Jalium 之比分别为 100,000 行 6.72 倍、1,000,000 行 43.66 倍。这项对照保持原始算法和 C 源码不变。另见[用编译期计算手工改写的 C++ 对照](../retest.md#每批-256-个单字节输入)。
 
-执行 `python3 -IB benchmarks/community/scale_c.py --check` 可复核[原始记录](scale-c11.json)和[规模样本](samples.json.gz)的编译器、源码、输入、答案、Jalium 成品与样本数量。在已自举的 Linux ARM64 工作区省略 `--check` 可使用 [GCC 对照脚本](scale_c.py)重测。
+执行 `python3 -IB benchmarks/community/scale_c.py --check` 可复核原始记录（本地 `scale-c11.json`）和规模样本（本地 `samples.json.gz`）的编译器、源码、输入、答案、Jalium 成品与样本数量。在已自举的 Linux ARM64 工作区省略 `--check` 可使用 [GCC 对照脚本](scale_c.py)重测。
 
 ## 复核
 
@@ -222,7 +222,7 @@ python3 -IB benchmarks/community/compute.py --check --replay --rebuild
 
 - [编译器回归](../../tests/community.mjs)比对 J0 和自托管编译器的输出，在 Wasm 和六个原生目标的指令模拟器中检查结果。包括十种定宽整型、借用、作用域、`defer`、增量编辑和失败路径。全套验证入口也运行这些检查。[命令行回归](../../tests/community-cli.mjs)调用 `jal check`、`jal run` 和 `jal build`，执行产物并检查构建失败时目录中没有多余文件。macOS 另验 `macos-system`。使用 PowerShell 7.6 时可运行 `node tests/community-powershell.mjs`。这组检查在 macOS 上使用本机编译器执行 PowerShell 入口和 J0 回退，逐字节对比 Windows x64 开发版和 ARM64 发布版的 PE 文件，核对 R16 退出 65 和已有目标保护。Windows 真机执行仍待验证。
 - [禁止写文件的测试](../../tests/readonly.py)对 17 个功能用例和五个动态程序在八个目标、两个模式下执行 352 次编译，其中包括 R16 预期拒绝。该脚本需要在 macOS 上预先安装编译器和它使用的八个示例程序。它检验的是预装工具链在禁止文件写入时能否工作。
-- [本轮原始样本](samples.json.gz)保存每次测量和摘要。复核会重算中位数和胜负，检查样本数、目标编译器哈希、测试与编译器源码指纹，并可重新生成规模源码和参考输出。加 `--replay-traffic` 可按种子重放进程诊断的输入生成器和参考计算，核对每轮输入输出摘要。摘要不覆盖未列入测试的程序。[上一轮归档](https://github.com/VeryJokerJal/Jalium-Language/blob/bb9bb94b10fc7b4ad74cdfda07ef4539cc0e8ed4/benchmarks/community/samples.json.gz)、[初次样本](baseline.json.gz)、[固定区间优化后样本](fixed-end.json.gz)、[逐行输出优化前样本](before-decimal.json.gz)、[多行排序与四位分组优化前样本](before-simd.json.gz)和[有限输入优化前样本](before-finite.json.gz)可用 `--archive` 单独查看，源码与本轮不同。
+- 本轮原始样本（本地 `samples.json.gz`）保存每次测量和摘要。复核会重算中位数和胜负，检查样本数、目标编译器哈希、测试与编译器源码指纹，并可重新生成规模源码和参考输出。加 `--replay-traffic` 可按种子重放进程诊断的输入生成器和参考计算，核对每轮输入输出摘要。摘要不覆盖未列入测试的程序。[上一轮归档](https://github.com/VeryJokerJal/Jalium-Language/blob/793ef29e05b045b1f6e34c1bd68f4d52ae43a981/benchmarks/community/samples.json.gz)、初次样本（本地 `baseline.json.gz`）、固定区间优化后样本（本地 `fixed-end.json.gz`）、逐行输出优化前样本（本地 `before-decimal.json.gz`）、多行排序与四位分组优化前样本（本地 `before-simd.json.gz`）和有限输入优化前样本（本地 `before-finite.json.gz`）可用 `--archive` 单独查看，源码与本轮不同。
 - [计时器](meter.c)在 macOS 使用 `posix_spawn`，在 Linux 使用和规模测试相同的 `fork/exec`。两边均用 `wait4` 读取子进程峰值。Linux 先前用 `posix_spawn` 时，极小程序和 `/bin/true` 都可能报约 1 MiB。不同启动方式测出的峰值和启动时间不可跨轮直接比较。常驻 RSS 在已有进程完成最后一批后读取，Linux 读 `smaps_rollup`，macOS 读 `ps`。它与进程峰值是不同指标。
 
 ### 重新计时
@@ -233,7 +233,7 @@ python3 -IB "$B/compare.py" --builds 5 --runs 101 --json
 python3 -IB "$B/compare.py" --dynamic --sessions 9 --builds 5 --runs 301 --stream-runs 51 --frames 64 --resident-rss --json
 python3 -IB "$B/compare.py" --dynamic --coalesce --sessions 9 --builds 5 --runs 301 --stream-runs 51 --frames 64 --resident-rss --json
 python3 -IB "$B/traffic.py" --sessions 11 --frames 8192 --decimal-frames 8 --json
-python3 -IB "$B/compute.py" --frames 256 --rounds 30 --previous /path/to/bb9bb94/jalc
+python3 -IB "$B/compute.py" --frames 256 --rounds 30 --previous /path/to/793ef29/jalc
 ```
 
 C11 关卡对照使用 `-O3 -pipe`、本机 CPU 选项，以及 Linux 的 `-s` 或 macOS 的 `-Wl,-x`。Jalium 使用 `bin/jalc` 直接输出最终文件，计入保存与设置执行权限。两者都从新进程启动。对照遵循相同算法和输入输出契约，允许编译器自行优化。没有穷举手写汇编、库替换和全部优化选项。

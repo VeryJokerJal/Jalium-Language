@@ -115,7 +115,7 @@ Rust 使用 `rustc -O`。C# 使用 .NET 10 NativeAOT，构建耗时包含原生�
 
 耗时和峰值内存分别取 3 次构建、35 次运行的中位数。运行包含启动、读写和退出。RSS 取单个进程的最高值，不累加并发进程。文件大小不含共享库。结论仅适用于本组负载。
 
-[测试方法与复测步骤](docs/native-scale.md) · [构建数据](docs/native-scale.jsonl) · [运行复测数据](docs/native-runtime.jsonl) · [测试源码](benchmarks/native_scale.py)
+[测试方法与复测步骤](docs/native-scale.md) · [构建汇总](docs/native-scale-summary.jsonl) · [运行复测汇总](docs/native-runtime-summary.jsonl) · [测试源码](benchmarks/native_scale.py)
 
 ## 大型项目构建性能
 
@@ -147,7 +147,7 @@ Rust 使用 `rustc -O`。C# 使用 .NET 10 NativeAOT，构建耗时包含原生�
 
 ![macOS ARM64 / Wasm · MiB · project 34.05 / 33.95 · objects 34.11 / 33.95 · proposals 32.50 / 32.34 · reels 38.48 / 38.66](docs/assets/rss-1m.svg)
 
-[命令行测量记录](docs/cpp.md#完整命令行) · [构建原始数据](docs/performance.json) · [百万行数据与复测命令](docs/validation.md#当前百万行压力测试)
+[命令行测量记录](docs/cpp.md#完整命令行) · [编译矩阵](docs/compile-matrix.jsonl) · [百万行数据与复测命令](docs/validation.md#当前百万行压力测试)
 
 ## 同一任务下的 Jalium 与 C++
 
@@ -165,7 +165,7 @@ Jalium 构建耗时分别少 **44% 和 16%**。Jalium 的计时包含生成结�
 
 计入管道读写后，C++ 在两项测试中的往返耗时中位数都更低。较小的差异会受系统调度影响，结论仅适用于这两类任务。
 
-[测试方法](docs/cpp.md) · [原始数据](docs/performance.json) · [平台验收记录](docs/stdlib-m17.md)
+[测试方法](docs/cpp.md) · [复测步骤](docs/cpp.md#复测) · [平台验收记录](docs/stdlib-m17.md)
 
 ## 继续阅读
 

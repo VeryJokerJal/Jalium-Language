@@ -4,9 +4,11 @@ These measurements cover standalone executables. For a shared library or an obje
 
 This benchmark measures a generated single-file arithmetic workload. It exercises parsing, optimization, code generation and native linking. It does not measure a production application with dependencies, assets, generic types, or a large module graph. The adjacent macOS benchmarks in the README use other workloads and compiler revisions.
 
+The repository includes medians, program hashes, fixed test inputs and charts. To check the six figures and README labels, run `python3 -IB benchmarks/native_scale_charts.py --summary-only`. The full `--check` option also compares every summary with the original local trial files. Restore those files before running the archival checks below.
+
 ## Runtime retest
 
-The build time and build RSS figures use the [original samples](native-scale.jsonl). Runtime, runtime RSS and executable size use the [retest](native-runtime.jsonl) on the same Linux ARM64 setup. The Linux ARM64 compiler SHA-256 for the retest is `0dc3f5fa0d720c3f1e61c5683a45c26cbdffb32e1755e2f4c31f7aaaf16d0c91`. The original compiler and binaries were rebuilt and verified against their archived hashes.
+The build time and build RSS figures use the [original build medians](native-scale-summary.jsonl). Runtime, runtime RSS and executable size use the [retest](native-runtime-summary.jsonl) on the same Linux ARM64 setup. The Linux ARM64 compiler SHA-256 for the retest is `0dc3f5fa0d720c3f1e61c5683a45c26cbdffb32e1755e2f4c31f7aaaf16d0c91`. The original compiler and binaries were rebuilt and verified against their archived hashes.
 
 All six programs and the old Jalium binary ran in rotating order. Each combination had one warm-up and 35 timed processes. Every output was checked against the reference. The charts use `fixed` (the original permutation). The `fresh` trials used a new batch of 256 pseudorandom bytes per round. For the million-line program, the new and old Jalium medians were 0.137 and 8.149 ms with fixed input, 0.145 and 8.413 ms with fresh input. Each sample stores elapsed milliseconds and peak RSS in bytes.
 
@@ -18,7 +20,7 @@ The [compiler](../compiler/self/54-scalar.jal) checks that each transformation i
 
 The following paired runs use the same source, earlier compiler, current compiler and [hand-written C++20 comparator](../benchmarks/scalar_table.cpp). C++ uses a compile-time table derived from the operations, unrolled output, `-O3`, LTO and the native CPU. On Linux it also uses a static entry point and direct system calls. On macOS it uses the standard process entry point and unbuffered POSIX I/O. The README uses generated C++ with `-O2`. Its measurements answer a different question.
 
-Each cell is the median time for **all 256 results** in 101 trials. The fixed permutation covers all possible bytes. The random trials use a new batch with replacement on each round. Products rotate and reverse order. The [Linux ARM64](scalar-comparison.jsonl) and [macOS ARM64](scalar-macos.jsonl) files include individual measurements. These runs are independent of the README series.
+Each cell is the median time for **all 256 results** in 101 trials. The fixed permutation covers all possible bytes. The random trials use a new batch with replacement on each round. Products rotate and reverse order. The Linux ARM64 (`scalar-comparison.jsonl`, local) and macOS ARM64 (`scalar-macos.jsonl`, local) files include individual measurements. These runs are independent of the README series.
 
 | Host | Lines | Input | Old process (ms) | Jalium process (ms) | C++ table process (ms) | Jalium open pipe (µs) | C++ table open pipe (µs) |
 | --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -54,7 +56,7 @@ After startup, 402 of the 404 million-line pairs and 173 of the 404 hundred-thou
 
 ## Independent six-language replay
 
-The [35-round replay](native-retest.jsonl) rotates all six generated executables and the original Jalium program. Response times below include the entire process. Each row covers 35 batches of 256 inputs. All figures are milliseconds. A ratio divides the generated C++ median by the Jalium median.
+The [35-round replay](native-retest-summary.jsonl) rotates all six generated executables and the original Jalium program. Response times below include the entire process. Each row covers 35 batches of 256 inputs. All figures are milliseconds. A ratio divides the generated C++ median by the Jalium median.
 
 | Lines | Batch | Jalium median | Jalium p95 | Old Jalium median | C++ median | Ratio |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -69,7 +71,7 @@ The current program finished first among the seven executables in 140 of 140 rou
 
 Run `python3 -IB benchmarks/native_scale_charts.py --batch` to regenerate just this plot. Each column has its own linear scale. The README charts retain their original samples.
 
-The [new seven-trial replay](native-scale-current.jsonl) uses the original [script](../benchmarks/native_scale.py) without changing a line of the generated programs. The two Linux Jalium executables match the 35-trial retest and the 101-trial comparison byte for byte. Each column below includes process launch, 256 inputs, decimal output and exit. Do not pool the three series. For example, the host can schedule newly launched processes quite differently across runs.
+The [new seven-trial replay](native-scale-current-summary.jsonl) uses the original [script](../benchmarks/native_scale.py) without changing a line of the generated programs. The two Linux Jalium executables match the 35-trial retest and the 101-trial comparison byte for byte. Each column below includes process launch, 256 inputs, decimal output and exit. Do not pool the three series. For example, the host can schedule newly launched processes quite differently across runs.
 
 | Program | 100,000 lines (ms) | 1,000,000 lines (ms) |
 | --- | ---: | ---: |
@@ -82,7 +84,7 @@ The [new seven-trial replay](native-scale-current.jsonl) uses the original [scri
 
 Median full release builds took 5.430 and 24.605 ms for Jalium. The largest observed build RSS of the three runs was 13.13 and 25.34 MiB. These programs have highly repetitive arithmetic. Other projects can cost more to compile.
 
-The [initial seven-trial run](native-scale.jsonl) measured 1.208167 and 7.371709 ms. The source, fixed input and expected output match this seven-trial replay. The ratios of the original and current process medians are 13.54× and 65.70×. In the 35-round fixed comparison with the old executable running on the same host in the same rotation, the corresponding ratios are 9.73× and 58.08×. Measurements from different runs are sensitive to scheduling. For example, generated C++ at 100,000 lines took 1.15175 ms in the seven-trial replay and 0.5515 ms in the 35-round replay.
+The [initial seven-trial run](native-scale-summary.jsonl) measured 1.208167 and 7.371709 ms. The source, fixed input and expected output match this seven-trial replay. The ratios of the original and current process medians are 13.54× and 65.70×. In the 35-round fixed comparison with the old executable running on the same host in the same rotation, the corresponding ratios are 9.73× and 58.08×. Measurements from different runs are sensitive to scheduling. For example, generated C++ at 100,000 lines took 1.15175 ms in the seven-trial replay and 0.5515 ms in the 35-round replay.
 
 The simulator trace below counts user instructions on Linux ARM64 for the fixed 256-byte batch in one successful read. The new path writes a batch and checks for EOF. It spends additional stack space on the input and decimal output. The image sizes include the result tables.
 
@@ -96,8 +98,8 @@ The simulator trace below counts user instructions on Linux ARM64 for the fixed 
 ## Original build environment
 
 - Apple M6 host, Docker Linux ARM64, Debian forky/sid, Linux 7.0.14-linuxkit, 8,124,256 KiB guest memory. Shared machine, no core pinning or cache flush.
-- Jalium [26ff1f4](https://github.com/VeryJokerJal/Jalium-Language/tree/26ff1f4), rebuilt from the checked-in seed with two self-hosting passes. Linux ARM64 compiler SHA-256 `aac0e8d77642c72507bc701652ef51bd91a0fb2f6098ea6d6ab491f5d7d8472f`.
-- GCC and G++ 16.2.0 (Debian 16.2.0-9), Go 1.27.5 linux/arm64. [Commands and samples](native-scale.jsonl) include source and binary hashes. The C and C++ programs deliberately use the same C-compatible source.
+- Jalium [26ff1f4, now 1b7e036](https://github.com/VeryJokerJal/Jalium-Language/tree/1b7e03645306cf4c9674117a609f74df72986f13), rebuilt from the checked-in seed with two self-hosting passes. Linux ARM64 compiler SHA-256 `aac0e8d77642c72507bc701652ef51bd91a0fb2f6098ea6d6ab491f5d7d8472f`.
+- GCC and G++ 16.2.0 (Debian 16.2.0-9), Go 1.27.5 linux/arm64. [Commands and medians](native-scale-summary.jsonl) include source and binary hashes. The C and C++ programs deliberately use the same C-compatible source.
 - Rust 1.99.1 with `rustc -O` and C# with .NET SDK 10.0.404, NativeAOT 10.0.15 and GCC as the linker driver. These two languages were measured later in the same container. The original four measurements are preserved.
 - C# uses a file-based `dotnet publish` with build servers disabled and the required runtime packs cached. The timer includes project evaluation, restore, managed compilation, native compilation and linking. The measured program runs directly without launching `dotnet`.
 

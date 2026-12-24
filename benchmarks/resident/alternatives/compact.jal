@@ -1,0 +1,101 @@
+// Optional macOS ARM64 policy. The main compiler's last-use proof,
+// grouping, difference calculation, projection and bounds guards stay
+// active. This callback only runs on committed last-use batches.
+armCompactAdvice() = {
+    // The 64-bit word at context+56 packs the next unclaimed MiB and
+    // the number of outstanding advisories. Both fields start at zero.
+    // X12, X13 preserve the callback inputs across the Darwin trap.
+    do word32(0xaa00_03ec); do word32(0xaa01_03ed);
+    do word32(0x9100_e00e); do word32(0xa942_2809); do word32(0x8b0a_012a);
+    do word32(0x9101_0007); do word32(0x9140_08e7); do word32(0x8b01_10e7);
+    // Limit advance relative to this job's true byte offset. An offset
+    // can belong to a follower or to a partial final job.
+    do word32(0xf940_00e7); do word32(0xcb09_00e7); do word32(0xd354_fce7);
+    do word32(0x9100_40e7); do word32(0xd280_002f); do word32(0xd360_7def);
+    // Up to three advisors, 8 MiB at a time, 16 MiB lookahead.
+    // If either limit is reached start computing straight away.
+    claim = position();
+    do word32(0xc85f_fdc5); do word32(0xd360_fca6); do word32(0x7100_0cdf);
+    busy = position(); do word32(0);
+    do word32(0x6b07_00bf);
+    ready = position(); do word32(0);
+    do word32(0x8b0f_00a6); do word32(0x9100_20c6); do word32(0xc808_fdc6);
+    do word32(0x3600_0008-(position()-claim)*8);
+    // Clamp to the mapped input. No read depends on successful advice.
+    do word32(0xd340_7ca5); do word32(0x8b05_5126); do word32(0x9160_00cb);
+    do word32(0xeb0a_017f); do word32(0x9a8b_814b); do word32(0xd2a0_0208);
+    do word32(0xeb0b_00df);
+    beyond = position(); do word32(0);
+    do word32(0xaa06_03e0); do word32(0xcb06_0161); do word32(0xd280_0970);
+    do word32(0xd280_0062); do word32(0xd400_1001);
+    release = position();
+    do image32(beyond,0x5400_0002+(release-beyond)*8);
+    do word32(0xc85f_fdc5); do word32(0xcb0f_00a5); do word32(0xc806_fdc5);
+    do word32(0x3600_0006-(position()-release)*8);
+    do word32(0x1400_0002);
+    do image32(busy,0x5400_0002+(position()-busy)*8);
+    do image32(ready,0x5400_0002+(position()-ready)*8);
+    do word32(0xd503_3f5f);
+    do word32(0xaa0c_03e0); word32(0xaa0d_03e1);
+}
+
+// Save the low halves of the callee-saved vector registers BEFORE the
+// private 64 KiB table. X29 still points at the original frame record.
+armCompactSave() = {
+    each i < 4 { do word32(0x6dbf_27e8+i*2050); }
+    0;
+}
+
+armCompactRestore() = {
+    // Finish projecting the still-live table before releasing it. D14
+    // and D15 are the first pair above the table.
+    do word32(0x9140_43ff);
+    each i < 4 { do word32(0x6cc1_3fee-i*2050); }
+    0;
+}
+
+armCompactRoutes() = {
+    site = position();
+    each i < 4 { do word32(0); }
+    each i < 4 { do word32(0x4f00_8410+i); }
+    each i < 4 { do word32(0x4f00_8408+i); }
+    site;
+}
+
+// A 64-byte block contributes at most once to each of 64 unsigned
+// halfword accumulators. A full 1 MiB job uses only 16,384 blocks.
+// Compare peers first. The leader's original bytes are still needed.
+armCompactMasks() = {
+    each i < 4 {
+        reg = { i < 2 => 16+i*2; 8+(i-2)*2; };
+        do word32(0x4e20_9814+i*33);
+        do word32(0x6eb4_1d80+i*65569);
+        do word32(0x0e34_3000+i*65536+reg*33);
+        do word32(0x4e34_3000+i*65536+(reg+1)*33);
+    }
+    0;
+}
+
+// Each zero byte goes to the temporary bin 160+lane. Real occurrences
+// of these values and carries remain valid. Compensate modulo 2^32
+// before the two panel projections and return the total to bin zero.
+armCompactUnbias() = {
+    do word32(0x910a_008a); do word32(0x4f00_0414);
+    each i < 8 {
+        reg = { i < 4 => 16+i; 8+(i-4); };
+        do word32(0xad40_0540);
+        do word32(0x2e60_3000+reg*65536); do word32(0x6e60_3021+reg*65536);
+        do word32(0x6e60_6814+reg*32); do word32(0xac81_0540);
+    }
+    do word32(0x4eb1_ba94); do word32(0x1e26_0280);
+    do word32(0xb940_0081); do word32(0x0b00_0021); word32(0xb900_0081);
+}
+
+armCompactLiterals(site) = {
+    each i < 4 {
+        pc = site+4*i;
+        do image32(pc,0x9c00_000c+i+(position()-pc)*8);
+        each j < 4 { do word32(0xa3a2_a1a0+(i*4+j)*0x0404_0404); }
+    }
+    0;
+}

@@ -83,6 +83,6 @@ node tests/stdlib-hosts.mjs
 python3 -IB tests/webkit.py
 ```
 
-WebKit 测试需要 macOS。六个原生目标分别交叉构建，并在指令模拟器中检查实际调用、错误码和结果。真机覆盖 macOS ARM64、本机系统脚本、Node 与 WebKit。其他原生目标尚未在对应操作系统的真机上运行。[测量记录](stdlib-m10-measurements.json)包含工具链与库包摘要。
+WebKit 测试需要 macOS。六个原生目标分别交叉构建，并在指令模拟器中检查实际调用、错误码和结果。真机覆盖 macOS ARM64、本机系统脚本、Node 与 WebKit。其他原生目标尚未在对应操作系统的真机上运行。[测量汇总](stdlib-m10-summary.json)包含工具链与库包摘要。
 
 维护原生指令模板时，可用 `python3 tools/host/encode.py --check` 核对两套编译器内嵌的指令与脚本。这个离线检查使用 Clang 汇编模板。自举与应用构建直接使用内嵌字节，不调用外部汇编器或链接器。

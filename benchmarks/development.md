@@ -1,6 +1,6 @@
 # 开发版处理 256 个整数
 
-同源程序从 [bb9bb94](https://github.com/VeryJokerJal/Jalium-Language/commit/bb9bb94b10fc7b4ad74cdfda07ef4539cc0e8ed4) 更新到本版后，开发版在 **12 / 12 组**的整批往返中位数更低，**12 / 12 组**的程序更小。八组 ARM64 测量的提速范围为 8.40 至 73.53 倍。Linux x64 使用同一台 Apple M6 上的转译环境，单列结果。
+同源程序从 [793ef29](https://github.com/VeryJokerJal/Jalium-Language/commit/793ef29e05b045b1f6e34c1bd68f4d52ae43a981) 更新到本版后，开发版在 **12 / 12 组**的整批往返中位数更低，**12 / 12 组**的程序更小。八组 ARM64 测量的提速范围为 8.40 至 73.53 倍。Linux x64 使用同一台 Apple M6 上的转译环境，单列结果。
 
 每个平台测两个工程规模，每个规模都有独立输入和依赖前一项结果的输入。下表按一整批的中位数判胜负。百倍目标比较同源开发版。与 C++ 比较时，每组都用该组最快的实测 C++ 候选。
 
@@ -141,7 +141,7 @@ Apple M6，12 个逻辑核心，16 GiB 内存。macOS 27.4 使用 `wait4` 的字
 | Linux ARM64 | `5861519e7f0c` | `61333b4cb115` | g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 |
 | Linux x64 转译 | `f0be849e5c9f` | `4cdd3c2ad510` | g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0 |
 
-C++ 同时测试逐步计算 `cpp`、预计算表 `cpp-table`、位平面 `cpp-planes` 和进位检查 `cpp-carry`。依赖版增加 `cpp-feedback`。对照程序与 Jalium 使用相同的输入输出协议，按每项最快的实测候选比较。所有候选的编译参数和摘要均保存在[原始数据](development.json.gz)中。下列参数对应三种环境。
+C++ 同时测试逐步计算 `cpp`、预计算表 `cpp-table`、位平面 `cpp-planes` 和进位检查 `cpp-carry`。依赖版增加 `cpp-feedback`。对照程序与 Jalium 使用相同的输入输出协议，按每项最快的实测候选比较。所有候选的编译参数和摘要均保存在原始数据（本地 `development.json.gz`）中。下列参数对应三种环境。
 
 - macOS ARM64 使用 `-std=c++20 -O3 -mcpu=native -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -nostdlib++ -Wl,-dead_strip -Wl,-x`。
 - Linux ARM64 使用 `-std=c++20 -O3 -mcpu=native -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables -fno-unwind-tables -s -Wl,--gc-sections`。
@@ -151,8 +151,8 @@ C++ 同时测试逐步计算 `cpp`、预计算表 `cpp-table`、位平面 `cpp-p
 
 ```sh
 python3 -IB benchmarks/development.py
-python3 -IB benchmarks/development.py --current --previous /path/to/bb9bb94/bin/hosts
-node benchmarks/development-steps.mjs --previous /path/to/bb9bb94/bin/jalc
+python3 -IB benchmarks/development.py --current --previous /path/to/793ef29/bin/hosts
+node benchmarks/development-steps.mjs --previous /path/to/793ef29/bin/jalc
 python3 -IB tests/score_benchmarks.py PairedDevelopment
 ```
 
@@ -161,7 +161,7 @@ python3 -IB tests/score_benchmarks.py PairedDevelopment
 ```sh
 python3 -IB tools/compare_dynamic.py --workload reels --lines 10000 --words 256 \
   --builds 5 --batches 35 --seed 20261224 --recover --isolate --raw \
-  --previous /path/to/bb9bb94/bin/jalc
+  --previous /path/to/793ef29/bin/jalc
 ```
 
 本次 `development.json.gz` 的 SHA-256 为 `b381febf77d6f814af771d8bf033e0cd12912476d8b653fb72ee133600f06434`。

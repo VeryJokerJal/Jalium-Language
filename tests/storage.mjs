@@ -27,7 +27,7 @@ const cases = [
   ["buffer a[1];buffer b[4];main={old=b;each i<4{each j<4{a[0]->old[j];}}0;}",0],
   ["buffer a[1];buffer b[4];main={a[0:le32];}",null],
   ["buffer a[1];buffer a[4];main=0;",null],
-  ["buffer a[67108864];buffer b[1];main=0;",null],
+  ["buffer a[1610612736];buffer b[1];main=0;",null],
   ["buffer a[65539];buffer b[16];main={b[12:le32]->42;b[12:le32];}",42],
   ["buffer a[2];buffer b[20];main={n=read into b[1..18];write from b[0..19];n;}",0],
   ["buffer a[66001];buffer b[4];buffer c[5];main={n=read into b[0..4];write from c[1..5];n;}",0],

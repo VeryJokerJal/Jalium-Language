@@ -1,0 +1,145 @@
+// Group adjacent ranges by their common multiple of 256 bytes.
+// Preserve the exact length in the first 256 bytes of each 1 MiB
+// interval. Otherwise a full job could share a tag with a file that
+// also has an extra short job. Equal keys imply identical job counts,
+// identical large/small classifications and identical rounded lengths.
+// W8 remembers the previous key. W5 counts followers modulo five.
+armHistogramDeltaRange() = {
+    do word32(0x4b0e_01e2); do word32(0x1218_5c41); do word32(0x7218_2c3f);
+    do word32(0x1a81_0042); do word32(0x6b08_005f); do word32(0x1a85_17e5);
+    do word32(0x7100_14bf); do word32(0x1a85_03e5); word32(0x2a02_03e8);
+}
+
+// Each job starts with W5 at +12. On discovering another follower,
+// tag the corresponding leader jobs with (followers << 16) | stride.
+// X13 points just past this range. No more than 2048 jobs can exist.
+// This directory is immutable by the time any callback can read it.
+armHistogramDeltaTag() = {
+    first = position(); do word32(0);
+    do word32(0xb940_0982); do word32(0x4b02_0222); do word32(0x1b02_08a1);
+    do word32(0xcb01_11a1); do word32(0x2a05_404f);
+    loop = position();
+    do word32(0xb900_0c2f); do word32(0x9100_4021); do word32(0x7100_0442);
+    do word32(0x5500_0001-(position()-loop)*8);
+    image32(first,0x3400_0005+(position()-first)*8);
+}
+
+// Only the large-job path participates. Short final jobs on every
+// member stay independent. Followers return immediately. Their output
+// and the leader's output are exclusively owned by the leader.
+// X19 is the first descriptor, X20 the output stride, X21 the peer
+// count, X22 the first input, X23 its result and X25 the descriptor
+// stride. Only X19..X26 must survive a call to the suffix kernel.
+armHistogramDeltaEnter() = {
+    do word32(0xb940_0c51);
+    solo = position(); do word32(0);
+    do word32(0x5310_7e25); do word32(0x3500_0045); do word32(0xd65f_03c0);
+    do word32(0xa9bb_7bfd); do word32(0x9100_03fd);
+    do word32(0xa901_53f3); do word32(0xa902_5bf5); do word32(0xa903_63f7);
+    do word32(0xa904_6bf9); do word32(0x2a05_03f5); do word32(0x1200_3e34);
+    do word32(0xaa02_03f3); do word32(0xd37c_ee99); do word32(0xd376_d694);
+    do word32(0xaa04_03f7); do word32(0xaa08_03f6); do word32(0x1218_5cc6);
+    // Allow a short burst of changes, then charge each changed byte
+    // and two extra units per changed peer block. Each 64-byte step
+    // earns two units. Dense differences trigger an early, exact exit.
+    do armLiteral(24,1024);
+    do word32(0x4f00_0400); do word32(0xaa04_03e1);
+    // V30 = two copies of 1,2,4,8,16,32,64,128. The full-run test
+    // uses V24..V28, so the mask must live outside those registers.
+    do armLiteral(26,0x0804_0201); do word32(0x1e27_035e); do word32(0x0f0c_57dd);
+    do word32(0x4e9d_3bde); do word32(0x4e08_07de);
+    clear = position();
+    do word32(0x8b14_0021); do word32(0xaa01_03e2); do armLiteral(0,16);
+    do word32(0xac81_0040); do word32(0xac81_0040);
+    do word32(0x7100_0400); do word32(0x54ff_ffa1);
+    do word32(0x7100_04a5); do word32(0x5500_0001-(position()-clear)*8);
+    image32(solo,0x3400_0011+(position()-solo)*8);
+}
+
+// X8 and V0..V3 still hold the leader's unmodified block. Compare
+// every byte before remapping any pair. For a changed byte a -> b,
+// add one to delta[b] and subtract one from delta[a] modulo 2^32.
+// The worker publishes only the exact, nonnegative reconstructed bins.
+armHistogramDeltaCompare(site) = {
+    do image32(site,0x3500_0011+(position()-site)*8);
+    do word32(0xaa13_03ea); do word32(0xcb16_0107);
+    do word32(0xaa04_03eb); do word32(0x2a15_03ec);
+    peer = position();
+    do word32(0x8b19_014a); do word32(0xf940_0140); do word32(0x8b07_0000);
+    do word32(0x8b14_016b); do word32(0xad40_6418); do word32(0xad41_6c1a);
+    each i < 4 { do word32(0x6e20_1f14+i*0x1_0021); }
+    do word32(0x4eb5_1e84); do word32(0x4eb7_1ec5); do word32(0x4ea5_1c84);
+    do word32(0x6e30_a884); do word32(0x1e26_0080);
+    different = position(); do word32(0);
+    nextPeer = position();
+    do word32(0x7100_058c); do word32(0x5500_0001-(position()-peer)*8);
+    // W6 already excludes the current 64 bytes. Zero it on exhaustion
+    // so the regular kernel still consumes this entire leader block.
+    do word32(0x3100_0b18); do word32(0x1a9f_c0c6);
+    do word32(0x1800_0000-(position()-site-4)/4);
+    do image32(different,0x3500_0000+(position()-different)*8);
+    // Spill only the changed block. Never reread either input.
+    do word32(0x5100_0b18); do word32(0xd102_03ff);
+    do word32(0xad00_07e0); do word32(0xad01_0fe2);
+    do word32(0xad02_67f8); do word32(0xad03_6ffa);
+    // CMTST, mask and pairwise sums turn the four XOR vectors into
+    // one bit per byte. Visit only the set bits, even on older ARM64.
+    each i < 4 {
+        do word32(0x4e34_8e94+i*0x1_0021); do word32(0x4e3e_1e94+i*33);
+    }
+    do word32(0x4e35_be94); do word32(0x4e37_bed6);
+    do word32(0x4e36_be94); do word32(0x4e34_be94);
+    do word32(0x9e66_028d); do word32(0x9101_03ee);
+    byte = position();
+    do word32(0xdac0_01a5); do word32(0xdac0_10a5);
+    do word32(0x3865_6be0); do word32(0x3865_69c1);
+    do word32(0xb860_7962); do word32(0xb861_7965);
+    do word32(0x5100_0442); do word32(0x1100_04a5);
+    do word32(0xb820_7962); do word32(0xb821_7965);
+    do word32(0x5100_0718); do word32(0xd100_05a0); do word32(0xea00_01ad);
+    do word32(0x5500_0001-(position()-byte)*8); do word32(0x9102_03ff);
+    word32(0x1800_0000-(position()-nextPeer)/4);
+}
+
+armHistogramDeltaMerge() = {
+    do armLiteral(2,32);
+    do word32(0xacc1_0400); do word32(0xad40_0c22);
+    do word32(0x4ea0_8442); do word32(0x4ea1_8463); do word32(0xac81_0c22);
+    do word32(0x7100_0442); word32(0x54ff_ff41);
+}
+
+// Add the leader's projected prefix once per peer. Subtract exactly
+// the consumed prefix X22 from each member's own descriptor length.
+armHistogramDeltaFinish(site,normal) = {
+    do image32(site,0x3500_0011+(position()-site)*8);
+    do word32(0xcb16_0116);
+    do word32(0xaa17_03ea); do word32(0x2a15_03eb);
+    publish = position();
+    do word32(0x8b14_014a); do word32(0xaa17_03e0); do word32(0xaa0a_03e1);
+    do armHistogramDeltaMerge();
+    do word32(0x7100_056b); do word32(0x5500_0001-(position()-publish)*8);
+    do word32(0xd110_03ff);
+    rest = position();
+    do word32(0xb940_0a78); do word32(0x6b16_0318);
+    empty = position(); do word32(0);
+    do word32(0xf940_0268); do word32(0x8b16_0108);
+    do word32(0x2a18_03e6); do word32(0x7104_00df);
+    small = position(); do word32(0);
+    // Re-enter the ordinary pair worker with a fresh temporary result.
+    // The tag is zero, so this call cannot recurse again.
+    do word32(0x9100_03e4); do armLiteral(17,0);
+    do word32(0x9800_0000-(position()-normal)/4);
+    do word32(0x9100_03e0); do word32(0xaa17_03e1);
+    do armHistogramDeltaMerge();
+    joined = position(); do word32(0);
+    do image32(small,0x5400_0003+(position()-small)*8);
+    do word32(0x3840_1500); do word32(0xb860_7ae1); do word32(0x1100_0421);
+    do word32(0xb820_7ae1); do word32(0x7100_04c6); do word32(0x54ff_ff61);
+    do image32(joined,0x1400_0000+(position()-joined)/4);
+    do image32(empty,0x5400_0000+(position()-empty)*8);
+    do word32(0x8b19_0273); do word32(0x8b14_02f7); do word32(0x7100_06b5);
+    do word32(0x5500_0002-(position()-rest)*8); do word32(0x9110_03ff);
+    do word32(0xa944_6bf9);
+    do word32(0xa943_63f7); do word32(0xa942_5bf5); do word32(0xa941_53f3);
+    do word32(0xa8c5_7bfd); word32(0xd65f_03c0);
+}

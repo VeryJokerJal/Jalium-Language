@@ -11,6 +11,8 @@
 module Layout {
     // A release-only native flag between Flow and DoubleFrame scratch.
     forwardCall = 24636;
+    // Native only. Reuse the parser's literal marker after parsing.
+    dispatchSlot = 8692;
     // One-shot C ABI builds. Kept outside the lexer and frame scratch.
     cAbi = 41220;
     cExport = 41221;
@@ -20,7 +22,11 @@ module Layout {
     // the image writer can reuse the base64 output window.
     shortNames = 61440;
     MiB = 1 << 20;
+    // The compiler's own arena and the generated program's fixed data
+    // have independent limits. Leave room for text and image offsets
+    // below the signed 32-bit displacements used by native targets.
     addressSpace = 64 * MiB;
+    dataLimit = 1536 * MiB;
     source = MiB;
     directoryA = 27 * MiB;
     directoryB = directoryA + MiB;
@@ -121,6 +127,7 @@ failRange() = { do location(); print "integer literal exceeds u32"; stop 65; }
 failTooLarge() = { do location(); print "compiler limit exceeded"; stop 65; }
 failMissing() = { do location(); print "expected main = ..."; stop 65; }
 failOutputForm() = { do location(); print "use write value or print value without call parentheses"; stop 65; }
+failReadFile() = { do location(); print "expected into after read file"; stop 65; }
 failReadOnce() = { do location(); print "expected into after read once"; stop 65; }
 failReadForm() = { do location(); print "use read without parentheses"; stop 65; }
 failNoname() = { do location(); print "identifier too long"; stop 65; }
@@ -340,7 +347,16 @@ bufferBase(key) = {
     mem[1280 + 16 * (key & 31):le32] + (key >> 8) * 4;
 }
 bufferSize(key) = {
-    (key & 255) == 32 => addressSpace + mem[8396:le32];
+    (key & 255) == 32 => {
+        // Text and private native scratch do not enlarge user arrays.
+        // Keep this stable between the sizing and emission passes.
+        extent = {
+            isRelease() and mem[1144:le32] == 0 and mem[1148:le32] != 0 => mem[1148:le32];
+            capacity();
+        };
+        bound = { extent > addressSpace + mem[8396:le32] or cAbiMode() => Layout.dataLimit; addressSpace; };
+        bound + mem[8396:le32];
+    }
     n = mem[1284 + 16 * (key & 31):le32];
     (key & 128) != 0 => n * stride(key & 31);
     n;
@@ -374,10 +390,10 @@ version(index) = {
 }
 addBuffer(id, size, type) = {
     kind(id) != 0 => failDuplicate();
-    size == 0 or size > addressSpace => failRange();
+    size == 0 or size > Layout.dataLimit => failRange();
     n = bufferCount();
     width = { type == 0 or type == 2 => 1; wordCount(type) * 4; };
-    n >= 32 or size > (addressSpace - capacity()) / width => failTooLarge();
+    n >= 32 or size > (Layout.dataLimit - capacity()) / width => failTooLarge();
     mem[1792 + 4 * n:le32] -> width;
     mem[id + 4:le32] -> 4;
     mem[id + 8:le32] -> n << 8;

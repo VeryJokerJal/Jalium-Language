@@ -48,6 +48,8 @@ import { verifyFrames } from "./frames.mjs"
 import { verifyMoves } from "./moves.mjs"
 import { verifyEquations } from "./equations.mjs"
 import { verifyByteSums } from "./byte-sums.mjs"
+import { verifyMemoryLoops } from "./memory-loops.mjs"
+import { verifyResident } from "./resident.mjs"
 import { verifyWordMaps } from "./word-maps.mjs"
 import { verifyStreams } from "./streams.mjs"
 import { verifyTransfers } from "./transfers.mjs"
@@ -373,6 +375,8 @@ verifyFrames({all,compile:directCompile,seedCompile,execute})
 verifyMoves({all,compile:directCompile,seedCompile,execute})
 verifyEquations({all,compile:directCompile,seedCompile,execute})
 verifyByteSums({all,compile:directCompile,seedCompile,execute})
+verifyMemoryLoops({all,compile:directCompile,seedCompile,execute})
+verifyResident({compile:directCompile,seedCompile})
 verifyWordMaps({all,compile:directCompile,seedCompile,execute})
 verifyStreams({all,compile:directCompile,seedCompile,execute})
 verifyTransfers({all,compile:directCompile,seedCompile,execute})

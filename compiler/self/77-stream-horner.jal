@@ -1,0 +1,72 @@
+// Horner's rule, h = h *% k +% a[i], or a local holding a[i].
+// An invariant true arm may supply the input. Its other arm stays
+// completely opaque and runs only in the untouched scalar loop.
+// This identity is exact only for wrapping integer operations.
+armStreamHorner(at,index,exit) = {
+    index < 2 or index > 127 or exit > here() or exit < at+65 or exit > at+760
+        or !scanOp(at,3,90,exit) or !scanOp(at,1,103,index-1) or !scanOp(exit-5,0,74,at)
+        or !scanOp(exit-10,0,65,256+index) or opcode(exit-15) != 115 => false;
+    first = at+20;
+    state = operand(exit-15);
+    temp = index+1;
+    plain = exit == first+45;
+    guardArm = exit > first+55;
+    sourceAt = { guardArm => first+10; first; };
+    p = { plain => first; exit-40; };
+    load = { plain => first+15; sourceAt; };
+    state == 0 or state >= index-1 or !scanOp(p,0,103,state)
+        or opcode(p+5) != 105 or !scanOp(p,2,42,0) or !scanOp(exit-20,0,43,0)
+        or !scanOp(load,0,103,index) or !memoryOwner(load+5)
+        or opcode(load+5) != 111 and opcode(load+5) != 108 => false;
+    !plain and (!scanOp(sourceAt,2,115,temp) or !scanOp(p,3,103,temp)) => false;
+    !plain and !guardArm and p != sourceAt+15 => false;
+    flag = operand(first);
+    guardArm and (p <= sourceAt+20 or flag == 0 or flag == state or flag >= index-1
+        or opcode(first) != 103 or !scanOp(first,1,90,sourceAt+20)
+        or !scanOp(sourceAt,3,74,p)) => false;
+    owner = operand(load+5);
+    bufferSize(owner) < 16 or automatic(owner) => false;
+    k = operand(p+5);
+    k2 = k*%k; k4 = k2*%k2; k8 = k4*%k4;
+    skip := 0;
+    when guardArm {
+        do armLocal(103,flag,0);
+        branchAt = position(); skip -> branchAt; do word32(0);
+    }
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do armCompareLimit(4,bufferSize(owner));
+    outside = position(); do word32(0);
+    do word32(0x7100_40bf);
+    short = position(); do word32(0);
+    do armStreamPointer(7,owner);
+    // Each lane accumulates a subsequence at distance 16. Put h
+    // in the final lane so its first contribution is h * k^16.
+    each i < 4 { do word32(0x4f00_0410+i); }
+    do armLocal(103,state,0); do word32(0x4e1c_1c13);
+    do armLiteral(0,k8*%k8); do word32(0x4e04_0c14);
+    batch = position();
+    do armStreamLoad(7,0,stride(owner)==1);
+    each j < 4 { do word32(0x4eb4_9e10+j*33); }
+    each j < 4 { do word32(0x4ea0_8610+j*65569); }
+    do armStreamNext(batch,16);
+    when !plain { do word32(0x0e1c_3c60); do armLocal(115,temp,0); }
+    // Combine pairs of vectors, then apply [k^3, k^2, k, 1].
+    do armLiteral(0,k4); do word32(0x4e04_0c15);
+    do armLiteral(0,k8); do word32(0x4e04_0c16);
+    do word32(0x4eb5_9611); do word32(0x4eb5_9653); do word32(0x4eb6_9633);
+    do armLiteral(0,k2*%k); do word32(0x4e04_0c17);
+    do armLiteral(0,k2); do word32(0x4e0c_1c17);
+    do armLiteral(0,k); do word32(0x4e14_1c17);
+    do armLiteral(0,1); do word32(0x4e1c_1c17);
+    do word32(0x4eb7_9e73); do word32(0x4eb1_ba60); do word32(0x1e26_0000);
+    do armLocal(115,state,0);
+    do word32(0x4b05_0083); do armLocal(115,index,3);
+    when guardArm { do image32(skip,0x3400_0000+(position()-skip)*8); }
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do setLabel(at,position());
+    true;
+}

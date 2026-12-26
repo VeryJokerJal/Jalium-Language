@@ -7,11 +7,20 @@ export function runArm(m) {
   // cannot represent arbitrary 64-bit payloads.
   const vectors=new Uint8Array(32*16)
   const lanes=new DataView(vectors.buffer),permute=new Uint8Array(16)
+  let fpcr=0
+  function floatLane(offset,size,value) {
+    if(Number.isNaN(value)&&(fpcr&0x02000000)) {
+      if(size===8)lanes.setBigUint64(offset,0x7ff8000000000000n,true)
+      else lanes.setUint32(offset,0x7fc00000,true)
+    } else if(size===8)lanes.setFloat64(offset,value,true)
+    else lanes.setFloat32(offset,value,true)
+  }
   function vector(load,reg,ptr,size) {
     const at=ptr-base,slot=reg*16
     if(at<0 || at+size>m.ram.length)throw Error("vector outside memory")
     if(load) {
       if(profile&&at>=profile.stack)profile.stackLoad+=size
+      else if(profile)profile.vectorLoadBytes=(profile.vectorLoadBytes??0)+size
       vectors.set(m.ram.subarray(at,at+size),slot)
       if(size<16)vectors.fill(0,slot+size,slot+16)
     } else {
@@ -108,6 +117,8 @@ export function runArm(m) {
     const dst=w&31, a=w>>>5&31, b=w>>>16&31, c=w>>>10&31
     const wide=w>=0x80000000, top=w>>>24, origin=pc
     if(profile) {
+      if(w===0xd53b4400)profile.floatRegions=(profile.floatRegions||0)+1
+      if(w===0x6eba87de)profile.replays=(profile.replays??0)+1
       profile.peak=Math.max(profile.peak,profile.entrySP-r[31])
       // MOV register aliases are ORR with the zero register or ADD #0
       // to/from SP. Count move-wide immediates separately.
@@ -117,7 +128,10 @@ export function runArm(m) {
       if((top&0xfc)===0x94 || top===0xd6 && (w>>>21&3)===1)profile.calls++
     }
     pc+=4
-    if((top&0xfc)===0x14 || (top&0xfc)===0x94) {
+    if(w===0xd53b4400)write(0,fpcr) // MRS X0, FPCR
+    else if(w===0xb2670001)write(1,read(0)|0x02000000)
+    else if(w===0xd51b4401||w===0xd51b4400)fpcr=read(dst)
+    else if((top&0xfc)===0x14 || (top&0xfc)===0x94) {
       if(wide)r[30]=pc
       pc=origin+((w<<6)>>4)
     } else if(top===0x54) {
@@ -132,14 +146,17 @@ export function runArm(m) {
     } else if((top&0x9f)===0x10 || (top&0x9f)===0x90) {
       const value=((w<<8)>>13)*4+(w>>>29&3)
       write(dst,wide?Math.floor(origin/4096)*4096+value*4096:origin+value)
-    } else if((w&0xffe0fc1f)>>>0===0xeb20401f) { // CMP Xn,Wm,UXTW
-      if(a===productReg){
-        const diff=fullProduct-BigInt(read(b)>>>0)
-        zero=diff===0n
-        carry=diff>=0n
+    } else if((w&0xffe07c1f)>>>0===0xeb20401f) { // CMP Xn,Wm,UXTW/SXTW
+      const extend=w&0x8000?read(b)|0:read(b)>>>0
+      if(a===productReg||(split&(1<<a))){
+        const left=a===productReg?fullProduct:readX(a)
+        const right=BigInt.asUintN(64,BigInt(extend))
+        const diff=BigInt.asIntN(64,left)-BigInt.asIntN(64,right)
+        zero=left===right
+        carry=left>=right
         negative=BigInt.asIntN(64,diff)<0n
-        overflow=fullProduct>=(1n<<63n)&&diff<(1n<<63n)
-      }else arithmetic(true,true,true,read(a),read(b)>>>0)
+        overflow=diff!==BigInt.asIntN(64,diff)
+      }else arithmetic(true,true,true,read(a),extend)
     } else if((w&0xfffffc00)>>>0===0xb3607c00) { // BFI Xd,Xn,#32,#32
       writeX(dst,(BigInt(read(a)>>>0)<<32n)|BigInt(read(dst)>>>0))
     } else if((w&0xfffffc00)>>>0===0xd360fc00) {
@@ -197,13 +214,17 @@ export function runArm(m) {
     } else if((w&0xffe08000)===0x13800000 && a===b) {
       const x=read(a),s=(w>>>10)&31
       write(dst,(x>>>s|x<<(32-s))>>>0)
-    } else if((w&0xffe0ffe0)>>>0===0x2a2003e0) { // MVN Wd, Wm
-      write(dst,~read(b)>>>0)
+    } else if((w&0xffe0ffe0)>>>0===0x2a2003e0 || (w&0xffe083e0)>>>0===0x2a6003e0) { // MVN Wd, Wm[, LSR #s]
+      write(dst,~(read(b)>>>c)>>>0)
     } else if((w&0xffc0fc00)>>>0===0x6a000000) { // ANDS or BICS, unshifted Wm
       const right=(w&0x00200000)?~read(b):read(b)
       const result=(read(a)&right)>>>0
       zero=result===0;negative=(result|0)<0;carry=false;overflow=false
       write(dst,result)
+    } else if((w&0xffe0fc00)===0x2a200000) { // ORN Wd, Wn, Wm
+      write(dst,(read(a)|~read(b))>>>0)
+    } else if((w&0xffe0fc00)===0x0a200000) { // BIC Wd, Wn, Wm
+      write(dst,(read(a)&~read(b))>>>0)
     } else if((top===0x0a||top===0x2a||top===0x4a) && !(w&0x00a08000)) {
       const right=(w&0x00400000)?read(b)>>>c:read(b)<<c
       write(dst,(top===0x4a?read(a)^right:top===0x2a?read(a)|right:read(a)&right)>>>0)
@@ -214,6 +235,7 @@ export function runArm(m) {
         if(split&(1<<b))writeX(dst,readX(b))
         else write(dst,right)
       }
+      else if(wide && (top&0x60)===0x20)writeX(dst,readX(a)|readX(b))
       else {
         const v=(top&0x40)?left^right:(top&0x20)?left|right:left&right
         write(dst,v>>>0)
@@ -321,15 +343,19 @@ export function runArm(m) {
       } else {
         negative=!!(w&8);zero=!!(w&4);carry=!!(w&2);overflow=!!(w&1)
       }
-    } else if((w&0xffe00c10)>>>0===0x7a400800) { // CCMP Wn, #imm5, #nzcv, cond
-      if(condition(w>>>12&15))arithmetic(false,true,true,read(a),b)
+    } else if((w&0xffe00410)>>>0===0x7a400000) { // CCMP Wn, Wm or #imm5, #nzcv, cond
+      if(condition(w>>>12&15))arithmetic(false,true,true,read(a),w&0x800 ? b : read(b))
       else {
         negative=!!(w&8);zero=!!(w&4);carry=!!(w&2);overflow=!!(w&1)
       }
     } else if((w&0x7fe00800)===0x1a800000) {
       const value=condition(w>>>12&15)?read(a):read(b)+(w>>>10&1)
       write(dst,wide?value:value>>>0)
-    } else if((w&0xffe0fc1f)>>>0===0xf8a05800) { // PRFM PLDL1KEEP, [Xn, Wm, UXTW #3]
+    } else if((w&0xffe0fc1f)>>>0===0xf8a04804) { // PRFM PLDL3KEEP, [Xn, Wm, UXTW]
+      const at=r[a]+(read(b)>>>0)-base
+      if(at<0||at>=m.ram.length)throw Error("prefetch outside image")
+      if(profile)profile.prefetches=(profile.prefetches??0)+1
+    } else if((w&0xffe0fc1b)>>>0===0xf8a05800) { // PRFM PLDL1KEEP/PLDL3KEEP, [Xn, Wm, UXTW #3]
       // Model only the address, never an actual load or register write.
       const at=r[a]+(read(b)>>>0)*8-base
       if(at<0||at+8>m.ram.length)throw Error("prefetch outside image")
@@ -387,11 +413,13 @@ export function runArm(m) {
       }
       memory(load,dst,ptr,size)
       if(next!==undefined)r[a]=next
-    } else if((top===0x3c || top===0xfc) && (w&0x00200400)===0x400) {
+    } else if((w&0xffa00c00)>>>0===0xfc000000) { // LDUR / STUR Dd, [Xn, #simm9]
+      vector(!!(w&0x00400000),dst,r[a]+((w<<11)>>23),8)
+    } else if((top===0x3c || top===0xfc || top===0xbc) && (w&0x00200400)===0x400) {
       const wideVector=!!(w&0x00800000)
       if(wideVector!==(top===0x3c))throw Error("unexpected SIMD width")
       const offset=(w<<11)>>23
-      vector(w&0x00400000,dst,r[a]+(w&0x800?offset:0),wideVector?16:8)
+      vector(w&0x00400000,dst,r[a]+(w&0x800?offset:0),wideVector?16:top===0xfc?8:4)
       r[a]+=offset
     } else if((w&0xffa07c00)===0x4c802000) { // LD1/ST1 two or four consecutive Q registers
       const count=w&0x8000?2:4
@@ -447,6 +475,9 @@ export function runArm(m) {
     } else if((w&0xfffffc00)===0x6e202800) { // UADDLP Vd.8H, Vn.16B
       for(let j=0;j<16;j+=2)
         lanes.setUint16(dst*16+j,vectors[a*16+j]+vectors[a*16+j+1],true)
+    } else if((w&0xfffffc00)===0x6e602800) { // UADDLP Vd.4S, Vn.8H
+      for(let j=0;j<16;j+=4)
+        lanes.setUint32(dst*16+j,lanes.getUint16(a*16+j,true)+lanes.getUint16(a*16+j+2,true),true)
     } else if((w&0xfffffc00)===0x6e206800) { // UADALP Vd.8H, Vn.16B
       for(let j=0;j<16;j+=2) {
         const pair=vectors[a*16+j]+vectors[a*16+j+1]
@@ -461,8 +492,13 @@ export function runArm(m) {
       const lo=lanes.getBigUint64(a*16,true),hi=lanes.getBigUint64(b*16,true)
       lanes.setBigUint64(dst*16,lo,true)
       lanes.setBigUint64(dst*16+8,hi,true)
-    } else if((w&0xffe0fc00)===0x4e801800) { // UZP1 Vd.4S selects even words
-      const src=[a*16,a*16+8,b*16,b*16+8].map(pos=>lanes.getUint32(pos,true))
+    } else if((w&0xffe0bc00)===0x4e803800) { // ZIP1 / ZIP2 .4S
+      const off=(w&0x4000)?8:0
+      const src=[a*16,b*16,a*16+4,b*16+4].map(pos=>lanes.getUint32(pos+off,true))
+      for(const [i,x] of src.entries())lanes.setUint32(dst*16+4*i,x,true)
+    } else if((w&0xffe0bc00)===0x4e801800) { // UZP1 / UZP2 .4S
+      const offset=w&0x4000?4:0
+      const src=[a*16,a*16+8,b*16,b*16+8].map(pos=>lanes.getUint32(pos+offset,true))
       for(const [i,x] of src.entries())lanes.setUint32(dst*16+4*i,x,true)
     } else if((w&0xffe0fc00)===0x6ea08c00||(w&0xffe0fc00)===0x6ea03c00||
               (w&0xffe0fc00)===0x6ea03400) { // CMEQ / CMHS / CMHI .4S
@@ -480,6 +516,75 @@ export function runArm(m) {
       lanes.setUint32(dst*16,value,true)
     } else if((w&0xffe0fc00)===0x4e601c00) { // BIC .16B
       for(let j=0;j<16;j++)vectors[16*dst+j]=vectors[16*a+j]&~vectors[16*b+j]
+    } else if((w&0xfffffc00)===0x4e080400) { // DUP Vd.2D, Vn.D[0]
+      const x=lanes.getBigUint64(a*16,true)
+      lanes.setBigUint64(dst*16,x,true)
+      lanes.setBigUint64(dst*16+8,x,true)
+    } else if((w&0xffbffc00)===0x6ea1f800) { // FSQRT .4S or .2D
+      const size=(w&0x400000)?8:4
+      for(let j=0;j<16;j+=size) {
+        const x=size===8?lanes.getFloat64(a*16+j,true):lanes.getFloat32(a*16+j,true)
+        floatLane(dst*16+j,size,Math.sqrt(x))
+      }
+    } else if((w&0xffbffc00)===0x6e30f800||(w&0xfffffc00)===0x7e70f800) {
+      // FMAXV across four singles or FMAXP across two doubles.
+      const size=(w&0x400000)?8:4
+      let max=-Infinity
+      for(let j=0;j<16;j+=size)max=Math.max(max,
+        size===8?lanes.getFloat64(a*16+j,true):lanes.getFloat32(a*16+j,true))
+      floatLane(dst*16,size,max)
+      vectors.fill(0,dst*16+size,dst*16+16)
+    } else if((w&0xff20fc00)===0x4e20f400) { // FMAX / FMIN, propagating NaNs
+      const size=(w&0x400000)?8:4
+      for(let j=0;j<16;j+=size) {
+        const x=size===8?lanes.getFloat64(a*16+j,true):lanes.getFloat32(a*16+j,true)
+        const y=size===8?lanes.getFloat64(b*16+j,true):lanes.getFloat32(b*16+j,true)
+        floatLane(dst*16+j,size,(w&0x800000?Math.min:Math.max)(x,y))
+      }
+    } else if((w&0x9ffffc00)===0x0f20a400) { // SXTL / UXTL and high halves, .2S to .2D
+      const from=a*16+(w>>>30&1)*8
+      const words=[from,from+4].map(p=>w&0x20000000?lanes.getUint32(p,true):lanes.getInt32(p,true))
+      for(let j=0;j<2;j++)lanes.setBigInt64(dst*16+j*8,BigInt(words[j]),true)
+    } else if((w&0xdfc0fc00)===0x4f40e400) { // SCVTF / UCVTF .2D with fractional bits
+      const scale=2**((w>>>16&63)-64)
+      for(let j=0;j<16;j+=8){
+        const p=a*16+j
+        const raw=w&0x20000000?lanes.getBigUint64(p,true):lanes.getBigInt64(p,true)
+        floatLane(dst*16+j,8,Number(raw)*scale)
+      }
+    } else if((w&0xdffffc00)===0x4ee0f800) { // FABS / FNEG .2D, preserve payloads
+      for(let j=0;j<16;j+=8){
+        const bits=lanes.getBigUint64(16*a+j,true)
+        lanes.setBigUint64(dst*16+j,w&0x20000000?bits^(1n<<63n):bits&((1n<<63n)-1n),true)
+      }
+    } else if((w&0xdfbffc00)===0x4e21d800) { // SCVTF / UCVTF .4S or .2D
+      const size=(w&0x400000)?8:4,unsigned=!!(w&0x20000000)
+      for(let j=0;j<16;j+=size) {
+        const p=a*16+j
+        const x=size===8?Number(unsigned?lanes.getBigUint64(p,true):lanes.getBigInt64(p,true)):
+          unsigned?lanes.getUint32(p,true):lanes.getInt32(p,true)
+        floatLane(dst*16+j,size,x)
+      }
+    } else if((w&0xdfbffc00)===0x4ea1b800) { // FCVTZS / FCVTZU .4S or .2D
+      const size=(w&0x400000)?8:4,unsigned=!!(w&0x20000000)
+      const bound=1n<<BigInt(size*8-(unsigned?0:1)),min=unsigned?0n:-bound
+      for(let j=0;j<16;j+=size) {
+        const x=size===8?lanes.getFloat64(a*16+j,true):lanes.getFloat32(a*16+j,true)
+        const z=Number.isNaN(x)?0n:x>=bound?bound-1n:x<=min?min:BigInt(Math.trunc(x))
+        if(size===8)lanes.setBigInt64(dst*16+j,z,true)
+        else lanes.setInt32(dst*16+j,Number(z),true)
+      }
+    } else if((w&0xffe0fc00)===0x4e20d400||(w&0xffe0fc00)===0x4ea0d400||
+              (w&0xffe0fc00)===0x6e20dc00||(w&0xffe0fc00)===0x6e20fc00||
+              (w&0xffe0fc00)===0x4e20e400||(w&0xffe0fc00)===0x6ea0e400) {
+      const op=w&0xffe0fc00
+      for(let j=0;j<16;j+=4) {
+        const x=lanes.getFloat32(a*16+j,true),y=lanes.getFloat32(b*16+j,true)
+        const z=op===0x4e20d400?x+y:op===0x4ea0d400?x-y:
+          op===0x6e20dc00?x*y:op===0x6e20fc00?x/y:op===0x4e20e400?x===y:x>y
+        if(typeof z==="boolean")lanes.setUint32(dst*16+j,z?0xffffffff:0,true)
+        else floatLane(dst*16+j,4,z)
+      }
     } else if((w&0xffe0fc00)===0x4e60d400||(w&0xffe0fc00)===0x4ee0d400||
               (w&0xffe0fc00)===0x6e60dc00||(w&0xffe0fc00)===0x6e60fc00||
               (w&0xffe0fc00)===0x4e60e400||(w&0xffe0fc00)===0x6e60e400||
@@ -491,8 +596,19 @@ export function runArm(m) {
           op===0x6e60dc00?x*y:op===0x6e60fc00?x/y:
           op===0x4e60e400?x===y:op===0x6e60e400?x>=y:x>y
         if(typeof z==="boolean")lanes.setBigUint64(dst*16+j,z?0xffffffffffffffffn:0n,true)
-        else lanes.setFloat64(dst*16+j,z,true)
+        else floatLane(dst*16+j,8,z)
       }
+    } else if((w&0xfffffc00)===0x0e612800 || (w&0xfffffc00)===0x0e212800) {
+      // XTN from words or halfwords. Source and destination can alias.
+      const width=w&0x00400000?2:1
+      permute.set(vectors.subarray(a*16,a*16+16))
+      vectors.fill(0,dst*16,dst*16+16)
+      for(let j=0;j<8;j+=width)
+        vectors.set(permute.subarray(j*2,j*2+width),dst*16+j)
+    } else if((w&0xfffffc00)===0x5e180400) { // DUP Dd, Vn.D[1]
+      const value=lanes.getBigUint64(a*16+8,true)
+      lanes.setBigUint64(dst*16,value,true)
+      lanes.setBigUint64(dst*16+8,0n,true)
     } else if((w&0xbffffc00)===0x2f08a400 || (w&0xbffffc00)===0x2f10a400) {
       // USHLL/USHLL2 widening one half of a byte or halfword vector.
       const from=a*16+((w>>>30&1)*8)
@@ -504,12 +620,27 @@ export function runArm(m) {
       }
     } else if((w&0xfffffc00)===0x4e040c00) { // DUP Vd.4S, Wn
       for(let j=0;j<16;j+=4)lanes.setUint32(dst*16+j,read(a),true)
+    } else if((w&0xffe7fc00)===0x4e040400) { // DUP Vd.4S, Vn.S[index]
+      const value=lanes.getUint32(16*a+4*((w>>>19)&3),true)
+      for(let j=0;j<16;j+=4)lanes.setUint32(16*dst+j,value,true)
+    } else if((w&0xffe0cc00)===0x6f200400 && (w&0x3000)) { // USRA, URSHR, URSRA .4S
+      const shift=32-((w>>>16)&31), bias=(w&0x2000)?2**(shift-1):0
+      for(let j=0;j<16;j+=4) {
+        const old=(w&0x1000)?lanes.getUint32(dst*16+j,true):0
+        const value=lanes.getUint32(a*16+j,true)+bias
+        lanes.setUint32(dst*16+j,old+Math.floor(value/2**shift),true)
+      }
     } else if((w&0xffe0fc00)===0x4f205400 || (w&0xffe0fc00)===0x6f200400) { // SHL / USHR Vd.4S
       const amount=(w>>>16)&31
       for(let j=0;j<16;j+=4) {
         const source=lanes.getUint32(a*16+j,true)
         const value=(w&0x20000000) ? (amount===0?0:source>>>(32-amount)) : source<<amount
         lanes.setUint32(dst*16+j,value,true)
+      }
+    } else if((w&0xffe0fc00)===0x4ea09400) { // MLA Vd.4S, Vn.4S, Vm.4S
+      for(let j=0;j<16;j+=4) {
+        const product=Math.imul(lanes.getUint32(a*16+j,true),lanes.getUint32(b*16+j,true))
+        lanes.setUint32(dst*16+j,lanes.getUint32(dst*16+j,true)+product,true)
       }
     } else if((w&0xffe0fc00)===0x4ea08400 || (w&0xffe0fc00)===0x6ea08400 ||
               (w&0xffe0fc00)===0x4ea09c00 || (w&0xffe0fc00)===0x4e201c00 ||
@@ -535,6 +666,9 @@ export function runArm(m) {
         const off=dst*16+j
         lanes.setBigUint64(off,lanes.getBigUint64(off,true)+BigInt(pair),true)
       }
+    } else if((w&0xffe0fc00)===0x4ea0bc00) { // ADDP .4S
+      const src=[a*16,a*16+8,b*16,b*16+8].map(p=>lanes.getUint32(p,true)+lanes.getUint32(p+4,true))
+      for(const [i,x] of src.entries())lanes.setUint32(dst*16+4*i,x,true)
     } else if((w&0xffe0fc00)===0x4e20bc00) { // ADDP Vd.16B, Vn.16B, Vm.16B
       // Read both sources before updating an overlapping destination.
       for(let i=0;i<16;i++){
@@ -551,8 +685,16 @@ export function runArm(m) {
       for(let j=0;j<16;j+=4)sum+=lanes.getUint32(a*16+j,true)
       vectors.fill(0,dst*16,dst*16+16)
       lanes.setBigUint64(dst*16,BigInt(sum),true)
+    } else if((w&0xffbffc00)>>>0===0x9e380000) { // FCVTZS Xd, Sn/Dn
+      const x=w&0x400000?lanes.getFloat64(a*16,true):lanes.getFloat32(a*16,true)
+      const bound=1n<<63n
+      writeX(dst,Number.isNaN(x)?0n:x>=2**63?bound-1n:x<=-(2**63)?-bound:BigInt(Math.trunc(x)))
     } else if((w&0xfffffc00)>>>0===0x9e660000) { // FMOV Xd, Dn
-      write(dst,Number(lanes.getBigUint64(a*16,true)))
+      writeX(dst,lanes.getBigUint64(a*16,true))
+    } else if((w&0xfffffc00)===0x4e31b800) { // ADDV Bd, Vn.16B
+      const sum=vectors.subarray(a*16,a*16+16).reduce((x,y)=>x+y,0)
+      vectors.fill(0,dst*16,dst*16+16)
+      vectors[dst*16]=sum
     } else if((w&0xfffffc00)===0x4eb1b800) { // ADDV Sd, Vn.4S
       let sum=0
       for(let j=0;j<16;j+=4)sum+=lanes.getUint32(a*16+j,true)
@@ -561,10 +703,16 @@ export function runArm(m) {
     } else if((w&0xfffffc00)===0x1e270000) { // FMOV Sd, Wn
       vectors.fill(0,dst*16,dst*16+16)
       lanes.setUint32(dst*16,read(a),true)
-    } else if((w&0xfffffc00)===0x4e0c1c00) { // INS Vd.S[1], Wn
-      lanes.setUint32(dst*16+4,read(a),true)
+    } else if((w&0xffe7fc00)===0x4e041c00) { // INS Vd.S[index], Wn
+      lanes.setUint32(dst*16+4*(w>>>19&3),read(a),true)
     } else if((w&0xffe7fc00)===0x0e043c00) { // UMOV Wd, Vn.S[index]
       write(dst,lanes.getUint32(a*16+4*(w>>>19&3),true))
+    } else if((w&0xffbe8000)===0x1e028000) { // SCVTF / UCVTF Sd or Dd, Wn, #fbits
+      const x=w&0x10000?read(a)>>>0:read(a)|0
+      const value=x*2**((w>>>10&63)-64)
+      vectors.fill(0,dst*16,dst*16+16)
+      if(w&0x400000)lanes.setFloat64(dst*16,value,true)
+      else lanes.setFloat32(dst*16,value,true)
     } else if(top===0x1e && (w&0x00a00000)===0x00200000) {
       const double=!!(w&0x400000), op=w&0xffa0fc00
       const value=i=>double?lanes.getFloat64(16*i,true):lanes.getFloat32(16*i,true)
@@ -573,12 +721,18 @@ export function runArm(m) {
         write(dst,lanes.getUint32(a*16,true))
         continue
       }
+      if(op===0x1e20c000 && b===0 && double) { // FABS Dd, Dn
+        const bits=lanes.getBigUint64(a*16,true)&0x7fffffffffffffffn
+        lanes.setBigUint64(dst*16,bits,true)
+        lanes.setBigUint64(dst*16+8,0n,true)
+        continue
+      }
       if(op===0x1e204000 && b===0 && double) { // FMOV Dd, Dn
         lanes.setBigUint64(dst*16,lanes.getBigUint64(a*16,true),true)
         lanes.setBigUint64(dst*16+8,0n,true)
         continue
       }
-      const conditional=(w&0xffe00c10)===0x1e600400 // FCCMP Dn, Dm, #nzcv, cond
+      const conditional=(w&0xffa00c10)===0x1e200400 // FCCMP Sn/Dn, Sm/Dm, #nzcv, cond
       if(conditional&&!condition(w>>>12&15)){
         negative=!!(w&8)
         zero=!!(w&4)
@@ -599,6 +753,7 @@ export function runArm(m) {
         const imm=w>>>13&255
         result=(imm&128?-1:1)*(1+(imm&15)/16)*2**((imm>>>4&3)+(imm&64?-3:1))
       }
+      else if(op===0x1e20c000&&b===1)result=Math.sqrt(x)
       else if(op===0x1e200800)result=x*y
       else if(op===0x1e201800)result=x/y
       else if(op===0x1e202800)result=x+y
@@ -613,8 +768,8 @@ export function runArm(m) {
       vector(true,dst,r[a]+read(b)*8,8)
     } else if((w&0xffc00000)>>>0===0xfd400000) { // LDR Dd,[Xn,#imm]
       vector(true,dst,r[a]+((w>>>10)&4095)*8,8)
-    } else if(top===0xac || top===0xad || top===0x6c || top===0x6d) {
-      const size=top&128?16:8
+    } else if(top===0xac || top===0xad || top===0x6c || top===0x6d || top===0x2c || top===0x2d) {
+      const size=top&128?16:top&64?8:4
       const off=((w<<10)>>25)*size, load=w&0x00400000
       const mode=w>>>23&3,addr=r[a]
       if(mode===0)throw Error("unexpected SIMD pair mode")
@@ -630,6 +785,8 @@ export function runArm(m) {
       memory(load,dst,ptr,width)
       memory(load,c,ptr+width,width)
       if(mode!==2)r[a]=addr+off
+    } else if(top===0x9c) { // LDR Qt, PC-relative signed imm19
+      vector(true,dst,origin+(((w<<8)>>13)*4),16)
     } else if(top===0x58) {
       memory(true,dst,origin+(((w<<8)>>13)*4),8)
     } else if(top===0xd6 && dst===0) {
@@ -762,6 +919,19 @@ export function runArm(m) {
       vectors.fill(((w>>>11)&224)|a,16*dst,16*dst+16)
     } else if((w&0xfffffc00)===0x4e1f0400) { // DUP Vd.16B, Vn.B[15]
       vectors.fill(vectors[a*16+15],dst*16,dst*16+16)
+    } else if((w&0xfffffc00)===0x6ea04800) { // CLZ .4S
+      for(let j=0;j<16;j+=4)
+        lanes.setUint32(dst*16+j,Math.clz32(lanes.getUint32(a*16+j,true)),true)
+    } else if((w&0xfffffc00)===0x6e605800) { // RBIT .16B
+      for(let j=0;j<16;j++) {
+        let x=vectors[a*16+j]
+        x=((x&0x55)<<1)|((x>>>1)&0x55)
+        x=((x&0x33)<<2)|((x>>>2)&0x33)
+        vectors[dst*16+j]=(x<<4)|(x>>>4)
+      }
+    } else if((w&0xfffffc00)===0x6e200800) { // REV32 .16B
+      for(let j=0;j<16;j+=4)
+        lanes.setUint32(dst*16+j,lanes.getUint32(a*16+j,false),true)
     } else if((w&0xfffffc00)===0x6e205800 || (w&0xfffffc00)===0x4e205800) { // NOT or CNT
       for(let j=0;j<16;j++){
         let x=vectors[16*a+j]
@@ -793,5 +963,6 @@ export function runArm(m) {
       lanes.setUint32(dst*16,sum,true)
     } else if(w!==0xd503201f)throw Error("unsupported ARM64 instruction "+w.toString(16))
   }
+  if(fpcr!==0)throw Error("unrestored FPCR")
   return steps
 }

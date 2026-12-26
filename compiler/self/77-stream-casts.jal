@@ -1,0 +1,19 @@
+// Round the integer once in the target precision. Scaling by 2^-s
+// is exact for the entire binary32/binary64 result range of an i32
+// or u32 conversion, including when the conversion itself rounds.
+// The fixed-point conversion encodes 1..32 fractional bits for Wn.
+armStreamCastScale(at,wide) = {
+    following(at) != 105 => 0;
+    wide == 1 and (operand(at+5) != 0 or following(at+5) != 105) => 0;
+    p = at+5+5*wide;
+    following(p) != 149 => 0;
+    value = operand(p);
+    exponent = { wide == 1 => value>>20; value>>23; };
+    significand = { wide == 1 => value&0xfffff; value&0x7fffff; };
+    significand != 0 => 0;
+    bias = { wide == 1 => 1023; 127; };
+    op = operand(p+5);
+    op == (wide<<8)+42 and exponent < bias and bias-exponent <= 32 => bias-exponent;
+    op == (wide<<8)+47 and exponent > bias and exponent-bias <= 32 => exponent-bias;
+    0;
+}

@@ -1,0 +1,1090 @@
+module Primes {
+    // Odd-only rank directory up to 16,777,215. All 6,542 primes
+    // below 65536 fit in _p. The last slot stores the built limit.
+    buffer _composite[262144]:u32;
+    buffer _base[262144]:u32;
+    buffer _leaf[557056]:u32;
+    buffer _small[131072]:u32;
+    buffer _segment[139264]:u32;
+    buffer _prefix[8192]:u32;
+    buffer _p[6543]:u32;
+    buffer _wheel[16171]:u32;
+    // 32 partial sieve words, the last uncached endpoint and its rank,
+    // the leaf warmup flag, visit count, 32 aligned page tags and
+    // the saturating count of scattered high requests.
+    buffer _state[69]:u32;
+
+    _sqrt(n) pure [x=1<<((33-u32.clz(n))/2)] = {
+        y = (x+n/x)/2;
+        y >= x => x;
+        next y;
+    }
+    _rank(x) noalloc = {
+        x < 2 => 0;
+        last = (x-%1)>>1;
+        x <= 65536 => _small[last];
+        block = last>>5;
+        bitsBelow = 0xffffffff >> ((~last)&31);
+        _base[block] +% u32.popcount((~_composite[block]) & bitsBelow);
+    }
+    _strike(first,stop,p) noalloc [j=first] = {
+        j > stop => 0;
+        _composite[j>>5] -> _composite[j>>5] | (1<<(j&31));
+        next j+%p;
+    }
+    _strikeRow(row,first,p,stop) noalloc [j=first] = {
+        j > stop => 0;
+        k = row+%(j>>5);
+        _leaf[k] -> _leaf[k] & (0xffffffff^(1<<(j&31)));
+        next j+%p;
+    }
+    // Only odd multipliers congruent to 1, 7, 11, 13, 17, 19, 23
+    // or 29 (mod 30) survive the tile. Their odd-index offsets are
+    // the set bits of 0x4b69. Sieve one stride per surviving residue.
+    _stripes(first,stop,p,row,leaf:bool) noalloc [mask=0x4b69] = {
+        mask == 0 => 0;
+        j = first+%p*%u32.ctz(mask);
+        when leaf { do _strikeRow(row,j,p*%15,stop); }
+        when !leaf { do _strike(j,stop,p*%15); }
+        next mask&(mask-%1);
+    }
+    // A 2310-period wheel is worthwhile for the longest strikes.
+    // The periodic tile still includes the small primes as multiples.
+    // Its first 36 words cover 1152 odds. Of 2305, 2307, 2309 only
+    // the last survives, so the final mask is 4.
+    _wide(start,stop,p) noalloc [part=0,mask=~_wheel[15016]] = {
+        mask == 0 => {
+            part == 36 => 0;
+            bits = { part == 35 => 4; ~_wheel[15017+%part]; };
+            next part+%1,bits;
+        }
+        j = start+%p*%((part<<5)+%u32.ctz(mask));
+        do _strike(j,stop,p*%1155);
+        next part,mask&(mask-%1);
+    }
+    // Four masks for the 105 odd residues modulo 210. Bit j is set
+    // exactly when 2*j+1 is coprime to 2, 3, 5 and 7.
+    _classes(start,stop,p) noalloc [part=0,mask=0x64b4cb61] = {
+        mask == 0 => {
+            part == 3 => 0;
+            bits = { part == 0 => 0x916d129a; part == 1 => 0xa65a4cb2; 0x10d; };
+            next part+1,bits;
+        }
+        j = start+%p*%((part<<5)+%u32.ctz(mask));
+        do _strike(j,stop,p*%105);
+        next part,mask&(mask-%1);
+    }
+    // Consecutive words advance by 32 mod p candidate slots. The
+    // overlapping shifts agree on every shared bit by periodicity.
+    _pattern(size) noalloc = {
+        a := 0x92492492; b := 0x08421084;
+        c := 0x81020408; d := 0x08010020;
+        each i < size {
+            _composite[i] -> a|b|c|d;
+            a -> (a>>2)|(a<<1);
+            b -> (b>>2)|(b<<3);
+            c -> (c>>4)|(c<<3);
+            d -> (d>>10)|(d<<1);
+        }
+        when size == 1155 {
+            each i < 1155 { _wheel[15016+i] -> _composite[i]; }
+        }
+        0;
+    }
+    _prepare(limit) noalloc = {
+        _p[6542] >= limit => 0;
+        blocks = (limit+1)>>6;
+        // The word pattern for 3, 5, 7 and 11 repeats after 1155
+        // blocks. Copy it before restoring the primes themselves.
+        tile = { blocks < 1024 => blocks; 1155; };
+        do _pattern(tile);
+        when blocks > tile {
+            each i in tile..blocks { _composite[i] -> _composite[i-tile]; }
+        }
+        _composite[0] -> (_composite[0] & 0xffff_ffd1) | 1;
+        wide = { blocks < 8192 => 0; blocks < 65536 => 31; 97; };
+        _p[0] -> 2;
+        _small[0] -> 1;
+        count := 1;
+        end = { limit < 65535 => blocks*32; 32768; };
+        stopAt = { limit < 65535 => end; (_sqrt(limit)+1)>>1; };
+        each i in 1..stopAt {
+            when (_composite[i>>5] & (1<<(i&31))) == 0 {
+                p = (i<<1)|1;
+                _p[count] -> p; count -> count+%1;
+                when p > 11 and p*%p <= limit {
+                    stop = limit>>1;
+                    // Short strikes amortise fewer residue classes.
+                    // Starting at multiplier 1 also marks the prime.
+                    // Restore that single bit before counting it.
+                    when p < wide {
+                        do _wide(p>>1,stop,p);
+                        _composite[i>>5] -> _composite[i>>5] & (0xffffffff^(1<<(i&31)));
+                    }
+                    when p >= wide and p < 2048 {
+                        start = ((p/210*%210+%1)*%p)>>1;
+                        do _classes(start,stop,p);
+                        when p < 210 {
+                            _composite[i>>5] -> _composite[i>>5] & (0xffffffff^(1<<(i&31)));
+                        }
+                    }
+                    when p >= 2048 {
+                        // Round the multiplier down within its period.
+                        // It stays above 1, so the prime itself survives.
+                        start = ((p/30*%30+%1)*%p)>>1;
+                        do _stripes(start,stop,p,0,false);
+                    }
+                }
+            }
+            _small[i] -> count;
+        }
+        // Store each candidate into the next free prime slot. A
+        // composite leaves that slot free for the next iteration.
+        // Full runs may use slot 6542 before restoring the limit.
+        each i in stopAt..end {
+            _p[count] -> (i<<1)|1;
+            count -> count+%1-%((_composite[i>>5]>>(i&31))&1);
+            _small[i] -> count;
+        }
+        total := 1;
+        each i < blocks {
+            _base[i] -> total;
+            total -> total +% u32.popcount(~_composite[i]);
+        }
+        _p[6542] -> limit;
+        0;
+    }
+    // Optional constant-time rank index for repeated queries. The
+    // regular count() path builds a smaller directory as needed.
+    prepare(through)? noalloc = {
+        through > 16777215 => fail 75;
+        do _prepare(through|63);
+        _p[6542];
+    }
+    // For repeated large queries, cache a bit per odd integer
+    // surviving each partial sieve. A prefix per 32 odds makes
+    // the count a single masked popcount. Rows 0..47 exclude
+    // the first 6..53 primes, including 2 via odd indexing.
+    // For j >= 32, floor(UINT32_MAX / (137 * 139)) < 262144.
+    // For j >= 42, the corresponding bound is 191 * 193 in the
+    // denominator and at most 131072 entries. Store only those rows.
+    _row(j) pure = {
+        j < 32 => (j-%6)<<13;
+        j >= 42 => 253952+%((j-%42)<<11);
+        212992+%((j-%32)<<12);
+    }
+    // Pack the small initial directory contiguously. The full
+    // directory instead uses the variable-width rows defined above.
+    _leaves(cap,stop) noalloc = {
+        tile = { cap < 1155 => cap; 1155; };
+        each j < tile { _leaf[j] -> ~_wheel[15016+j]; }
+        each j in 1155..cap { _leaf[j] -> _leaf[j-1155]; }
+        each i in 5..stop {
+            row = { cap == 8192 => _row(i+1); (i-%5)*%cap; };
+            words = { cap == 8192 => _row(i+2)-row; cap; };
+            when i >= 6 {
+                prior = { cap == 8192 => _row(i); row-%cap; };
+                each j < words { _leaf[row+%j] -> _leaf[prior+%j]; }
+            }
+            p = _p[i];
+            do _stripes(p>>1,(words<<5)-1,p,row,true);
+            total := 0;
+            each j < words {
+                _leaf[278528+%row+%j] -> total;
+                total -> total+%u32.popcount(_leaf[row+%j]);
+            }
+        }
+        0;
+    }
+    // Odd-prefix ranks of integers coprime to 2*3*5*7*11*13.
+    _tables(large:bool) noalloc = {
+        when _wheel[1] == 0 {
+            rank := 0;
+            each j in 1..15016 {
+                x = 2*j-1;
+                when (_wheel[15016+((j-1)>>5)]&(1<<((j-1)&31))) == 0 and x%13 != 0 {
+                    rank -> rank+1;
+                }
+                _wheel[j] -> rank;
+            }
+        }
+        when large and _state[34] != 0 and _p[6542] >= 262143 and _small[32768] == 0 {
+            rank := _small[32767];
+            each i in 32768..131072 {
+                rank -> rank+%1-%((_composite[i>>5]>>(i&31))&1);
+                _small[i] -> rank;
+            }
+        }
+        when large and _leaf[0] == 0 {
+            when _state[34] != 0 { do _leaves(8192,53); }
+            _state[34] -> 1;
+        }
+        0;
+    }
+    _start(x) noalloc = {
+        groups = x/30030;
+        groups*%5760 +% _wheel[((x-%(groups*%30030))+%1)>>1];
+    }
+    _sumRank(top,begin,end) noalloc = {
+        s := 0;
+        each j in begin..end { s -> s+%_small[((top/_p[j])-%1)>>1]; }
+        s;
+    }
+    // Only the first (full-width) rows are reachable from _expand.
+    _tail(n,stop) noalloc = {
+        sum := 0;
+        each k in 6..stop {
+            j = ((n/_p[k])-%1)>>1;
+            block = ((k-%6)<<13)+%(j>>5);
+            bits = _leaf[block] & (0xffffffff>>((~j)&31));
+            sum -> sum+%_leaf[block+%278528]+%u32.popcount(bits);
+        }
+        sum;
+    }
+    // Every frame satisfies n >= p[stop-1]^2, hence q >= p.
+    // Each partial count stays nonnegative and bounded by n.
+    // At each descent x shrinks by at least 17. Eight frames cover
+    // every u32 value and keep the call's effects local to this module.
+    _phi(x,s,compact:bool) noalloc [n=x,stop=s,i=6,total=_start(x),sp=0] = {
+        i >= stop => {
+            sp == 0 => total;
+            slot = sp-4;
+            next _state[slot],_state[slot+1],_state[slot+2],_state[slot+3]-%total,slot;
+        }
+        p = _p[i]; q = n/p;
+        q < p*%p => {
+            // The quotient decreases and p^2 increases. Every term
+            // left in this frame is pi(n/p[k])+1-k. Reduce the ranks
+            // as one run and subtract the arithmetic series once.
+            q <= 65536 and stop-%i >= 3 => {
+                tail = _sumRank(n,i,stop)-%(((stop-%i)*%(stop+%i-%3))>>1);
+                next n,stop,stop,total-%tail,sp;
+            }
+            rank = { q <= 65536 => _small[(q-%1)>>1]; _rank(q); };
+            next n,stop,i+%1,total-%(rank+%1-%i),sp;
+        }
+        compact and q <= 32768 and i < 22 => {
+            bit = (q-%1)>>1;
+            block = ((i-%6)*%512)+%(bit>>5);
+            bits = _leaf[block] & (0xffffffff>>((~bit)&31));
+            rank = _leaf[block+%278528]+%u32.popcount(bits);
+            next n,stop,i+%1,total-%rank,sp;
+        }
+        _state[sp] -> n; _state[sp+1] -> stop;
+        _state[sp+2] -> i+1; _state[sp+3] -> total;
+        next q,i,6,_start(q),sp+4;
+    }
+    _rankRow(q,begin,end,row) noalloc = {
+        sum := 0;
+        each i in begin..end {
+            bit = ((q/_p[i])-%1)>>1;
+            block = row+%(bit>>5);
+            low = _leaf[block] & (0xffffffff>>((~bit)&31));
+            sum -> sum+%_leaf[block+%278528]+%u32.popcount(low);
+        }
+        sum;
+    }
+    // r > 524288 implies p[i]*p[j] < 8192, i > j, hence j < 32.
+    // For j >= 8, r/17 <= UINT32_MAX/(29*23*17) < 524288.
+    // One more expansion suffices for all remaining terms.
+    _expand(q,begin,end,j) noalloc = {
+        total := 0;
+        each i in begin..end {
+            r = q/_p[i];
+            base = _start(r);
+            remove = { j == 6 => 0; j == 7 => _start(r/17); _tail(r,j); };
+            total -> total+%base-%remove;
+        }
+        total;
+    }
+    // Expand phi(n,a) twice and sum pairs (j,i) by j, keeping one
+    // directory row hot. For j >= 54 the quotient is at most
+    // UINT32_MAX/(257*263), below both 65536 and p[j]^2. Its
+    // contribution is exactly pi(quotient) + 1 - j.
+    _fastPhi(n,a) noalloc = {
+        total := _start(n);
+        // Beyond the fourth root, n/(p*q) < p^2 for q > p.
+        // Only 1 and the surviving primes contribute to the rank.
+        level = _small[(_sqrt(_sqrt(n))-1)>>1];
+        split = { a < level => a; level; };
+        each j in 6..split {
+            q = n/_p[j];
+            begin = j+%1;
+            cut = q/524289;
+            bound = { cut < _p[j] => begin; _small[(cut-%1)>>1]; };
+            end = { bound < a => bound; a; };
+            base = _start(q);
+            extra = { end == begin => 0; _expand(q,begin,end,j); };
+            rest = _rankRow(q,end,a,_row(j));
+            total -> total-%base+%extra+%rest;
+        }
+        each k in split..a {
+            q = n/_p[k];
+            base = _start(q);
+            rest = _sumRank(q,k+%1,a);
+            total -> total-%base+%rest-%((a-%k-%1)*%(k-%1));
+        }
+        total;
+    }
+    // For a given first prime, all second primes through sqrt(top)
+    // are admissible. The lower bound on the third is a series.
+    // As p increases, floor(sqrt(n/p)) cannot increase. After the
+    // first row, walk the short prime suffix instead of taking another
+    // integer square root. The guard proves the retained range contains p.
+    _three(n,a) noalloc [i=a,sum=0,prior=65536] = {
+        p = _p[i];
+        top = n/p;
+        p*%p > top => sum;
+        stop = {
+            prior == 65536 => _small[(_sqrt(top)-1)>>1];
+            shrink [v=prior] = {
+                last = _p[v-1];
+                last*%last <= top => v;
+                next v-1;
+            };
+            shrink;
+        };
+        skip = ((stop-%i)*%(stop+%i-%1))>>1;
+        next i+%1,sum+%_sumRank(top,i,stop)-%skip,stop;
+    }
+    _pairs(n,a,b) noalloc = {
+        cut = { _small[32768] != 0 => n/262145; n/65537; };
+        split = { cut < _p[a] => a; _small[(cut-1)>>1]; };
+        sum := 0;
+        each i in a..split {
+            bit = ((n/_p[i])-%1)>>1;
+            block = bit>>5;
+            low = (~_composite[block]) & (0xffffffff>>((~bit)&31));
+            sum -> sum+%_base[block]+%u32.popcount(low);
+        }
+        sum+%_sumRank(n,split,b)-%(((b-%a)*%(b+%a-%1))>>1);
+    }
+    // A retired leaf table can hold 128 more page pairs. Its first
+    // word remains zero until another leaf table or long sweep starts.
+    // Clear the tags on every transition back to the retired state.
+    _retire() noalloc = { each i < 129 { _leaf[i] -> 0; } 0; }
+    // Each surviving composite is a product of exactly two or three
+    // primes: the first unfiltered prime exceeds the fourth root.
+    _count(n) noalloc = {
+        n < 2 => 0;
+        n <= _p[6542] => _rank(n);
+        n <= 65535 => {
+            short = { n < 1024 => 1023; n < 8192 => 8191; 65535; };
+            do _prepare(short); _rank(n);
+        }
+        root = _sqrt(n);
+        fourth = _sqrt(root);
+        need = n/(fourth+1);
+        limit = {
+            need <= 65535 => 65535;
+            need <= 262143 => 262143;
+            need <= 1048575 => 1048575;
+            4194303;
+        };
+        do _prepare(limit);
+        n <= _p[6542] => _rank(n);
+        do _tables(n >= 16777216);
+        floor = n/_p[6542];
+        // Keep the cutoff below the cube root for large queries so
+        // q >= p in the transposed tail. Even UINT32_MAX^(2/3)
+        // is smaller than the largest automatic limit, 4194303.
+        // Trade triples for partial sieve work with a warm directory.
+        pivot = { _leaf[0] == 0 => 0; root < 4096 => root>>5; root>>6; };
+        minPrime = { floor > pivot => floor; pivot; };
+        cutoff = { minPrime > fourth => minPrime; fourth; };
+        rank = _small[(cutoff-1)>>1];
+        a = { rank < 6 => 6; rank; };
+        b = _small[(root-1)>>1];
+        // The first large limit needs only 16 rows of 512 words
+        // plus ranks. Retire its sentinel so the next large query
+        // expands the full table before using the transposed sums.
+        light = _leaf[0] == 0 and n >= 134217728;
+        when light { do _leaves(512,21); }
+        part = { light or _leaf[0] == 0 => _phi(n,a,light); _fastPhi(n,a); };
+        when light { do _retire(); }
+        total = part+a-1;
+        total-_pairs(n,a,b)-_three(n,a);
+    }
+    // Mark odd candidates by offset. Neither ceil(first/p)*p nor
+    // high+1 needs to be representable at the u32 upper bound.
+    _strikeRange(start,slots,p) noalloc [j=start] = {
+        j >= slots => j;
+        _segment[j>>5] -> _segment[j>>5] | (1<<(j&31));
+        next j+%p;
+    }
+    // In a window beyond every base prime, each odd multiple is
+    // composite. No lower bound at p*p is needed. Once 4p >= slots
+    // at most four marks suffice. The first bit is below p, including
+    // when the next multiple wraps at UINT32_MAX. The last bit is
+    // below 4p < 262144 and cannot reach the cached pages. Extra
+    // marks beyond the window are masked or overwritten by the tile.
+    _upTo1(first,high,begin) noalloc [i=begin] = {
+        i == 6542 => 0;
+        p = _p[i];
+        p*%p > high => 0;
+        odd = (((first-%1)/p)+%1)|1;
+        a = ((odd*%p)-%first)>>1;
+        _segment[a>>5] -> _segment[a>>5] | (1<<(a&31));
+        next i+%1;
+    }
+    _upTo2(first,high,slots,begin) noalloc [i=begin] = {
+        i == 6542 => 0;
+        p = _p[i];
+        p*%p > high => 0;
+        p >= slots => _upTo1(first,high,i);
+        odd = (((first-%1)/p)+%1)|1;
+        a = ((odd*%p)-%first)>>1;
+        _segment[a>>5] -> _segment[a>>5] | (1<<(a&31));
+        b = a+%p;
+        _segment[b>>5] -> _segment[b>>5] | (1<<(b&31));
+        next i+%1;
+    }
+    _upTo4(first,high,slots,begin) noalloc [i=begin] = {
+        i == 6542 => 0;
+        p = _p[i];
+        p*%p > high => 0;
+        p*%2 >= slots => _upTo2(first,high,slots,i);
+        odd = (((first-%1)/p)+%1)|1;
+        a = ((odd*%p)-%first)>>1;
+        _segment[a>>5] -> _segment[a>>5] | (1<<(a&31));
+        b = a+%p;
+        _segment[b>>5] -> _segment[b>>5] | (1<<(b&31));
+        c = a+%p*%2;
+        _segment[c>>5] -> _segment[c>>5] | (1<<(c&31));
+        when p*%3 < slots {
+            d = a+%p*%3;
+            _segment[d>>5] -> _segment[d>>5] | (1<<(d&31));
+        }
+        next i+%1;
+    }
+    _mark(first,high,slots) noalloc [i=5] = {
+        i == 6542 => 0;
+        p = _p[i];
+        p >= 512 and p*%4 >= slots and first >= 65536 => _upTo4(first,high,slots,i);
+        square = p*%p;
+        square > high => 0;
+        odd = { first <= square => p; (((first-%1)/p)+%1)|1; };
+        start = ((odd*%p)-%first)>>1;
+        p >= 512 => {
+            do _strikeRange(start,slots,p);
+            next i+%1;
+        }
+        // Skip odd multipliers divisible by three. The tile has
+        // already marked all of their products.
+        residue = odd%3;
+        a = { residue == 0 => start+%p; start; };
+        b = { residue == 2 => start+%p; start+%p*%2; };
+        do _strikeRange(a,slots,p*%3);
+        do _strikeRange(b,slots,p*%3);
+        next i+%1;
+    }
+    _tile(first,blocks) noalloc = {
+        // 758 is the inverse of 32 modulo 1155. Phase the same
+        // odd-composite pattern at any odd lower endpoint.
+        phase = (((first>>1)%1155)*758)%1155;
+        take = { blocks < 1155 => blocks; 1155; };
+        left = { take+phase <= 1155 => take; 1155-phase; };
+        each i < left { _segment[i] -> _wheel[15016+%phase+%i]; }
+        each i in left..take { _segment[i] -> _wheel[15016+%i-%left]; }
+        each i in take..blocks { _segment[i] -> _segment[i-1155]; }
+        when first <= 11 {
+            each i in 1..5 {
+                when _p[i] >= first {
+                    bit = (_p[i]-first)>>1;
+                    _segment[0] -> _segment[0] & (0xffffffff^(1<<bit));
+                }
+            }
+        }
+        0;
+    }
+    // A standalone segment only needs the base primes and the wheel.
+    // Regenerate with tools/prime-ranks.jal. The first 23460 bytes
+    // store one rank at the center of each 2^18 values from 2^24.
+    // Groups of 64 share a first difference and a slope. Three
+    // residuals use four base-92 digits. The last 5232 bytes encode
+    // five small prime gaps per four digits.
+    _ranks = "#$G<c]=@q;vSeaWng%d@^G;RM.,yS?c[ZZJqGGCiH`fYIX+c0P]:C.I$K)&J&[+}3]RZ&jt<6U&10Txd##U$4;<K#$+M#%_dEZuLuZ<A`K5kbJ|@gbRDWBOkR&F'TRv8jY\\-N(U4Kkij@ND2Bz88ICKGHM`aAXtW?o:38SA\\=/PG,i2+.>APCk}o#&t_+Yg#g(?zi;6RR;I+]-@yReI-d{JbU,Kzr#miOk@7=H%9Qlof9`%);#=AJqdE75>KEV'@F#jUCCX{#yxx=2^JDM[~#(+MFXt'{4i>^\\+wb0QQawM5]eB._heKp|Xc_NGG_cRiM1]8`YW2Rpb7F|WFHcal1&g@?48.7u46T%b/D$L|1aKM#)FK#)<gsX2_GuuhO[f[cSJ?uI6@R'-BkOuun.~a6ErT`1yvjA(q`CC,h)_|DT@FM/PoFhzvS+:=Z[mKli[=S-=hICCfR5m)#*Lk(X,gZ[8K7OtwJ#HxI|w.]QQ^HMd:;1cHDaO}_I}W.qJ<55Sx?3X]/6hy$0*q<g_#Ck~o%KRp?+oG9-m;;ovp1]:c#+[v9WYK[dw)[:0lKW*sZXJH8ZtPJw#v+,OESSQuF>GmDMpL03RBEWRtDv8(M(dMQ;Rd?Z:n>bjRKh]A'Myr%z9T=X+u#,j3.W?cA5XK3q/dI./B>bg99Z;LSfAp<|MBFt`n$Zd+>'h=M=knGY~.8,#b;mM46S&@:co:BJ+N;0vJ<x%i1IUP71dN#-wfHVwSS+t=<<&^L$zEUgm]M.}AN^aNT5WYRFs==I5,C|&nKSb^ZDNgR7.#6*SCAWl)/T4(S6rK@cva2fVNHv~=?0Z;#/(aVVb_?G~WDwn@CEABBv.l\\CRG<(i8<{NtGBQ2<%EZGpb*I@D-HN>BG}pT2*M?:RmjDOKD(W4a1Ja?5nTD8:|z6S3X#05,3VE+a9\\3>.$TC2BvVJ*`O>K0HQy&3MyYH7YUE,Vm7KI1a7b~PMO@@d%SH^8]@dK}@en_8b+;>+v`.mHC#0BwEkea#1@{dV-+A#`SG}}\\UhCw]KouV2?{@Pu@R[j<7'F2AZWbPp]UO2JKBb$W@+k#1^>uF'-:HnREI|K0Y*UE:}E'6}A{X,*w#2LHPUu;6i>H[:(`H7D<B=V$?\\p.E6@~^5_I#19A5:W`;5JeEYovL#v+:h||Qi5}<g=48Sc*=^w\\?pSh:Be5+:Y\\No}m#3WH~Us3M/2HKWv@EEx8OT2lJ_i[.V;A4n4i747>;m2W)L4Q?FR96bJ3_)N%FpV-#+U3;kz14)kWE>%n8=%5<MnTD`I0#4b,?UQkT\\S/@%i9R2S?ZrrEEGg?Ufj@/iNAM@xOMj@0=K$R0m~~RaGI_#9Li5uBM|,#=W3m<g*<itvGD[ud=\\-~Gn8B#5lG`UH'E\\0P4OoQBV,9#Rx4J78[BO4FPt7[N&7qG1tlEAh@7QXhTayMKfdQ:==ha^k;Q;@:JaKX')SW#'=&d'qu-x9M#6vB)UAKCX$4,m|FS+5&F7GFLM'6I\\LL%d/rY;_ROEg^54C`4.0wG/a-6a}8J6=vDJ(#O%G3;]Iq&oh44XM$=o0LHu[B#8$$|U)k@zhjPtl]-vUcZ^l'OXB%JvA5A6G^=d2fU?_wHc+LH\\`y^'w&@-(&SQPrQ<5c@>z>:wt-S'.4VI>C94a?KgbN#9-FYToS5f.0Uf,neu%Z8.;_S0g=Mkk.]x=__c,%QT*b\\nqERqseRL_\\B$LN6K=39q`W;_^dY9$pHA2MSsxK=\\J<V^#w#:6M`Txw2m{R>9pZ7I,Z?o6FUcg+Na@]L4TGJuxaBxzk=5+jT-1q>8V<*l}aO@'.F5\\V.~#~:){6PHrn]u1B)bLj7keu#;?>5Ta;`lSj<}0eOj<-X5HMBR8\\M-QzElqCI@70\\20~6zx#AqKP8n#pIZt-A]t'4jQe3JD,C%13AoAo=[kKOTbv2CV'#<Gt1TXwBwM$LHfK@{?2Qho&,Wn%YQw;TMR<W-OEAp^eWyxJJu~(h.#nS>zdTp;lcy-u6l8j,4~?R[dc=l-OE([:;4j}#=P=nT9;[>=<TyppYTjRfPfJb1$v:+$>Wi;b@Amz\\\\dM<,kXX#(|t=[M:kIPNcOUXpCp^\\sN@{;;^%/$R\\zQ#,QJG\\>]#>XIYTDGO@dG:~Q4;rA]Fc0P>>/4e<@lHd-F:VP]6*5<FsquQ+\\<W$DXB<%M4-w=6CGw;0X;Ekn?PI;ZCq($'Sa8Du^,#?`BnT9[T,h<\\1[`@h+KbwXUD|@dB;oKPP_xG^639uYD00*:EZD^dBs0Bw6+Q>bsD)}n5N=S:B3u?XHxDfm*@{T=H#u&#@h*NTB?H`*nFIs`B$pB?X^+L1#r?uXT>&W.B|0QGD)`4Oj\\;\\Y{%9xt$rat.,d\\bA+zB4qq3_}+2;$t>gNRFbAE4QP1#Ao]yT5K=1n24h,QBuC_C0j\\P#bh:`9S2W^UMT,2AAS1H_-a>uQ7Pnj<Rt-s@z2SDs+o=2]pFb9N5N/B;KB@)R){>`*$#Bw#/Sv_c`vkK0g$M2.:<{%mC\\2+\\D&xI@y^Yl>2\\\\r9G3heZJ?$R2H6Jdx6?Z<wBxx>:ALzC0^BI.~z]'C9#0QLJw:5#C~5bSpgIT7oQDJYFLWDU0:vgtoCWRq3>PT|@>qn?o@&kCl'M+<HG.7W<h}kY*MN6TQ~EjpUDdk&8Yl~EjaRSPqdG<+K#E)2PSkSH<ZO<>|l#.JndA@W=q}r:lZc<Tk^UWAc8f_k<8tK61d'B'{iMSI]D^H%<f|yH:9SX7d|GCTHP%qqJ_r|S?C}#F/|.SZO<kX|>}_^Kh(#]zJ?EB(|60q}^\\R)Sia-b-]XPg`5IqB/Vp'?PdR~;\\%1D'LDN`g5V]1x?IqFEF04_b|k\\quU#G6`8Sm{F^@aQ?@MB`VwH5Ax7:>$?CRnA.(g,B*FGf,T4(q8GUjG1tZA2?^IQ%kRKg>y91P:@=XB5cmm/K~pH422V[>a#H=8+Sp'@v&s>cc,8y`XIj2w-9X\\KSkF%?~F2+`/EV'S'7=`C5.q?AV.H^E[*|**<+jp?kwO4:L|#yULNZGl<OFE.=^?#ICX>SLWC2k<QT3Dg_%AJem*JLLMGI[@O{]K@~?j=5GJF^K4:SZ_mlU_<@}l:yqHYtHB_&f3NON9<%a?7a&vR-/GH)*]#JInISDw\\kRDI}2/e&<qbYIaa)ofG5qfKjt8F[BfJY0RGXJXH|M$ZIeHV6_$H9Z`Q~TgAD)sb/l2P`1VZUU(\\D5cGphE#KP$YSN?KBWm6g@J+??#Vl~Y=\\mvJ#D#-7G1@;*NFKk'/9pVK3[dVsDb0T)W$cSs-g*o&]DW)JV^([Qi\\Bd<A4#x-s1i#LUyJS:/&Ki:CJIE@u|HTGwYe#]2Jt7/Gkk8h@$RbG\\^S<N.@{h>6C^CBL=\\ex([>UmyI0hOMji45K^eJ$H.\\nHGP9SS#M[j=SO#1Ltm'9^i(p9;V-;./Jj+2'MH>Knh'%g''6)6*./aAX2[L2e8>7|j2VaD#'RtGgs*GjP{C|N$:`BIDpkZ;4lB#NaOJS8'I&s'A,HSN\\A3D>G2My2_?DqvUf:&99<oI0\\;HN1SGX;.L8Mt?5#>$$[$ar|w5c`RGDlP.14{2AY^Bb`ECXC%#Og*XS7c'&`u.EuMHNtAF4k@KA#66-2aFtJP=0{sDvY9@w=QL\\ZQ:+<J;I{FDw9|CXEV<j(oRZ'5@AOtMAzVDyEU:-p5#PlQjS('mE7\\MD@2PKi'Y<ZeU~5}Oj@q,T\\5]%/uX7n,P9e\\N]P(KBrl6CXO4[']O;v@:,4%)?hJH&FxMjZVEU;iPsf1#QquaS$w<;}cJI_xYuK'B(h,N9cj+}9^>)HF>;_VSP?gSUWf,6i36@(OFGa*#.jh=01(:~1_?s&{D$a}Ydlk>(G&K@<N#Rw,fRu+S}FEL<T'S,=9?s9CYIb]Y%u^X-.bV;EZI/G>H1No:|PN36IP];k1@*~n9apUIyo;Nrs[L_:/H:]aU(s96~3E#S|5IS('77y@GD</<RJeFbD1BOFSE{D-2gt);]Wc=HGr7^O*2Tp}5`F^=I8N(.1V0D@p3\\C83r~PJ7Nm+L?36:Q$:}m$#U%2IR{#e9~t@<^16RbH/NJE<8gQ;M}NIhIH;4Y-Ya8fHJsn(Fi4*jnC+:L48h[H;Y7#Mj?aCkI2Dy3?=sVh:?>&Hv_M#V**URj?_;AK9IlUE2~b@<;3fR%aT,;IB}jl[%.kCkQxZWZ3OXvLV2.>WJ3OP2{IS@XPJvvEE5(Y4[?UJNW)@Mz)Dw;(#W.umRf/p?OwM/a'QnUEP\\ExLK|}EI0CH@rVN3_4Y{yzL5nQLcWWL;uze8[[*}p#<AnA?HY>P2gtZ|?u5wAw9GmBWh|H#X3`\\RWsUf.LOkHEd~KodS$CWi^xcKJGd>XW[bqH9_TW.sfu#1SZF*lhGkr-Wh{>OnQq61=q<},JJ^VCDxU6[z(D?GL*#Y8<ORfon:;b777.NC;#(m[HCE_\\Fw`A>)ca-=R^5`au@7pP:C2^'U=y3up<=`\\cV_uX#/O14.n~A.PaU:(wB:lA_&{U#Z<m3Ra[9_]jCD9E;q`JDT-7>Pld@i6_6e%#3N/8%?w,>fT@8z.P2icgYid4,EoL:d.)@d6y/^i~EUuZX]_fC.[9bfm'#[A8dRKc`~dzUP|?;)%=O.@w#,89OA=B7aitRaUQJ#e3J\\pzJc-vsjf=[wPd4kszWUN*4Fh5H)FKMBzXMWB5Sc/dJRP`#\\ESIRfo9:D7G=kB:RA@6:,}C=vA5FxG)%6T>ya)G@+NGSQ9-\\Yx=3mW9I`=4g#P9H`fGdi@*AJO>*|A6z5UCmd|'e<R#]Ie{RLg/:^GNK9ZORXy8?wwfXs/L61@Q+jE+=gTCFTYB{@I=4l`H=NeO>o^>;?_\\1wFH$sn:ahn0n[F;4gM>J18l0ou#^Mo_RMk.rc9]b+aJIz=D#tOUfg~=4?tQPVBKE{C['iv(qIT^WO0Ue;NK.9p6+q5FM957_E3[xeDQC:_Uee>*C[%5t`L#_Q}TRCcIAax>>>YZ.%}24$aNL|>AI_9=IB~Kys)JxFIG1PJGBVjKfw]B'aFV[h>.B.BPL$/IE$n<+G.7Nyw?\\XDEC`O#`UurR@7FuR}IHbTO0>pKmemB:^~LT~>Lte?1zTQPtlJ:IBmh>fJP4A)@}Q+J`cOE0T^Kj(}.mV5R56oW}#tOjj08yN^#aYlTROsDc:iR3~,&tyc:V&tHJasDs'R@v4m4V5v<S-?9:-8+`U;Szhx#,<Y?CmAD:v*<PN)NpR88}.&2g+T8>:J-$,w#b]^MRGSF(F.9odQ?We7;/'{>fClCnPr1NC/6kg$$rE8MOarIZ/96+V_Nu[;;Kg?Cj=y*Hg,@xHaQ(4E/f709DI7CAL@#caF\\RB_FtOqCrJa)s3R8}h=ETig@f[[8m-v7qvWH9?i=G+OG23\\RC]=$WUk7mkWSO45,VP#3MFf2\\~J<,OT0sU=H1Mk#de'NR?3P;8VK&t,F2B:1(6k>x5s:>`&/i6e8>^'@$6tNq-QP\\wwJK3[/%-F:f];1$AS36g:,[G:MUI>>&qW>a>z5wd?#eh_~R3cGiw6WV.|LM,HBz>c3IQDQfVBh'-6X3U%8g0p[9@gGD?YN`/11<Um-~8GEDQ@>P=D;&\\G<P*n>X*}@Qs]<>fv#fl4{Q}[HLB^Hg`{>+OlJbvC]:/?F(&Z;$2dRKXwTF9@CFl1Ps`T;wE<Ha98X1-4L:[bE:(\\Nb|3E#I)Kx{xNF(HJ$6N#goVaR731_@LIBVyGW'$Ghc29YY_@_PcQ,~S(V?7iE',K\\N(0.q-9c~5:<-)XXqdD:;\\?4cTC?P2IEuv:fE(B8Bj#->L#hr{wR5+7;*>-LMH2SoO:U5g5`**CV&m'Ux88+SNT@Z9GU}1By?q(mN;5`jFIh..Ke4YLpu`AW6AN41c*|N:>OpLF%]g#iv<=R5K?C@qITE58;l_K3wY#'[-=ZQ>7E<sREy]<=L+-x#>2Q+U;pp[4d\\E71<92STJQ?=r;o<uC0It2@:|8z?1-_gn#jyRqR-+O|@VQy&dR2RpIO_Q4U7P6hV*H^i=$]PaX,'T-M(GC?[~S(LV0BGZ?.yJ9r%U+wu|4|f<K=Bb04G%2{66CBhP#k|_{R%k)8Np>)N)CnREA@bv*+}D8XG:-x&m@x-c@y>?7Z__Paa3<dm2&[Fx:$muN]Gs34Nh#{.6Q,)cRm~{@<>>Oh$*#m#^[Qcs0GreIo=$W5/MYf&s<AeT3%6WM^d.I+WcQn['YC`=AI99IFu%PwfuWAu{R_C+U1=}mG'\\JLz8gM~St>|2a<)@#n&`)R'3:a3K#=4f7^F46gRKCGk3/O&<0j%<6}1^CC_#)E_|A.L16)~91K6_73Og/d0bP8<f6UA4:SQ7?K%5(ml#=ofM#o)]ER#c@={:(0l{[_Jo@OQr-4OX;F9G\\+4(0l&o#v{=)crl>tr`MOK';ny/4T&o532TOy2`(%4E-#8aNF,UIP0BOu^9#p,M-QksIg9~BA.*Aq*jHtpgGZ|BHM.`F9qA3y2n]<]qM~EM$KGm.j-GcKo&GS$X@+BA0iZ+#-_[LIx9V[bQD<=LJx/h#q/:[QrONI0*Me-;L_x:Dc.@>&%FN8AX9VQgXXIB=0Jn76=+Lakv>|7j.Bc4:ylkJ9|,ZXmH7shxIT6%P2)M>'><Hboq#r2%xQu[)9uOIP4f'shG@&%`>;9Y<>oL6AaRSbZnX-R7''Pj#z9m0@H4:+=s<x3vO=NV.i8h@;Ry*A\\m5XSQ[\\+)AiG,#s4_0QV?V&rR?MEpMls8@ct^T`0HS-n?RKL5G~rsmGFYA9UnQjpKMWGbPaXY5I1$j3aY:B9qYPMnB$Tr?]i^Ht?5SQpD#t7>RQksB|1]>d}#Lqa-F8`CM~kkN6(>Yud|Q&`;Em'a33L`U~K<#)^/U`W*J8h-?NBm>9t.<SDD)P<,1a\\:@e/>]br$#u9x>Q_cAp;01$x-Nx_4HI>tR;TbW&R?Z6G$MzkqG-:~aFZiQ-0DF')66d0I0\\_rQyu=Cn9ALqPG>}xmUdA[Y*1rU?m>#v<MEQ:ncQ%dG'glkd#{Bk,(UVm/A^%S^[p;PNzbd34wL<sKGtreg92~hUl>CEs(R7a$I3m.T`,HX''^EEN{GrQMVe_5#w>tjQV_KF1`B/_EKYwfU;Gm>vC9F$Q9Wi#:_v+vIgrx>~&S:CzXVILT-&=?@xhVeGv1i8YNN&niD;>C4fjJZ>#UH=T>#xA9pQN?JtdaT4:PJf'u*pAHB{e.I,K{Du&-@4{>RP(YUlF(4XWrd<*GGEKoC5'^av3BN*H?>@RU>a644-pwUhd.o^|v#yC\\mQD7V[cHw>\\rl?hF96:-T[jlBC=yd4'|\\GB~Yf`NU']']}$<N]a{EnO>k8;KSDWJR#s5X:{]Y&:N>i:rOjj4JRfJ#zE{HQTwIiL02HI?#.TCMD6z5L3\\UbX'R3?0H7),JN%$:xRb1+(#?2;VBrlC8~=GHw#VPrBD5M:^Q|W6?G~Q:bTlQx)-#{H0BQ[3LbFA4<Qo0-[(=Fpy:U_;E/kq>S`]@NL-Nu6}A0?S-Kb+9G*7,-l:U$4%=XXv97Z`3\\}o=[c'LLhVMS%xXT9H#|J@mQM{71JqBuKv:-<(?lS1BcPN6RZ_@<9wPYYmACQ<Lt+:#/)[F$r&@v6LB'rhF(a48'?%Q<]CUed]fz\\RJ'aUC]G$#}LGAQ;sX[)%[dMhP8UgDuq^N:-TQBAd]UKCG3M0#/=?FLe`T97]NM{S_wTzGEyNW.7<IV+(S*E8R7YBSeptJrqSPy$~#~NNNQD7,W{9V0>X[%n%B>X3PbqLY$=|ByhoN\\3JHx^uDP3pCH/*:.a+=sRpLr\\1;o{z5`jP8~]aFK%6M.6qV?evG|2u$#PL:QG#,b-h8+*1KTS_Vt1FXXEm&8]28Df-O-s>Q$\\;J[[7I,t\\Zfc]F&DnHur`JL:NRucrBuxC>BMU<TByLx1&8=K<$$RK^Q5;;r9AOH#s<ifZN^W{Unk{Snzz6B<9@|a[EYB^O.ZBKFu4ZDJ5Of^~M-dn>fhIcMpvT6.JcX\\n6CCwH{3QVLu;$%TAsQCS\\C\\a>i[16~VqG/NBV+G_[Np(K*^PDxbDBf0J2~fz>*Z)9t@D9LqvS~cl<}^5EAh^+(m0*67e^0yBCjbYM~@C$&V=IQE;AV<Q?^,`Q{:A,1{FRJ::Ii^T=3&.@gKb9GV/K>piNnqM0Ca]EC.4F6WnYN1$Pa96J55rBtqF9_>)P_dJ#$x_$'X+yQ4wN6YpIZ}l:DGQ@-'mJplCFQ51B{@}JN.tg]LTC[r[?u#Cor'iG1'lNGfV;#3_RvkQ)~lEIC-mIl#*4q$QOViB$(Yq/Q0gKY|x^l+'AGsR[~A+MTyZ#*%SBT#D<~%4Imo0:zF~R]nXJ'_~SBUd`~N8@<K|Ml)Wd[jlDwJ6=FRgJOPGV]5Q$)[TtQ@g<l?BX0guDxb7I6BiI-X*@9[<@#|o<OmH6iU6RHY&9Hw+@:]F<SugH7(ZBxwUEe^N4FDU2j'*4Ap4Y|9=4B+S$*]:9QBo.Sut3H<_5bAP8vCsDwQ[-[dBPm,ZGPj2KEj@-HtK6U{m7LSrDPI[BLFr0?|02,D#5`<F0mD^EG8qG-:V?%mi$+^l1Q:/24\\9B*vv1u3gSSut'>2CBy)$6{a$Q.{sJ`.(:P#`<xJHNs2mNoEJKY/mFKbC@>L_:R`B6UfX7&,wB%M>>(%P$,`GMQ;35DF?L%tbB=|K))8)Il}<;]7G/fnPBv*>:(UQA>kb7Ee1LuiuF%4c:?Kt4n3&36pPM>wb4C?R?Y|JBIvU7qYj$-au,Q4WO%4xISodSUzG8hw_<>E37MwQ$#};S:uGAX%ECWu?LHToX{v]Fex_V^=VG~IMH`'e.VCPK@s,404a;9f4Bc8L$.cCtQ@g8hD/@+AI+%.pL66D4hA]>M:%4AOQC?]CB'ED.VU~72Kt@eju?X7$=Wur#)xH0h)GGVcJQc;[;mdF<&';HFg]$/dp=Q2oAhkkK@e8KT[z1:L~:,Rb;qf<Df4h9^#tEUd3:xv\\+g%(7]uG-(7g4X3$#g1}DMgFEkS:Kfj9Dzpr#$EUG~%T$0f0lQ-{4Vt*KH`$Gj:cN7jy0/TSGme\\38~qC-,^2BXNG@EvK1J?#/<W6fpZ@<QIIDOJ7kj-6+7*0WkuDOPnX}B%[ss'$1gOxP{cNQesmE{$L^lhL_C8OX|*\\B&=HNC]`4=*SB]=p;KqHc|=[g@>bW[mZb070p%8JJymX1:#@){d*t4}LtfFEX6M$2hnUQ1+:fV??6\\]K,3$4}R_'l+l52*UON|y>`0F74l`9nXJ=/zl=m+3H`tNA6OWV0YoEl$OJ]Ds7^*#AJv(S(tFDu#D$3j,mQ2O4,6u?CAn=mzu8Q`G:?5H7s*$P%)Q:f)q;ImS6j[BB9/cB_z7\\+JKH9%g/_9e3]k+369s*T)K3&68;bj:3\\xJ$4k>dP}k^-hoQTqeNWV3aMIg(HK^K?+iZ1Yl8V3h<Qt:L#<JH8sUD$v6P$AYF&<s:VU-6WK}LM|DAJMd4@5G;[K4@yF{$5lK0Pvo]f2a,[L_JKe2,2tB=r9$aaB*Nu@~ApI?N#41dVQ1#/e)K|o&nyS:gqR#-{]n1#2CN7?/B{*lTt9KG?Qaf=-+$6mWOQ,W<v3g2AuQ>;T~#*sn=Um7LHb6I'fcT..8Q+zp8(f(.R&6<TY},lu.K~&s@$?j36~O9WNO5LRTLO-F8@Y~5G/M$7n^?Q%;G.u8Cs^&Yux)1rkQ.Dg&KG/*KViBM<F(B:;'1\\0b(mHkM=c(7sQ:2Fb;Rq*i<{RY7t,dV]yV?FWp0}9[H9EH$8of[Py;Bw:wP#0z`]7W@x8.;Nec:)jID(<4;1%H7LWj`+LqIV`MSwZ%<_F6IZb/><+/?2{D<SMa[br#J4\\[KkZS/{fa$9phIPwS6lsWKS},8eXaRnX[Sy(vH7y~=lQqF:<:CSxn*]gI>cQbCUv0U:HB?DbJIC~PHf/c6+7fDp9lH%@FACt)Raxy$:qabQ#S:)|=<7`%8|dz>O)+6gcg3&s1IE:[7E9b=ma#IR5z5M(y8(&37ttQ0,goIP'U<?GcAZ8D;oJSO@?=4fna3_l($;r\\^Psc,}@@Gle^:PzCM?LT$vTcEgQKQ+At<xL1P5o@VlV;+Ou4<Mk-Jb\\oJy%.>P0fD{&)EX~=:zv*Y`fFM~h\\J]gk$<sL#Pl'J#myYggTWuZ|94sQ8|[@]{P8(G$ZB;}.Oxp.Y)in4@LAR-/V;4'I^mCX9v>>(^{'/wAM77{eRF5$>PpQB|P^$=t=qPi{=FgF9Lka=ws%6B:N8kvGh(mgQ;l_U(<HLpz|.iBuM}whLk$RJ+(eJaf}DvWrF^O<B,J}K,W<M|y{LD*qQT2>$>u'=PkcB'S9EG6:9=_+HvUaM.C^OD4,HKcm+H8kNMi5?BH|Dwi#C61x-A|^B9mx3_'8`k:P5H~bRp5qJ`l[L5i$Bv3_$?unBPkcJP%+E.=\\Rq]>VF?]F_yK@c3d:>c3,IZJQ%6YL`HU<9B5UeB~KBsi6l9KHvc4PBBtIW#4M(t~X[Z<jcs<=q+k$@vQpPnoGW#@D(<@D#VdXk4N[d&a<L?eB9dta5TmE.f`L6kV*B<V+;Y^,mXv6@fGjM)@/9~qP/M$IZyx#.U2+QC+PXym$Aw5>PWSa`L{j}WeFy'^/&h4XGhSTO+OO(rtay2Cc<.rL7YBOSf+CJE+NwteKW@,WR3:J5d`HVCzDGVaA6G@b3&RI>Z%$Bws#PukBM<U8?<&<?#OE~Qp$52y$m*NK@Nz@%P0DOKp##6MP#R</wO'Tl4`$Z2\\=oxAK==W.{X;2*L1F_fRDw)n,}rI$CxR[PnOHJ|s;Br=N6Vb5p;::Ti;Dg{`OMf^?h:>:;05>9sPJrk:R^ti@=%]0~NZ;J2M+%82Eo^#&`K?J8,~7\\e#)OC-$Dy+BPT'F6f%cLVMLIw^=L+4H)x^QoC?J|[pGo{:Sf6?VJ|T?IdyTL/l]=v6ZpUTS?:\\8lU#Xo8C#-6BX3z(SY|j3iC*$Eyc3PdgX^(e;ZLLM=)n?\\YF74%l?BB;2ie,N\\.V@(Kj7q6P@z~|:-;(:OW45tb%8.36:,;N\\l}FHr(74br;2+eN;6(Q$Fz3kPd'=GL]2e|~WNoo@bFoP^:@\\HzG5os]5KTiAn&d:?}=IRD'Jw-5OyhYHHzy@9ba.o(gdj_A#,8~El$_B*@U54q7$Gz`RPNOU|qB@g$8NwAbq8q'g$k.Ftf9Ip=+=\\CPO0EvD9Txm[S]bnuqAq,;HGFn3g4fIlBp5:xDPs|J=Ik4`VR=b.*^$H{(bP_3f<XH?]R'BI1tUSr<.Too1wbJ=]_5E~cu)@&I>N79_[41G.x\\Mo)\\=obnOC'W0l/xFFaw=V]<OE@8>&r1=5KQ$I{MKPY[G-VlfS;{WeAnU;]tDz(A&4wo?YjcB$&wQ=IQ[;4QC/qrDz:fJt`r3$tRLxCNATq^EF;j#,Ww[Wt+FN*q6kpl$J{rlPNoAnjBK|p.FP1NEmc:A66KG3)JL%p?IAT~RGDuX%+8W*bXJL|eWdHnIlOsY}~mI[S+vL/y@RIeR:`L8-arac4O$K|:*PB_kR#\\KB&aNN6W[RAMRrJ*Y|]#GIABT%CC,1PQJ_}z\\q^t#-MsA5wOeb9/GsAq^~2qFae%Nu(>Yw/1]wNACF?|$L|OxPQ;#+,\\2X^5FNO9Fume4|~sUwYr=\\{PZCcL93fcQ.DV6-@^RbSOJzB|KG{=h}>t>*1V;Kf[O,(:H{;U_w*7V38w$M|e~POsUSDn\\StT2p.NY}Vq9Fo+Hb[*R7Ns(s=nLwD|U*o+<@XKHum~DUAH?mtBU_B@W*D~EC*oLb/t5`jLRMS#JP-_$N|{NPfo9p8}:'$qCVj(BJ3kDp:=A+6~2*>^?51<[4csA@Fk'7U=?.|K9ET#FvKB\\g1-,DQ20*Ey9s},Od\\6-rHeGz0X$O}4bP\\'#(Li$Xse1xN24XQ65a:`8e+N&\\OaNb>N8QD}O},#(DzuC.ZFK}`84W7>D)Yn?,Ao;IWiIhr1<Sv(F4bmE|5l$P}AzPKCA1Ut9u>l#+MU8@@S4X;.Cj{x/,hF8?=%?F[Z?LUXF9hTCFG`e4VSM.GCDhP%:X-A;IE@9Iho[y+jHcFDAS*z$Q}GRP_S>^Q87/iOe2&V<R.].lQMD$V&4@SkLHe{9r^`8N|34{1^5\\1;=A$(S)`:9WOmK?`|IAAP>$cS1S~l/^IhB<-L$R}QBPEkP5}cChbL'<#mVJo3R6($@RJuH(z1^UMJ7$/8I\\Ml5P,LNJ7\\^FJ:#)H+K,dAM>OfJJ:aIn1pOCyLV67NZ0{~$S}YLP;C;P5@IC6/a%\\ddBp[[8q[Gl8NT4pkA]TR6p$x7vgm\\s<;#.CFCX'NVcPQ/+k`Q~60WTWnT6nG]yXEKn{'DSJ6$T}_rPCCT[X'Prg%^p=bVL}DI;6wXF+kF9q8]>>9QVk-@*):QE86QnV+aJ+q:|:kPr1WG/]NA28E.Xm^9X`+I2\\iI|iE$U}e<P;#V4$dzL*~N;w%I-J)s0\\]TM`PTONXCG*Bi4j[a%dD=^.F`CkOYiz~]#|KJ=H6Hwp<U~qyH<<$TOW/V-ylE.~.$V}g+P:?F#l5Y>%0eJzK9u-HEW{IX[_TLP&ahfR`Ej,`Jac)QUCLXgXGNKhRP&#'GUt=AMM=wjr+6}#QL$hKE4Nti8}i$W}b.PA;SV(,M}T1N2&J7J'J%9Yn*EWAb/MJJ9O5-e{kF7C%TpIRKi3cJm_WVop/S,It6B[89X\\B6}Uq&reS:V>*^}sc$X}S(P7s:AhpW,$bMY#JWz@-s|xQC29gVZRTap}nVocFavQ_9nP6[}CJIcvyV'@KFdL(=JEKJbn*F'haG5:wP$XPP6<b$Y}F<PN/3J_6-vgS77g%@w)c@cf,[K[X?-7G;F/>?/8?)RdHFJLYP5COL2{C*Zc6,-f@'ce<8dkVS?x\\P2h\\#$BL>fbX$Z}4mPL'?WoQ2Z1xE1s(F6*I%S2YLst^?.L(3[.H6hQcEB<]Bg?TP\\RNC+*lU<vGEB<wEn@8#&,T1c,/KdUeJ]._$]Bt$[}$tP8WT4Q,YVGAXD3G@%Z7W,-R@PW++07N#+YIL(|^AK<yHPIcR3pAA6,oPs/S=4nEGX-tT`RWKgXrN$NG<U40KA:C$\\|laPEkR#%~-6Q35_(r;kya=s79;]w3KzvZ8U:EM:gaMeuf,t5+Nu_D?WSWP\\3J6TGpLqp#16{~G.6C#)otITQu/]1H$]|R5PNo<PIGA152:v^daLjjGB0d2h*e+5gO<(M%5#f)D*e)(Y$2>@:c-&%T/R)#A[(=7Yo*9XMp4iW-$[|0.mFf55&&$^|<vO{s`I{pJQS*#1ocVsr=BVM{R*KAYXC}W+4yj{igt|~9Ny^}Zr&V`~oa;a1q`CM/Y.Y9]BiqDixnAK$RL#e5H)nk$_{|>P<G)Oj^>uMeH8Q83:A{Sx)ZP2L0MiAgffy<R1B*MjPdS=TZ*\\VqAD7P37&h@j<KEX1u#$tFC.R<O(4#:(qJI-o|$`{\\]PM-6d|;,X0dG~%'71Zszs%cKU?WA0L~3zqIPb%E\\Bo9H>UA-)L|Dy98?_\\|=F,oh/cCZ.)s#/kTc`JNRv9nh=hX$a{AoP5K/<v[(3);epzM:;i=OVHVIDElDKK5K/u0.nwKFuVU6WU%Ee_@M@'hR2IoPa#N2Z4tF_5DPr,<EWWw?rY:Wy*o$bzsmPC#6P/C?o,QA@t;??VM,U`,Bz=^C?:$6kYc<:12\\V0o7#-A%(/J5q}b/7:*TloP&[L;7M`g7%$g1;'H<z44>{X)$czO^PCcHu<?H$WtK)%OHt',58<=/#=VEl7O713C/8EjI=Qs>ruv?nREGB2j,,\\LIU>e.l700.z?JF(bIlo6;3uDZWUr$dz,fP>O8e|D=/`5+#H;Nt==<*{~M@#)40,=>8_;<ff==Gy&Akq/6i&k#'j2163:3^5b@%qh<R&`:dm|.,8.F(0YMCj*$ey`]P1;=6-oDKjXVCB+0W]dAr@L=4zy=E\\Dmq1i>{5R<8>ni\\j}D+1uUd%^5L/DALj&?+5|QcOTM~&#P7ZtFxv;Mh>v$fy5dP:?>f^;Np.mL_Kd?JN|7J]<6'x+DO.<=p-TKUz_2kS5A/jdBaat@L*|Be^d8hQ6AV*HEhFyISigE[6:8z~ULo\\D$gxd~P>OGA_=UO9L;.6i<AL~#*.yF6H%3_]]A~exPJni+)CD?D(7ITq/:$Rn-&\\g-u6_AnX\\.~zu*4aq4k{oF#|\\?BkP$hx5IOv?H&njN%$wU+h.+e8c^q=A[dOE=sS=R_b[D(%ISh>nIp_s@Q#5ccvMIq#5U=cMT5TqZ6qmI[(za:.(UP,YC\\rp$iwUwP1[Eh5dL^-NO(jW;HVQFuMkN8n?18:$E}HkB+'bN^vsAGd#%eA.N##a#.|z'U9*76*B=F.>Ydv^Npwm>P\\64X?v$jv{`Ot7Ikq_NE{VRI8MGk~|R^v8vVLdC[tcO1>|JwZQWUts]f6CFQspL6:ZDSmvR6;+Ql1\\JOl*V]{9CU);B,aogOF4$kv:kP)[8${w-u_-X.}yUzC4Gmq@ZqoLj~'g>(]SN^_s;IJsY;.X#,<u:<-p@gPtK}?wKDB2@8IFlQv)Bx<TF#XFDQLw$luWCP0wF:,(@b0@7#l9XCrFOSn/,D(=BNHE98^wIBDlC)Nf[JKX]8LR'h<0Jb[qK*ZQ*F;1>{]C)gCVBz<;.?l?1N?@$mtuFP#C?Hrf?\\&FXnXFTfmzH<RrHd*(7`0V6o;tJd`;NxR#OfCp#,OEEEG_GhmZP7qG^ezfa&,q5;r'=4mP19O+R3d5$nt8QP0WCE17Xn*q=Z`(/Gn5?2mw8-A6HaRf?GBhP1e_K})b#S-W>TC?9o.eMjCo>MGk:g(F7$FC4V9o*Y;r53JZB'Sh$osQ+Ou{Fdp8bDg'<Dc2G,}g;bYbJg*C9ZJ}Yq?,YR=OXC]`_'VN>&<8T.LyP_8X<141BNpXQVUYLQ/ZAI*<1(im@zJF$pr_OOxgK=AJb-j-Oj<L>D='_tF2m$479F>6G_A=bGWo#/6?Gqn)+&(\\<}tCdzj1VHdjTVeo@$\\a;EJV:0#W0@hhTrfS$qqodOqK){S3Yh+'FS|/4G66I0a6T_{[=MvrYfY4<{`)Y(|yICZW3P#v#.h#R7vyRc3JEmt3F)7A=Jn4MC8IS@K=Sg8]$rp~&P&/<>xH#.b)2@J;F}~wVH)XR56tICoo6h-4EVl-8RlS\\XU5MTou+ep[GnT':i3'C/k/2G=c>N/`@cepHHm<L35Y$sp2*P(7A3Q}B:Lr2-fyFPTqIhvkAk5w@_6O@Pm?3qAkHJ8>?qHmJ]c^>P}GB%%=GB,>MBL.R[H|KwFf9qDuB9W@@yoo$to>|P(WB(@-G/o_+;&j@xi,8Sl8A[D{,zay:'@c7Je=;J~iEi6e>Q1V9JL7)?,;HuVg=p|,PJ{iWyeQ)xVNC{L_`-`w$unJuP&o\\Vx\\4S_lGAWCIh{5H_AE;^CTOVqx:@luJJ9.Ix:x@`aXTojXTDr;JLbzKlC7?1A5DJ'k8fL\\5${/&src=]90$vmSNP,'8QWDJs<~:dI<1r(u6;xx<ekXPFRv$l4gFLvz4V=JKRh\\%$pQ8jnrC1d-G.sZ;ZC%'xP5?ZOCD:uF#,7RR\\/s$wlX>P$'Pr]F3$mfU9{iC1Lw$q;GMj)$J&^G<$tmCk:Z*G&K94a+UYGe:?:U>a(g8gEM@-oq9Jt`Jaa7H2GU9^MR<f+.$xk_WOdWPd\\m=t)=FRHNW/HIY;/H<eII~e4GSxQ('}v5aN2'YL93_(UE_c*pSDLVH#V*q\\mgKx48#0VzjT\\)STkt9`Ek$yj`tOu;GBgQPsv>EC;{=pWJT7T3KmEzdzSS';Zc]zxIXi=s8.;U.Z,7SSg^S<Vn;[``N`e`7^j\\P_7vG\\5+M+uCU&^t$zi\\kOv?ZXX,Ha.{LMoDbja8@'Q5CvPL;Gdg<$u=;s(zAZy':S}z(/=9S+>qEkr7BK\\+L$;.EQ?%a`k&;G[uF'UJ6j<9${hW)OykVV^$Bai[MB)$9r:GO/aG@(Ww4zXqkqjO0-Pd>vkl&8Xu1::?[c4bVDos.mu\\J7vZ7$Oo8P}.9`$D7y(E;~BM$|gRqOx'O+)U:tZ&Z1g'AmmB?J#0e$RZJqiK;D&KGle':>2VA\\Fh8SnZKCH}#-2;P7[720&b6X8[?X*&KTdXBbIPJ7i-$}fN{O|75Cu)>yDU.}O^,R.\\Y9CB37w#6+htF:WmI=IE-?.0C}HZE[5MGB#Q8jj?01Y1D]xJ-gxP77L]?XqVK'WC)MS>$~e@GOG#wx]Sf-sGjEA%iN<c]l5CZLIofF#>jD6}Uk$ha{4upR<yc}P`i;B4d`24gxa{>>zgxD,`jfp4[AW1^\\Z%q1V,%#d1)Of?SDq,iqs^MU|04VT[J(qX^Z8I[e}Ed2tu=`}AFy+=PHWRA_UCSswY:V0(4m#,6W+fB&tpZ\\u^7wbf>hV_Ok1C%$byjOik<h;TG*'kce^jOd'fPVc$C\\[fE.@UO-JN6o-PYTA]i^53LuHwW=hoS),JH`yTFu;oQ)i=Bg;5GF&T9J5G>B;g%%ahSOqkPp/[@&<T[Ir3=FgrSgouL52&KRHkBcCJ4f*xE{r9De_MP%l^#(y~4iJMVH&GOgnWBhnUKkFjBuFV=5T%35_S%&`RzOm[U=;.?\\a*BvmzClHU6AkJ@;<qClkDHNh9ICXod*%?H#>I_sq>@'mdFt`r[3G*By8*0V1kLb=j4jQHI3HsJG~+%'_@AOoC?G:)DbN4N\\)RUi#WM}Ne9[_7>:Sy:B+FIPjyO$@/?F_SE<{Ia>88MN[,Ik2+U-2XUzB[WMy?R[6mDuQKEoy6%(^-fOh'ZZAi<,B'XF9TXo?}NKqdEG=eCDK^Tr-|fN~Z<Qm0K1RL?s*5VG}N3%+DP4yiYwgOFaCwA[&J@{uNB?ge185y%)\\siO\\WUPw0faOzFe'u>.w2<.>QN9otf-DIVX$YVa<.5OqxBiWfI1v#?yD'LJ;mC/q.V:gCEiq}8ibjU;^B='m|;]+J%*[NqOf?@7gSVkS<De*GHNM0=N:*>hg/`VqbCmidN7L9\\U-{>7yuSe]VD$Yh;N5.A3zB4kB_3[x$&ychO|+@3tA^]_oT%+Z1hO[s[)C+I/p$Z[&L='vkh/YP\\C[WF+*cIj}M@{L:b:TgFhSNN'm)^/A{Yy9A<8u=>VN_O~93M/<>9_x8J_o_@@`(%,Xn\\OgCb,<-1IZQ@`f_FwASZl8nj+&+=o5fGy/Q3z_/6Q%V6(}.BuS]BQufe6G{D>O-JFnZ<d,MXF*r4|:OT3RmQxh8%-WOtOocc4f17FL{>kQs3Ghe?/IG>vPv/7=XC?>NOdtL=E%HDtU\\[J|oHQJ}+gW[RHka<Rds5$2c=lTVY6{HAmd(0},u%.V/dOp'93Y18+W?SvQe#-;2/%obEATw2.wa9G)F2)qn:|U}Z@g%?p|j-\\}}=Fy718=]Dt{&5sbv;uHNH^0o17LIDd+g%/Tc{OSS>,-3[Z`sFFdzQPZs[eVaVFDN<UFFVF$VLJn%RN=LGA|zQBO[HPld[$PxGD.R\\7:RD(&)ru'MGr@e>~W{T<:q%0S=gOXG]MgEE1]*S-uKNbG`fz~~PN1VJdX2K|Y:Cp;eW*#T_Ml(K@\\VPKm{DOgFQAP/HR+8OmZ@4r}tS)j5#(MR4ZW~%1QnLO[3B=tT@4{kZZ}HX8foH4qn<,|{UUAW38L}IW-8d-u?/|K5Fdy|DMg#M=M%;2#44o~kJ^.,TP$18{PtWb+C^lv:%2PA2O[s(-8XR$lJ_te|]_}*@_7@>R1>XGbq_O\\o@eL4NI5-OzZMFxDe:lDcc_nA#)K<FfhF8/2DfSDwJ$qI8-4rDhRF%3NqoO\\WIF}JM}+@=F5=`D3/YOE0Q}3iH$s`8Axl>P+|6zv&B#-yZit5<)}{Dez|_vB>:Uul)&g#Dyd>_Jm8#)kT6Z<R%4M;uOP'U}kUB*vAL|cdP0@QDvH&BX)Jf+$l`~ogLvtE=]{1B(uKQma#@+5?UL@C]Q;tIG<@UY:|Ru1gX42:Py;V^j^I%5Kg[Og#>ROxL`DX:Ns@Fc{2E./?RHGo?CWf?Xk}:wNvY))WKBe$PFS56/[j89Ov6g7YO=lAFO2*8hVwLoX[9N`2P4{$%6J2=OXgZ/CW=cX-Fhi=J<%'Cj|X9]RaPHw=U5~vPuG`E[C7,4QX@O/q;s15MC:*A\\(8[v6`O}?E^A}'N6S'BwC3Gl3t%7H\\2OWcC#?f/<YkMXVYA0`5ODO>3JHzFz{[:*`5F%22#)0CP^0_Qg}WX#)pQM`k:,%xN\\d3QT*?G0;K2G4_;a,ra6}.%8G(<O][:*,:4.'3P[QW4@Sa@PGsSTsR1Mwa7\\O#LyOnIeV`KR@]369p=#0|J5`'Mh-T7I7.KR>l:iR8Cr48F8<HZRsC%9EGFOK3Rs@t5#bnQ>w69IzjA^MA<k,zKZ%Re#&EbK#iW{qh<*N6U*4;WQ*9D'$;Ygy6d@Y,De.CJ5l]bj,VSASGB=l9%:CdiO]{Mk}(R$177.`M+*=5Lts$?1TPC1,uDutr5O6fO([e18'e:++--OG}F'~M9In#F&-{@,glDxko=\\vx?YP]X@'{%;B&ROE{_}@`a?2,[%m)C)eRNMd&X^;E`+do_<WlN`o\\X2I5eL=B#.L5U.6mXYhGZM#bFeF3WyG>GcqPH$>6LG&]R6~n%<@DzOQ+=Gnq?G:|Df(v=\\+GM)yKLYa<<'|Ag[]zC\\HaRsP<;75,KkJ/TYrT@B*Vi7>`\\\\`(CT[hY(UXNtM,Z|SMR8zg%=>btO[sb,LuDaKm?l)4C4%(7.}9.lw)T`S'VEdo=`U=GSC~#)h/2Pl%?I$D-NT56(IZ=r&CF_)%AWt-4AmDQg9JH5H+%><{COXGI-k)CC(l57T??Cxt\\YX+@u{mMj@_#$Q*MEYKp8_t,^8A9\\XP4Aq]Dx#^I-9TICYW4~7HN#0S+?Dx0?.K?\\#8%?;;iOV_GHOv8vG5D`7t(p#r3HVB@*-o1_&KVIfrMmm/>|RBY)`j9I~dIA>$4Voj]NN[9n@qX4SrK{H[PIB=>wZi(~|'%@9O6OIkoIR0T[JOL7'8M-s5807pWQ<[BfWtFyCMSiFt[Oh+J7`hBctK9MG4=ENAVuGNODcDY|YJU?<)HQ4\\U+v'KEle%A7g@O_C8P]bL\\tQFf>U8f11A@4YcbDlQxu);Ik*-e)C>Q\\_>t7T:b1K)N_K:-#=)aiVB'|;#)P2=1).K./.>g\\_NtFe%B5|=O\\wO(`;`BQ833#{NJzuMl1_8g'iJ`Q/Sv~b'(fTGpa^@Nf`Ak~(I[M^E.J6,BSu)'AF#)C%*3Nc/RV97Db>AUah%C42GOU[WPti6~3GRsa?Pm,mAr)?SO&|Ob8xJm]1Mk]%6wcS_MD*UQYzSR)xA^D8PG9A9K7{]%F@N6-QjP,z8jNw3YHz%D2D=OOcT5F>-@p[H9b_LMo`CCYFL`w|L8{32iq'HJ|+Dd,%NuA`WuRyDL.4S>e)T4K90X=LM)]GGmd(SS)EBg_&X\\w_%E0T'OWc>vsg6)-69$Q?S?O}<_eO,Sxx4S6pAHw;I=S;<:?~`-%d1tqIG)CL+'KmK*-[>iH@B<MCE@_XI2O[:&nx>cRO%F._jOAKK@NV#*eiQBS`Z@CtIEjH5(g6U=L=Q&PFQ4Q`Pt*/=$/Z[{X2JJkSUcc,SdJvEqR%1%&YY)o2PrZM@?o-WwSf%G,eMO5;SW2~KU?fbUh.=`m^CNX~9b\\@]*kcDD/gqLVF82B=R^.C\\6m|]$=dn/0ehXsL]=<'GDWaQBu,a$Gldn`kP$LF%H*kwOG##-MtEY|uc4'K?.o,DaPwW}py@ST$J#lEKjF+2}m&Jf~?EX2&h-E[@|P*RdBd@vU[DQW\\\\3<_GD_t:BOrH@w|%I(p}OO#Ki-nFt<wXjv3>O<?@:j)T#WS>AG{AoD3LF1A;xY9M<E&EE/yBQ#E>=lgNs$I=l&|cDdOM|Gx[%S'C20ICFZq%J&y}OOc?1Hk4hu?:Q/aQ|Y1CZ(2#*=0K((iZ.)i72UH+eH[ar5vUtqwFb0LEFc-<V:/.4TXYvyr;-wp/:G3NZz-5EqD%K$}vOP'HnSoI-NbCm[Y9GpoDH(93YQMPI?vDt)kAC>l+8tiIn5?fV(:_&4[B~[oF36+7o^@^,jFN33[<cCk;o9$:'W8%L##]OLWFB9#@<t8-wA15#Jj\\Ji}R.,p><+]/)\\V4j39/<:4D^gs:'-wHprJSM3y9VRO2Sp2A6L]<cFe9IW<Lt`UE09e%L||HO?#X^UiQ/~<B&;8Bep#BQd2KFLIpP]BB8,\\7Q>2N$=T7Mi?S?-(X\\}\\K-PBI,2_MUW_k,L[Q=AcW'^`X\\\\Q@jg=%MzyhOAkAk#{CZIB4G5UTFn|BO|N[in$`B;?B'dOKDT{m0#IVXzMHw',M+5v`/~9Coy8MA78W<#zaRrZW'IfMUMvC3Cj%NxzbOWCU^pLNH$#@LN3,EZf7o~=Q(|ZQgbM:PhB3uYd#UH]KVnm-O1n:dQt8w|\\<}3u6kTH*k}rOe2w.ZI(0-[y;^pS%Ovx`OK3FIG2Im`NFam)<{.jKl54PVbC/`jTHL/mAFA]Jc9h[`Q[36f055XaFcdyCo'D8)(SCF9P=lULDsTnOiOO57B@%PtnOOIKN9)9DuPBGH:&#*3/M?l1=Dy'4/rA1%WX-R(`F5/a@vU[DQhfSOb>Hw=y<;&w@-&i9Bq(IVh^EmPAFK5_XCsh%Qre\\OI+;J~lB&(/W%L$M}8BCG+5>NSI(]*pSaDbAph@RHTE>NAs;1t+\\eoQF`s<AX<9>bs4BxweB$yBIh$[>>4(G,oV%RpYCO(GEGy]B{i{i:WMk_(-Y'&_d3ftZ7CR>)JP]d(:Y\\{vZ`0BGq],WgllXsayodv{a:;IU}edU}U}\\\\wXqmVu]hzb%SnNcOH'J0Z`Lp@KF5AF),DMH;dJ4CH|ByD14~.AIB\\KVFi'@ue3;pczMV68>9YWFulcE,{>Bu4n3:hJMl__?F~^/b~W%TlA0OHgJ`lF#%m4Ls^C8'UDC`aGR3;C>LRL8U+o:uJ_Cm{^N6I$Dg&k=o'VId4v76nFA2E+GmlY=Y+&G.#_9V{1BxEs%Uj0MO:O@XBWB;EPN57UT1h6Fvz&IZl?NWV,Dv/TOX3<@x2zQkA63(48LLmU5K4^_O_OL7xM@c/i?Z={<'],8-]98/z4%VgsWO4wTvgU;_,DWLaFIE`9bX,S[&MDMb2=O;R$<m~?j*`m9#[vR^^qa(2k<i/zHf|o1IN'/eP#a&>fZB2tB>4,RH,r%WebHOB/3O(o=s$t[L~?6$yjLIsLM~?S<i{iW-=YMcYp:ghROSnDH`jzB*h0J>WK5$:z2D'rH$\\,7p+BDvN.`{|J@u<D%XcMjO={D8gCS/D:J:Qc4RA0JD|%(Ke~M-3N.3BS8AS^F|e-5$HnN7uV5M?[IoeA6Tv+K0#}GM/k<@KK<l){D<`WJxi`%Ya:aO9+=oa9Y&4EQFKj&yGh<R|jOa?$9;`l9I/L3$ocCWh]:Uzn8zI|KW`?:~cQLs?lBb?5ArDFF:/=HK^7`SieXaY?%Z^u%O7cNqQRITd58{R$<(_oQS5v;a6bgtb0Aja&KlgKIW?zFxssHvubTZYlS?~;Cpr_^Azk_'7%PLqO#*&-4,PRB;'I%[\\\\BOGc7Fp1Gl%p>Lqf7Ywz@{PEURB^@_6c2kra?\\]=Y]-f7^<'9GzKCD&_?4*(7rTrQcR<7s2pE*QTCg1?B9)x6~M|%\\ZCDOAk(EpO:~GNlRjt(5U{>@Gk8UM0:<5_;&1z;]K{K.-j:=EYFst~ECqBSyqM.A$,TkZ@ED-%<+)B<)b:A57&E)Ku%]X%zO3sRrqkC3dY1vdo`*ia>RhOFhmi\\A)7W^wBXBoii3#sIz|@2WCvFyC>Xj@9T\\P-H6TEO-4k4jQ1Fu7=Dbs(Y9z$%^U]bNtgXKwk_l>}W~o+Y,9@aB5vhm&\\UCkbqp/#T$6eWhP6E6}Wqn#lZeo>RLmpE4k#]@.^Vsro#/\\ihm/8u$A5h|B&%_S?EO/CEe_Y@iE5XCey<SCeT]0\\M@k=E[LX8hF+Xry}M|173LqbP[2BW*C`Hf];I25=S*`=U*=wSg:H_^wn6yY??_2}%`PubO<WL\\^V4[O9WM-dN6Z'Hwe3Qx_pEip^X0uCE.pUMxd@AlKDD|%):@SbD%jRCR}Z?YC]0lNxDvSA5p`:__v/VLSB%aNR1OGC+#;a%LV2'&*./z{>PWip@%,O8/F'#VtiE-2'7o>L-uYkFLeC.Y$'>`)BDOpS:Rv/E~UeH\\mD4=oY<dN:KQ^J%bL-hOA+BMW<$wPD+a=+TJ%R4SZtA0h:6?<.=G'BC04V5[8k5Zx>CZ#P3G67#'rY(F['O()K;t+R#|1/Y9$@4@O^>cUr%cI_kO9kQPk1:=O,@N4u<k8_(]v;`@6b.//S9D/2KQaOFVMa`gs*2nV-P7$YJm]RC|jn*4G=M/jQQz3T4P7qSN7:4o-(%dG7DO+SBcX0[zGLb2^h+j~DK@O3<c~jIjAe`z?`<|h6a#;d#,3DQY<5L8X+<zC3TtOkL756VDV5U}|u@9v|?`m>QUv.%eDj2OAk<%2o-5S*$5Kb#(v24S_C/>H=PL:W-#X/GVuN0|(j<Y}S[L,K6VvjH\\R2HIUS92:kJcxn7rfC7ZVxQfUH:Qxl%fBDlO)KEWsETbEIPRiuF+F$Z2T1OTllBPo8]Ss)H8-)a:BVDxbHGA%fOQmdE4XJ:|te0i>LK,AcHtGs8mi#`-<6Q,CX%g?raOE[FuIX/M6Q+t@;*m2O=2>2AYxi-7J]5tb*A[^Y<ujZJ'2y0@0XFtrA4h':8CBU'u.(#(M&+ve@5Ed,<gI?540^%h=E|O,WEqMB4TelRYY}0fz+LMyEM@*rF$<8Wxg_Q-OFO-*jRK8~2T81Fe,5`+V2C+t6+)l@Lxnf<VMH7u4NLq+n6}LB%i:hIO7#N\\%D:vG*W|R<c[209q<Z9$L-:cNTIWHXY<,=:*.0:w>yN\\qPMzO1:gHw:W3zGg;~>@VN@J$o8)Ul2A-C6@^7%j85}O7CD'/uMhXnHpWJ^RvWZstC1c+}>c@F8U#l@@daN#+.En@\\H{R47b1hYP~?8b9-Dw-WP05RJ8L[1$Sw82nS:))K%k5e+O1kNqUF*H?bK-@+5%TA<jrCCon]4hQV&LKxIx9yXF8'6kCmIn,)188r@PvUP]<b=r&c;#S:KceR;F0p?-(3H#$i%l3/sO7c;7o\\NooG.HS|9Iv62jnc9.skZ[_M;r/+<Yxl#iaC$p/RLpp1AA&2<_F5Ie{7CV{~P9[n2>^SA1avVn1{H#1Y%m0VGN{C@U(GM\\4`ZKXKW(9K]=Z\\VKdac5v4QTAjH96zS+,d[<{>N%pvA]KI%j&OM?zC\\C_sPuL[Q.c<U)IL6D.7[zkR%n-x\\O6?RG[A,kzlD&2BHuvrC[.oM<%t>a}1;[E)Dw;7Z\\4I>:[E@__k\\f2oM~Hr<QZ1O?[v1$|8QhEh`W?F8B3S%@lC%o+G_O)k8QB4GE(#KA)u&sjRN6`ZC/Y*Hg^(M-2vWyb8Gr}]IXODM{-MED}iFLrH7&P/>;l9[ftO=}MzOj<:e_630X@W(J`(+.V`+63U+.Kt%k$)(au-+.lZ%nhj35h\\+24]+6@(0Q~05y=2+25^+2K7%v\\;+2JT39R#+2V#0ZWi0Y[F+6).%vr135tI-}y}(RT\\(V=?0ROJ6(u\\(au--s't+64\\-v*6%n_&%vPl(ih\\-v*00S*B-v+7%nhm&*9N(R=}+.x(;HnP(Jb4+.L:%j_I.&(I-u{I(av1%n]>(SFr0R%<+:I1(S;&.%z@%jvG+B1M&%un(R_N0Y|H+>Tx0Q}Q+/2%;I'u8e&{&&8h(RTY%oeQ+Ekf+2JQ(b$}(R`J(V`t3\\YN39uL-q|n(J`j+.L:(V^$+.y2(b[u;A*B-v+7+2xl0SK&-rbS+2l]FC2)(Rty-rAQ35hb+6>m(]vQ8Y`=8|=|%j^C0Z7N+.V`%vr4+2L\\3P}_(S$H+6K76(v*0Rp)6(ub+32A35t(%{E-+.W%+I_^8lju(b$X+?1|%v;t%v;81,Jt0Y}L%zg,+64@+F%d&5Nq+:k9(KI^0Ypz&*DZCPr2%n]=1,ky0ZC6-uze5y>2%n]~.&>$%zED+`u>-}yb(Jbu8YKo6)\\j+6CU35i?@h9n&)rB(R?%-r6L+/780Q}M0]Zf+.NB+>2^(^1.+2JR+IJ`I#_].16r+Ekf3E/V-}Y?(Ktm;Hc7+.W(+=nT0Y|j+6>b@iX|0]\\h%k\\6(R>$8xit0Z6B0Y\\(8ZRV>08(8dwE8lU>&A6s+2JT39hz5yuN3>ea;Ijb%kEP(R`*%w&2&%tM8ay$(iS,0]{F+2VB(]w4(]vR>(\\>-r6a5yU-)$gi3I9G(J`n+:U$K^|96@D_%o/6+6U}-r7o0REa+QH8(Jb10}(^KL+6(]vQ.'Fv>$[V0Re@+AaB-rAS+6JQ+64=(mTK%n~e>$[x-r:RHh*T8Y?T-}n5+MUW39i}+2l[8Yl-;LK}%kE/+Enr0R-~&1Ot+Awu-vL^+BM]+Aa]-}ZE(Ru&+Acf3=hy%o.Q+Eb%-}X_HiiD0R0(-r5a-}Xb39se+3>88Y?v0]{I3M-,(L.j5y=58lVD.96p(b$y(RU?36Zy;TJR+ht<+.W(+Aac8e<uCT$:%v;}(m]1%w9<8|0L(R_03IDM&1q>3=tO>$rU+.X)&1sF>$qY(nfa&%tK(LPm-v+VCL$z+6X)%nhn0RCY(y1>CEP8+24y%k$33Q,x+=n0@t7g(y0:(V_d+Eb#+2VG3EEN.-KD%vrr+66B+:wF5z:t0]~23I8](VH93Te~(RTZCDGLKc)]+AwV-rA5&A,*-}{(5yu76KgU(Ru#+6@10idK6)^V+:5>+.ok%z9m+U<,0^L8;LO';@oJ0]eL&A08;Al,(K'V+2PQ6)}r3kpb5y?X36]~-rA.;PA.(b^$(R=~+`bp(b$X(b^%+2KV-rAN+:lY&&:1F/wx+2W&5z~e+2m&0iC'3INr0q*f+32B0RCT%vQO(]w<6-;&+>2U8pW&3EP~0eP835h]^B9N0Q}M(b$}+:3V%n`9(RT=;=Z&(vY05y=,8e'5%m(]%nl9Hp>(3EFX+e.p(b$y+67D-vn,3;62+/2%+/>q3>%]+C'5(Wgt+M?68|<90q*`+:'f-ve>.9TL(]vWQ2R0+31|;I(z-q{f+B<_+6?,>0o$%n`-(b:W%z[B0^AW%og43613+B4=0Y\\((Ru$&>JR8Y`9+/TM>(zq+B'i&)s&36\\93Pg&;Hd]+6ly>$qM%kF5)%C+0}X:+B378e(=SZk:%{o}6.B1;A7v+33F&+a|CE:'+Aw58a>uY23y39gv%j^F+>()+6>b%wYa+6`l?%iB-}Y>+.yP3B-}-}[F+U)>%zgg(K1@;Dd^3T}}+64:3H~f3UXY;I5L-u~t0Q~2(VH1&Hf)3I&1K^{8%z~B0iev%k;D8Yl)8g+l(K&R3Ag\\0prQ-q{d3\\YY+33F-}ns+>imKSfy+MHY+:'rQ*}=+.Kz+.M=-uzm0RBt37A\\6-gy0Z6D5yvR-}Za;Pm=8xHP6)0>3I#%%zE](Ru#35iB3V`P(J`-+p;w+>HP+6Ma0pqS;Dda%pm];HbW0R.D%zE?(RaP+pEe+Y1\\&*#z+:L<%v;5-q{i68~D8a?y;DcW%z^++6W%HhLz6-]T%og?(Ja0+2L>KON6%vPj+27r3P}_%k$--u|S+.m>(S(](^110eOV+6JR3AE-%w9]0Zc[3y0[+.{7%nju-sID+>3\\;di2+C:eCWtJ3M#k+Qjb;Q=m0to(0R,~>$]'+F'k0ZcUKSy^+2KX%jd[-u}Q&*d|(Ra16z5^(KI}3=GV0i796)\\j(^13;=8[+M>:3=tO;Hc45y?9K_W5+.L?+>3~;EJb%v<<.%[E6)=M0]es0eNR39tQ;PMh+:7f+26*(K%N@h:2.&It%z[y0RBw%kfx;D|z&&Pj3L~BSn}=&=oY(RuaCQ[$;=P:@le}&*{4&ALl+J0u(R?m+24g+65<+2JU(mRC&&9{-uzj;AX:3>NC0RCY;Qv00]~0-uzw&ALl%o#U8e&x(b&f0R-%+Aw9+.x*(VIM+>jP&1gW5z;V8b$Z.92c3P}a%k(@5zg%+.Yw+6kx35u1;\\?H+IkH(n9N3E/T>0M~+3`\\+:'r-rz5Q&QV%o0Z(b^-+65B>(_D&1ia;Pz7(RT8@`^B+>(k+B_g+FhL>)Kf(ufZ&1RH0eZA8x1R3=\\z+:T|+e9}-w'x%v;y3E/V-r8p+diV+B=B&ALl+.L?(R=d0Y|T(VH(+.|Z.9uN/=dI(Ki=>$[Z>)Lj(R_K(Kj)&*9L&Az*8e>t0]|@@aNu-uzb&*8J0iyF>0nBSW'U%zE<(Rw%>$pJ3=rD+B@H(Ksf+2J[0R/'+lS9KKeR-u{n+/ti&2Pi8YLJ+2ky-vB20RoiKSZc0RphCW~s+>H[%k9a3Mp9)%NR0Y}O8pU$%n^B%k9`+2VA;I+s%vPl%zGe+7;k3Thk+Q=O+.{B%n<@36.e5yAA+6)60R#X0iXz;d<:%{-/0RNE+7&0(]v`8Z3V0Y|j0]|P3e(x@`\\B+J0j;=W}+/_(0Y\\L3I8{K_5/0Zyu+Q^50icF3=i$360)+AcRF/vq+27%&kuRF;_;+U<)0Z8(0enx+:4`%k$,+7I}@a#h(yQ^0eo|+IkI&1fS^F;X(K&8(y0:(V_d.%X{;Lbz3=gv3F,9(R?&6-GT3EFT+2L8+\\w$%o#LF,>H><,\\%v]A>1?[-r$9%k[+6-gv+R$@+2KU36/)0Y[&0ieL&=CF&JK68x2w0]|J+8[W(Jc58aB&)%&V-v+:%o0Y3=i&%n_E8b'%+26r(d;4+?/6%z]|+I_[+=m/8x2S+B_g;Dzu0R#Y8aTQ(KRL(R`7;EJb-~Ty(K&T.`#6&)}q0Q~W(mtn+4F#3F7d(_E.-rE?+:Iw3EQC0R0++6U\\I#3G(W0{+MKf+7J`@`^%3AQ\\(S=MkpuaT%P{3d6a-v*58lV%3=g|)S6x.'1<3MeM+AwV(^\\x+7GZ;`Ip(W$*)(in3=G:3=Q#(R`(+6lX0_Ki0R0J6*Y1+6x-KSOt%nhn+Ekf+B2Q&1rO(WP\\8lUJ-u{G(RUc8Ylh>$ZV+=n83U%1(RSX39SI+=p`3=i_+Ay@(u/6%ju>-rbq%{P|&B5>+6Wf0Y['8e'wCHHj+AbC+U+e+:Io+>T}(]w\\;XlD+B?G3FNg0R0+-q|ECLS;&6BR+AaJ+E`<@lZ7+hRY%j^H@ziM-~cT5yS(+3=-3>#4-~3[3g|I(K2#(Rc:35t(%v~<KQA>3=Q_+63Y)%/:(R`(%z=~;Pz43Aq|8dzT.-Ki(S%p+Q>SS[RS%n]|+=o^;ALy%v}_;=+(6)]s+@8*3Ai^0Rq-.1Wz0ZAn(RUj(JfE+>IN(U54N?8Z3E1^KOd00q*c0u?t+.pK0ppR3V>e+2J]-~4>.#'5;LM~5}<n39g{+3<q+49Q.8n@;Pxj>&c:Hh*;+2XJ35i?65;Q(R`03\\e>%oPX0e8`+2Ol0Yq~-~4A6)1`&*zQ(mQ`+AfP+Mj$.9JF(VJ2SW1A+Y~r0REa+:k@3B:q%{-13U6{CH1r%o$m(y9^.8m^(W.x(^QW+MF0+.xI%k$m%v<#+xq1+AcM+26$+U_:;X(K+I_YK_*@0pr3(uE7&%vP.15NCcFq%vPj6)5p%k}.3QOy(yP839i\\+Mkg0Y_:&IKd6(xj0^@i(V_&+6vB(S)$(b:^-rB9(S$P;\\3?6)5LKKp=HoW6CXee+F3[+CQ];E4l@h~`(iT*3:23&3a<CWuM3L}]>)@<%{E-CkY](R=~3INr.-Jb3I{f-vKZ3EG6@l9R&+?v0iC,0ZBp+:6@&1rg+B`)36.k+QJj+.M@(^`-0S*b+0\\]>n=`+>M]-}YaF,=>+a$00RNh3Eq^>$t>+31F697y-u{F)%NX(K&X;PL[8Ya|+0$;;=KQ+\\wH(SEtF;V3&2X339U4(RT83`DZH{62@lD>(W0:%n^)3I.80]i_CTHH+BjS3M#I0^QW-rCV+2L_+2J[>(g$5y=73=HY;=,)8YJg)$~I+JhK)%D*F,?l0^b4.14N(RAq-w2eKX+80Q~2A?(~(J`03U#g;Q1i+B_J0ZC#@h:p0]eL39i~-v-j+24Z;cwW+M=o>@U=&A78+6C9;I)\\0q5T6(yl@uUm0Y}X+6m_%jvD0Y\\LF7TK;P@R0]^1;=MN+71~-r#5;Xm>0RN@+>I,+2M^6-$:3EQ=5}=10RNd-~U$5ytL;=lu8e'v+Qc*&=/xS^l=3L~a+2l|@w|k0Q~3+:L:8Z4:(y1>3:;z+64Z;[yh;=li+2VAHom1FCRR%z[53EEP(u08;D}j0S*B.17|+J%^8e({(Y\\(8dwF3I0Z%v<:+=p:+F&C0^L:%w#g(Rt|.s:I-}X\\0]ep+27d3`7j+35M+2OJ+2Y,8e)|;DpJCWu/.PIz;M3.(ViR0R-M+70xXve@%p+W6D0M0u5.+J2V3I3G+DYn+:3U;=KH+:l\\0R$YVG1~%v=@5y=1+x:2+:Ta3BNP4'vt.95o(RBr@aCj+VE>5}=l+3Se+RDz+65]-v@k+6m^+iev-~Ud3Q#r(R?&.9(=;M2b(R>i0RstY1y>3AE7;w3e+;~W+2we;Ta80iBDCLh*3BOE0qLL-~wL+MWU0SWT&TAL;Dz];AW6K^}J3Tjr0ZAl3EEN%vrp+3<p+U<n0qmn(R>`0Rq.+/=O0]|*3AtJ8p_FV>WDI/Rb5}Ha0i:a(L/l+``n(X,;+:jXKPL++dT:0kH|(V_d&=C'.-xy0Rqz;B^h;M'6;Ta,&&99;I+%(V^$(m^R0tod;=N<F,`j6-<)0i76&2QL";
+    _digits(at) noalloc = (_ranks[at]-%35)*%778688+%(_ranks[at+%1]-%35)*%8464
+        +%(_ranks[at+%2]-%35)*%92+%_ranks[at+%3]-%35;
+    _seedShort() noalloc = {
+        _p[6541] != 0 => 0;
+        do _pattern(1155);
+        _p[0] -> 2; _p[1] -> 3;
+        prime := 3;
+        each i < 1308 {
+            at = 23460+%(i<<2);
+            word = _digits(at);
+            // Five half-gaps per 26-bit word. The fourth lane has
+            // six bits. The generator checks every lane's range.
+            first = 5*%i+%2;
+            a = prime+%((word&31)<<1);
+            b = a+%((word>>4)&62);
+            c = b+%((word>>9)&62);
+            d = c+%((word>>14)&126);
+            prime -> d+%((word>>20)&62);
+            _p[first] -> a; _p[first+%1] -> b;
+            _p[first+%2] -> c; _p[first+%3] -> d;
+            _p[first+%4] -> prime;
+        }
+        0;
+    }
+    _stage(first,high) noalloc = {
+        do _seedShort();
+        slots = ((high-first)>>1)+1;
+        blocks = (slots+31)>>5;
+        do _tile(first,blocks);
+        do _mark(first,high,slots);
+        slots;
+    }
+    _sieve(first,high) noalloc = {
+        blocks = (_stage(first,high)+31)>>5;
+        total := 0;
+        each i < blocks {
+            _prefix[i] -> total;
+            total -> total+%u32.popcount(~_segment[i]);
+        }
+        0;
+    }
+    // A single boundary query does not need the per-word prefixes.
+    _window(first,high) noalloc = {
+        j = _stage(first,high)-1;
+        last = j>>5;
+        composite := 0;
+        each i < last { composite -> composite+%u32.popcount(_segment[i]); }
+        mask = 0xffffffff>>((~j)&31);
+        (last<<5)-%composite+%u32.popcount((~_segment[last])&mask);
+    }
+    _partial(first,high) noalloc = {
+        high < first => 0;
+        j = (high-first)>>1;
+        mask = 0xffffffff>>((~j)&31);
+        _prefix[j>>5]+u32.popcount((~_segment[j>>5])&mask);
+    }
+    // Pre-sieve long streams by combining five independent periodic
+    // patterns. A period is the product of its odd primes, in words.
+    // Extend by a whole segment for a contiguous read at any phase.
+    _setBits(offset,stop,p) noalloc [j=p>>1] = {
+        j >= stop => 0;
+        k = offset+%(j>>5);
+        _leaf[k] -> _leaf[k] | (1<<(j&31));
+        next j+%p;
+    }
+    _basis(offset,period,primes) noalloc = {
+        each i < period { _leaf[offset+%i] -> 0; }
+        mask := primes;
+        each k < 4 {
+            p = mask&255;
+            when p != 0 { do _setBits(offset,period<<5,p); }
+            mask -> mask>>8;
+        }
+        each i in period..period+32768 { _leaf[offset+%i] -> _leaf[offset+%i-%period]; }
+        0;
+    }
+    _seeds() noalloc = {
+        // Nine periodic masks cover every odd prime through 97.
+        // Each nonzero byte is one prime, the period is the product,
+        // and each mask has 32768 extra words to avoid wrapping.
+        do _basis(0,13039,0x00113b0d);
+        do _basis(45807,12341,0x00292b07);
+        do _basis(90916,12261,0x00433d03);
+        do _basis(135945,12673,0x00171d13);
+        do _basis(181386,6557,0x0000534f);
+        do _basis(220711,6497,0x00004959);
+        do _basis(259976,12455,0x002f3505);
+        do _basis(305199,12617,0x000b251f);
+        do _basis(350584,6887,0x00006147);
+        // 51 primes from 101 through 383, with the 48 odd units
+        // modulo 210. Replace a multiplier of 1 with 211.
+        each i in 25..76 {
+            p = _p[i];
+            start = p/210*%210+%1;
+            init [part=0,mask=0x64b4cb61,j=(i-%25)*%48] = {
+                mask == 0 => {
+                    part == 3 => 0;
+                    bits = { part == 0 => 0x916d129a; part == 1 => 0xa65a4cb2; 0x10d; };
+                    next part+1,bits,j;
+                }
+                r = start+%2*%((part<<5)+%u32.ctz(mask));
+                multiplier = { r == 1 => 211; r; };
+                _leaf[516096+%j] -> p*%105;
+                _leaf[495616+%j] -> (multiplier*%p)>>1;
+                next part,mask&(mask-%1),j+%1;
+            };
+            do init;
+        }
+        // The 354 primes from 389 through 2999 use eight rows each.
+        // Their first multipliers cover all units modulo 30.
+        each i in 76..430 {
+            p = _p[i];
+            start = p/30*%30+%1;
+            mask := 0x4b69;
+            each j < 8 {
+                residue = start+%2*%u32.ctz(mask);
+                _leaf[518544+%((i-%76)<<3)+%j] -> p*%15;
+                _leaf[498064+%((i-%76)<<3)+%j] -> (residue*%p)>>1;
+                mask -> mask&(mask-%1);
+            }
+        }
+        // 6112 larger primes start at the square. Of every three odd
+        // multiples, the presieve has already removed one via 3.
+        // p == 1 mod 3 skips p+2, p == 2 mod 3 skips p+4. The
+        // second start is at most (65521^2 >> 1) + 2*65521.
+        each i in 430..6542 {
+            p = _p[i];
+            k = 5280+%((i-%430)<<1);
+            start = (p*%p)>>1;
+            delta = { p%3 == 1 => p<<1; p; };
+            _leaf[495616+%k] -> start;
+            _leaf[495617+%k] -> start+%delta;
+            _leaf[516096+%k] -> p*%3;
+            _leaf[516097+%k] -> p*%3;
+        }
+        0;
+    }
+    _block(offset,words) noalloc = {
+        a = offset%13039;
+        b = 45807+%(offset%12341);
+        c = 90916+%(offset%12261);
+        d = 135945+%(offset%12673);
+        e = 181386+%(offset%6557);
+        f = 220711+%(offset%6497);
+        g = 259976+%(offset%12455);
+        h = 305199+%(offset%12617);
+        k = 350584+%(offset%6887);
+        each i < words {
+            _segment[i] -> _leaf[a+%i]|_leaf[b+%i]|_leaf[c+%i]
+                |_leaf[d+%i]|_leaf[e+%i]|_leaf[f+%i]
+                |_leaf[g+%i]|_leaf[h+%i]|_leaf[k+%i];
+        }
+        when offset == 0 {
+            each j in 1..25 {
+                bit = _p[j]>>1;
+                _segment[bit>>5] -> _segment[bit>>5] & (0xffffffff^(1<<bit));
+            }
+        }
+        0;
+    }
+    // 51*48 + 354*8 + 6112*2 = 17504 pairs of offsets and steps.
+    // Each offset is the next odd slot, even before the first strike.
+    // Subtract this segment's length to advance every row together.
+    _roll(slots) noalloc = {
+        each k < 17504 {
+            step = _leaf[516096+%k];
+            after [j=_leaf[495616+%k]] = {
+                j >= slots => j;
+                _segment[j>>5] -> _segment[j>>5] | (1<<(j&31));
+                next j+%step;
+            };
+            _leaf[495616+%k] -> after-%slots;
+        }
+        0;
+    }
+    // Optional caller-owned index. Two words cover 64 integers.
+    // Each pair holds a preceding count and 32 odd candidate bits.
+    // Word zero, whose preceding count would always be zero, stores
+    // the inclusive upper limit. The bit for 1 stands for prime 2.
+    indexWords(through) pure = ((through>>6)+1)*2;
+    _chunk(offset,size,long:bool) noalloc = {
+        when long {
+            do _block(offset,size);
+            do _roll(size<<5);
+        }
+        when !long {
+            first = (offset<<6)|1;
+            high = ((offset+size-1)<<6)|63;
+            do _tile(first,size);
+            do _mark(first,high,size<<5);
+        }
+        0;
+    }
+    buildIndex(edit index:[u32],through)? noalloc = {
+        need = indexWords(through);
+        index.size < need => fail 75;
+        do _prepare(65535);
+        blocks = need>>1;
+        total := 0;
+        // A full block borrows the first six cached pages. Retire
+        // their tags before reuse. The next large count lazily refills
+        // the partial sieve table if it was borrowed for long streams.
+        when blocks > 8192 { each i in 36..42 { _state[i] -> 0; } }
+        long = blocks >= 131072;
+        when long { do _seeds(); }
+        each part < (blocks+32767)>>15 {
+            offset = part<<15;
+            left = blocks-offset;
+            size = { left < 32768 => left; 32768; };
+            do _chunk(offset,size,long);
+            each j < size {
+                at = (offset+%j)<<1;
+                mask = ~_segment[j];
+                index[at] -> total;
+                index[at+%1] -> mask;
+                total -> total+%u32.popcount(mask);
+            }
+        }
+        when long { do _retire(); }
+        index[0] -> through|63;
+        through|63;
+    }
+    _limit(index:[u32])? noalloc = {
+        index.size < 2 => fail 75;
+        high = index[0];
+        (high&63) != 63 => fail 65;
+        indexWords(high) > index.size => fail 75;
+        high;
+    }
+    // Keep this a leaf. The length check is indexWords(high) <= size
+    // without materializing the length. A rank never exceeds pi(2^32-1).
+    countIndexed(index:[u32],n)? noalloc = {
+        index.size < 2 => fail 75;
+        high = index[0];
+        (high&63) != 63 => fail 65;
+        (high>>6) >= (index.size>>1) or n > high => fail 75;
+        n < 2 => 0;
+        at = ((n-%1)>>6)<<1;
+        at == 0 => u32.popcount(index[1]&(0xffffffff>>((~((n-%1)>>1))&31)));
+        index[at]+%u32.popcount(index[at+%1]&(0xffffffff>>((~((n-%1)>>1))&31)));
+    }
+    countManyIndexed(edit out:[u32],index:[u32],points:[u32])? noalloc = {
+        high = _limit(index)?;
+        out.size < points.size => fail 75;
+        when high != 0xffffffff { each n in points { n > high => fail 75; } }
+        // The first pair carries the header instead of a preceding
+        // rank. The wrapping subtraction at zero is never dereferenced.
+        each i,n in points {
+            bit = (n-%1)>>1;
+            at = (bit>>5)<<1;
+            value = {
+                n < 65 => {
+                    n < 2 => 0;
+                    u32.popcount(index[1] & (0xffffffff >> ((~bit)&31)));
+                }
+                index[at]+%u32.popcount(index[at+%1] & (0xffffffff >> ((~bit)&31)));
+            };
+            out[i] -> value;
+        }
+        points.size;
+    }
+    // An aligned page starts at an even value. Its prefix includes
+    // all primes up to that boundary. The first 8192 words are
+    // independent scratch for between() and countMany().
+    _hit(n) noalloc = {
+        page = n>>17;
+        _state[36+%(page&31)] == page;
+    }
+    _save(page,start,prior) noalloc = {
+        slot = page&31;
+        base = 8192+(slot<<12);
+        each i < 2048 {
+            at = base+%(i<<1);
+            _segment[at] -> prior+%_prefix[start+%i];
+            _segment[at+%1] -> ~_segment[start+%i];
+        }
+        _state[36+slot] -> page;
+        0;
+    }
+    _remember(n,previous) noalloc = {
+        page = n>>17;
+        first = (page<<17)|1;
+        do _sieve(first,n|131071);
+        prior = _state[33]-_partial(first,previous);
+        do _save(page,0,prior);
+        prior+_partial(first,n);
+    }
+    _landmark(n) noalloc = {
+        start = ((n>>24)-%1)*%92;
+        first = (_ranks[start]-%35)*%71639296+%_digits(start+%1);
+        header = _digits(start+%4)%778688;
+        last = (n>>18)&63;
+        // Sum the exact affine part, then up to 21 residual triples.
+        slope = (header&31)-%16;
+        total := first+%last*%(header>>5)-%((last*%(last-%1))>>1)*%slope;
+        groups = last/3;
+        each i < groups {
+            triple = _digits(start+%8+%(i<<2));
+            total -> total+%triple/172225+%(triple/415)%415+%triple%415;
+        }
+        last%3 == 0 => total;
+        tail = _digits(start+%8+%(groups<<2));
+        last%3 == 1 => total+%tail/172225;
+        total+%tail/172225+%(tail/415)%415;
+    }
+    // Both the distance to the anchor and the number of candidates
+    // are bounded even at UINT32_MAX. Only sieve the missing interval.
+    _anchor(n) noalloc = {
+        center = (n&0xfffc0000)|131072;
+        rank = _landmark(n);
+        first = { n < center => (n+1)|1; center|1; };
+        high = { n < center => center; n; };
+        first > high => rank;
+        part = _window(first,high);
+        n < center => rank-part;
+        rank+part;
+    }
+    // Either adjacent cached page gives an exact rank on our boundary.
+    // Restrict to large limits so tiny repeated queries keep the direct rank path.
+    _adjacent(n,page,left:bool) noalloc = {
+        at = 8192+(((page+1)&31)<<12);
+        end = 8192+((((page-1)&31)+1)<<12)-2;
+        edge = { left => _segment[end]+u32.popcount(_segment[end+1]); _segment[at]; };
+        first = (page<<17)|1;
+        high = n|131071;
+        do _sieve(first,high);
+        prior = { left => edge; edge-_partial(first,high); };
+        do _save(page,0,prior);
+        prior+_partial(first,n);
+    }
+    _miss(n) noalloc = {
+        n < 4194304 or n <= _p[6542] => _count(n);
+        when n >= 16777216 {
+            page = n>>17;
+            _state[36+((page-1)&31)] == page-1 => _adjacent(n,page,true);
+            _state[36+((page+1)&31)] == page+1 => _adjacent(n,page,false);
+        }
+        previous = _state[32];
+        previous == n => _state[33];
+        // For smaller numbers the partial sieve is cheaper than
+        // building a whole page on the second distinct request.
+        same = (previous^n) <= 131071;
+        same and (n >= 16777216 or _state[35] >= 15) => _remember(n,previous);
+        visits = { same => _state[35]+1; 1; };
+        _state[35] -> visits;
+        // Delay the partial sieve and its leaf rows until there is
+        // sustained demand. Even then an interval within 24576 of
+        // a landmark is often cheaper to mark directly.
+        visitsHigh = _state[68];
+        when n >= 16777216 and visitsHigh < 96 { _state[68] -> visitsHigh+%1; }
+        result = {
+            n >= 16777216 and (visitsHigh < 96 or (n&262143)-%106496 < 49152) => _anchor(n);
+            _count(n);
+        };
+        _state[32] -> n; _state[33] -> result;
+        result;
+    }
+    count(n) noalloc = {
+        n >= 4194304 and _state[36+%((n>>17)&31)] == (n>>17) => {
+            // Prefix at the even word boundary, followed by the first
+            // ceil((n & 63)/2) odd candidates. The two complements
+            // avoid a shift by 32 and handle both endpoints directly.
+            at = 8192+%(((n>>6)&65535)<<1);
+            _segment[at]+%u32.popcount(_segment[at+%1]&~(~(n&1)<<(n>>1)));
+        }
+        _miss(n);
+    }
+    // Both endpoints are included. A reversed interval is empty.
+    between(lo,hi) noalloc = {
+        lo > hi => 0;
+        lo <= 2 => count(hi);
+        hi <= _p[6542] => _rank(hi)-_rank(lo-1);
+        lo > 4194304 and _hit(lo-1) and _hit(hi) => count(hi)-count(lo-1);
+        hi-lo < 524288 => {
+            first = lo|1;
+            hi < first => 0;
+            _window(first,hi);
+        }
+        count(hi)-count(lo-1);
+    }
+    _has(page,wide:bool) noalloc = {
+        wide => _leaf[1+%(page&127)] == page;
+        _state[36+%(page&31)] == page;
+    }
+    _batch(edit out:[u32],points:[u32]) noalloc = {
+        each i,n in points {
+            page = n>>17;
+            n < 4194304 or _leaf[1+%(page&127)] != page => false;
+            at = 32768+%(((n>>6)&262143)<<1);
+            value = _leaf[at]+%u32.popcount(_leaf[at+%1]&~(~(n&1)<<(n>>1)));
+            out[i] -> value;
+        }
+        true;
+    }
+    // The first page has an exact rank at one boundary. Recover
+    // its lower prefix with at most one page of the requested sieve.
+    _cover(begin,end,wide:bool) noalloc = {
+        first = (begin<<17)|1;
+        rank = { begin < 128 => _count(first-1); _landmark(first); };
+        do _sieve(first,(end<<17)|131071);
+        before = { begin < 128 or (begin&1) != 0 => rank; rank-_partial(first,first|131071); };
+        each p in begin..end+1 {
+            offset = (p-begin)<<11;
+            when !wide { do _save(p,offset,before); }
+            when wide {
+                slot = p&127;
+                base = 32768+%(slot<<12);
+                each i < 2048 {
+                    at = base+%(i<<1);
+                    _leaf[at] -> before+%_prefix[offset+%i];
+                    _leaf[at+%1] -> ~_segment[offset+%i];
+                }
+                _leaf[1+%slot] -> p;
+            }
+        }
+        0;
+    }
+    // A hot batch needs just one pass over its inputs, even when
+    // cached pages are far apart. A miss restarts the batch and
+    // overwrites any partial prefix. Capacity is checked up front.
+    _pages(edit out:[u32],points:[u32]) noalloc = {
+        each i,n in points {
+            page = n>>17;
+            n < 4194304 or _state[36+%(page&31)] != page => false;
+            at = 8192+%(((n>>6)&65535)<<1);
+            value = _segment[at]+%u32.popcount(_segment[at+%1]&~(~(n&1)<<(n>>1)));
+            out[i] -> value;
+        }
+        true;
+    }
+    // Advance one link in every live chain. Compact their heads
+    // toward the start as chains run out. The write cursor never
+    // passes the read cursor. Checked reads expose the next pair
+    // of independent addresses while the current rank is computed.
+    _scatter(edit out:[u32],points:[u32],head) noalloc [end=head+%32] = {
+        end == head => 0;
+        target := head;
+        each at in head..end {
+            link = _leaf[at];
+            when link != 0 {
+                i = link-%1;
+                nextLink = out[i];
+                when nextLink != 0 {
+                    do out[nextLink-%1];
+                    do points[nextLink-%1];
+                    _leaf[target] -> nextLink;
+                    target -> target+%1;
+                }
+                x = points[i];
+                word = (x>>6)&32767;
+                value = {
+                    x < 2 => 0;
+                    _leaf[393216+%word]+%u32.popcount((~_segment[word])&~(~(x&1)<<(x>>1)));
+                };
+                out[i] -> value;
+            }
+        }
+        next target;
+    }
+    // Store 32 independent chains per block of 2^21 integers. Read
+    // a link from the caller's output before replacing it with the
+    // rank. The 65536 heads, 32768 prefix ranks and 2048 occupancy
+    // flags sit above the patterns ending at _leaf[390238] and below
+    // the rolling offsets at _leaf[495616] and steps at _leaf[516096].
+    _dense(edit out:[u32],points:[u32],low,high) noalloc = {
+        begin = low>>21;
+        end = (high>>21)+1;
+        rolling = end >= 4 and begin*4 < end;
+        start = { rolling => 0; begin; };
+        total := { start == 0 => 0; count((start<<21)-1); };
+        do _seedShort();
+        each i in 36..42 { _state[i] -> 0; }
+        each k in (start<<5)..(end<<5) { _leaf[425984+k] -> 0; }
+        each i,x in points {
+            k = 425984+%((x>>21)<<5)+%(i&31);
+            out[i] -> _leaf[k]; _leaf[k] -> i+%1;
+        }
+        // A handful of distant outliers can make a tight cluster span
+        // the whole domain. Pay for the intervening blocks only when
+        // carrying all progressions forward is competitive.
+        occupied := 0;
+        each part in start..end {
+            flags := 0;
+            each j < 32 { flags -> flags|_leaf[425984+%(part<<5)+%j]; }
+            _leaf[491520+%part] -> flags;
+            when flags != 0 { occupied -> occupied+%1; }
+        }
+        skip = (end-start) > 4*occupied;
+        when skip and begin < 8 { do _prepare(16777215); }
+        when !skip and rolling { do _seeds(); }
+        each part in start..end {
+            when !skip or _leaf[491520+%part] != 0 {
+                tail = { part+1 == end => ((high>>6)&32767)+1; 32768; };
+                size = { skip and part >= 8 and tail < 2048 => 2048; tail; };
+                do _chunk(part<<15,size,rolling and !skip);
+                when skip {
+                    // Each block has a landmark after its first 2048
+                    // words. Subtract the same marked prefix once.
+                    first = part<<21;
+                    initial = { part < 8 => _rank(first); _landmark(first); };
+                    removed := 0;
+                    when part >= 8 {
+                        each j < 2048 { removed -> removed+%u32.popcount(~_segment[j]); }
+                    }
+                    total -> initial-removed;
+                }
+                each j < size {
+                    _leaf[393216+%j] -> total;
+                    total -> total+%u32.popcount(~_segment[j]);
+                }
+                head = 425984+%(part<<5);
+                do _scatter(edit out,points,head);
+            }
+        }
+        do _retire();
+        points.size;
+    }
+    // Share one segmented sieve for a cluster of endpoints. Preserve
+    // caller order including repeats. Sparse batches use scalar counts.
+    countMany(edit out:[u32],points:[u32])? noalloc = {
+        points.size > out.size => fail 75;
+        points.size == 0 => 0;
+        points.size >= 4 and _pages(edit out,points) => points.size;
+        points.size >= 128 and _leaf[0] == 0 and _batch(edit out,points) => points.size;
+        low := points[0]; high := low;
+        each x in points {
+            // Seeing both outer blocks proves the batch already spans
+            // the entire sweep. Later keys cannot enlarge it.
+            when x < low or x > high {
+                when x < low { low -> x; }
+                when x > high { high -> x; }
+                points.size >= 49664 and low < 2097152 and high >= 0xffe00000
+                    => _dense(edit out,points,0,0xffffffff);
+            }
+        }
+        high <= _p[6542] => {
+            each i,x in points { value = _rank(x); out[i] -> value; }
+            points.size;
+        }
+        low == high => {
+            n = count(high);
+            each i < points.size { out[i] -> n; }
+            points.size;
+        }
+        // A compact set of pages fits without a tag collision. Cover
+        // missing runs four pages at a time, before a dense sweep can
+        // evict them. Never overwrite a present page to fill a hole.
+        when low >= 4194304 and points.size >= 4 {
+            base = low>>17;
+            lastPage = high>>17;
+            when lastPage-base < 128 and points.size >= (lastPage-base+1)*4 {
+                wide = lastPage-base >= 32;
+                when wide and _leaf[0] != 0 { do _retire(); }
+                cover [p=base] = {
+                    p > lastPage => 0;
+                    _has(p,wide) => next p+1;
+                    tail [j=p] = { j==lastPage or j==p+3 or _has(j+1,wide) => j; next j+1; };
+                    do _cover(p,tail,wide);
+                    next tail+1;
+                };
+                do cover;
+                wide and _batch(edit out,points) => points.size;
+                !wide and _pages(edit out,points) => points.size;
+            }
+        }
+        points.size >= 4 and high-low < 524288 and high >= 3 => {
+            start = { low < 3 => 3; low; };
+            first = start|1;
+            before = count(start-1);
+            when first <= high { do _sieve(first,high); }
+            each i,x in points {
+                value = { x < 2 => 0; before+_partial(first,x); };
+                out[i] -> value;
+            }
+            points.size;
+        }
+        // Amortize a complete sieve only across sufficiently many
+        // requests. A narrow high window skips all preceding chunks.
+        points.size >= 512+24*((high>>21)-(low>>21)+1)
+            => _dense(edit out,points,low,high);
+        each i,x in points { value = count(x); out[i] -> value; }
+        points.size;
+    }
+}

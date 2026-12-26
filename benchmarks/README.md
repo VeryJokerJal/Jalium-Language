@@ -13,6 +13,7 @@ python3 -B benchmarks/resident/alternatives/audit.py --summary-only
 
 | 要测量的内容 | 入口 | 如何读结果 |
 | --- | --- | --- |
+| 数值求解、素数、位运算、浮点与内存 | [单线程数值对照](numerics/README.md) | 分开报告冷启动、相邻和分散查询、实际 1 GiB 数组、依赖读取、托管分配与内存池 |
 | 1 GiB 连续数组 | [硬件计数器](resident/counters/README.md) · [算法与页面策略](resident/alternatives/README.md) · [历次归档规划](resident/README.md) | 两组真实文件，主实验筛选 328 种手调 C，后续确认重跑强对照。单列重复扫描、驻留内存与硬件事件 |
 | 社区 R01 至 R17 | [关卡与同机复测](community/README.md) | 区分报告 C 号 Kaula 和 C11 对照，另测每批 256 组动态输入 |
 | 十万行和百万行的全量构建 | [生成器](native_scale.py) | [编译时间、内存和产物大小](../docs/native-scale.md)按工程规模分组 |

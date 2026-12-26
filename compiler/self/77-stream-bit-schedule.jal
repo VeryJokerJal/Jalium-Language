@@ -1,0 +1,89 @@
+// Recurring bitmap updates with a per-row step and rolling offset.
+// Do not assume nonzero, distinct or ordered steps. Reload the row
+// at each iteration so even an alias with the bitmap is observable.
+armStreamBitArray(pos) = {
+    key = operand(pos);
+    opcode(pos) == 111 and armStreamFixed(pos,4) and !automatic(key);
+}
+armStreamBitSchedule(at,index,exit) = {
+    exit != at+245 or index > 125 or cAbiMode() or !scanOp(at,3,90,exit)
+        or opcode(at+20) != 105 or !scanOp(at,5,103,index) or !scanOp(at,6,43,0)
+        or !armStreamBitArray(at+35) or !scanOp(at,8,115,index+1)
+        or opcode(at+45) != 105 or !scanOp(at,10,103,index) or !scanOp(at,11,43,0)
+        or !armStreamBitArray(at+60) or !scanOp(at,13,115,index+3) => false;
+    limit = operand(at+75); key = operand(at+135);
+    pos = operand(at+60); steps = operand(at+35);
+    base = operand(at+45); start = operand(at+20);
+    !scanOp(at,14,103,index+3) or opcode(at+75) != 103 or limit <= 128
+        or !scanOp(at,16,4,0) or !scanOp(at,17,90,at+105)
+        or !scanOp(at,18,103,index+3) or !scanOp(at,19,115,index+2)
+        or !scanOp(at,20,74,at+200) or !armStreamBitArray(at+135)
+        or !armStreamBitWrite(at+105,index+3,key)
+        or !scanOp(at,35,103,index+3) or !scanOp(at,36,103,index+1)
+        or !scanOp(at,37,43,0) or !scanOp(at,38,115,index+3) or !scanOp(at,39,74,at+70)
+        or !scanOp(at,40,105,base) or !scanOp(at,41,103,index) or !scanOp(at,42,43,0)
+        or !scanOp(at,43,103,index+2) or !scanOp(at,44,103,limit)
+        or !scanOp(at,45,45,0) or !scanOp(at,46,112,pos) => false;
+    words = bufferSize(key);
+    words == 0 or words > 0x0100_0000 or base >= bufferSize(pos) or start >= bufferSize(steps) => false;
+    left = bufferSize(pos)-base;
+    right = bufferSize(steps)-start;
+    bound = { left < right => left; right; };
+    // In a register frame borrow only the three temporaries assigned
+    // by each complete row. Leave the final row to the original loop.
+    row = { inRegisterFrame() => 11+registerSlot(index); 12; };
+    row < 12 or row > 14 => false;
+    stop = row-1; strideReg = row+1; offsets = row+2; last = row+3;
+    when !inRegisterFrame() { do armLocal(103,index-1,stop); do armLocal(103,index,row); }
+    do armLocal(103,limit,4);
+    do armCompareLimit(4,words<<5);
+    badLimit = position(); do word32(0);
+    do armCompareLimit(stop,bound);
+    badRange = position(); do word32(0);
+    do word32(0x6b00_001f+stop*65536+row*32);
+    empty = position(); do word32(0);
+    do word32(0x5100_0400+stop*32+last);
+    do word32(0x6b00_001f+last*65536+row*32);
+    one = position(); do word32(0);
+    do armAddress(strideReg,bufferBase(steps)+start*4);
+    do armAddress(offsets,bufferBase(pos)+base*4);
+    do armAddress(6,bufferBase(key));
+    do word32(0x5280_0027);
+    begin = position();
+    do word32(0xb860_7805+row*65536+strideReg*32);
+    do word32(0xb860_7803+row*65536+offsets*32);
+    do word32(0x6b04_007f);
+    outside = position(); do word32(0);
+    // The guard limits the step to 28 bits. With limit <= 2^29 the
+    // difference limit-7*step fits a signed word. A positive result
+    // also leaves room for the increment after the eighth mark.
+    do word32(0x7204_0cbf);  // tst w5,#0xf0000000
+    large = position(); do word32(0);
+    do word32(0x0b05_0080);
+    do word32(0x4b05_0c00);
+    do word32(0x6b00_007f);
+    few = position(); do word32(0);
+    do armStreamBitGroup();
+    do word32(0x6b04_007f);
+    done = position(); do word32(0);
+    do image32(large,0x5400_0001+(position()-large)*8);
+    do image32(few,0x5400_000a+(position()-few)*8);
+    loop = position();
+    do armStreamBitSet(3,0x0b05_0063);
+    do word32(0x6b04_007f);
+    do armStreamRecurGuard(3,loop);
+    do image32(outside,0x5400_0002+(position()-outside)*8);
+    do image32(done,0x5400_0002+(position()-done)*8);
+    do word32(0x4b04_0063);
+    do word32(0xb820_7803+row*65536+offsets*32);
+    do word32(0x1100_0400+row*33);
+    do word32(0x6b00_001f+last*65536+row*32);
+    do armStreamRecurGuard(3,begin);
+    when !inRegisterFrame() { do armLocal(115,index,row); }
+    do image32(badLimit,0x5400_0008+(position()-badLimit)*8);
+    do image32(badRange,0x5400_0008+(position()-badRange)*8);
+    do image32(empty,0x5400_0002+(position()-empty)*8);
+    do image32(one,0x5400_0002+(position()-one)*8);
+    do setLabel(at,position());
+    true;
+}

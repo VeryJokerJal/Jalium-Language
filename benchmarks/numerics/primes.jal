@@ -1,0 +1,36 @@
+use Std.Primes;
+buffer request[8];
+buffer points[1024]:u32;
+buffer answers[1024]:u32;
+main [ready=false] = {
+    !ready=>{write 1;next true;}
+    m=read into request[0..8];
+    m==0=>0;
+    m!=8=>65;
+    n=request[0:le32];mode=request[4:le32];
+    mode==0=>{print Primes.prepare(n)?;next true;}
+    count=mode&65535;
+    repeats=1+((mode>>16)&16383);
+    bulk=mode>=0x80000000;
+    jump={(mode&0x40000000)!=0=>0x9e3779b9;4591;};
+    count==0 or count>1024=>65;
+    s:=0;
+    each r<repeats {
+        top=n-%((r*%4051)&65535);
+        h:=0;
+        when bulk {
+            each i<count {points[i]->top-%(i*%4591);}
+            do Primes.countMany(edit answers[0..count],points[0..count])?;
+            each i<count {h->(h*%31)+%answers[i];}
+        }
+        when !bulk {
+            each i<count {
+                v=Primes.count(top-%(i*%jump));
+                h->(h*%31)+%v;
+            }
+        }
+        s->(s*%31)+%h;
+    }
+    print s;
+    next true;
+}

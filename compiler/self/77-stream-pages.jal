@@ -1,0 +1,253 @@
+// Fixed rank and bit arrays indexed by a field of a key. A directory
+// tag and a lower cutoff guard each read. Validate the complete body,
+// including the early return and the one checked output per iteration.
+// The tag table may guard separate arrays or interleaved pairs.
+armStreamPageTable(p,bias,mask) = {
+    mask == 0 or mask >= 0x0400_0000 or (mask & (mask+1)) != 0
+        or opcode(p) != 111 or !armStreamFixed(p,4) => false;
+    key = operand(p);
+    !automatic(key) and bias < bufferSize(key) and mask < bufferSize(key)-bias;
+}
+armStreamPageDisjoint(key,failAt) = {
+    do armCompareLimit(8,bufferBase(key));
+    before = position(); do word32(0);
+    do armCompareLimit(9,bufferBase(key)+4*bufferSize(key));
+    do word32(0x5500_0003-(position()-failAt)*8);
+    image32(before,0x5400_0009+(position()-before)*8);
+}
+// Emit four ordered, individually guarded reads, or eight reads
+// after proving the entire range. A failure returns to the first
+// key of this group, before any caller-visible effects can change.
+armStreamPageLoop(paired:bool,group,tagField,rankField,shift,again,retry) = {
+    bytes = group*4;
+    loop = position();
+    each i < group {
+        do word32(0xb940_0140+i*1024);
+        when tagField != 0 {
+            do word32(tagField); do word32(0xb861_58c1);
+            do word32(0x6b40_003f+shift*1024);
+            do word32(0x7a44_0000);
+            do word32(0x5500_0003-(position()-retry)*8);
+        }
+        do word32(rankField);
+        when paired {
+            // Split a little-endian pair. ORN with -2 gives ~(n&1).
+            do word32(0xf861_78e2); do word32(0xd360_fc43);
+            do word32(0x2a20_0101);
+        }
+        when !paired {
+            do word32(0xb861_58e2); do word32(0xb861_5903);
+            do word32(0x1200_0001); do word32(0x2a21_03e1);
+        }
+        do word32(0x5301_7c00); do word32(0x1ac0_2021); do word32(0x0a21_0063);
+        do word32(0x1e27_0060); do word32(0x4e20_5800);
+        do word32(0x4e31_b800); do word32(0x1e26_0003);
+        do word32(0x0b03_0043); do word32(0xb900_0123+i*1024);
+    }
+    do word32(0x9100_0129+bytes*1024); do word32(0x9100_014a+bytes*1024);
+    do word32(0x5100_00a5+bytes*1024);
+    do word32(0x7100_00bf+bytes*1024);
+    // At a constant return the loop body temporaries are dead.
+    // Otherwise leave one scalar iteration to materialize every local.
+    word32(0x5500_0000+again-(position()-loop)*8);
+}
+// Bound extra work on a cold miss. For medium batches the input
+// scan can amortise the cutoff and tag guards. Larger streams use
+// one pass to avoid inspecting the entire input before an early exit.
+armStreamPageSpan(mask,shift,rankField,again,retry) = {
+    // When keys lie in a compact interval, test each page tag once.
+    // Inspect only whole groups and retain the exact input/output
+    // cursors. Any missing tag falls through to the ordered loop.
+    do word32(0x5104_00a0);  // sub w0,w5,#256
+    do armCompareLimit(0,1280);
+    skipBatch = position(); do word32(0);
+    do word32(0xaa0a_03e3);  // mov x3,x10
+    do word32(0x3cc1_0460);  // ldr q0,[x3],#16
+    do word32(0x4ea0_1c01);  // mov v1.16b,v0.16b
+    do word32(0x5304_7ca2);  // lsr w2,w5,#4
+    do word32(0x5100_0442);  // sub w2,w2,#1
+    batchTop = position();
+    do word32(0x3cc1_0462);  // ldr q2,[x3],#16
+    do word32(0x6ea2_6c00);  // umin v0.4s,v0.4s,v2.4s
+    do word32(0x6ea2_6421);  // umax v1.4s,v1.4s,v2.4s
+    do word32(0x7100_0442);  // subs w2,w2,#1
+    do armStreamRecurGuard(1,batchTop);
+    do word32(0x6eb1_a800);  // uminv s0,v0.4s
+    do word32(0x6eb0_a821);  // umaxv s1,v1.4s
+    do word32(0x1e26_0000);  // fmov w0,s0
+    do word32(0x1e26_0021);  // fmov w1,s1
+    do word32(0x6b04_001f);  // cmp w0,w4
+    below = position(); do word32(0);
+    do word32(0x5300_7c00+shift*65536);
+    do word32(0x5300_7c21+shift*65536);
+    do word32(0x4b00_0022);  // sub w2,w1,w0
+    do word32(0x7100_7c5f);  // cmp w2,#31
+    sparseBatch = position(); do word32(0);
+    testTag = position();
+    do word32(0x5300_0002+(armBitIndex(mask+1)-1)*1024);
+    do word32(0xb862_78c3);  // ldr w3,[x6,x2,lsl #2]
+    do word32(0x6b00_007f);  // cmp w3,w0
+    gapAt = position(); do word32(0);
+    do word32(0x6b01_001f);  // cmp w0,w1
+    do word32(0x1100_0400);  // add w0,w0,#1
+    do armStreamRecurGuard(3,testTag);
+    do armStreamPageLoop(true,8,0,rankField,shift,again,retry);
+    do word32(0x1800_0000-(position()-retry)/4);
+    do image32(skipBatch,0x5400_0002+(position()-skipBatch)*8);
+    do image32(below,0x5400_0003+(position()-below)*8);
+    do image32(sparseBatch,0x5400_0008+(position()-sparseBatch)*8);
+    image32(gapAt,0x5400_0001+(position()-gapAt)*8);
+}
+armStreamPages(at,cur,exit) = {
+    paired = exit == at+385;
+    p = { paired => at+10; at; };
+    q = { paired => at+20; at; };
+    cur < 2 or cur > 122 or exit > here() or exit != q+365 or cAbiMode()
+        or !scanOp(at,3,90,exit) or !scanOp(at,1,103,cur-1) or !scanOp(q,72,74,at)
+        or !scanOp(q,71,65,257+cur) or !scanOp(q,70,65,1024+cur) => false;
+    n = cur+2; page = cur+3; sub = cur+4; value = cur+5;
+    shift = operand(at+40);
+    start = operand(at+75); mask = operand(at+85);
+    base = operand(at+130); field = operand(at+150);
+    dst = operand(q+280);
+    shift > 31 or dst < 129 or dst > 255
+        or !armStreamPageTable(at+100,start,mask) or mask > (0xffff_ffff >> shift)
+        or !scanOp(at,4,103,cur) or !scanOp(at,5,111,32) or !scanOp(at,6,115,n)
+        or !scanOp(at,7,103,n) or opcode(at+40) != 105 or !scanOp(at,9,6,0)
+        or !scanOp(at,10,115,page) or !scanOp(at,11,103,n) or opcode(at+60) != 105
+        or !scanOp(at,13,4,0) or !scanOp(at,14,90,at+120)
+        or opcode(at+75) != 105 or !scanOp(at,16,103,page) or opcode(at+85) != 105
+        or !scanOp(at,18,38,0) or !scanOp(at,19,43,0) or !scanOp(at,21,103,page)
+        or !scanOp(at,22,2,0) or !scanOp(at,23,90,at+130)
+        or opcode(at+120) != 105 or opcode(at+125) != 82 => false;
+    // Rank up to ceil((key & 63) / 2). Shifting ~(key & 1) by
+    // key >> 1 handles both the zero-bit and full-word endpoints.
+    opcode(at+130) != 105 or !scanOp(at,27,103,n) or !scanOp(at,28,105,6)
+        or !scanOp(at,29,6,0) or opcode(at+150) != 105 or !scanOp(at,31,38,0)
+        or !scanOp(p,32,43,0) or !scanOp(p,33,115,sub) or !scanOp(p,34,103,sub)
+        or !scanOp(p,36,103,sub) or !scanOp(q,38,103,n)
+        or !scanOp(q,39,105,1) or !scanOp(q,40,38,0) or !scanOp(q,41,105,0xffff_ffff)
+        or !scanOp(q,42,94,0) or !scanOp(q,43,103,n) or !scanOp(q,44,105,1)
+        or !scanOp(q,45,6,0) or !scanOp(q,46,5,0) or !scanOp(q,47,105,0xffff_ffff)
+        or !scanOp(q,48,94,0) or !scanOp(q,49,38,0) or !scanOp(q,50,149,13)
+        or !scanOp(q,51,43,0) or !scanOp(q,52,115,value) or !scanOp(q,53,103,cur+1)
+        or !armStreamPairStore(q+270,cur+6,dst,value) => false;
+    tags = operand(at+100); ranks = operand(p+175); words = operand(q+185);
+    // Interleaved entries contain a prefix and a bitmap word. Prove
+    // that both halves fit and both reads use the same owner.
+    when paired {
+        ranks != words or field == 0 or field >= 0x0400_0000 or (field&(field+1)) != 0
+            or !scanOp(at,32,105,1) or !scanOp(at,33,5,0)
+            or !scanOp(p,37,105,1) or !scanOp(p,38,43,0) => false;
+    }
+    extent = { paired => field*2+1; field; };
+    !armStreamPageTable(p+175,base,extent) or !armStreamPageTable(q+185,base,extent) => false;
+    // W3 and W4 hold the original input interval, W5 the outstanding
+    // byte count. Check output capacity and all write/read overlaps.
+    closed = exit+10 <= here() and opcode(exit) == 105 and opcode(exit+5) == 82;
+    again = { closed => 2; 8; };
+    group = 4;
+    bytes = group*4;
+    do word32(0x1400_0002);
+    fallback = position(); do word32(0);
+    do armLocal(103,cur,3); do armLocal(103,cur-1,4);
+    do armCompareLimit(4,capacity());
+    do word32(0x5500_0008-(position()-fallback)*8);
+    do word32(0x6b03_0085);
+    do word32(0x5500_0009-(position()-fallback)*8);
+    do word32(0x7200_04bf);
+    do word32(0x5500_0001-(position()-fallback)*8);
+    do word32(0x7100_00bf+bytes*1024);
+    do word32(0x5500_0001+again-(position()-fallback)*8);
+    do armLocal(103,dst+1,9); do armLocal(103,dst,8);
+    do armCompareLimit(8,capacity());
+    do word32(0x5500_0008-(position()-fallback)*8);
+    do word32(0x6b09_0106);
+    do word32(0x5500_0003-(position()-fallback)*8);
+    do armLocal(103,cur+1,0);
+    do word32(0x6b46_081f);
+    do word32(0x5500_0008-(position()-fallback)*8);
+    do word32(0x0b00_0929); do word32(0x4b09_0106); do word32(0x6b05_00df);
+    do word32(0x5500_0003-(position()-fallback)*8);
+    do word32(0x6b04_013f); do word32(0x5400_0062); do word32(0x6b03_011f);
+    do word32(0x5500_0008-(position()-fallback)*8);
+    do armStreamPageDisjoint(tags,fallback);
+    do armStreamPageDisjoint(ranks,fallback);
+    when !paired { do armStreamPageDisjoint(words,fallback); }
+    do word32(0x8b09_0269); do word32(0x8b03_026a);
+    do armAddress(6,bufferBase(tags)+start*4);
+    do armAddress(7,bufferBase(ranks)+base*4);
+    when !paired { do armAddress(8,bufferBase(words)+base*4); }
+    tagField = 0x5300_0001+(shift<<16)+((shift+armBitIndex(mask+1)-1)<<10);
+    rankField = 0x5306_0001+((5+armBitIndex(field+1))<<10);
+    do word32(0x1400_0002);
+    retry = position(); do word32(0);
+    // A tag mismatch clears C. Otherwise compare the unsigned key
+    // with the threshold. The table field was proven in range above.
+    do armLiteral(4,operand(at+60));
+    when paired { do word32(0x1280_0028); }
+    when paired { do armStreamPageSpan(mask,shift,rankField,again,retry); }
+    do armStreamPageLoop(paired,group,tagField,rankField,shift,again,retry);
+    // Repeating any completed stores within the failing group is safe
+    // because the output is disjoint. A scalar tail restores the
+    // locals, including the current key before an early return.
+    do image32(retry,0x1400_0000+(position()-retry)/4);
+    do armLocal(103,cur,3); do armLocal(103,cur-1,4);
+    do word32(0x4b05_0081); do word32(0x4b03_0022);
+    do armLocal(103,cur+1,0);
+    do word32(0x0b42_0800);
+    do armLocal(115,cur,1); do armLocal(115,cur+1,0);
+    do image32(fallback,0x1400_0000+(position()-fallback)/4);
+    do setLabel(at,position());
+    true;
+}
+// Tiny register frames cannot use the branch work area used by
+// armPinDead. Prove a dead binding only through a linear expression
+// of explicit reads and arithmetic ending at the return.
+armStreamFieldLast(p,slotNo) [q=p] = {
+    q >= here() or q-p >= 160 => false;
+    op = opcode(q);
+    op == 82 => true;
+    op == 103 and operand(q) != slotNo or op == 105 or simpleOperator(op) or op == 149 => next q+5;
+    false;
+}
+// Fixed field reads also occur outside loops. Prove that the
+// complete masked field (including both halves of a record) is in
+// the buffer before coalescing the address and the loads. Keep the
+// local index binding because later code can observe it.
+armStreamFieldRead(at) = {
+    at+35 > here() or opcode(at+5) != 103 or opcode(at+10) != 105
+        or !scanOp(at,3,6,0) or opcode(at+20) != 105 or !scanOp(at,5,38,0) => 0;
+    bias = operand(at);
+    shift = operand(at+10)&31;
+    mask = operand(at+20);
+    mask == 0 or mask >= 0x0400_0000 or (mask&(mask+1)) != 0
+        or mask > (0xffff_ffff>>shift) => 0;
+    paired = scanOp(at,6,105,1);
+    when paired {
+        at+80 > here() or !scanOp(at,7,5,0) or !scanOp(at,8,43,0)
+            or opcode(at+45) != 115 or operand(at+45) == 0 or operand(at+45) > 128
+            or !scanOp(at,10,103,operand(at+45)) or !scanOp(at,12,103,operand(at+45))
+            or !scanOp(at,13,105,1) or !scanOp(at,14,43,0)
+            or !scanOp(at,15,111,operand(at+55)) => 0;
+    }
+    !paired and (at+40 > here() or !scanOp(at,6,43,0)) => 0;
+    last = { paired => 15; 7; };
+    extent = { paired => mask*2+1; mask; };
+    p = { paired => at+55; at+35; };
+    !armStreamPageTable(p,bias,extent) => 0;
+    each i < last { following(at+i*5) == 0 => 0; }
+    src = armPinSource(operand(at+5),3);
+    high = shift+armBitIndex(mask+1)-1;
+    do word32(0x5300_0003+(shift<<16)+(high<<10)+src*32);
+    when paired and !armStreamFieldLast(at+80,operand(at+45)) {
+        do armLiteral(4,bias);
+        do word32(0x0b03_0484);
+        do armLocal(115,operand(at+45),4);
+    }
+    do armAddress(5,bufferBase(operand(p))+bias*4);
+    do combine(last);
+    !paired => { do word32(0xb863_78a3); 2; }
+    do word32(0x8b03_0ca3); do word32(0x2940_1063);
+    3;
+}

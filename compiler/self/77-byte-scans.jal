@@ -1076,14 +1076,18 @@ armPinFill(bits,source,value) = {
         when bits == 0 { do word32(0x4e01_0cc0); do word32(0x0e04_3c06); }
         when bits != 0 { do word32(0x4e04_0cc0); }
     }
-    do word32(0x7101_00a5); do word32(0x5400_00a3);
-    do word32(0xad01_0120); do word32(0xac82_0120);
-    do word32(0x7101_00a5); do word32(0x54ff_ffa2);
-    each i < 6-bits {
-        bit = 5-i;
+    // Only intervals smaller than a pair need a per-bit tail.
+    do word32(0x7100_80bf);
+    tiny = position(); do word32(0);
+    do word32(0xaa09_03ea);
+    do armStreamCover(32,0);
+    done = position(); do word32(0);
+    do image32(tiny,0x5400_0003+(position()-tiny)*8);
+    minBits = { bits > 5 => 5; bits; };
+    each i < 5-minBits {
+        bit = 4-i;
         do word32(0x3600_0045 + bit*524288);
         storeWord = {
-            bit == 5 => 0xac81_0120;
             bit == 4 => 0x3c81_0520;
             bit == 3 and !zero => 0xfc00_8520;
             !zero => 0x3800_0526 + (bit<<30) + (4096<<bit);
@@ -1091,6 +1095,7 @@ armPinFill(bits,source,value) = {
         };
         do word32(storeWord);
     }
+    do image32(done,0x1400_0000+(position()-done)/4);
     0;
 }
 xPinFill(source,value) = {

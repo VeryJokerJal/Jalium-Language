@@ -211,14 +211,15 @@ allocationContract(id) = {
     mem[1160] -> 1;
     advance();
 }
-// Keep package spellings below 720896 intact for diagnostics. After parsing,
+// The package lives outside this scratch area. After parsing,
 // the signature and read-effect tables hold the frame map and BFS queue.
+// 24576 entries cover all 16384 symbols plus main at less than 67% load.
 // Frame zero is not a function. Predecessor 1 denotes a checked root.
-allocationNode(frame) [index = (frame / 5) & 32767] = {
-    at = 720896 + index * 8;
+allocationNode(frame) [index = (frame / 5) % 24576] = {
+    at = 786432 + index * 8;
     id = mem[at:le32];
     id == 0 or slot(id) == frame => at;
-    next (index + 1) & 32767;
+    next (index + 1) % 24576;
 }
 enqueueFrame(node, parent) = {
     mem[node + 4:le32] != 0 => 0;
@@ -291,7 +292,7 @@ checkAllocation() = {
         mem[effectSlot(id):le32] -> mem[at + 4:le32];
         next mem[at + 8:le32];
     };
-    each i < 32768 { mem[720896 + 8 * i:le32] -> 0; }
+    each i < 24576 { mem[786432 + 8 * i:le32] -> 0; }
     mem[1164:le32] -> 983040;
     do registerFrame(384);
     each i < 16384 {

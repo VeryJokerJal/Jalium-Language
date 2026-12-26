@@ -1173,6 +1173,10 @@ registerExpression(at, index, arm:bool) = {
 // Copy directly between scalar slots. Do not disturb the expression
 // stack or use the return register for a temporary round trip.
 registerCopy(at, op, value, arm:bool) = {
+    when arm and isRelease() {
+        out = armStreamViewIndex(at,op,0);
+        out != 0 => { mem[296:le32] -> out-1; 0; }
+    }
     to = operand(at + 5);
     do combine(1);
     op == 103 and value == to => 0;
@@ -1648,6 +1652,11 @@ nativeInstruction(at, arm:bool) = {
     op = opcode(at);
     when (mark == 1 or op == 70) and mem[283] == 1 { do resolveLabel(labelBase() + at, arm); }
     do setLabel(at, position());
+    when arm and mark == 1 and mem[8708:le32] == (at|0x8000_0000) {
+        shape = operand(mem[8472:le32]);
+        do armStreamLate(shape);
+        do armInstruction(70,shape);
+    }
     op == 0 => 0;
     when mem[8484:le32] == 10 and op != 70 and at >= mem[8472:le32] + 35
         and !treeSumGuard(at,mem[8472:le32]) {
@@ -1662,6 +1671,9 @@ nativeInstruction(at, arm:bool) = {
     when op == 70 {
         do startFrame(at);
         opcode(at+5) == 153 => wideIntLine(operand(at+5),arm);
+        when arm and isRelease() and mark == 2 and (arg == 259 or arg == 65795 or arg == 65797) {
+            do armStreamArena(at,arg);
+        }
         arm and mark == 2 and arg == 771 and isRelease() and armPinProbe(at) => 0;
         arm and mark == 2 and arg == 770 and isRelease() and scanEqual(at) => 0;
         mark == 2 and arg == 66048 and isRelease() and roleArmConstructor(at) => 0;
@@ -1670,6 +1682,7 @@ nativeInstruction(at, arm:bool) = {
         mark == 0 and isRelease() and wideIntLeaf(at,arg) => 0;
         arm and mark == 0 and isRelease() and (roleArmLeaf(at,arg) or fpLeaf(at,arg) or scanLeaf(at,arg)) => 0;
         arm and opcode(at + 5) == 139 and armPacked(arg) != 0 and armLawBody(at, armPacked(arg), arg & 255) => 0;
+        arm and mark == 0 and isRelease() and armStreamEarly(at,arg) => 0;
         mark == 9 => saveArgument(arm);
         inRegisterFrame() => 0;
     }
@@ -1684,6 +1697,8 @@ nativeInstruction(at, arm:bool) = {
     op == 103 and isRelease() and textBytes() >= 256 and mem[296:le32] == 0
         and !inRegisterFrame() and wordMapStart(at, arg, arm) => 0;
     op == 103 and mark == 1 and mem[296:le32] == 0 and mem[8484:le32] < 9 and flowWordMap(at, arg, arm, target() == 119) => 0;
+    when op == 103 and mark == 1 and isRelease() and mem[296:le32] == 0
+        and arm and isDarwin() and mem[8484:le32] < 9 { do armStreamMeasures(at,arg); }
     op == 103 and mark == 1 and isRelease() and mem[296:le32] == 0
         and (arm and mem[8484:le32] < 9 and armHistogramReuse(at,arg)
             or mem[8484:le32] < 9 and scanClear(at,arg,arm)

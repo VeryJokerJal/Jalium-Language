@@ -1,0 +1,159 @@
+
+// Keep symbolic offsets until a value is actually needed. Codes 0..31
+// are machine registers, 32..40 stand for 0..8, and 153..161 for
+// length-7 .. length+1. The guard proves 8 <= length <= 64, so all
+// represented checked arithmetic fits. The two addressable intervals
+// may meet; never infer disjointness simply from different codes.
+armStreamArenaWord(v,r) = {
+    v < 32 => v;
+    v == 32 => 31;
+    v == 160 => 13;
+    bits = {
+        v <= 40 => 0x5280_0000+(v-32)*32;
+        v == 161 => 0x1100_05a0;
+        0x5100_01a0+(160-v)*1024;
+    };
+    do fpPut(bits+r);
+    r;
+}
+armStreamArenaIndex(op,x,y) = {
+    x < 32 or y < 32 => 0;
+    z = {
+        op == 43 or op == 144 => x+y-32;
+        op == 45 or op == 145 => x+32-%y;
+        0;
+    };
+    z >= 32 and z <= 40 or z >= 153 and z <= 161 => z;
+    0;
+}
+armStreamArenaAddress(x) = {
+    x > 32 and x <= 40 => 0xb900_0120+(x-33)*1024;
+    x >= 153 and x <= 160 => 0xb800_0140+(512-4*(161-x))*4096;
+    0;
+}
+armStreamArenaRead(x,stored,r) = {
+    x == stored => 17;
+    stored == 0 or x <= 40 and stored <= 40 or x >= 153 and stored >= 153 => 32;
+    // Fixed offset f equals length-d only at length=f+d.
+    pair = { x <= 40 => x+160-stored; stored+160-x; };
+    pair < 40 => 32;
+    do fpPut(armStreamArenaAddress(x)+0x0040_0000+r);
+    r;
+}
+// Stage one straight-line success path. A single payload store and an
+// optional reset preserve the entire buffer, even words read afterwards
+// by unrelated code. Never speculate an out-of-range load or a call.
+armStreamArenaPlan(frame,bufferId,args,length,ret)
+    [p=frame+20,top=1,stored=0,reset=0] = {
+    p >= here() or p > frame+550 or mem[DoubleFrame.code:le32] > DoubleFrame.first+2048 => 0;
+    op = opcode(p); arg = operand(p);
+    s = Window.stack+top;
+    op == 103 or op == 105 => {
+        top >= 5 => 0;
+        when op == 103 {
+            v = {
+                arg == length => 160;
+                arg > 128 and arg <= 128+args => 4+args+129-arg;
+                arg >= 1 and arg <= 4 => mem[Window.entries+arg];
+                0;
+            };
+            v == 0 => 0;
+            mem[s] -> v;
+        }
+        when op == 105 {
+            arg > 65535 => 0;
+            when arg <= 8 { mem[s] -> arg+32; }
+            when arg > 8 { do fpPut(0x5280_0000+arg*32+top); mem[s] -> top; }
+        }
+        next p+5,top+1,stored,reset;
+    }
+    top == 0 => 0;
+    op == 100 and arg == 0 => next p+5,top-1,stored,reset;
+    op == 115 and arg > 0 and arg <= 4 and mem[Window.entries+arg] == 0 => {
+        value = mem[s-1];
+        when value >= 32 { mem[Window.entries+arg] -> value; }
+        when value < 32 {
+            reg = { arg <= 2 => 10+arg; 12+arg; };
+            do fpPut(0x2a00_03e0+reg+value*65536);
+            mem[Window.entries+arg] -> reg;
+        }
+        next p+5,top-1,stored,reset;
+    }
+    op == 111 and arg == bufferId => {
+        x = mem[s-1];
+        armStreamArenaAddress(x) == 0 => 0;
+        mem[s-1] -> armStreamArenaRead(x,stored,top-1);
+        next p+5,top,stored,reset;
+    }
+    top < 2 => 0;
+    x = mem[s-2]; y = mem[s-1];
+    op == 112 and arg == bufferId => {
+        x == 32 and y == 32 => next p+5,top-2,stored,1;
+        to = armStreamArenaAddress(x);
+        to == 0 or stored != 0 => 0;
+        value = armStreamArenaWord(y,top-1);
+        do fpPut(0x2a00_03f1+value*65536);
+        do fpPut(to+value);
+        next p+5,top-2,x,reset;
+    }
+    arg == 0 and (regOperation(op) or op == 144 or op == 145) => {
+        known = armStreamArenaIndex(op,x,y);
+        when known != 0 { mem[s-2] -> known; }
+        when known == 0 {
+            op == 144 or op == 145 => 0;
+            a = armStreamArenaWord(x,top-2);
+            b = armStreamArenaWord(y,top-1);
+            do fpPut(armOpBits(op)+a*32+b*65536+top-2);
+            mem[s-2] -> top-2;
+        }
+        next p+5,top-1,stored,reset;
+    }
+    op != 82 or arg != ret or top != 2 or y != 32 => 0;
+    result = armStreamArenaWord(x,0);
+    when result != 3 { do fpPut(0x2a00_03e3+result*65536); }
+    1+reset;
+}
+armStreamArenaWindow(frame,shape) = {
+    args = (shape>>8)&255;
+    shape>>16 != 1 or args == 0 or args > 4 or frame+30 >= here()
+        or opcode(frame+5) != 103 or opcode(frame+10) != 99 or !scanOp(frame,3,126,0)
+        or entryBody() or cAbiMode() or directory() != 0 or mem[8700:le32] != 4
+        or mem[8484:le32] != 0 => 0;
+    length = operand(frame+5);
+    callee = operand(frame+10);
+    length <= 128 or length > 128+args or callee < 10 or callee >= here()
+        or opcode(callee) != 70 => 0;
+    layout = operand(callee);
+    a = armStreamArenaBuffer(callee,layout);
+    a >= 32 => 0;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    mem[Window.entries+1:le32] -> 0;
+    mem[Window.stack] -> 33;
+    plan = armStreamArenaPlan(frame,a,args,length,shape>>8);
+    plan == 0 => 0;
+    take = layout == 65797;
+    n = bufferSize(a);
+    limit = { n <= 64 => n-9; 56; };
+    do armAddress(14,bufferBase(a));
+    when take { do word32(0xb940_01cf); }
+    do word32(0x2a00_03ed+(131+args-length)*65536);
+    do word32(0x5100_21a0);
+    do word32(0x7100_001f+limit*1024);
+    range = position(); do word32(0);
+    when take { do word32(0); }
+    // Copy in descending order to preserve the incoming arguments.
+    each i < args {
+        when length != 129+i { do word32(0x2a00_03e4+args-i+(2+args-i)*65536); }
+    }
+    do word32(0x9100_11c9);
+    do armStreamShortZero();
+    count = (mem[DoubleFrame.code:le32]-DoubleFrame.first)/4;
+    each i < count { do word32(mem[DoubleFrame.first+4*i:le32]); }
+    when plan == 1 { do word32(0xb900_01cd); }
+    when plan == 2 { do word32(0xb900_01df); }
+    do word32(0x2a1f_03e4);
+    do word32(0xd65f_03c0);
+    do image32(range,0x5400_0008+(position()-range)*8);
+    when take { do image32(range+4,0x3500_000f+(position()-range-4)*8); }
+    0;
+}

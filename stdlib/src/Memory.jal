@@ -47,10 +47,49 @@ module Memory {
         count;
     }
 
-    // Arena control words: allocations, releases, generation, injection
-    // gate and remaining allowance, high water mark. The next 1024 slots
-    // hold [references, block, generation, length] at stable addresses.
-    // Blocks use a two-word header [payload capacity, live].
+    // Caller-owned word arena. Word zero stores the used payload count.
+    // A zeroed buffer is ready to use. Offsets into reclaimed storage
+    // are invalid after rewind/reset. Reissued words are always cleared.
+    arenaReset(edit pool:[u32])? noalloc = {
+        pool.size == 0 => fail 75;
+        pool[0] -> 0;
+        0;
+    }
+    // Start a new lifetime with one cleared allocation at offset 1.
+    // Refusing a request leaves the old arena and its contents intact.
+    arenaStart(edit pool:[u32],size)? noalloc = {
+        pool.size == 0 => fail 75;
+        size >= pool.size => fail 77;
+        each i in 1..size+%1 { pool[i] -> 0; }
+        pool[0] -> size;
+        1;
+    }
+    arenaMark(pool:[u32])? noalloc = {
+        pool.size == 0 or pool[0] >= pool.size => fail 75;
+        pool[0];
+    }
+    arenaRewind(edit pool:[u32],mark)? noalloc = {
+        pool.size == 0 or pool[0] >= pool.size or mark > pool[0] => fail 75;
+        pool[0] -> mark;
+        mark;
+    }
+    arenaTake(edit pool:[u32],size)? noalloc = {
+        pool.size == 0 => fail 75;
+        head = pool[0];
+        head >= pool.size => fail 75;
+        // head < pool.size, so this difference is positive. Keep
+        // one word for the header. Both endpoints fit without wrap.
+        size >= pool.size-%head => fail 77;
+        last = head+%size;
+        each i in head+%1..last+%1 { pool[i] -> 0; }
+        pool[0] -> last;
+        head+%1;
+    }
+    // Header: allocation count and generation, release count, log slots,
+    // injection gate and allowance, bump cursor, next descriptor, free
+    // list. The next 1024 slots hold [references, block, generation,
+    // length] at stable addresses.
+    // Block header = [payload capacity, live (1) or next free block (0 ends)].
     record Owned(key);
     record Shared(key);
     record View(key, stamp, offset, length);
@@ -65,82 +104,193 @@ module Memory {
     }
     allowAllocations() noalloc = { storageArena[3] -> 0; 0; }
 
-    // Coalesce adjacent holes lazily. Neither an unsuccessful search nor
-    // splitting a free block changes a live allocation.
-    // Words 4104..5303 are scratch for binary float formatting. No
-    // callback or allocation can expose a partially converted value.
-    _find(size)? [pos = 5304] = {
+    // Words 4104..5303 stay reserved for float formatting. Block
+    // addresses are >= 5304 so the live tag cannot be a free link.
+    // Only rebuild the free chain under pressure. Never move live data.
+    _coalesce(size) [pos=5304,head=0,fit=0] = {
         end = storageArena[5];
-        pos >= end => {
-            storageArena.size - pos < 2 => fail 77;
-            size > storageArena.size - pos - 2 => fail 77;
-            storageArena[pos] -> size;
-            storageArena[5] -> pos + size + 2;
-            pos;
-        }
-        limit = pos + 2 + storageArena[pos];
-        storageArena[pos + 1] != 0 => next limit;
-        capacity = storageArena[pos];
-        capacity >= size => {
-            when capacity - size > 2 {
-                tail = pos + 2 + size;
-                storageArena[tail] -> capacity - size - 2;
-                storageArena[tail + 1] -> 0;
-                storageArena[pos] -> size;
+        when pos < end {
+            limit = pos + 2 + storageArena[pos];
+            storageArena[pos+1] == 1 => next limit,head,fit;
+            limit < end => {
+                storageArena[limit+1] != 1 => {
+                    storageArena[pos] -> storageArena[pos] + 2 + storageArena[limit];
+                    next pos,head,fit;
+                }
+                fit == 0 and storageArena[pos] >= size => next limit,head,pos;
+                storageArena[pos+1] -> head;
+                next limit,pos,fit;
             }
-            pos;
+            storageArena[5] -> pos;
         }
-        limit == end => {
-            size > storageArena.size - pos - 2 => fail 77;
-            storageArena[pos] -> size;
-            storageArena[5] -> pos + 2 + size;
-            pos;
-        }
-        storageArena[limit + 1] != 0 => next limit;
-        merged = capacity + 2 + storageArena[limit];
-        storageArena[pos] -> merged;
-        next pos;
+        fit == 0 => { storageArena[7] -> head; 0; }
+        storageArena[fit+1] -> head;
+        storageArena[7] -> fit;
+        fit;
     }
-    _new(size)? = {
-        storageArena[3] != 0 and storageArena[4] == 0 => fail 77;
-        storageArena[2] == 4294967295 => fail 77;
-        block = _find(size)?;
-        when storageArena[3] != 0 { storageArena[4] -> storageArena[4] - 1; }
-        storageArena[0] -> storageArena[0] + 1;
-        storageArena[2] -> storageArena[2] + 1;
-        storageArena[block + 1] -> 1;
+    _takeHole(block,size) = {
+        capacity = storageArena[block];
+        link = storageArena[block+%1];
+        capacity - size > 2 => {
+            tail = block + 2 + size;
+            storageArena[tail] -> capacity - size - 2;
+            storageArena[tail+1] -> link;
+            storageArena[7] -> tail;
+            storageArena[block] -> size;
+            block;
+        }
+        storageArena[7] -> link;
         block;
     }
+    _find(size)? = {
+        head = storageArena[7];
+        head != 0 and storageArena[head] >= size => _takeHole(head,size);
+        end = storageArena[5];
+        size <= storageArena.size - end and storageArena.size - end - size >= 2 => {
+            storageArena[end] -> size;
+            storageArena[5] -> end + 2 + size;
+            end;
+        }
+        head == 0 => fail 77;
+        block = _coalesce(size);
+        block != 0 => _takeHole(block,size);
+        pos = storageArena[5];
+        size > storageArena.size - pos or storageArena.size - pos - size < 2 => fail 77;
+        storageArena[pos] -> size;
+        storageArena[5] -> pos + 2 + size;
+        pos;
+    }
+    // Success advances the generation once. A failed block request
+    // cannot consume a descriptor or an injected success. Descriptor
+    // keys are in [8,4104); all four fields fit without wrapping.
+    _new(size,descriptor:bool)? = {
+        // Cursor 1 caches descriptor 8 at the first address. Restore
+        // ordinary metadata only on entry to the general allocator.
+        when storageArena[5] == 1 {
+            when storageArena[8] == 0 {
+                storageArena[9] -> storageArena[6];
+                storageArena[6] -> 8;
+                storageArena[5] -> 5304;
+            }
+            when storageArena[8] != 0 {
+                length = storageArena[11];
+                storageArena[5] -> 5306+%length;
+                storageArena[5304] -> length;
+                storageArena[5305] -> 1;
+            }
+        }
+        key = { storageArena[6] == 0 => 8; storageArena[6]; };
+        descriptor and key >= 4104 => fail 77;
+        storageArena[3] != 0 and storageArena[4] == 0 => fail 77;
+        generation = storageArena[0];
+        generation == 4294967295 => fail 77;
+        end = { storageArena[5] == 0 => 5304; storageArena[5]; };
+        block = {
+            storageArena[7] == 0 => {
+                end > storageArena.size-2 or size > storageArena.size-2-end => fail 77;
+                storageArena[end] -> size;
+                storageArena[5] -> end+%2+%size;
+                end;
+            }
+            _find(size)?;
+        };
+        when storageArena[3] != 0 { storageArena[4] -> storageArena[4] - 1; }
+        // A new block can occupy the old write log. Only allocate
+        // may re-enable it after checking the resulting layout.
+        storageArena[2] -> 0;
+        storageArena[0] -> generation+%1;
+        storageArena[block +% 1] -> 1;
+        !descriptor => block;
+        // A zero link denotes a virgin slot.
+        link = storageArena[key+%1];
+        following = { link == 0 => key+4; link; };
+        storageArena[6] -> following;
+        storageArena[key] -> 1;
+        storageArena[key+%1] -> block;
+        storageArena[key+%2] -> generation+%1;
+        storageArena[key+%3] -> size;
+        key;
+    }
+    // Block ends never exceed storageArena.size. Releases cannot
+    // outnumber successful allocations, which stop at UINT32_MAX.
     _free(block) noalloc = {
-        storageArena[block + 1] -> 0;
-        storageArena[1] -> storageArena[1] + 1;
+        // Replacement by grow/reserve keeps at least one live block.
+        storageArena[1] -> storageArena[1]+%1;
+        block+%storageArena[block]+%2 == storageArena[5] => {
+            storageArena[5] -> block;
+            0;
+        }
+        storageArena[block+%1] -> storageArena[7];
+        storageArena[7] -> block;
         0;
     }
+    // Keep the common last-owner path in one call. Unlike replacement,
+    // this can release the last live block and discard all fragments.
     _del(key) noalloc = {
+        // The first descriptor often owns the only remaining block.
+        // Keep its descriptor and its successor cached across lifetimes.
+        // A zero refcount still invalidates every outstanding view.
+        key == 8 and storageArena[5] == 1 and storageArena[8] == 1 => {
+            storageArena[8] -> 0;
+            storageArena[1] -> storageArena[0];
+            0;
+        }
+        // A non-final owner at the top of the bump region can rewind
+        // directly. Its visible length can be smaller than its capacity
+        // after hole reuse. In that case keep the capacity-aware path.
+        when key > 8 and storageArena[key] == 1 {
+            block = storageArena[key+%1];
+            released = storageArena[1]+%1;
+            block+%2+%storageArena[key+%3] == storageArena[5] and storageArena[0] != released => {
+                storageArena[key] -> 0;
+                storageArena[key+%1] -> storageArena[6];
+                storageArena[6] -> key;
+                storageArena[5] -> block;
+                storageArena[1] -> released;
+                0;
+            }
+        }
+        key == 8 and storageArena[8] == 1 and storageArena[0] == storageArena[1]+%1 => {
+            storageArena[8] -> 0;
+            storageArena[1] -> storageArena[0];
+            storageArena[9] -> 5304;
+            storageArena[5] -> 1;
+            storageArena[7] -> 0;
+            0;
+        }
         key == 0 => 0;
         remaining = storageArena[key] - 1;
         storageArena[key] -> remaining;
-        remaining == 0 => _free(storageArena[key + 1]);
+        remaining == 0 => {
+            block = storageArena[key+%1];
+            storageArena[key+%1] -> storageArena[6];
+            storageArena[6] -> key;
+            released = storageArena[1]+%1;
+            storageArena[1] -> released;
+            storageArena[0] == released => {
+                storageArena[5] -> 5304;
+                storageArena[7] -> 0;
+                0;
+            }
+            block+%storageArena[block]+%2 == storageArena[5] => {
+                storageArena[5] -> block;
+                0;
+            }
+            storageArena[block+%1] -> storageArena[7];
+            storageArena[7] -> block;
+            0;
+        }
         0;
     }
     _inc(key) noalloc = {
         storageArena[key] -> storageArena[key] + 1;
         key;
     }
-    _make(size)? = {
-        each i < 1024 {
-            key = 8 + i * 4;
-            storageArena[key] == 0 => {
-                block = _new(size)?;
-                storageArena[key] -> 1;
-                storageArena[key + 1] -> block;
-                storageArena[key + 2] -> storageArena[2];
-                storageArena[key + 3] -> size;
-                key;
-            }
-        }
-        fail 77;
-    }
+    _make(size)? = _new(size,true)?;
+    // Private compiler entry. It has allocate's failure and generation
+    // semantics. The caller must prove an immediate, total initialization
+    // by put with no observation or early exit before the final store.
+    _ini(size)? = Owned(_new(size,true)?);
     _base(key) noalloc = storageArena[key + 1] + 2;
     _length(key) noalloc = storageArena[key + 3];
     _see(key) noalloc = View(key, storageArena[key + 2], 0, _length(key));
@@ -157,17 +307,107 @@ module Memory {
         other;
     }
 
+    // A sole, zeroed owner at the first address can use the last 64
+    // unallocated words to record writes. The next allocation at that
+    // same address clears the recorded words and any newly exposed tail.
+    // A full log, another allocation or a raw span write invalidates it.
+    // All other layouts get a complete clear, including full-size blocks.
     allocate(size)? = {
-        key = _make(size)?;
-        dst = _base(key);
-        each i < size { storageArena[dst + i] -> 0; }
+        // Small contiguous claims avoid the hole search. The active
+        // cursor never overlaps the descriptor table. Preserve the
+        // descriptor's free link until all failure checks have passed.
+        when storageArena[5] >= 5304 and size < 1024 and storageArena[7] == 0 and storageArena[3] == 0 {
+            cursor = storageArena[5];
+            key = storageArena[6];
+            generation = storageArena[0];
+            key >= 4104 => fail 77;
+            generation == 0xffff_ffff => fail 77;
+            cursor > storageArena.size-2-%size => fail 77;
+            link = storageArena[key+%1];
+            following = { link == 0 => key+%4; link; };
+            storageArena[6] -> following;
+            storageArena[0] -> generation+%1;
+            storageArena[2] -> 0;
+            storageArena[5] -> cursor+%2+%size;
+            storageArena[cursor] -> size;
+            storageArena[cursor+%1] -> 1;
+            storageArena[key] -> 1;
+            storageArena[key+%1] -> cursor;
+            storageArena[key+%2] -> generation+%1;
+            storageArena[key+%3] -> size;
+            each i in cursor+%2..cursor+%2+%size { storageArena[i] -> 0; }
+            true => Owned(key);
+        }
+        // Cursor 1 has no other live blocks or free list. The descriptor
+        // provides the length, leaving word 5304 free for the maximum
+        // cleared extent. Shrinking does not invalidate the cleared tail.
+        storageArena[5] == 1 and storageArena[8] == 0 and storageArena[3] == 0
+            and size <= storageArena.size-5306-64 => {
+            generation = storageArena[0];
+            generation == 0xffff_ffff => fail 77;
+            storageArena[0] -> generation+%1;
+            storageArena[8] -> 1;
+            storageArena[10] -> generation+%1;
+            storageArena[11] -> size;
+            size < 1024 => {
+                storageArena[2] -> 0;
+                each i in 5306..5306+%size { storageArena[i] -> 0; }
+                Owned(8);
+            }
+            slots = storageArena[2];
+            when slots != 0 {
+                each i in slots..64 {
+                    storageArena[5306+%storageArena[262080+%i]] -> 0;
+                }
+                old = storageArena[5304];
+                when size > old {
+                    each j in 5306+%old..5306+%size { storageArena[j] -> 0; }
+                    storageArena[5304] -> size;
+                }
+            }
+            when slots == 0 {
+                each j in 5306..5306+%size { storageArena[j] -> 0; }
+                storageArena[5304] -> size;
+            }
+            storageArena[2] -> 64;
+            Owned(8);
+        }
+        key = _new(size,true)?;
+        dst = storageArena[key+%1]+%2;
+        // The first successful claim has no predecessor. Its payload
+        // still contains the language's initial buffer zeros. Do not
+        // fault in untouched pages merely to write those zeros again.
+        when storageArena[0] != 1 {
+            each i in dst..dst+%size { storageArena[i] -> 0; }
+        }
+        when key == 8 and dst == 5306 and storageArena[0] == storageArena[1]+%1
+            and size >= 1024 and size <= storageArena.size-5306-64 { storageArena[2] -> 64; }
         Owned(key);
     }
-    length(data:Owned) noalloc = _length(data.key);
-    get(data:Owned, index)? noalloc = _read(data.key, index)?;
+    // The checked index and contiguous allocation guarantee that
+    // block + 2 + index is below the arena limit.
+    length(data:Owned) noalloc = storageArena[data.key+%3];
+    get(data:Owned, index)? noalloc = {
+        data.key == 8 => {
+            index >= storageArena[11] => fail 75;
+            storageArena[storageArena[9]+%2+%index];
+        }
+        index >= storageArena[data.key+%3] => fail 75;
+        storageArena[storageArena[data.key+%1]+%2+%index];
+    }
     put(data:Owned, index, value)? noalloc = {
-        index >= _length(data.key) => fail 75;
-        storageArena[_base(data.key) + index] -> value;
+        data.key == 8 => {
+            index >= storageArena[11] => fail 75;
+            slots = storageArena[2];
+            when slots != 0 {
+                storageArena[262079+%slots] -> index;
+                storageArena[2] -> slots-%1;
+            }
+            storageArena[storageArena[9]+%2+%index] -> value;
+            value;
+        }
+        index >= storageArena[data.key+%3] => fail 75;
+        storageArena[storageArena[data.key+%1]+%2+%index] -> value;
         value;
     }
     clone(data:Owned)? = Owned(_copy(data.key)?);
@@ -175,12 +415,12 @@ module Memory {
         key = data.key;
         count = _length(key);
         size <= count => count;
-        block = _new(size)?;
+        block = _new(size,false)?;
         old = storageArena[key + 1];
         each i < count { storageArena[block + 2 + i] -> storageArena[old + 2 + i]; }
         each i in count..size { storageArena[block + 2 + i] -> 0; }
         storageArena[key + 1] -> block;
-        storageArena[key + 2] -> storageArena[2];
+        storageArena[key + 2] -> storageArena[0];
         storageArena[key + 3] -> size;
         do _free(old);
         size;

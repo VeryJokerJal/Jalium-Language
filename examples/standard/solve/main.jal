@@ -1,0 +1,203 @@
+// One problem per invocation, symbolic or coefficient-based.
+// See docs/numerics.md for the input formats and example commands.
+use Std.Convert;
+use Std.Polynomial as P;
+use Std.Equations as E;
+use Std.Paths;
+use Std.RealIO;
+use Formula;
+
+token(first)? noalloc [n=0,ch=first] = {
+    ch > 256 => fail 74;
+    ch == 256 => n;
+    ch == ' ' or ch == 9 or ch == 10 or ch == 13 => {
+        n != 0 => n;
+        next 0,read;
+    }
+    n == 1152 => fail 75;
+    text[n] -> ch;
+    next n+1,read;
+}
+scan()? noalloc = token(read)?;
+integer()? noalloc = {
+    n = scan()?;
+    Convert.parseU32(text[0..n])?;
+}
+number()? = {
+    n = scan()?;
+    Convert.parseF64(text[0..n])?;
+}
+finish()? noalloc = {
+    scan()? != 0 => fail 65;
+    0;
+}
+show(x:f64)? noalloc = {
+    x == 0.0 => { write '0'; 0; }
+    n = Convert.formatF64Into(edit text[0..1152],x)?;
+    write from text[0..n];
+    0;
+}
+row(values:[f64])? noalloc = {
+    each i,x in values {
+        when i != 0 { write ' '; }
+        do show(x)?;
+    }
+    write 10;
+    0;
+}
+
+poly()? = {
+    degree = integer()?;
+    degree >= coeff.size => fail 75;
+    each i < degree+1 { coeff[i] -> number()?; }
+    do finish()?;
+    count = P.roots(edit starts,edit answers,coeff[0..degree+1])?;
+    print count;
+    each i < count {
+        do show(starts[i])?; write ' ';
+        do show(answers[i])?; write 10;
+    }
+    0;
+}
+
+readRows(n,m)? = {
+    used := 0;
+    each i < m {
+        terms = integer()?;
+        terms == 0 => fail 65;
+        terms > 4096-used => fail 75;
+        each t in used..used+terms {
+            coeff[t] -> number()?;
+            each j < n { inputPowers[t*n+j] -> integer()?; }
+        }
+        used -> used+terms;
+        offsets[i+1] -> used;
+    }
+    do finish()?;
+    used;
+}
+
+automatic()? = {
+    n = integer()?;
+    n == 0 => fail 65;
+    n > 64 => fail 75;
+    used = readRows(n,n)?;
+    count = Paths.solve(edit answers,edit summary,offsets[0..n+1],coeff[0..used],inputPowers[0..used*n])?;
+    do show(f64.cast(count))?; write ' ';
+    do show(f64.cast(summary[0]))?; write ' ';
+    do show(f64.cast(summary[1]))?; write 10;
+    each i < count { do row(answers[i*2*n..i*2*n+2*n])?; }
+    0;
+}
+
+system(complex:bool)? = {
+    n = integer()?;
+    m = integer()?;
+    k = integer()?;
+    n == 0 or m == 0 or k == 0 => fail 65;
+    n > 64 or m > 128 or k > 256 => fail 75;
+    width = { complex => n*2; n; };
+    each i < k*width { starts[i] -> number()?; }
+    used = readRows(n,m)?;
+    rows = offsets[0..m+1];
+    c = coeff[0..used];
+    exponents = inputPowers[0..used*n];
+    // Keep singular and nonconvergence errors for a single start.
+    k == 1 => {
+        when complex {
+            do E.solveComplex(edit starts[0..width],edit work,rows,c,exponents,1e-12,96)?;
+        }
+        when !complex {
+            do E.solve(edit starts[0..n],edit work,rows,c,exponents,1e-12,96)?;
+        }
+        print 1;
+        row(starts[0..width])?;
+    }
+    count = {
+        complex => E.solveManyComplex(edit answers,edit work,starts[0..k*width],n,
+                                     rows,c,exponents,1e-12,1e-8,96)?;
+        E.solveMany(edit answers,edit work,starts[0..k*n],n,rows,c,exponents,1e-12,1e-8,96)?;
+    };
+    print count;
+    each i < count { do row(answers[i*width..i*width+width])?; }
+    0;
+}
+
+symbolic(first)? = {
+    // Convert.parseF64 requires digits on both sides of a decimal point.
+    // Keep one byte of lookahead so a lone dot still fails.
+    end [p=1152,c=first,wasDigit=false] = {
+        c > 256 => fail 74;
+        c == 256 => p;
+        following = read;
+        following > 256 => fail 74;
+        c == '.' => {
+            hasFraction = following >= '0' and following <= '9';
+            !wasDigit and !hasFraction => fail 65;
+            i := p;
+            when !wasDigit {
+                i == text.size => fail 75;
+                text[i] -> '0'; i -> i+1;
+            }
+            i == text.size => fail 75;
+            text[i] -> '.';
+            when !hasFraction {
+                i+1 == text.size => fail 75;
+                text[i+1] -> '0'; i -> i+1;
+            }
+            next i+1,following,false;
+        }
+        p == text.size => fail 75;
+        text[p] -> c;
+        next p+1,following,c >= '0' and c <= '9';
+    };
+    problem = Formula.parse(text[1152..end],edit offsets,edit coeff,edit inputPowers)?;
+    problem.contradiction => { print "no solution"; 0; }
+    problem.rows == 0 => { print "all values"; 0; }
+    n = problem.variables;
+    problem.linear => Formula.writeLinear(text[1152..end],n,problem.rank)?;
+    used = offsets[n];
+    n == 1 => {
+        // All like powers are already merged. Keep root multiplicity and
+        // the full univariate degree limit, including for sparse inputs.
+        degree := 0;
+        each i < used {
+            e = inputPowers[i];
+            work[e] -> coeff[i];
+            when e > degree { degree -> e; }
+        }
+        count = P.roots(edit starts,edit answers,work[0..degree+1])?;
+        each i < count {
+            do Formula.writeName(text[1152..end],0);
+            write " = ";
+            do RealIO.writeValue(starts[i],answers[i])?;
+            write 10;
+        }
+        0;
+    }
+    count = Paths.solve(edit answers,edit summary,offsets[0..n+1],coeff[0..used],inputPowers[0..used*n])?;
+    when count == 0 { print "no isolated solution found"; }
+    each i < count {
+        each j < n {
+            when j != 0 { write ", "; }
+            do Formula.writeName(text[1152..end],j);
+            write " = ";
+            k = 2*(i*n+j);
+            do RealIO.writeValue(answers[k],answers[k+1])?;
+        }
+        write 10;
+    }
+    0;
+}
+
+main [first=read] = {
+    first == 256 => 65;
+    first == ' ' or first == 9 or first == 10 or first == 13 => next read;
+    first < 'a' or first > 'z' => symbolic(first)?;
+    n = token(first)?;
+    text[0..n] == "poly" => poly()?;
+    text[0..n] == "auto" => automatic()?;
+    text[0..n] == "system" => system(false)?;
+    text[0..n] == "complex" => system(true)?;
+    65;
+}

@@ -1,0 +1,147 @@
+// A checked f64 view read followed by a group of floating assignments.
+// Keep loop-carried values in D registers between iterations. Arithmetic
+// instructions retain their exact order. The original final iteration
+// materializes the subscript, temporary values and all observable bits.
+armStreamRecurPair(p,store:bool) = {
+    op = { store => 115; 103; };
+    opcode(p) != op or opcode(p+5) != op => 0;
+    low = { store => operand(p+5); operand(p); };
+    high = { store => operand(p); operand(p+5); };
+    low == 0 or low >= 256 or high == 0 or high >= 256 or store and (low > 128 or high > 128) => 0;
+    id = DoubleFrame.slots+low;
+    when mem[id] == 0 { !armStreamFloatPair(low,high) => 0; }
+    // Bit 7 reserves a high word or an integer. Bits 5 and 6
+    // mark a resident pair and a pair written by the loop.
+    reg = mem[id]&31;
+    reg < 9 => 0;
+    desc = DoubleFrame.literals+(31-reg)*12;
+    mem[desc+8:le32] != high => 0;
+    when store { mem[id] -> 64+reg; }
+    when mem[id] < 32 {
+        // A first read needs a preload. A first store can leave the
+        // original descriptor tag (2), below any JIR body offset.
+        mem[desc:le32] -> p;
+        mem[id] -> 32+reg;
+    }
+    reg;
+}
+// Reject any raw word use of a floating slot. A plain copy may only
+// forward a preceding arithmetic result. The sign mask can appear
+// inside an expression, never as the last operation of an assignment.
+armStreamRecurPlan(first,end,temp) [p=first,depth=0,ops=0] = {
+    p >= end => p == end and depth == 0 and ops >= 3;
+    p+10 > end => false;
+    op = opcode(p);
+    op == 103 => {
+        depth >= 8 or armStreamRecurPair(p,false) == 0 => false;
+        p+20 <= end and opcode(p+10) == 115 => {
+            depth != 0 or mem[DoubleFrame.slots+operand(p)] < 64
+                or operand(p+15) == temp or armStreamRecurPair(p+10,true) == 0 => false;
+            next p+20,0,ops;
+        }
+        p+20 <= end and scanOp(p,2,105,0x7fff_ffff) and scanOp(p,3,38,0) => next p+20,depth+1,ops;
+        next p+10,depth+1,ops;
+    }
+    op == 105 and opcode(p+5) == 105 and depth < 8 => next p+10,depth+1,ops;
+    tag = operand(p);
+    unary = tag == 266;
+    op != 149 or depth == 0 or !unary and (depth < 2 or tag != 298 and tag != 299 and tag != 301 and tag != 303) => false;
+    left = { unary => depth; depth-1; };
+    opcode(p+5) == 115 => {
+        left != 1 or p+15 > end or operand(p+10) == temp or armStreamRecurPair(p+5,true) == 0 => false;
+        next p+15,0,ops+1;
+    }
+    next p+5,left,ops+1;
+}
+armStreamRecurGuard(cc,back) = word32(0x5500_0000+cc-(position()-back)*8);
+armStreamRecurrence(at,index,exit) = {
+    index < 2 or index > 126 or exit < at+210 or mem[8484:le32] != 0 or cAbiMode()
+        or !scanOp(at,1,103,index-1) or !scanOp(at,3,90,exit)
+        or !scanOp(exit-5,0,74,at) or opcode(at+20) != 103 => false;
+    // key = j, top - 1 - j, or (cursor += stride) modulo 2^32.
+    key = operand(at+20);
+    mode = {
+        key == index => 0;
+        scanOp(at,5,105,1) and scanOp(at,6,145,0) and scanOp(at,7,103,index) and scanOp(at,8,145,0) => 1;
+        opcode(at+25) == 130 and operand(at+25)>>8 == 43
+            and scanOp(at,6,115,key) and scanOp(at,7,103,key) => 2;
+        3;
+    };
+    mode == 3 or key == 0 or key >= 256 or mode == 2 and key >= index-1 => false;
+    step = operand(at+25)&255;
+    mode == 2 and (step == 0 or step == key or step >= index-1 and step <= index+2) => false;
+    head = { mode == 0 => at+20; mode == 1 => at+40; at+35; };
+    addr = armStreamSliceAddress(head,exit,index,8);
+    addr == 0 or addr+35 >= exit-10 or !armStreamViewWide(addr-5) or operand(addr) != index+1 => false;
+    scale = opcode(addr+25) == 103;
+    pairDest = { scale => addr+40; addr+25; };
+    temp = index+1;
+    pairDest+10 >= exit-10 or scale and !scanOp(addr,7,149,298)
+        or !scanOp(pairDest,0,115,temp+1) or !scanOp(pairDest,1,115,temp) => false;
+    each i in 1..(exit-at)/5 { following(at+5*(i-1)) == 0 => false; }
+    first = pairDest+10;
+    limit = operand(head+15);
+    limit >= 255 => false;
+    mem[DoubleFrame.count:le32] -> 0;
+    each i < 256 { mem[DoubleFrame.slots+i] -> 0; }
+    mem[DoubleFrame.slots+index-1] -> 128; mem[DoubleFrame.slots+index] -> 128;
+    mem[DoubleFrame.slots+key] -> 128;
+    when mode == 2 { mem[DoubleFrame.slots+step] -> 128; }
+    mem[DoubleFrame.slots+limit] -> 128; mem[DoubleFrame.slots+limit+1] -> 128;
+    !armStreamFloatPair(temp,temp+1) => false;
+    // D31 always comes from the current view element.
+    mem[DoubleFrame.slots+temp] -> 63;
+    factor = { scale => armStreamRecurPair(addr+25,false); 0; };
+    scale and factor < 9 or factor == 31 or !armStreamRecurPlan(first,exit-10,temp) => false;
+    // Check the whole prefix before making any changes. A unit stride
+    // with both endpoints in range cannot wrap through a complete word
+    // when the number of iterations is at most the view length.
+    do word32(0x1400_0002);
+    back = position(); do word32(0);
+    // W5 = limit - first - 1. Use the scalar path for tiny inputs.
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085); do armStreamRecurGuard(9,back);
+    do word32(0x5100_04a5); do word32(0x7100_0cbf); do armStreamRecurGuard(3,back);
+    // W6 = view base, W0 = view bytes, compared in units of 8.
+    do armLocal(103,limit,0); do armLocal(103,limit+1,6);
+    do armCompareLimit(0,capacity()); do armStreamRecurGuard(8,back);
+    do word32(0x6b06_0000); do armStreamRecurGuard(3,back);
+    do word32(0x6b40_0cbf); do armStreamRecurGuard(8,back);
+    // W8 = first subscript, W7 = +1 or -1.
+    when mode == 0 { do word32(0x2a03_03e8); do word32(0x5280_0027); }
+    when mode == 1 {
+        do armLocal(103,key,8);
+        do word32(0x6b04_011f); do armStreamRecurGuard(3,back);
+        do word32(0x4b03_0108); do word32(0x5100_0508); do word32(0x1280_0007);
+    }
+    when mode == 2 {
+        do armLocal(103,key,8); do armLocal(103,step,7);
+        do word32(0x7100_04ff); do word32(0x5400_0060);
+        do word32(0x3100_04ff); do armStreamRecurGuard(1,back);
+        do word32(0x0b07_0108);
+    }
+    // Bound both j and j+(count-1)*stride before dereferencing.
+    do word32(0x6b40_0d1f); do armStreamRecurGuard(2,back);
+    do word32(0x5100_04a1); do word32(0x1b07_2021);
+    do word32(0x6b40_0c3f); do armStreamRecurGuard(2,back);
+    do word32(0x8b06_0266);
+    each i < mem[DoubleFrame.count:le32] {
+        source = mem[DoubleFrame.literals+i*12:le32];
+        when source > 2 { do armStreamFloatInput(source,2,31-i); }
+    }
+    loop = position();
+    // LDR D31, [X6, X8, LSL #3]. The scale may itself change.
+    do word32(0xfc68_78df); do word32(0x0b07_0108);
+    when scale { do word32(0x1e60_0bff+factor*65536); }
+    do armStreamFloatBlockCode(first,exit-10);
+    do word32(0x7100_04a5);
+    do word32(0x5500_0001-(position()-loop)*8);
+    // The next scalar iteration pre-increments its cursor, and
+    // observes the accumulated values with canonical NaNs.
+    when mode == 2 { do word32(0x4b07_0108); do armLocal(115,key,8); }
+    do armStreamFloatFlush(at);
+    do armLocal(103,index-1,0); do word32(0x5100_0400); do armLocal(115,index,0);
+    do image32(back,0x1400_0000+(position()-back)/4);
+    do setLabel(at,position());
+    true;
+}

@@ -1,0 +1,404 @@
+// Persistent single-threaded request/response kernels. One complete
+// byte array. The driver selects the size before either build.
+use Std.Memory as M;
+use Std.Math;
+buffer data[67108864];
+buffer keys[4194304]:u32;
+buffer target[4194304]:u32;
+buffer chain[16777216]:u32;
+buffer x[2097152]:f64;
+buffer y[2097152]:f64;
+buffer request[9];
+buffer pool[262145]:u32;
+buffer totals[2]:u32;
+buffer starts[48]:u32;
+buffer ends[48]:u32;
+buffer wordTotals[3]:u32;
+// Four independent wrapping sums over the same little-endian words.
+// Include the all-zero word (both zero counts are 32). The driver
+// reads all three secondary results outside the timed request.
+wordPasses(seed,n) = {
+    sum:=seed;ones:=seed^0xa5a5a5a5;leading:=~seed;trailing:=seed*%31;
+    each i<n {sum->sum+%data[i<<2:le32];}
+    each i<n {ones->ones+%u32.popcount(data[i<<2:le32]);}
+    each i<n {leading->leading+%u32.clz(data[i<<2:le32]);}
+    each i<n {trailing->trailing+%u32.ctz(data[i<<2:le32]);}
+    wordTotals[0]->ones;wordTotals[1]->leading;wordTotals[2]->trailing;
+    sum;
+}
+wordOnce(seed,n) = {
+    sum:=seed;ones:=seed^0xa5a5a5a5;leading:=~seed;trailing:=seed*%31;
+    each i<n {
+        v=data[i<<2:le32];
+        sum->sum+%v;
+        ones->ones+%u32.popcount(v);
+        leading->leading+%u32.clz(v);
+        trailing->trailing+%u32.ctz(v);
+    }
+    wordTotals[0]->ones;wordTotals[1]->leading;wordTotals[2]->trailing;
+    sum;
+}
+
+permute(i) pure = {
+    a = (i*%0x9e3779b9)&16777215;
+    b = ((a^(a>>13))*%0x85ebca6b)&16777215;
+    b^(b>>11);
+}
+init() = {
+    len=read into data[0..data.size];
+    len!=data.size => 65;
+    each i<keys.size {
+        a=i*%0x9e3779b9;
+        b=(a^(a>>16))*%0x85ebca6b;
+        keys[i]->b^(b>>13);
+    }
+    each j<x.size {x[j]->f64.cast(keys[j]&65535)/65536.0;}
+    each k<chain.size {chain[permute(k)]->permute(k+1);}
+    0;
+}
+bitsTotal(seed,n) = {
+    s:=seed;
+    each i<n {s->s+%u32.popcount(data[i]);}
+    s;
+}
+distance(seed,n) = {
+    s:=seed;
+    each i<n {s->s+%u32.popcount(keys[i]^chain[i]);}
+    s;
+}
+leading(seed,n) = {
+    s:=seed;
+    each i<n {s->s+%u32.clz(keys[i]);}
+    s;
+}
+trailing(seed,n) = {
+    s:=seed;
+    each i<n {s->s+%u32.ctz(keys[i]&chain[i]);}
+    s;
+}
+channels8(seed,n) = {
+    s:=seed;
+    each i<n {
+        v=keys[i];
+        s->s+%(((v&255)*77+((v>>8)&255)*150+((v>>16)&255)*29+128)>>8);
+    }
+    s;
+}
+shiftSum(seed,n) = {
+    s:=seed;
+    each i<n {
+        v=keys[i];
+        s->s+%((v>>13)+%(v>>17)+%(v>>25));
+    }
+    s;
+}
+inverseSum(seed,n) = {
+    s:=seed;
+    each i<n {
+        v=keys[i];
+        s->s+%((~(v>>13))+%(~(v<<3))+%(~(v>>5)));
+    }
+    s;
+}
+channels10(seed,n) = {
+    s:=seed;
+    each i<n {
+        v=keys[i];
+        s->s+%((((v>>20)&1023)*%54+%((v>>10)&1023)*%183+%(v&1023)*%19)>>8);
+    }
+    s;
+}
+zeroMix(seed,n) = {
+    s:=seed;
+    each i<n {
+        v=keys[i];
+        s->s+%(u32.ctz(v^(chain[i]>>3))+%u32.clz(v|3));
+    }
+    s;
+}
+words(seed,n) = {
+    s:=seed;
+    each i<n {s->s+%target[i];}
+    s;
+}
+sequential(seed,n) = {
+    s:=seed;
+    each i<n {s->s+%data[i];}
+    s;
+}
+gather(seed,n) = {
+    s:=seed;
+    each i<n {s->s+%data[keys[i]&(data.size-1)];}
+    s;
+}
+chase(seed,n) = {
+    s:=permute(seed);
+    each i<n {s->chain[s&16777215];}
+    s;
+}
+dependent(seed,n) = {
+    s:=seed;
+    each i<n {s->(s*%1664525+%1013904223)^data[s&(data.size-1)];}
+    s;
+}
+// Each walk depends on its own previous result, and shares a
+// read-only table with the other walks. Include setup and reduction.
+walkSum(seed) = {
+    s:=seed;
+    each i<ends.size {s->s+%ends[i];}
+    s;
+}
+byteWalks(seed,n) = {
+    hops=n/starts.size;
+    each j<starts.size { starts[j]->seed+%j*%0x9e3779b9; }
+    each j<starts.size {
+        v:=starts[j];
+        each i<hops { v->(v*%1664525+%1013904223)^data[v&(data.size-1)]; }
+        ends[j]->v;
+    }
+    walkSum(seed);
+}
+linkWalks(seed,n) = {
+    hops=n/starts.size;
+    each j<starts.size { starts[j]->permute(seed+%j*%0x9e3779b9); }
+    each j<starts.size {
+        v:=starts[j];
+        each i<hops { v->chain[v&16777215]; }
+        ends[j]->v;
+    }
+    walkSum(seed);
+}
+fill(seed,n) = {
+    each i<n {target[i]->seed;}
+    target[n-1];
+}
+ramp(seed,n) = {
+    each i<n {target[i]->seed-%(i*%4591);}
+    target[n-1];
+}
+// This is the final kernel. The complete input is reused as the
+// destination only after every input-dependent request has finished.
+paint(seed,n) = {
+    each i<n {data[i]->seed;}
+    data[n-1];
+}
+checkPaint(seed,n) = {
+    word=(seed&255)*%0x01010101;
+    each i<(n>>2) {data[i<<2:le32]!=word=>1;}
+    each i in (n&0xfffffffc)..n {data[i]!=(seed&255)=>1;}
+    0;
+}
+floating(seed,n) = {
+    a=f64.cast(seed&65535)/65536.0;
+    each i<n { y[i]->(((x[i]*a+1.375)*x[i]-0.25)*x[i]+0.5)*x[i]+0.03125; }
+    bits(y[n-1]);
+}
+// Four ordinary sweeps with the same domain. Preserve every rounding.
+calibrate(seed,n) = {
+    a=f64.cast(seed&65535)/65536.0;
+    each i<n {y[i]->x[i]*a+0.125;}
+    each i<n {y[i]->y[i]*y[i]-0.25;}
+    each i<n {y[i]->y[i]*a+0.5;}
+    each i<n {y[i]->y[i]*y[i]+0.03125;}
+    bits(y[n-1]);
+}
+radical(seed,n) = {
+    a=f64.cast(seed&65535)/65536.0;
+    each i<n { y[i]->f64.sqrt(x[i]*a+0.25); }
+    bits(y[n-1]);
+}
+checkedRadical(seed,n)? = {
+    a=f64.cast(seed&65535)/65536.0;
+    each i<n {
+        value=Math.sqrtF64(x[i]*a+0.25)?;
+        y[i]->value;
+    }
+    bits(y[n-1]);
+}
+digest(seed,n) = {
+    s:=seed;
+    each i<n {s->(s+%bits(y[i]))^bits(y[i],1);}
+    s;
+}
+one(value,n)? = {
+    a=M.allocate(n)?;
+    do M.put(a,0,value)?;
+    M.get(a,0)?+%M.get(a,n-1)?;
+}
+alloc(seed,n)? = {
+    s:=seed;
+    each i<n {
+        value=one(i^seed,8+(i&31))?;
+        s->s+%value;
+    }
+    s;
+}
+// Keep all owners live until the deepest call returns. Read every
+// value on the way out to catch overlapping storage or stale data.
+hold(value,depth)? = {
+    count=8+(value&31);
+    a=M.allocate(count)?;
+    do M.put(a,0,value)?;
+    tail={depth==1=>0; hold(value+%1,depth-1)?;};
+    (tail*%31)+%M.get(a,0)?+%M.get(a,count-1)?;
+}
+nested(seed,n)? = {
+    s:=seed;
+    each i<n/256 {
+        value=hold(s^i,256)?;
+        s->s+%value;
+    }
+    s;
+}
+// The driver fetches both other outputs after stopping the timer.
+statisticsPasses(seed,n) = {
+    sum:=seed;
+    ones:=seed^0xa5a5a5a5;
+    sq:=~seed;
+    each i<n {sum->sum+%data[i];}
+    each i<n {ones->ones+%u32.popcount(data[i]);}
+    each i<n {sq->sq+%data[i]*%data[i];}
+    totals[0]->ones;
+    totals[1]->sq;
+    sum;
+}
+statisticsOnce(seed,n) = {
+    sum:=seed;
+    ones:=seed^0xa5a5a5a5;
+    sq:=~seed;
+    each i<n {
+        v=data[i];
+        sum->sum+%v;
+        ones->ones+%u32.popcount(v);
+        sq->sq+%v*%v;
+    }
+    totals[0]->ones;
+    totals[1]->sq;
+    sum;
+}
+// Observe previous values as well as each new write. A repeated index
+// in one lifetime must see the last value, a new lifetime must see zero.
+sparse(value,count,writes)? = {
+    a=M.allocate(count)?;
+    q:=value;
+    sum:=0;
+    each i<writes {
+        q->q*%1664525+%1013904223;
+        at=(q^(q>>13))%count;
+        old=M.get(a,at)?;
+        do M.put(a,at,q)?;
+        now=M.get(a,at)?;
+        sum->sum+%old+%now;
+    }
+    sum+%M.get(a,0)?+%M.get(a,count-1)?;
+}
+reuse(seed,n,count,writes,mask)? = {
+    s:=seed;
+    each i<n {
+        value=seed+%i*%0x9e3779b9;
+        result=sparse(value,count+%(value&mask),writes)?;
+        s->s+%result;
+    }
+    s;
+}
+allWords(value,count)? = {
+    a=M.allocate(count)?;
+    each i<count {do M.put(a,i,i^value)?;}
+    M.get(a,0)?+%M.get(a,count-1)?;
+}
+overwrite(seed,n)? = {
+    s:=seed;
+    each i<n {
+        result=allWords(seed^i,250000)?;
+        s->s+%result;
+    }
+    s;
+}
+temporary(value,count)? noalloc = {
+    pos=M.arenaTake(edit pool,count)?;
+    pool[pos]->value;
+    result=pool[pos]+%pool[pos+count-1];
+    do M.arenaReset(edit pool)?;
+    result;
+}
+region(seed,n)? noalloc = {
+    s:=seed;
+    each i<n {
+        value=temporary(i^seed,8+(i&31))?;
+        s->s+%value;
+    }
+    s;
+}
+restart(value,count)? noalloc = {
+    do M.arenaStart(edit pool,count)?;
+    pool[1]->value;
+    pool[1]+%pool[count];
+}
+restartMany(seed,n)? noalloc = {
+    s:=seed;
+    each i<n {
+        value=restart(i^seed,8+(i&31))?;
+        s->s+%value;
+    }
+    s;
+}
+main [ready=false] = {
+    !ready => {
+        status=init();
+        status!=0=>status;
+        write 1;next true;
+    }
+    len=read into request[0..9];
+    len==0=>0;
+    len!=9=>65;
+    op=request[0];seed=request[1:le32];n=request[5:le32];
+    n==0 or op<1 or op>42 or op==16 and n%256!=0=>65;
+    (op==37 or op==38) and n%starts.size!=0 or op==39 and seed>=ends.size=>65;
+    (op==40 or op==41) and n>(data.size>>2) or op==42 and seed>=3=>65;
+    result={
+        op==1=>bitsTotal(seed,n);
+        op==2=>distance(seed,n);
+        op==3=>floating(seed,n);
+        op==4=>radical(seed,n);
+        op==5=>sequential(seed,n);
+        op==6=>gather(seed,n);
+        op==7=>chase(seed,n);
+        op==8=>alloc(seed,n)?;
+        op==9=>fill(seed,n);
+        op==10=>digest(seed,n);
+        op==11=>words(seed,n);
+        op==12=>region(seed,n)?;
+        op==13=>leading(seed,n);
+        op==14=>trailing(seed,n);
+        op==15=>dependent(seed,n);
+        op==17=>restartMany(seed,n)?;
+        op==18=>paint(seed,n);
+        op==19=>checkPaint(seed,n);
+        op==20=>checkedRadical(seed,n)?;
+        op==21=>ramp(seed,n);
+        op==22=>channels8(seed,n);
+        op==23=>shiftSum(seed,n);
+        op==24=>inverseSum(seed,n);
+        op==25=>channels10(seed,n);
+        op==26=>zeroMix(seed,n);
+        op==27=>statisticsPasses(seed,n);
+        op==28=>statisticsOnce(seed,n);
+        op==29=>totals[0];
+        op==30=>totals[1];
+        op==31=>reuse(seed,n,16384,1,0)?;
+        op==32=>reuse(seed,n,250000,4,0)?;
+        op==33=>reuse(seed,n,250000,16,0)?;
+        op==34=>reuse(seed,n,245760,16,4095)?;
+        op==35=>overwrite(seed,n)?;
+        op==36=>calibrate(seed,n);
+        op==37=>byteWalks(seed,n);
+        op==38=>linkWalks(seed,n);
+        op==39=>ends[seed];
+        op==40=>wordPasses(seed,n);
+        op==41=>wordOnce(seed,n);
+        op==42=>wordTotals[seed];
+        nested(seed,n)?;
+    };
+    print result;
+    next true;
+}

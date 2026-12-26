@@ -1,0 +1,57 @@
+module SystemRoots {
+    // Only load the larger path solver for multiple unknowns.
+    use Roots;
+    use Paths;
+
+    buffer _coef[4096]:f64;
+    // 60 columns times 4096 terms. The final slice is the row directory.
+    buffer _powers[245760+61]:u32;
+    buffer _ends[2*60*256]:f64;
+    buffer _report[2]:u32;
+
+    _sys(size) noalloc = { each i < size { _powers[i] -> 0; } 0; }
+    _put(i,value:f64) noalloc = { _coef[i] -> value; 0; }
+    _pow(i,e) noalloc = { _powers[i] -> e; 0; }
+
+    // A tiny imaginary coordinate alone is not a certificate of a
+    // real root. Check the real projection relative to the sum of the
+    // magnitudes of the evaluated terms before accepting a near-real path.
+    _real(start,n) noalloc = {
+        exact := true;
+        each j < n {
+            i = start+2*j;
+            when _ends[i+1] != 0.0 {
+                f64.abs(_ends[i+1]) > 1e-10*(1.0+f64.abs(_ends[i])) => false;
+                exact -> false;
+            }
+        }
+        exact => true;
+        each i < n {
+            sum := 0.0; norm := 0.0;
+            each t in _powers[245760+i].._powers[245761+i] {
+                term := _coef[t];
+                each j < n { each k < _powers[t*n+j] { term -> term*_ends[start+2*j]; } }
+                sum -> sum+term;
+                norm -> norm+f64.abs(term);
+            }
+            !f64.isFinite(norm) or f64.abs(sum) > 1e-9*norm => false;
+        }
+        true;
+    }
+    _run(n,size,mode)? noalloc = {
+        total = Paths.solve(edit _ends,edit _report,_powers[245760..245761+n],
+                            _coef[0..size],_powers[0..size*n])?;
+        total == 0 and _report[1] != 0 => fail 80;
+        width = 2*n;
+        (mode&1) != 0 => Roots._save(n,mode,_ends[0..total*width])?;
+        kept := 0;
+        each i < total {
+            start = i*width;
+            when _real(start,n) {
+                when kept != start { each k < width { _ends[kept+k] -> _ends[start+k]; } }
+                kept -> kept+width;
+            }
+        }
+        Roots._save(n,mode,_ends[0..kept])?;
+    }
+}

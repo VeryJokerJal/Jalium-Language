@@ -4,14 +4,16 @@
 
 第二阶段的配套工具链、迁移步骤和实测范围见 [M17 集成与发布验收](stdlib-m17.md)。
 
-标准库以一个独立的 [Std.jalpkg](../stdlib/Std.jalpkg) 随工具链离线分发。参阅[安装、兼容与验收](stdlib-m13.md)和[模块索引](../stdlib/Std.index.json)。本版提供二十二个模块，支持固定缓冲区、可拥有的字存储、不可变共享快照和任意精度数值。
+标准库以一个独立的 [Std.jalpkg](../stdlib/Std.jalpkg) 随工具链离线分发。参阅[安装、兼容与验收](stdlib-m13.md)和[模块索引](../stdlib/Std.index.json)。本版提供 27 个公共模块和 2 个供编译器使用的内部模块，包含固定缓冲区、可拥有的字存储、不可变共享快照、任意精度数值和[多项式求根与素数统计](numerics.md)。
 
-窗口程序可单独安装 [Std.UI M16](stdlib-m16.md)，用 `./jal ui` 构建。界面扩展沿用这 22 个核心模块，新增的 12 个界面模块只随 UI 包分发。
+窗口程序可单独安装 [Std.UI M16](stdlib-m16.md)，用 `./jal ui` 构建。界面扩展沿用这 29 个核心模块。另有 25 个界面模块只随 [UI 包](../stdlib/Std.UI.index.json)分发。
 
 ## 运行示例
 
 ```sh
 ./jal run examples/standard/system --release
+./jal run examples/standard/numerics --release
+./jal run examples/standard/symbolic --release
 ./jal check examples/standard
 ./jal run examples/standard/path.jalproj --release
 ./jal run examples/standard
@@ -74,6 +76,9 @@ python3 -IB benchmarks/imports.py --target all --edits 51 --require-limits
 | 模块 | 可用操作 | 约定 |
 | --- | --- | --- |
 | [Std.Math](../stdlib/src/Math.jal) | `max`、`min`、`clamp`、`pow`、`sqrt` | `u32` 整数开方向下取整。其余类型见 [Std.Math](#stdmath)。 |
+| [Std.Polynomial](../stdlib/src/Polynomial.jal) | `evaluate`、`derivative`、`roots` | 常数项在前，用两个 `f64` 切片接收全部数值根的实部和虚部。 |
+| [Std.Equations](../stdlib/src/Equations.jal) | `workspace`、`workspaceForTerms`、`solve`、`solveMany`、`workspaceComplex`、`solveComplex`、`solveManyComplex` | 从一个或多个初值求实系数多元多项式方程组的实数或复数局部解。参阅[项表格式和收敛条件](numerics.md#多元多项式方程组)。 |
+| [Std.Primes](../stdlib/src/Primes.jal) | `count`、`between`、`countMany`、`prepare`、`indexWords`、`buildIndex`、`countIndexed`、`countManyIndexed` | 覆盖 `u32`，端点包含在内。分散的高频查询可使用[调用方索引](numerics.md#大量分散查询)。 |
 | [Std.Convert](../stdlib/src/Convert.jal) | `parseU32`、`appendDigit`、`digits`、`formatInto` | 此处为 `u32` 接口。其他类型和转换见 [Std.Convert](#stdconvert)。 |
 | [Std.Memory](../stdlib/src/Memory.jal) | `fill`、`copy`、`move`、`equal`、`compare`、`sliceInto` 和[托管存储](#混合所有权与基础存储) | `copy` 需要独立的源和目标。重叠移动用 `move(edit data, to, from, count)`，越界不写入。切片沿用 `data[start..end]`。 |
 | [Std.Text](../stdlib/src/Text.jal) | [UTF-8 校验、长度、查找、切片、分割和替换](#文本与存储) | 默认按扩展字素簇处理，另有字节与码点接口。 |
@@ -242,6 +247,8 @@ main = {
 
 **分配验证**
 
+托管分配器从空闲链表取得描述符，优先复用链首的合适空闲块或从尾部分配。尾部空间耗尽时才扫描并合并空闲块。每个新对象的可见数据从零开始。反复分配单个大块、只修改少量字时，分配器记录改动位置，在复用时只清理这些位置和新增范围。需要成批释放临时数组时，可使用[调用方缓冲区](numerics.md#调用方缓冲区)上的 `Memory.arenaTake`、`arenaStart`、`arenaMark`、`arenaRewind` 和 `arenaReset`。
+
 `noalloc` 沿实际调用链检查潜在分配，包含泛型实例、元素复制和格式化后创建共享结果的调用。固定缓冲区上的 `Convert.formatInto` 可在 `noalloc` 内使用。`Memory.failAfter(n)` 允许后续 n 次成功分配，此后返回 77，直到调用 `Memory.allowAllocations()`。计数器统计当前程序实例中托管存储的成功分配与释放，不含静态预留、原有自动列表、宿主或编译器内存。
 
 | [回归程序](../tests/ownership.mjs) | 成功分配 | 释放 | 最终存活 |
@@ -320,7 +327,7 @@ main = {
 ## 工具链与验证
 
 - POSIX 和 PowerShell 从工具链根目录下的 `stdlib/Std.jalpkg` 读取包。Web 宿主向 `compile(source, target, {stdlib})` 或 `openSession(machine, target, {stdlib})` 传入包的 `Uint8Array`。Worker 和原生会话也接受相同选项。会话创建时复制包，升级时创建新会话。
-- 原始编译器接受可选前缀 `S`、十进制包长度、LF、包内容，后接原目标与源码。增量协议把前缀放在每个全量或编辑请求之前。无包的旧协议继续可用。编译器在独立声明区扫描库包，按导入编译模块，保留用户源码窗口和原有的合并行号。当前包上限 256 KiB。包占用一部分声明区。发布程序无需库包。
+- 原始编译器接受可选前缀 `S`、十进制包长度、LF、包内容，后接原目标与源码。增量协议把前缀放在每个全量或编辑请求之前。无包的旧协议继续可用。自举编译器在独立的 1 MiB 区域扫描库包，按导入编译模块，保留 32 MiB 源码窗口和原有的合并行号。J0 种子编译器将包和 8 字节前瞻区放在其 3 MiB 源码窗口前部。发布程序无需库包。
 - `Std2` 在版本行和十进制校验值之后按完整路径与字节长度组织模块，编译器仍能读取 `Std1`。校验用于检测传输损坏。只使用可信工具链提供的包。[数值内核](../stdlib/numbers.jal)、[集合内核](../stdlib/collections.jal)、[文本存储](../stdlib/text.jal)、[定宽函数生成器](../tools/standard-numbers.mjs)和[集合接口生成器](../tools/standard-collections.mjs) 在打包时与 `stdlib/src` 合并。修改后运行 `node tools/pack-stdlib.mjs` 更新包和索引，用 `node tools/pack-stdlib.mjs --check` 检查分发内容。
 - 使用 `node tests/stdlib-cli.mjs` 验证独立安装、缺包诊断与脱离库包运行。使用 `node tests/stdlib.mjs` 比较种子和自托管编译器、增量恢复、Unicode 边界和失败路径。已安装旧编译器时先执行 `./bootstrap/self --replace` 和 `./bootstrap/cross --replace`。
 - 字素簇遵循 [Unicode 17.0 UAX #29](https://www.unicode.org/reports/tr29/tr29-47.html)。数据来自 [UCD 17.0](https://www.unicode.org/Public/17.0.0/ucd/)。用 `node tools/graphemes.mjs UCD目录` 更新表后重新打包。运行 `node tests/graphemes.mjs` 检查开发版和发布版的 766 组边界用例。附带[数据许可](../stdlib/unicode/LICENSE.txt)与[官方边界测试](../stdlib/unicode/GraphemeBreakTest.txt)。

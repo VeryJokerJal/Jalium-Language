@@ -55,8 +55,10 @@ export function verifyUniformFills({all,directCompile,seedCompile,execute}) {
       const test=machine(target,binary)
       const dev=machine(target,Buffer.from(directCompile(src,target)))
       const arm=target.endsWith("-arm64")
-      const marker=arm?[0x20,1,1,0xad]:[0xf3,width?0xab:0xaa]
-      if(fast)assert(binary.includes(Buffer.from(marker)),target+" missed "+name)
+      // armStreamCover writes four 32-byte pairs through X10 and
+      // keeps X9 at the exclusive end for the overlapping tail.
+      const marker=arm?Buffer.from("400181ac".repeat(4),"hex"):Buffer.from([0xf3,width?0xab:0xaa])
+      if(fast)assert(binary.includes(marker),target+" missed "+name)
       ++applications
       for(const [data,scalar] of inputs) {
         const expected=dev(data,options),got=test(data,options)

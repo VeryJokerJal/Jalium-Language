@@ -1,6 +1,8 @@
 // JIR 149. Bit 8 selects binary64, otherwise binary32. The low byte
-// is a binary operator or 8/9 for a conversion from u32/i32. The ABI
-// still carries an f64 as two consecutive u32s, least significant first.
+// is a binary operator, 8/9 for a conversion from u32/i32, 10 for
+// square root, 11..13 for u32 clz, ctz and population count, or 15/16
+// for truncation to u32/i32 with status. The ABI carries an f64 as two
+// consecutive u32s, least significant first.
 // Each arithmetic operation rounds once. Never fuse multiply and add.
 fpCompare(op) = op <= 4 or op == 60 or op == 62;
 fpArmFalse(op) = {
@@ -19,36 +21,104 @@ fpArmOp(op) = {
     op == 43 => 0x1e20_2800;
     0x1e20_3800;
 }
-fpArm(arg) = {
+fpArm(at,arg) = {
     op = arg & 255;
+    op >= 11 and op <= 13 => {
+        // Transform the top word in place. Earlier operands can stay
+        // live in their registers through a nested bit operation.
+        top = armDepth();
+        when top == 0 { do armPackArgs(1); }
+        count = { top == 0 => 1; top; };
+        reg = count+2;
+        when op == 12 { do word32(0x5ac0_0000+reg*33); }
+        when op != 13 { do word32(0x5ac0_1000+reg*33); }
+        when op == 13 {
+            do word32(0x1e27_0000+reg*32); // FMOV clears the unused lanes.
+            do word32(0x4e20_5800); do word32(0x4e31_b800);
+            do word32(0x1e26_0000+reg);
+        }
+        count;
+    }
     wide = arg >> 8;
     precision = wide << 22;
-    cast = op == 8 or op == 9;
-    count = { cast => 1; 2 + wide * 2; };
-    do armPackArgs(count);
-    when cast { do word32(0x1e22_0060 + precision + ((9 - op) << 16)); }
-    when !cast {
+    op == 15 or op == 16 => {
+        do armPackArgs(1+wide);
         do word32(0x1e27_0060);
-        do word32(0x1e27_0081 + wide * 32);
-        when wide != 0 { do word32(0x4e0c_1c80); do word32(0x4e0c_1cc1); }
+        when wide != 0 { do word32(0x4e0c_1c80); }
+        // FCVTZS X3 saturates outside i64 and maps NaN to zero.
+        // Require a lossless 32-bit extension and an ordered input.
+        do word32(0x9e38_0003+precision);
+        do word32(0xeb23_407f+((op-15)<<15));
+        do word32(0x1e20_0400+precision);
+        do word32(0x5280_0964); do word32(0x1a84_03e4);
+        do word32(0x2a03_03e3);
+        2;
+    }
+    cast = op == 8 or op == 9;
+    count = { cast => 1; op == 10 => 1 + wide; 2 + wide * 2; };
+    // Arithmetic consumes just the top operands. Keep older words
+    // in W3..W8 unless a cast needs an extra, unavailable register.
+    depth = armDepth();
+    pack = depth < count or cast and depth+wide > 6;
+    keep = { pack => 0; depth-count; };
+    when pack { do armPackArgs(count); }
+    output := keep;
+    normalize := !cast;
+    when cast {
+        scale = { isRelease() => armStreamCastScale(at,wide); 0; };
+        fixed = { scale == 0 => 0x0020_0000; (64-scale)<<10; };
+        do word32(0x1e02_0060+keep*32+precision+((9-op)<<16)+fixed);
+        skip = { scale != 0 => wide+2; 0; };
+        when skip != 0 { do combine(skip); }
+        p = at+5*skip;
+        when isRelease() and following(p) == 149 {
+            tag = operand(p+5);
+            when keep > wide and tag>>8 == wide {
+                // The cast supplies the right operand. Leave it in D0
+                // and load the pending left operand into D1, preserving
+                // subtraction and division order and earlier words.
+                user = tag&255;
+                when user == 42 or user == 43 or user == 45 or user == 47 {
+                    output -> keep-1-wide;
+                    do word32(0x1e27_0061+output*32);
+                    when wide != 0 { do word32(0x4e0c_1c81+output*32); }
+                    do word32(fpArmOp(user)+precision+32);
+                    do combine(skip+1);
+                    normalize -> true;
+                }
+            }
+            when op == 8 and tag == (wide<<8)+10 {
+                do word32(0x1e21_c000+precision);
+                do combine(skip+1);
+            }
+        }
+    }
+    when !cast {
+        do word32(0x1e27_0060+keep*32);
+        when wide != 0 { do word32(0x4e0c_1c80+keep*32); }
+        when op != 10 {
+            do word32(0x1e27_0081+keep*32 + wide * 32);
+            when wide != 0 { do word32(0x4e0c_1cc1+keep*32); }
+        }
         fpCompare(op) => {
             do word32(0x1e21_2000 + precision);
-            do word32(0x1a9f_07e3 + fpArmFalse(op) * 4096);
-            1;
+            do word32(0x1a9f_07e3+keep + fpArmFalse(op) * 4096);
+            keep+1;
         }
-        do word32(fpArmOp(op) + precision + 65536);
+        when op == 10 { do word32(0x1e21_c000 + precision); }
+        when op != 10 { do word32(fpArmOp(op) + precision + 65536); }
     }
-    do word32(0x1e26_0003);
-    when wide != 0 { do word32(0x0e0c_3c04); }
+    do word32(0x1e26_0003+output);
+    when wide != 0 { do word32(0x0e0c_3c04+output); }
     // Normalize only arithmetic NaNs. Bit transfers preserve payloads
     // and integer conversions can never produce an unordered result.
-    when !cast {
+    when normalize {
         do word32(0x1e20_2000 + precision);
         do word32(0x5400_0047 + wide * 32);
-        when wide != 0 { do word32(0x2a1f_03e3); do word32(0x52af_ff04); }
-        when wide == 0 { do word32(0x52af_f803); }
+        when wide != 0 { do word32(0x2a1f_03e3+output); do word32(0x52af_ff04+output); }
+        when wide == 0 { do word32(0x52af_f803+output); }
     }
-    1 + wide;
+    output+1+wide;
 }
 
 // x86-64 SSE2. Only XMM0..2, RAX and RCX are temporary. A stack word
@@ -65,8 +135,39 @@ fpXLoad(dst, wide) = {
 }
 fpX(arg) = {
     op = arg & 255;
+    op == 11 or op == 12 => {
+        do byte8(0x58);
+        do byte8(15); do byte8(0xbd - (op - 11)); do byte8(0xc0);
+        // Do not depend on BSF/BSR's undefined destination for zero.
+        when op == 11 { do word16(0x0574); do word16(0xf083); do byte8(31); do word16(0x05eb); }
+        when op == 12 { do word16(0x0575); }
+        do byte8(0xb8); word32(32);
+    }
+    op == 13 => {
+        // Baseline x86-64 lacks POPCNT. Sum pairs, nibbles and bytes.
+        do byte8(0x58);
+        do word32(0xe9d1_c189); do word16(0xe181); do word32(0x5555_5555);
+        do word16(0xc829); do word16(0xc189); do word16(0xe9c1); do byte8(2);
+        do byte8(0x25); do word32(0x3333_3333); do word16(0xe181); do word32(0x3333_3333);
+        do word16(0xc801); do word16(0xc189); do word16(0xe9c1); do byte8(4);
+        do word16(0xc801); do byte8(0x25); do word32(0x0f0f_0f0f);
+        do word16(0xc069); do word32(0x0101_0101); do word16(0xe8c1); byte8(24);
+    }
     wide = arg >> 8;
     prefix = 0xf3 - wide;
+    op == 15 or op == 16 => {
+        do fpXLoad(0,wide);
+        // An invalid CVTTSS2SI/CVTTSD2SI produces INT64_MIN, which
+        // cannot survive either a u32 or i32 round trip.
+        do byte8(prefix); do word32(0xc02c_0f48);
+        when op == 15 { do word16(0xc189); }
+        when op == 16 { do word16(0x6348); do byte8(0xc8); }
+        do word16(0x3948); do byte8(0xc8);
+        do word16(0xc089); do byte8(0x50);
+        do word16(0x950f); do byte8(0xc0);
+        do word16(0xb60f); do byte8(0xc0);
+        do word16(0xc06b); byte8(75);
+    }
     cast = op == 8 or op == 9;
     when cast {
         do byte8(0x58);
@@ -76,7 +177,8 @@ fpX(arg) = {
         do word16(0x2a0f); do byte8(0xc0);
     }
     when !cast {
-        do fpXLoad(1,wide); do fpXLoad(0,wide);
+        when op != 10 { do fpXLoad(1,wide); }
+        do fpXLoad(0,wide);
         fpCompare(op) => {
             // SSE2 predicates 0/4 are equal and unordered-or-not-equal.
             // Reverse the operands for ordered greater-than comparisons.
@@ -89,8 +191,10 @@ fpX(arg) = {
             do word16(0xe083); do byte8(1);
             0;
         }
-        alu = { op == 43 => 0x58; op == 45 => 0x5c; op == 42 => 0x59; 0x5e; };
-        do byte8(prefix); do byte8(15); do byte8(alu); do byte8(0xc1);
+        alu = { op == 10 => 0x51; op == 43 => 0x58; op == 45 => 0x5c; op == 42 => 0x59; 0x5e; };
+        do byte8(prefix); do byte8(15); do byte8(alu);
+        when op == 10 { do byte8(0xc0); }
+        when op != 10 { do byte8(0xc1); }
     }
     do word32(0xc07e_0f66);
     when wide != 0 {
@@ -125,10 +229,45 @@ fpWJoin(hi) = {
 }
 fpWasm(arg,temp,pair) = {
     op = arg & 255;
+    op >= 11 and op <= 13 => byte8(92 + op);
     wide = arg >> 8;
+    op == 15 or op == 16 => {
+        // Use ordered f64 comparisons even for f32. The exclusive
+        // lower bound -2147483649 is exactly representable in f64.
+        // Guard the trapping conversion, preserving the status ABI.
+        when wide != 0 { do fpWLocal(33,temp+1); }
+        do fpWLocal(33,temp);
+        each part < 3 {
+            do fpWLocal(32,temp);
+            when wide != 0 { do fpWJoin(temp+1); }
+            when wide == 0 { do byte8(190); do byte8(187); }
+            when part == 0 {
+                do byte8(68);
+                when op == 15 { do word32(0); do word32(0xbff0_0000); }
+                when op == 16 { do word32(0x0020_0000); do word32(0xc1e0_0000); }
+                do byte8(100);
+            }
+            when part == 1 {
+                do byte8(68); do word32(0);
+                do word32(0x41f0_0000-((op-15)<<20));
+                do byte8(99); do byte8(113);
+                do byte8(4); do byte8(127);
+            }
+        }
+        do byte8(186-op);
+        do byte8(65); do byte8(0); do fpWLocal(33,temp);
+        do byte8(5); do byte8(65); do byte8(0);
+        do byte8(65); do sleb(75); do fpWLocal(33,temp);
+        do byte8(11); fpWLocal(32,temp);
+    }
     cast = op == 8 or op == 9;
     when cast { do byte8(179 + wide * 5 - (op - 8)); }
-    when !cast {
+    when op == 10 {
+        when wide == 0 { do byte8(190); }
+        when wide != 0 { do fpWLocal(33,temp); do fpWJoin(temp); }
+        do byte8(145 + wide * 14);
+    }
+    when !cast and op != 10 {
         when wide == 0 {
             do fpWLocal(33,temp);
             do byte8(190); do fpWLocal(32,temp); do byte8(190);

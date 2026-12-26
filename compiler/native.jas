@@ -4,12 +4,19 @@
 # h target ('m' Darwin arm64, 'a' Linux arm64, 'l' Linux x64, 'w' Windows x64),
 # d = Darwin x64, v = Windows arm64, b = WebAssembly, s = 4K Darwin test.
 # j 1 on pass two, k start of instructions. Use only scratch x/y/z in emitters.
+# Native label offsets must stop before the dispatch table. Wasm uses
+# only the frame chain, index and flags at 65536+i through 65545+i.
+# Let it reuse the dispatch area and slide its image toward the JIR.
+# About 1472 KiB remain at the limit. Section bounds are still checked.
+:jir_workspace
+'r1966080> '[ '416@98=0= 'r2621440> '| '[ &tooLarge '] '] ')
 :native
 '0 '8692:
 '416@H '16384 '424: 'h100= '[ '4096 '424: '] 'h115= '[ '109H '4096 '424: ']
 'h109= 'h97= '| 'h108= '| 'h119= '| 'h118= '| 'h100= '| 'h98= '|0= '[ '64! ']
-'r1966080> '[ &tooLarge ']
+&jir_workspace
 '2097152B
+'h98= '[ 'r65551+4294967292&X 'x 'b> '[ 'xB '] ']
 # The scanner may have occupied the same pages. Zero reused space, including
 # one word across the source boundary. The instruction stream starts at 4 MiB.
 'bP 'p 'z< '[ '{ '0 'p: 'p4+P 'p 'z< '} ']
@@ -319,7 +326,10 @@
 'z90= 'z74=| '[
 'y 'x20+=0= '4194305 'y+@ 'x35+>0=& '[ '1 '8616: ']
 'y5+Y >leaf_more ']
-'z103= 'z105=| 'z115=| 'z82=| 'z65=| 'z71=| 'z80=| 'z83=| 'z97=| 'z100=| 'z130=| 'z89=| 'z108=| 'z111=| 'z118=| 'z112=| 'z147=| 'z75= 'z68=| 'h109= 'h97=| 'h118=|&| '[
+'z149= '4194305 'y+@10> '4194305 'y+@14<&
+'492@ '4194305 'x+@65535>& '4194305 'y+@255&15-1>&|& 'h109= 'h97=| 'h118=|& '[
+'y5+Y >leaf_more ']
+'z103= 'z105=| 'z115=| 'z82=| 'z65=| 'z71=| 'z80=| 'z83=| 'z97=| 'z100=| 'z130=| 'z89=| 'z108=| 'z111=| 'z118=| 'z112=| 'z147=| 'z75= 'z68=| 'z72= '492@&| 'h109= 'h97=| 'h118=|&| '[
 'y5+Y >leaf_more ']
 'z143> 'z147< '& '[
 '492@0= '4194305 'x+@16~1=0=| '[ '0) ']
@@ -583,6 +593,7 @@
 '1)
 # Deliver literals and copies straight to the register for the destination.
 :register_copy
+'492@ 'h109= 'h97=| 'h118=|& '[ 'i 't '0 &ec_armStreamViewIndex '? '[ '1-460: ') '] ', ']
 '1 &combine 'i4194310+@Z
 't103= 'z 'a=& '[ ') ']
 'z &register_slot
@@ -695,6 +706,8 @@
 'i '8472: '0 '8480: '0 '8696: '0 '8708: '0 '8484:
 '65540 'i+.1=12*4+ '8700: '0 '8705; '0 '8707; '492@0= '[ '0 '8688: ']
 'i4194309+.153= '[ 'i4194310+@ 'h109= 'h97=| 'h118=| &ec_wideIntLine ',) ']
+'a259= 'a65795=| 'a65797=| '492@& '65540 'i+.2=& 'h109= 'h97=| 'h118=|& '[
+'i 'a &ec_armStreamArena ', '70T 'i4194305+@A ']
 'a771= '492@& '65540 'i+.2=& 'h109= 'h97=| 'h118=|& '[
 'i &ec_armPinProbe '[ ') '] '70T 'i4194305+@A ']
 'a770= '492@& '65540 'i+.2=& 'h109= 'h97=| 'h118=|& '[
@@ -709,6 +722,8 @@
 '65540 'i+.9= '[ >save_argument ']
 '65540 'i+.10= '[ '10 '8484: ') ']
 '65540 'i+.2= '[ 'a8~255&1+ '8484: ') ']
+'492@ '65540 'i+.0=& 'h109= 'h97=| 'h118=|& '[
+'i 'a &ec_armStreamEarly '[ ') '] '70T 'i4194305+@A ']
 '2036736@_
 :load_op
 '492@[460@0=8484@0=&[ih109=h97=|h118=| &ec_fixedEndRange '[)]103Ti4194305+@Aih109=h97=|h118=| &ec_wideIntLocals '[)]103Ti4194305+@Aih109=h97=|h118=| &ec_affineInputs '[)] 'h100= 'h108=| 'h119=| '[ 'i &ec_xPinRecord '[)]]]]
@@ -725,6 +740,7 @@
 't103= '[ &following '115= '[ >register_copy '] '] '] ']
 '2036736@_
 :load_loop
+'8484@9< 'h109=& '[ 'i 'a &ec_armStreamMeasures ', '103T '4194305 'i+@A ']
 '8484@9< 'h109=& '[ 'i 'a &ec_armHistogramReuse '[ ') '] '103T '4194305 'i+@A ']
 '8484@9< '[ 'i 'a 'h109= 'h97=| 'h118=| &ec_scanClear '[ ') '] '103T '4194305 'i+@A ']
 '8484@9< 'h109= 'h97=| 'h118=|& '[ 'i 'a &ec_scanFold '[ ') '] '103T '4194305 'i+@A ']
@@ -761,6 +777,8 @@
 '464@ '[ '464@1- '464: 'p '65536 'i+: ') ']
 '65540 'i+.1= '[ '460@ '[ '2036740@( '] ']
 'p '65536 'i+:
+'8708@ 'i2147483648|= '65540 'i+.1=& 'h109= 'h97=| 'h118=|& '[
+'8472@4194305+@ &ec_armStreamLate ', '70T '8472@4194305+@A &arm ']
 '8484@10= '[ 'i4194304+.70=0= 'i '8472@35+<0=& '[ 'i '8472@ &ec_treeSumGuard '0= '[ &recur_pair '[ ') '] &save_argument '] '] ']
 # Shift and guard fusion only run in release builds. Test the common
 # negative case before decoding the target and the register depth.
@@ -960,7 +978,7 @@
 # Retain every application body and all transitive package dependencies.
 # Only clear the opcodes, leaving frame and call offsets in place.
 :std_reachable
-'r1966080> '[ &tooLarge ']
+&jir_workspace
 &std_plan '12+@Q
 'q10>0= 'q 'y>| '[ ') ']
 '1H '10I '{
@@ -986,8 +1004,8 @@
 :release
 '0 '8448: '0 '8452: '0 '8456: '0 '8460: '0 '8464:
 '0 '8388: '0 '23140:
-'r1966080> '[ &tooLarge ']
-'416@98=0= '[ &native_guards &ec_fuseMemoryLoops ', ']
+&jir_workspace
+'416@98=0= '[ &native_guards &ec_memoryViews ', &ec_fuseMemoryLoops ', ']
 '0I '496@ '[ '{ '0 'i16*1292+: 'i1+I 'i '496@< '} ']
 '10I '{ '4194304 'i+.70= '[ '0 '65536 'i+: '] 'i5+I 'i 'r< '}
 '1 '65536 'y+: 'yH
@@ -997,6 +1015,7 @@
 '{
 '4194304 'i+.70= '[ '65536 'i+@K 'k '[ 'p '65536 'i+: '] ']
 'k '[ '416@98=0= '[ 'p '65536 'i+: '] '4194304 'i+. '[ 'p5+P '] '] 'i5+I 'i 'r< '}
+'y &ec_memoryInitFrames ',Y
 '65536 'y+@Y 'y '4194305:
 '10I '10P '0K
 '{
@@ -1013,7 +1032,7 @@
 't '4194304 'p+; 'a '4194305 'p+: 'p5+P
 ']
 'i5+I 'i 'r< '}
-'pR '0 '432: '0I '496@ '[ '{
+'pR 'y &ec_memoryInitLayout ',Y '0 '432: '0I '496@ '[ '{
 'i16*1280+X 'x12+@ '[
 'i &is_list '[ '432@ 'i4*1920+: '432@4+ '432: ']
 'i &automatic '0= '[ '432@ 'x: '432@ 'x4+@ 'i &stride '*+ '432: '] ']
@@ -1022,6 +1041,7 @@
 'i16*1280+X 'x12+@ 'i &automatic '0=0=& '[ '432@ 'x: '432@ 'x4+@ 'i &stride '*+ '432:
 '1 'i` 'n|N ']
 'i1+I 'i '496@< '} '] 'n '1144:
+'416@98=0= '[ '432@ &ec_memoryAlign '432: ']
 # Both buffer addresses are final. Only the native entry can fuse reads.
 '416@98=0= '8448@1> '& '[ &ec_joinRecordReads ', '] ')
 
@@ -1029,7 +1049,7 @@
 # address relocation with an ordinary integer before target lowering.
 :place_texts
 '8392@8388608= '[ ') ']
-'r1966080> '[ &tooLarge ']
+&jir_workspace
 '432@ '1144@ '[ ', '1148@ '] '8256:
 '10I
 '{

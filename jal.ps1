@@ -66,7 +66,7 @@ if ($Action -ne 'asm' -and [IO.Directory]::Exists($inputPath)) {
 } else {
     $source = [IO.File]::ReadAllBytes($inputPath)
 }
-if ($Action -ne 'asm' -and ([Text.Encoding]::ASCII.GetString($source) -cmatch 'Std|Big|Dec|[0-9a-fA-F_]{32}')) {
+if ($Action -ne 'asm' -and ([Text.Encoding]::ASCII.GetString($source) -cmatch 'Std|Big|Dec|\?[a-zA-Z_]|[0-9a-fA-F_]{32}')) {
     $packagePath = Join-Path $Root 'stdlib\Std.jalpkg'
     if ($UI) { $packagePath = Join-Path $Root 'stdlib\Std.UI.jalpkg' }
     [byte[]]$package = @()

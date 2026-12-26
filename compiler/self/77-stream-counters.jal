@@ -1,0 +1,157 @@
+// Fold independent statistics on the same u32 stream. Operate on
+// typed words or complete little-endian words in a byte buffer. Every
+// key in the fast path is checked before the first load. Four bytes
+// in the plan encode the local slots for sum, popcount, CLZ and CTZ.
+armStreamCounterRead(p,index) = {
+    p+10 > here() or !scanOp(p,0,103,index) => 0;
+    opcode(p+5) == 111 and armStreamFixed(p+5,4) => p+5;
+    p+20 > here() or opcode(p+15) != 111 or !armStreamFixed(p+15,1) => 0;
+    scanOp(p,1,105,2) and scanOp(p,2,5,0)
+        or scanOp(p,1,105,4) and (scanOp(p,2,42,0) or scanOp(p,2,143,0) or scanOp(p,2,146,0)) => p+15;
+    0;
+}
+armStreamCounterUses(plan,slotNo) = {
+    slotNo == 0 or slotNo > 128 => false;
+    slotNo == (plan&255) or slotNo == ((plan>>8)&255)
+        or slotNo == ((plan>>16)&255) or slotNo == (plan>>24);
+}
+armStreamCounterTerms(first,last,index,owner,temp,prior) [p=first,plan=prior] = {
+    p == last => plan;
+    p+15 > last or opcode(p) != 103 => 0;
+    state = operand(p);
+    state == 0 or state >= index-1 or armStreamCounterUses(plan,state) => 0;
+    temp != 0 and scanOp(p,1,130,11008+temp) and scanOp(p,2,115,state) => {
+        (plan&255) != 0 => 0;
+        next p+15,plan|state;
+    }
+    readAt = { temp != 0 => p+5; armStreamCounterRead(p+5,index); };
+    readAt == 0 or readAt+15 > last or temp != 0 and !scanOp(p,1,103,temp)
+        or temp == 0 and operand(readAt) != owner => 0;
+    shift = {
+        scanOp(readAt,1,149,13) => 8;
+        scanOp(readAt,1,149,11) => 16;
+        scanOp(readAt,1,149,12) => 24;
+        0;
+    };
+    addAt = { shift == 0 => readAt+5; readAt+10; };
+    addAt+10 > last or !scanOp(addAt,0,43,0) or !scanOp(addAt,1,115,state)
+        or ((plan>>shift)&255) != 0 => 0;
+    next addAt+10,plan|(state<<shift);
+}
+// Share only identical bounds. A reduction variable used to set the
+// next range would make the sweeps dependent and must stay scalar.
+armStreamCounterMore(end,index,owner,base,bound,plan) = {
+    high = armStreamSweepBound(end,index);
+    high == 0 or !scanOp(high,0,opcode(bound),operand(bound)) => 0;
+    start = armStreamSweepStart(end,high);
+    !scanOp(start,0,opcode(base),operand(base)) => 0;
+    opcode(high) == 103 and armStreamCounterUses(plan,operand(high))
+        or opcode(start) == 103 and armStreamCounterUses(plan,operand(start)) => 0;
+    after = armStreamMeasureHead(end+20,index);
+    after == 0 => 0;
+    armStreamCounterTerms(end+40,after-10,index,owner,0,plan);
+}
+armStreamCounterCode(plan) = {
+    sum = plan&255; pop = (plan>>8)&255;
+    leading = (plan>>16)&255; trailing = plan>>24;
+    when pop != 0 and isDarwin() { do word32(0x4f00_e427); }
+    each j < 4 {
+        when sum != 0 { do word32(0x4f00_0410+j); }
+        when pop != 0 { do word32(0x4f00_0414+j); }
+        when leading != 0 { do word32(0x4f00_0418+j); }
+        when trailing != 0 { do word32(0x4f00_041c+j); }
+    }
+    // V0..V3 hold the input, V4 is temporary, V16..V31 hold
+    // independent partial sums. Each 64-byte block is loaded once.
+    batch = position();
+    do word32(0x4cdf_2100);
+    each j < 4 {
+        when sum != 0 { do word32(0x4ea0_8610+j*65569); }
+        when pop != 0 {
+            do word32(0x4e20_5804+j*32);
+            when isDarwin() { do word32(0x6e87_9494+j); }
+            when !isDarwin() { do word32(0x6e20_2884); do word32(0x6e60_6894+j); }
+        }
+        when leading != 0 {
+            do word32(0x6ea0_4804+j*32);
+            do word32(0x4ea4_8718+j*33);
+        }
+        when trailing != 0 {
+            do word32(0x6e60_5804+j*32);
+            do word32(0x6e20_0884);
+            do word32(0x6ea0_4884);
+            do word32(0x4ea4_879c+j*33);
+        }
+    }
+    do armStreamNext(batch,16);
+    do word32(0x2a05_03e6);
+    when sum != 0 { do armStreamMeasureTotal(16,sum,3); }
+    when pop != 0 { do armStreamMeasureTotal(20,pop,5); }
+    when leading != 0 { do armStreamMeasureTotal(24,leading,7); }
+    when trailing != 0 { do armStreamMeasureTotal(28,trailing,9); }
+    tail = position(); do word32(0);
+    rest = position();
+    do word32(0xb840_4501);
+    when sum != 0 { do word32(0x0b01_0063); }
+    when pop != 0 {
+        do word32(0x1e27_0020); do word32(0x4e20_5800);
+        do word32(0x4e31_b800); do word32(0x1e26_0002); do word32(0x0b02_00a5);
+    }
+    when leading != 0 { do word32(0x5ac0_1022); do word32(0x0b02_00e7); }
+    when trailing != 0 {
+        do word32(0x5ac0_0022); do word32(0x5ac0_1042); do word32(0x0b02_0129);
+    }
+    do word32(0x7100_04c6); do armStreamRecurGuard(1,rest);
+    do image32(tail,0x3400_0006+(position()-tail)*8);
+    when sum != 0 { do armLocal(115,sum,3); }
+    when pop != 0 { do armLocal(115,pop,5); }
+    when leading != 0 { do armLocal(115,leading,7); }
+    when trailing != 0 { do armLocal(115,trailing,9); }
+    0;
+}
+armStreamCounterEmit(at,index,owner,temp,end,plan) = {
+    limit = { stride(owner) == 1 => bufferSize(owner)>>2; bufferSize(owner); };
+    limit < 16 => false;
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do word32(0x7100_40bf);
+    short = position(); do word32(0);
+    do armCompareLimit(4,limit);
+    outside = position(); do word32(0);
+    do armAddress(8,bufferBase(owner));
+    do word32(0x8b03_0908);
+    do armStreamCounterCode(plan);
+    when temp != 0 { do word32(0xb85f_c101); do armLocal(115,temp,1); }
+    do armLocal(115,index,4);
+    do armBranch(at,end,0x3400_001f);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do setLabel(at,position());
+    true;
+}
+armStreamCounters(at,index,first,last) = {
+    index < 3 or index > 126 or last-first < 20 or last-first > 160 or cAbiMode() => false;
+    local = scanOp(first,0,103,index);
+    source = { local => first; first+5; };
+    site = armStreamCounterRead(source,index);
+    site == 0 or automatic(operand(site)) or local and !scanOp(site,1,115,index+1) => false;
+    owner = operand(site);
+    start = { local => site+10; first; };
+    temp = { local => index+1; 0; };
+    initial = armStreamCounterTerms(start,last+5,index,owner,temp,0);
+    initial == 0 => false;
+    bound = { !local and at >= 20 => armStreamSweepBound(at-20,index); 0; };
+    base = { bound != 0 => armStreamSweepStart(at-20,bound); 0; };
+    run [end=last+15,plan=initial] = {
+        more = { bound == 0 => 0; armStreamCounterMore(end,index,owner,base,bound,plan); };
+        more != 0 => next operand(end+35),more;
+        // Leave isolated typed-word reductions to the existing vector
+        // kernels. Packed byte views also benefit from a single fold.
+        stride(owner) == 4 and ((plan&255) == plan or (plan&0xff00) == plan
+            or (plan&0xff0000) == plan or (plan&0xff00_0000) == plan) => false;
+        armStreamCounterEmit(at,index,owner,temp,end,plan);
+    };
+    run;
+}

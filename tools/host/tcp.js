@@ -66,9 +66,9 @@ env.tcp=(h,b,c,op)=>{
  if(b===c)return 0
  let m=new Uint8Array(app.exports.memory.buffer),k=Math.min(8192,c-b)
  if(c>m.length)return -1
- if(op===7)for(let j=0;j<k;j++)q[j]=m[b+j]
- let n=op===6?+$.recv(f,q,k,128):+$.send(f,q,k,524416)
+ const block=op===7?pack(m.subarray(b,b+k),chunk,q):chunk
+ let n=op===6?+$.recv(f,q,k,128):+$.send(f,block===chunk?q:block.bytes,k,524416)
  if(n<0)return retry()
- if(op===6)for(let j=0;j<n;j++)m[b+j]=q[j]&255
+ if(op===6)m.set(pull(chunk,q,n),b)
  return n
 }

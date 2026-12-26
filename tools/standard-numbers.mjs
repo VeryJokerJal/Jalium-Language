@@ -112,6 +112,12 @@ function floatConvert(t,T,width) {
 `
 }
 function floatMath(t,T,width) {
+  if (width!==16) return order(t,T)+`
+    sqrt${T}(x:${t})? noalloc = {
+        x<${t}.cast(0) or ${width===64?"(bits(x,1)&0x7ff00000)==0x7ff00000":"(bits(x)&0x7f800000)==0x7f800000"} => fail 65;
+        ${t}.sqrt(x);
+    }
+`
   return order(t,T)+`
     sqrt${T}(x:${t})? = {
         x==${t}.cast(0) => x;

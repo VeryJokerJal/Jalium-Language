@@ -1,0 +1,203 @@
+// Independent walks through a fixed table. Within a walk the next
+// address depends on the previous load. Between walks only the read-only
+// table is shared. Interchange the loops within a tile. After the first
+// hop, the output holds every cursor. No input or output is touched
+// until both outer bounds and the mask have been checked.
+armStreamWalkRead(head,state,end) = {
+    span = end-head;
+    span != 55 and span != 65 and span != 85 or state == 0 or state > 127
+        or !scanOp(head,4,103,state) or !scanOp(end-15,0,115,state) => 0;
+    when span == 85 {
+        opcode(head+25) != 105 or !scanOp(head,6,42,0)
+            or opcode(head+35) != 105 or !scanOp(head,8,43,0) => 0;
+    }
+    mixOp = opcode(end-20);
+    span != 55 and mixOp != 94 and mixOp != 43 and mixOp != 45 => 0;
+    readSite = { span == 55 => end-20; end-25; };
+    width = { opcode(readSite) == 108 => 1; opcode(readSite) == 111 => 4; 0; };
+    width == 0 or !armStreamFixed(readSite,width) or automatic(operand(readSite))
+        or !scanOp(readSite-15,0,103,state) or opcode(readSite-10) != 105 or !scanOp(readSite-5,0,38,0) => 0;
+    mask = operand(readSite-10);
+    mask >= bufferSize(operand(readSite)) or armMask(mask) == 0xffff_ffff => 0;
+    readSite;
+}
+armStreamWalkOps(head,end,readSite,count,arrays:bool) = {
+    mask = armMask(operand(readSite-10));
+    load = { opcode(readSite) == 108 => 0x386a_4920; 0xb86a_5920; };
+    mixOp = { opcode(end-20) == 94 => 0x4a0a_0000; opcode(end-20) == 43 => 0x0b0a_0000; 0x4b0a_0000; };
+    // Array loops keep the two constants in W4/W5. Adjacent loops
+    // may keep two additional cursors there and use W6/W7 instead.
+    madd = { arrays => 0x1b04_1400; 0x1b06_1c00; };
+    each i < count {
+        r = { arrays => 0; i; };
+        when arrays { do word32(0xb940_00e0+1024*i); }
+        do word32(0x1200_000a+mask+32*r);
+        when readSite == end-20 { do word32(load+r); }
+        when readSite != end-20 {
+            do word32(load+10);
+            when end == head+85 { do word32(madd+33*r); }
+            do word32(mixOp+33*r);
+        }
+        when arrays { do word32(0xb900_00c0+1024*i); }
+    }
+    0;
+}
+armStreamWalkGroup(head,end,readSite,count,advancePointers:bool) = {
+    do armStreamWalkOps(head,end,readSite,count,true);
+    !advancePointers => 0;
+    do word32(0x9100_00e7+4096*count);
+    do word32(0x9100_00c6+4096*count);
+    0;
+}
+// A small, statically bounded set of starts fits one unrolled pass.
+// The actual trip count is still checked at the loop header.
+armStreamWalkCount(at,index) = {
+    at < 20 => 0;
+    upper = armStreamSweepBound(at-20,index);
+    upper == 0 or opcode(upper) != 105 => 0;
+    low = armStreamSweepStart(at-20,upper);
+    opcode(low) != 105 or operand(low) >= operand(upper) => 0;
+    n = operand(upper)-operand(low);
+    n < 4 or n > 64 => 0;
+    n;
+}
+armStreamWalks(at,index,exit) = {
+    cAbiMode() or index < 2 or index > 124 or exit < at+135 or exit > at+165
+        or !scanOp(at,4,103,index) or opcode(at+25) != 111 or !armStreamFixed(at+25,4)
+        or !scanOp(at,6,115,index+1) or !armStreamScalar(at+35,index)
+        or opcode(at+35) == 103 and operand(at+35)-%index < 4
+        or !scanOp(at,8,115,index+2) or !scanOp(at,9,105,0) or !scanOp(at,10,115,index+3)
+        or !scanOp(exit-25,0,103,index) or !scanOp(exit-20,0,103,index+1)
+        or !armStreamFixed(exit-15,4) => false;
+    head = at+55; last = exit-25;
+    armStreamMeasureHead(at,index) != exit or armStreamMeasureHead(head,index+3) != last => false;
+    readSite = armStreamWalkRead(head,index+1,last);
+    readSite == 0 => false;
+    input = operand(at+25); dest = operand(exit-15);
+    automatic(input) or automatic(dest) or dest == operand(readSite) => false;
+    // In-place is safe. A walk reads only its own seed. Other
+    // walks never look up a successor in the output table.
+    limit = { bufferSize(dest) < bufferSize(input) => bufferSize(dest); bufferSize(input); };
+    known = armStreamWalkCount(at,index);
+    step = { known == 0 => 8; known; };
+    limit < step => false;
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do armCompareLimit(4,limit);
+    outside = position(); do word32(0);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do word32(0x7100_00bf+step*1024);
+    few = position(); do word32(0);
+    // W2 is the tile size, W3 the remaining cursors, W4/W5 the
+    // optional affine update, W8 the remaining hops. X1 keeps the
+    // output base, X6/X7 advance through output/input, X9 is the table.
+    tile = position();
+    do armStreamValue(at+35,8);
+    zero = position(); do word32(0);
+    do armAddress(7,bufferBase(input)); do word32(0x8b03_08e7);
+    do armAddress(1,bufferBase(dest)); do word32(0x8b03_0821);
+    // A large output needs only one 4 KiB tile in the hot loop.
+    when limit > 1024 and known == 0 {
+        do word32(0x7110_00bf); do word32(0x5280_8002);
+        do word32(0x1a85_8042);  // w2 = min(1024,remaining)
+    }
+    when limit <= 1024 and known == 0 { do word32(0x2a05_03e2); }
+    do armAddress(9,bufferBase(operand(readSite)));
+    when last == head+85 {
+        do armLiteral(4,operand(head+25)); do armLiteral(5,operand(head+35));
+    }
+    wave = position();
+    do word32(0xaa01_03e6);
+    when known != 0 { do armStreamWalkGroup(head,last,readSite,known,false); }
+    when known == 0 {
+        do word32(0x2a02_03e3);
+        batch = position();
+        do armStreamWalkGroup(head,last,readSite,step,true);
+        do word32(0x5100_0063+step*1024);
+        do word32(0x7100_007f+step*1024);
+        do armStreamRecurGuard(2,batch);
+        done = position(); do word32(0);
+        tail = position();
+        do armStreamWalkGroup(head,last,readSite,1,true);
+        do word32(0x7100_0463); do armStreamRecurGuard(1,tail);
+        do image32(done,0x3400_0003+(position()-done)*8);
+    }
+    do word32(0xaa01_03e7);  // use the saved cursors for the next hop
+    do word32(0x7100_0508);
+    do armStreamRecurGuard(1,wave);
+    do armLocal(115,index+1,0);
+    do armStreamValue(at+35,0);
+    do armLocal(115,index+2,0); do armLocal(115,index+3,0);
+    do armLocal(103,index-1,4);
+    when limit <= 1024 or known != 0 { do armLocal(115,index,4); }
+    when limit > 1024 and known == 0 {
+        do armLocal(103,index,3); do word32(0x0b02_0063);
+        do armLocal(115,index,3); do word32(0x4b03_0085);
+        do word32(0x7100_00bf+step*1024);
+        do armStreamRecurGuard(2,tile);
+    }
+    do image32(zero,0x3400_0008+(position()-zero)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    condition = { known == 0 => 3; 1; };
+    do image32(few,0x5400_0000+condition+(position()-few)*8);
+    do setLabel(at,position());
+    true;
+}
+
+// A run of short, adjacent scalar walks can keep all cursors in W0..W7.
+// Compare starts and bounds on entry. Neither may read any updated slot.
+armStreamWalkSpan(at,index,exit,readSite,bound,base) [p=at,n=0] = {
+    span = exit-at;
+    n == 8 or n == 6 and span == 85 or p+span >= here() => n;
+    last = p+span;
+    armStreamMeasureHead(p,index) != last => n;
+    when n != 0 {
+        high = armStreamSweepBound(p-20,index);
+        high == 0 or !scanOp(high,0,opcode(bound),operand(bound))
+            or !scanOp(armStreamSweepStart(p-20,high),0,opcode(base),operand(base)) => n;
+    }
+    state = operand(last-15);
+    state >= index-1 or opcode(bound) == 103 and operand(bound) == state
+        or opcode(base) == 103 and operand(base) == state => n;
+    each j < n { state == operand(exit-15+j*(span+20)) => n; }
+    site = armStreamWalkRead(p,state,last);
+    site == 0 or !scanOp(site,0,opcode(readSite),operand(readSite))
+        or operand(site-10) != operand(readSite-10) or opcode(last-20) != opcode(exit-20) => n;
+    span == 85 and (operand(p+25) != operand(at+25) or operand(p+35) != operand(at+35)) => n;
+    next last+20,n+1;
+}
+armStreamWalkRun(at,index,exit) = {
+    index < 3 or index > 127 or cAbiMode() or exit+75 >= here() => false;
+    readSite = armStreamWalkRead(at,operand(exit-15),exit);
+    readSite == 0 => false;
+    bound = armStreamSweepBound(exit,index);
+    bound == 0 => false;
+    base = armStreamSweepStart(exit,bound);
+    count = armStreamWalkSpan(at,index,exit,readSite,bound,base);
+    count < 2 => false;
+    step = exit-at+20;
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do armStreamValue(base,6); do word32(0x6b06_007f);
+    mismatch = position(); do word32(0);
+    do armStreamValue(bound,6); do word32(0x6b06_009f);
+    unequal = position(); do word32(0);
+    do word32(0x6b03_0088);
+    empty = position(); do word32(0);
+    each r < count { do armLocal(103,operand(exit-15+r*step),r); }
+    when exit == at+85 {
+        do armLiteral(6,operand(at+25)); do armLiteral(7,operand(at+35));
+    }
+    do armAddress(9,bufferBase(operand(readSite)));
+    batch = position();
+    do armStreamWalkOps(at,exit,readSite,count,false);
+    do word32(0x7100_0508); do armStreamRecurGuard(1,batch);
+    each r < count { do armLocal(115,operand(exit-15+r*step),r); }
+    do armLocal(103,index-1,4); do armLocal(115,index,4);
+    do armBranch(at,at+count*step-20,0x3400_001f);
+    do image32(mismatch,0x5400_0001+(position()-mismatch)*8);
+    do image32(unequal,0x5400_0001+(position()-unequal)*8);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do setLabel(at,position());
+    true;
+}

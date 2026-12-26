@@ -1,0 +1,88 @@
+module RealIO {
+    use Convert;
+    buffer _text[1152];
+
+    // Round the exact decimal expansion once to 15 significant digits
+    // with ties to even. Format each component independently, even when
+    // their magnitudes differ by hundreds of orders of magnitude.
+    compact(x:f64)? noalloc = {
+        !f64.isFinite(x) => {
+            x != x => { write "nan"; 0; }
+            when x < 0.0 { write '-'; }
+            write "inf";
+            0;
+        }
+        x == 0.0 => { write '0'; 0; }
+        when x < 0.0 { write '-'; }
+        n = Convert.formatF64Into(edit _text[0..1152],f64.abs(x))?;
+        dotAt := n; used := 0;
+        each i < n {
+            c = _text[i];
+            when c == '.' { dotAt -> used; }
+            when c != '.' { _text[used] -> c; used -> used+1; }
+        }
+        first [i=0] = { _text[i] != '0' => i; next i+1; };
+        // A bias keeps the decimal-point position unsigned for subnormals.
+        exponent := 1152+dotAt-first-1;
+        length := used-first;
+        when length > 15 {
+            length -> 15;
+            guard = _text[first+15];
+            up := guard > '5';
+            when guard == '5' {
+                up -> (_text[first+14]&1) != 0;
+                each i in first+16..used { when _text[i] != '0' { up -> true; } }
+            }
+            when up {
+                carry [i=first+15] = {
+                    i == first => true;
+                    _text[i-1] != '9' => { _text[i-1] -> _text[i-1]+1; false; }
+                    _text[i-1] -> '0';
+                    next i-1;
+                };
+                when carry { _text[first] -> '1'; exponent -> exponent+1; }
+            }
+        }
+        digits [len=length] = { _text[first+len-1] != '0' => len; next len-1; };
+        exponent < 1146 or exponent >= 1167 => {
+            write _text[first];
+            when digits > 1 { write '.'; write from _text[first+1..first+digits]; }
+            write 'e';
+            when exponent < 1152 { write '-'; }
+            e = { exponent < 1152 => 1152-exponent; exponent-1152; };
+            size = Convert.formatInto(edit _text[0..8],e)?;
+            write from _text[0..size];
+            0;
+        }
+        exponent < 1152 => {
+            write "0.";
+            each i < 1151-exponent { write '0'; }
+            write from _text[first..first+digits];
+            0;
+        }
+        whole = exponent-1151;
+        each i < whole {
+            when i < digits { write _text[first+i]; }
+            when i >= digits { write '0'; }
+        }
+        when digits > whole { write '.'; write from _text[first+whole..first+digits]; }
+        0;
+    }
+
+    writeValue(x:f64,y:f64)? noalloc = {
+        y == 0.0 => compact(x)?;
+        when x != 0.0 {
+            do compact(x)?;
+            when y < 0.0 { write " - "; }
+            when y > 0.0 { write " + "; }
+        }
+        when x == 0.0 and y < 0.0 { write '-'; }
+        when f64.abs(y) != 1.0 { do compact(f64.abs(y))?; }
+        write 'i';
+        0;
+    }
+
+    // Called by print on a symbolic binding. The caller emits the newline.
+    _out(x:f64) noalloc = compact(x) catch e=>e;
+    _fmt(x:f64,y:f64) noalloc = writeValue(x,y) catch e=>e;
+}

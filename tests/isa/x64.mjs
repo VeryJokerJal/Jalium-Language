@@ -135,9 +135,11 @@ export function runX64(m) {
       set(to,flags(word64(total)))
       return
     }
-    if(width===8 && op===1) {
+    if(width===8 && (op===1 || op===4 || op===6 || op===8)) {
       carry=overflow=false
-      set(to,flags(word64(BigInt(left)|BigInt(right))))
+      const a=BigInt(left),b=BigInt(right)
+      const result=flags(word64(op===1 ? a|b : op===6 ? a^b : a&b))
+      if(op!==8)set(to,result)
       return
     }
     if(width===8 && (op===5 || op===7)) {
@@ -214,8 +216,14 @@ export function runX64(m) {
       if(other<0)throw Error("expected register scalar float operand")
       const val=i=>double?lanes.getFloat64(i*16,true):lanes.getFloat32(i*16,true)
       const x=val(reg),y=val(other)
+      if(op===0x12c&&width===8) { // CVTTSS2SI/CVTTSD2SI r64, xmm
+        const v=Number.isFinite(y)&&y>=-(2**63)&&y<2**63?BigInt(Math.trunc(y)):-(1n<<63n)
+        set(reg,word64(v))
+        continue
+      }
       let result
       if(op===0x12a)result=width===8?Number(get(other,8)):get(other,4)|0
+      else if(op===0x151)result=Math.sqrt(y)
       else if(op===0x158)result=x+y
       else if(op===0x15c)result=x-y
       else if(op===0x159)result=x*y
@@ -521,6 +529,9 @@ export function runX64(m) {
         x=addr();if(condition(op&15))set(reg,get(x));break
       case 0x8b:case 0x1b6:case 0x1b7:
         x=addr();set(reg,get(x,op===0x1b6?1:op===0x1b7?2:width));break
+      case 0x63: // MOVSXD r64, r/m32
+        if(width!==8)throw Error("expected a 64-bit MOVSXD")
+        x=addr();set(reg,get(x,4)|0);break
       case 0x8d:x=addr(true);set(reg,x);break
       case 0xc7:case 0xc6:x=addr();if(op===0xc6)width=1;set(x,op===0xc6?s8():width===2?(pc+=2,view.getUint16(pc-2,true)):s32());break
       case 0xff:
@@ -617,6 +628,11 @@ export function runX64(m) {
         set(~at,before|bit)
         break
       }
+      case 0x1bd: // BSR
+        if(width!==4)throw Error("unsupported BSR width")
+        x=get(addr());zero=x===0
+        if(!zero)set(reg,31-Math.clz32(x))
+        break
       case 0x1bc: // BSF, low nonzero bit of the first decimal digit.
         if(width!==4)throw Error("unsupported BSF width")
         x=get(addr());zero=x===0

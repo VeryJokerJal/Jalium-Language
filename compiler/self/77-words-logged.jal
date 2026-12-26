@@ -1,0 +1,161 @@
+// A single private allocation, a counted loop and a read-only return
+// expression can share one validation of the cached descriptor. Accept
+// only the linked allocator and destructor and the checked get/put
+// bodies. All other calls, side effects and control flow decline the plan.
+// W0..W2 hold expression temporaries, W3/W4 are index/limit, W10 is
+// the handle, W13 the length, W16 the literal one. Keep all live loop
+// values in volatile registers. There is no prologue on this path.
+armStreamLoggedLoop(frame,args,length) = {
+    // Only direct argument / literal initializers before the loop.
+    begin [p=frame+25,slotNo=2] = {
+        p+60 >= here() or slotNo > 13 => 0;
+        op = opcode(p); arg = operand(p);
+        slotNo >= 4 and scanOp(p,0,103,slotNo-1) and scanOp(p,1,103,slotNo-2)
+            and scanOp(p,2,60,0) and opcode(p+15) == 90 => p;
+        !scanOp(p,1,115,slotNo) or op != 105 and (op != 103 or arg <= 128 or arg > 128+args) => 0;
+        next p+10,slotNo+1;
+    };
+    begin == 0 or !scanOp(begin-10,0,105,0) => 0;
+    index = operand(begin);
+    exit = operand(begin+15)&0x7fff_ffff;
+    exit < begin+65 or exit > begin+1600 or exit+20 >= here()
+        or !scanOp(exit-10,0,65,index+256) or !scanOp(exit-5,0,74,begin) => 0;
+    mem[Window.count] -> 0;
+    mem[Window.role] -> 0;
+    mem[Window.nextReg] -> 5;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    each i < 5 { mem[OwnerRun.key+4*i:le32] -> 0; }
+    each i < 33 { mem[OwnerRun.blocked+4*i:le32] -> 0; }
+    idx = armPinWinSlot(0,index);
+    stop = armPinWinSlot(0,index-1);
+    key = armPinWinSlot(0,1);
+    sizeSlot = armPinWinSlot(0,length);
+    one = armPinWinSlot(2,1);
+    mem[idx+1] -> 3; mem[idx+2] -> 1;
+    mem[stop+1] -> 4; mem[key+1] -> 10;
+    mem[sizeSlot+1] -> 13; mem[one+1] -> 16;
+    mem[Window.nextReg] -> 5;
+    mem[OwnerRun.key:le32] -> key;
+    // Require one logged write per iteration. All indices are either
+    // the current iteration (at most 63) or a remainder by the length.
+    !armStreamOwnerPlan(begin+20,exit-10,index) or mem[OwnerRun.touch] == 0
+        or mem[Window.nextReg] > 13 => 0;
+    modulusEntry = mem[OwnerRun.modulusEntry:le32];
+    modulusEntry != 0 and modulusEntry != sizeSlot => 0;
+    split = mem[DoubleFrame.code:le32];
+    each i < (split-DoubleFrame.first)/4 {
+        reg = mem[DoubleFrame.first+4*i:le32]&31;
+        (reg == 3 or reg == 4) and (mem[DoubleFrame.first+4*i:le32]&0xffff_ffe0) != 0xb81f_c620 => 0;
+    }
+    // The loop temporaries go out of scope. The tail may read fixed
+    // offsets from either end, with a proved minimum length of 1024.
+    each i < 130-index { mem[OwnerRun.blocked+index-1+i] -> 1; }
+    mem[OwnerRun.touch] -> 0;
+    tail = armStreamOwnerTailPlan(exit,false,1024);
+    tail == 0 or operand(tail+15) != 256+args => 0;
+    drop = operand(tail);
+    !scanOp(drop,0,70,259) or armStreamOwnerReleaseIR(drop) != mem[OwnerCode.arena:le32] => 0;
+    each i < mem[Window.count] {
+        item = Window.entries+12*i;
+        mem[item] == 0 and mem[item+4:le32] > 128+args => 0;
+    }
+    split;
+}
+armStreamLogged(frame,args,length) = {
+    args > 3 => 0;
+    // A leaf has no saved registers, regardless of the placement
+    // chosen for the ordinary function. Restore it even on a miss.
+    pins = mem[8707];
+    mem[8707] -> 0;
+    split = armStreamLoggedLoop(frame,args,length);
+    mem[8707] -> pins;
+    split == 0 => 0;
+    index = mem[Window.entries+4:le32];
+    limit = frame+25+(index-3)*10;
+    do word32(0x2a00_03ed+(131+args-length)*65536);
+    when opcode(limit) == 103 { do word32(0x2a00_03ec+(131+args-operand(limit))*65536); }
+    when opcode(limit) == 105 { do armLiteral(12,operand(limit)); }
+    do armAddress(14,bufferBase(mem[OwnerCode.arena:le32]));
+    // No growth, failure injection or competing owners. If the old
+    // log contains an invalid offset, any clears already performed
+    // are an idempotent prefix of the original allocator's own clears.
+    do word32(0x2941_1dc6);  // ldp w6,w7,[x14,#8]
+    do word32(0xb940_15c8);  // ldr w8,[x14,#20]
+    do word32(0x2944_29c9);  // ldp w9,w10,[x14,#32]
+    do word32(0xb940_01cb);  // ldr w11,[x14]
+    do word32(0x5282_9740);  // mov w0,#5306
+    do word32(0x8b00_09cf);  // add x15,x14,x0,lsl #2
+    do word32(0xb85f_81e1);  // ldur w1,[x15,#-8]
+    do word32(0x5100_0580);  // sub w0,w12,#1
+    do word32(0x7100_fc1f);  // cmp w0,#63
+    do word32(0x5400_03e8);  // b.hi Lreject
+    do word32(0x7110_01bf);  // cmp w13,#1024
+    do word32(0x7a4d_2020);  // ccmp w1,w13,#0,hs
+    do word32(0x5400_0383);  // b.lo Lreject
+    do word32(0x529d_60c0);  // mov w0,#0xeb06
+    do word32(0x72a0_0060);  // movk w0,#3,lsl #16
+    do word32(0x6b00_003f);  // cmp w1,w0
+    do word32(0x5400_0308);  // b.hi Lreject
+    do word32(0x5282_9701);  // mov w1,#5304
+    do word32(0x4b01_014a);  // sub w10,w10,w1
+    do word32(0x2a0a_0129);  // orr w9,w9,w10
+    do word32(0x2a07_0129);  // orr w9,w9,w7
+    do word32(0x7100_051f);  // cmp w8,#1
+    do word32(0x7a40_0920);  // ccmp w9,#0,#0,eq
+    do word32(0x5400_0221);  // b.ne Lreject
+    do word32(0x3100_056b);  // adds w11,w11,#1
+    do word32(0x5400_01e0);  // b.eq Lreject
+    do word32(0x5100_04c1);  // sub w1,w6,#1
+    do word32(0x7100_fc3f);  // cmp w1,#63
+    do word32(0x5400_0188);  // b.hi Lreject
+    do word32(0x9143_fdd1);  // add x17,x14,#255,lsl #12
+    do word32(0x913c_0231);  // add x17,x17,#3840
+    do word32(0x5400_0140);  // b.eq Lcommit
+    // Lclear
+    do word32(0xb866_7a22);  // ldr w2,[x17,x6,lsl #2]
+    do word32(0x6b00_005f);  // cmp w2,w0
+    do word32(0x5400_00c2);  // b.hs Lreject
+    do word32(0x1100_04c6);  // add w6,w6,#1
+    do word32(0xb822_79ff);  // str wzr,[x15,x2,lsl #2]
+    do word32(0x7101_00df);  // cmp w6,#64
+    do word32(0x54ff_ff43);  // b.lo Lclear
+    do word32(0x1400_0002);  // b Lcommit
+    // Lreject
+    reject = position(); do word32(0);
+    // Lcommit
+    do word32(0x2900_2dcb);  // stp w11,w11,[x14]
+    do word32(0x2905_35cb);  // stp w11,w13,[x14,#40]
+    do word32(0x5280_080a);  // mov w10,#64
+    do word32(0x4b0c_014a);  // sub w10,w10,w12
+    do word32(0xb900_09ca);  // str w10,[x14,#8]
+    do word32(0x9103_f231);  // add x17,x17,#252
+    do word32(0x5280_010a);  // mov w10,#8
+    do word32(0x5280_0030);  // mov w16,#1
+    do word32(0x2a03_03e0);  // mov w0,w3
+    do word32(0x2a04_03e1);  // mov w1,w4
+    do word32(0x2a05_03e2);  // mov w2,w5
+    do word32(0x2a0c_03e4);  // mov w4,w12
+    do word32(0x2a1f_03e3);  // mov w3,wzr
+    each i < mem[Window.count]-5 {
+        slotAt = Window.entries+(i+5)*12;
+        reg = mem[slotAt+1]; v = mem[slotAt+4:le32];
+        when mem[slotAt] == 2 and reg != 31 { do armLiteral(reg,v); }
+        when mem[slotAt] == 0 and v > 128 { do word32(0x2a00_03e0+reg+(128+args-v)*65536); }
+        when mem[slotAt] == 0 and v < index-1 {
+            from = frame+25+(v-2)*10;
+            when opcode(from) == 105 { do armLiteral(reg,operand(from)); }
+            when opcode(from) == 103 { do word32(0x2a00_03e0+reg+(128+args-operand(from))*65536); }
+        }
+    }
+    batch = position();
+    each i < (split-DoubleFrame.first)/4 { do word32(mem[DoubleFrame.first+4*i:le32]); }
+    do word32(0x1100_0463);  // add w3,w3,#1
+    do word32(0x6b04_007f);  // cmp w3,w4
+    do armStreamRecurGuard(3,batch);
+    each i < (mem[DoubleFrame.code:le32]-split)/4 { do word32(mem[split+4*i:le32]); }
+    do word32(0x2a0b_03e3);  // mov w3,w11
+    do word32(0x2a1f_03e4);  // mov w4,wzr
+    do word32(0xd65f_03c0);  // ret
+    do image32(reject,0x1400_0000+(position()-reject)/4);
+    1;
+}

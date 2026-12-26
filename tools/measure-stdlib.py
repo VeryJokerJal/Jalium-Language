@@ -172,7 +172,7 @@ def remaining_functions(header, text):
 def main():
     data = {"platform": platform.platform(), "arch": platform.machine(), "python": sys.version.split()[0],
             "node": subprocess.check_output(["node","-v"], text=True).strip(),
-            "package_bytes": len(pkg), "package_remaining": 262144-len(pkg),
+            "package_bytes": len(pkg), "package_remaining": 1048576-len(pkg),
             "sha256": {f: hashlib.sha256((ROOT / f).read_bytes()).hexdigest()
                        for f in ["stdlib/Std.jalpkg","bin/jalc","bin/jalc.j0","bin/jalc.wasm"]}}
     large, answer = base["project_source"](100000)

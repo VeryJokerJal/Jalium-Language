@@ -47,6 +47,11 @@ stdHint(start, size) = {
     each i < size >> 2 {
         at = start +% (i << 2);
         word = mem[at:le32];
+        // A question mark followed by a name may begin an equation.
+        match = word ^ 0x3f3f_3f3f;
+        when ((match -% 0x0101_0101) & (match ^ 0xffff_ffff) & 0x8080_8080) != 0 {
+            each j < 4 { mem[at+j] == '?' and isLetter(mem[at+j+1]) => true; }
+        }
         // Uppercase ASCII has bit 6 set and bit 5 clear. Only load
         // three-byte spellings in groups that may contain a capital.
         when (word & ((word << 1) ^ 0x4040_4040) & 0x4040_4040) != 0 {
@@ -57,6 +62,7 @@ stdHint(start, size) = {
         }
     }
     tail = size & 0xffff_fffc;
+    each j in tail..size { mem[start+j] == '?' and isLetter(mem[start+j+1]) => true; }
     size - tail == 3 => {
         prefix = mem[start + tail:le32] & 0xff_ffff;
         prefix == le"Std" or prefix == le"Big" or prefix == le"Dec";

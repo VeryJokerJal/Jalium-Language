@@ -61,6 +61,8 @@ function test({all,compile,seedCompile,execute},cases,inputs,closed) {
 }
 export function verifySeries(suite) {
   test(suite,rules,words,true)
+  bitRanges(suite)
+  bitRangeDependencies(suite)
   // Mix a square sum with state-dependent and joined updates. Compare
   // each with the ordinary loop regardless of whether it was folded.
   const other=[
@@ -335,14 +337,14 @@ function checkedLoops({all,compile,seedCompile,execute}) {
   }
   // Without a fallible frame an overflow traps and the next write must
   // not execute. Exercise both overflow in the term and in the sum.
-  for(const expr of ["s + 1","s - i","s + i * 0xffffffff"]) {
+  for(const expr of ["s + 1","s - i","s + i * 0xffffffff","s - u32.popcount(i)","s - u32.clz(i^0x40000000)"]) {
     const source=`main={s:=${expr==="s + 1"?"0xfffffffe":"0"};n=read;each i<n {s->${expr};}write 33;0;}`
     for(const target of all) {
       const image=Buffer.from(compile(source,target,opts))
       assert(image.equals(Buffer.from(seedCompile(source,target,opts))))
       for(const n of [0,1,2,3,255]) {
         const data=Buffer.of(n)
-        const trap=n>=(expr==="s + i * 0xffffffff"?3:2)
+        const trap=n>=(expr==="s + i * 0xffffffff"?3:expr.includes("clz")?1:2)
         if(target==="wasm32"&&trap)assert.throws(()=>execute(image,data),WebAssembly.RuntimeError)
         else {
           const result=target==="wasm32"?null:machine(target,image)(data)
@@ -609,4 +611,130 @@ function checkedLeaves({all,compile,seedCompile,execute}) {
     }
   }
   console.log("ok ",forms.length*cases.length*all.length,"checked leaf answers and overflow returns")
+}
+
+// Independent per-bit counts and congruence classes. In particular the
+// input 0 contributes all 32 bits to each zero-count operation.
+function bitTotal(n,mask,combine,which) {
+  const high=BigInt(n),key=BigInt(mask)
+  let answer=0n
+  for(let bit=1n;bit<=0x80000000n;bit*=2n) {
+    const period=bit*2n
+    if(which==="clz") {
+      const base=key&-bit
+      if(high>base)answer+=high-base<bit?high-base:bit
+    } else if(which==="ctz") {
+      answer+=(high+period-1n-key%period)/period
+    } else {
+      let set=(high/period)*bit
+      if(high%period>bit)set+=high%period-bit
+      if(combine==="&"&&!(key&bit))set=0n
+      if(combine==="|"&&(key&bit))set=high
+      if(combine==="^"&&(key&bit))set=high-set
+      answer+=which?set:set*bit
+    }
+  }
+  return answer
+}
+function bitRanges({all,compile,seedCompile,execute}){
+  const shapes=[
+    ["", "popcount"],["","clz"],["","ctz"],
+    ["^","popcount"],["^","clz"],["^","ctz"],
+    ["&","popcount"],["|","popcount"],["^",""],["&",""],["|",""],
+    ["^","ctz",0x80000000],["&","",255],["|","popcount",0xff0000],
+    ["^","clz",0],["^","",0xffffffff]
+  ]
+  let checked=0
+  for(const range of [false,true]) {
+    const formulas=[]
+    for(const [j,[op,which,constant]] of shapes.entries()){
+      const key=String(constant??"key")
+      const term=!op?"i":j%2?"i"+op+key:key+op+"i"
+      const value=which?"u32."+which+"("+term+")":"("+term+")"
+      for(const sign of ["+%","-%","+","-"]){
+        const expr=sign.startsWith("+")&&j%3===1?value+sign+"s":"s"+sign+value
+        formulas.push({op,which,constant,sign,expr})
+      }
+    }
+    const functions=formulas.map(({expr},i)=>
+      "term"+i+"(seed,key,start,n)?={s:=seed; each i"+(range?" in start..n":"<n")+
+      "{s->"+expr+";}write 46;s;}").join("\n")
+    const calls=formulas.map((_,i)=>"print term"+i+"(a,k,l,n) catch err=>err;").join("\n")
+    const src="buffer req[16];"+functions+"\nmain={read into req[0..16]!=16=>65;"+
+        "a=req[0:le32];k=req[4:le32];l=req[8:le32];n=req[12:le32];"+calls+"0;}"
+    const inputs=[]
+    const max=0xffffffff
+    const mark=[0,1,2,3,4,5,8,9,15,16,17,31,32,33,63,64,65,127,255,513,65535,65536,65537,
+       0x01020305,0x7ffffffd,0x7fffffff,0x80000000,0x80000001,0xc0000000,0xc0000057,0xfffffff0,max-1,max]
+    const starts=(i,n)=>range?[0,1,n,n<max?n+1:max,n?n-1:0,n>>>1,n&1?(n-1)>>>0:mark[(i*7+5)%mark.length]]:[0]
+    for(const [i,n] of mark.entries())for(const [j,k] of [0,1,max,0x80000000,0x517cc1b7,n,n>>>1].entries()){
+      const a=[0,max,75,0x80000000,0x12345678,n,k][(i+j)%7]
+      const l=starts(i,n)[j%starts(i,n).length]
+      const data=Buffer.alloc(16)
+      ;[a,k,l,n].forEach((v,b)=>data.writeUInt32LE(v,4*b))
+      const want=formulas.map(({op,which,constant,sign})=>{
+        const key=op?constant??k:0
+        const total=l>=n?0n:bitTotal(n,key,op,which)-bitTotal(l,key,op,which)
+        const value=BigInt(a)+(sign.startsWith("+")?total:-total)
+        return sign.includes("%")||value>=0n&&value<=0xffffffffn?"."+u(value)+"\n":"75\n"
+      })
+      inputs.push({data,want,steps:Math.max(0,n-l)})
+    }
+    for(const target of all)for(const release of [false,true]){
+      const image=Buffer.from(compile(src,target,{release}))
+      assert(image.equals(Buffer.from(seedCompile(src,target,{release}))),"bit ranges seed "+target)
+      const run=target==="wasm32"?null:machine(target,image)
+      for(const {data,want,steps} of inputs) {
+        if(!release&&steps>64)continue
+        const result=run?run(data,{maxSteps:650000}):null
+        const [status,reply]=result?[result.status,result.stdout]:execute(image,data)
+        assert.equal(status,0)
+        if(reply.toString()!==want.join("")){
+          const values=reply.toString().split("\n")
+          const i=want.findIndex((v,j)=>v!==values[j]+"\n")
+          assert.fail([target,range,release,data.toString("hex"),formulas[i]?.expr,want[i],values[i]].join(" "))
+        }
+        checked+=want.length
+      }
+    }
+  }
+  console.log("ok ",checked,"checked and wrapping bit sums including full-width ranges")
+}
+
+// Values used as both accumulator and mask, a mutable mask, or a call
+// in the loop must retain the ordinary iteration order. Record bound
+// evaluation and the value seen at each call in the byte stream.
+function bitRangeDependencies({all,compile,seedCompile,execute}) {
+  const src=`bound(n)={write 42;n;}
+    seen(n)={write n&255;n;}
+    main={
+      n=read; lo=read; k=read;
+      a:=k;each i<n {a->a+%u32.popcount(i^a);} print a;
+      b:=k;each i in lo..n {b->b-%(b|i);} print b;
+      c:=0;d:=k;each i<n {c->c+%u32.clz(i^d);d->d+%c;} print c;print d;
+      e:=0;each i<n {key=seen(e);e->e+%u32.ctz(i^key);} print e;
+      f:=0;each i in bound(lo)..bound(n) {f->f+%u32.clz(i^k);} print f;
+      g:=0;each i<bound(n) {g->g+%u32.popcount(i&i);} print g;
+      t:=0;each i<n {t->t+%u32.ctz(i&k);} print t;
+      v:=0;each i<n {v->v+%u32.clz(i|k);} print v;
+      0;
+    }`
+  const inputs=[Buffer.of(0,0,77),Buffer.of(1,2,13),Buffer.of(59,1,0),
+      Buffer.of(127,33,255),Buffer.of(255,0,7)]
+  const dev=compile(src,"wasm32")
+  const expected=inputs.map(input=>execute(dev,input))
+  for(const [status,out] of expected) {
+    assert.equal(status,0)
+    assert.equal(out.toString("latin1").split("\n").slice(-5,-3).join("").replace(/[0-9]/g,""),"***")
+  }
+  for(const target of all) {
+    const options={release:true}
+    const image=Buffer.from(compile(src,target,options))
+    assert(image.equals(Buffer.from(seedCompile(src,target,options))),"bit dependencies seed "+target)
+    const run=target==="wasm32"?null:machine(target,image)
+    for(const [i,data] of inputs.entries()) {
+      const result=run?run(data,{maxSteps:400000}):null
+      assert.deepEqual(result?[result.status,result.stdout]:execute(image,data),expected[i],target+" bit dependencies")
+    }
+  }
 }

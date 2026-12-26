@@ -48,6 +48,13 @@ import { verifyFrames } from "./frames.mjs"
 import { verifyMoves } from "./moves.mjs"
 import { verifyEquations } from "./equations.mjs"
 import { verifyByteSums } from "./byte-sums.mjs"
+import { verifyNumericStreams } from "./numeric-streams.mjs"
+import { verifyNumericReductions } from "./numeric-reductions.mjs"
+import { verifyNumericLanes } from "./numeric-lanes.mjs"
+import { verifyNumericOwners } from "./numeric-owners.mjs"
+import { verifyNumericAlgebra } from "./numeric-algebra.mjs"
+import { verifyNumerics } from "./numerics.mjs"
+import { verifySymbolic, verifyEquationSessions } from "./symbolic-equations.mjs"
 import { verifyMemoryLoops } from "./memory-loops.mjs"
 import { verifyResident } from "./resident.mjs"
 import { verifyWordMaps } from "./word-maps.mjs"
@@ -352,6 +359,14 @@ await verifyNumbers({all,directCompile,seedCompile,execute,selfWasm,nativeCompil
 verifyArithmetic({all,directCompile,seedCompile,execute})
 await verifyCommunity({directCompile,seedCompile,selfWasm,nativeCompiler})
 verifyFloating({all,directCompile,seedCompile,execute})
+verifyNumericStreams({all,directCompile,seedCompile,execute})
+verifyNumericReductions({all,directCompile,seedCompile,execute})
+verifyNumericLanes({all,directCompile,seedCompile,execute})
+verifyNumericOwners({all,directCompile,seedCompile,execute})
+verifyNumericAlgebra({all,directCompile,seedCompile,execute})
+verifyNumerics({all,directCompile,seedCompile,execute})
+verifySymbolic({all,directCompile,seedCompile,execute})
+await verifyEquationSessions({directCompile,selfWasm})
 verifyResync({ ...suite, run, host })
 verifyApplications(suite)
 verifyOptimizer({ ...suite, run, host })

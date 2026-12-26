@@ -1,0 +1,1342 @@
+module Equations {
+    // Sparse polynomials, real coefficients. offsets[i]..offsets[i+1]
+    // lists equation i's terms. powers[t*n+j] is the exponent of x[j]
+    // in term t. The caller owns both the estimate and scratch space.
+    _pow(x:f64,e) pure [base=x,k=e,p=1.0] = {
+        k == 0 => p;
+        k == 1 => p*base;
+        k == 2 => p*base*base;
+        (k&1) == 0 => next base*base,k>>1,p;
+        next base*base,k>>1,p*base;
+    }
+    // Three n-vectors (estimate, trial, direction), m scales, an
+    // augmented Jacobian and two vectors of partial products.
+    workspace(n,m)? noalloc = {
+        n == 0 or m == 0 => fail 65;
+        n > 201326592 or m > 201326592/(n+1) => fail 75;
+        size = 5*n + m + m*(n+1);
+        size > 201326592 => fail 75;
+        size;
+    }
+    // Optional capacity for a compact index of two-factor terms.
+    workspaceForTerms(n,m,terms)? noalloc = {
+        base = workspace(n,m)?;
+        terms < m => fail 65;
+        terms > 201326592 => fail 75;
+        n <= 3 or n > 255 or terms <= 4*n => base;
+        size = base-2*n+((terms+1)>>1);
+        size > 201326592 => fail 75;
+        size;
+    }
+    _prepare(edit w:[f64],n,offsets:[u32],c:[f64],powers:[u32])? noalloc = {
+        offsets.size < 2 => fail 65;
+        m = offsets.size-1;
+        need = workspace(n,m)?;
+        w.size < need => fail 75;
+        offsets[0] != 0 or offsets[m] != c.size => fail 65;
+        powers.size/n != c.size or powers.size%n != 0 => fail 65;
+        each i < m {
+            lo = offsets[i]; hi = offsets[i+1];
+            lo >= hi or hi > c.size => fail 65;
+            scale := 0.0;
+            each t in lo..hi {
+                raw = c[t];
+                !f64.isFinite(raw) => fail 65;
+                magnitude = f64.abs(raw);
+                when magnitude > scale { scale -> magnitude; }
+            }
+            scale == 0.0 => fail 65;
+            when scale > 1.0 {
+                each t in lo..hi { raw = c[t]; raw != 0.0 and raw/scale == 0.0 => fail 75; }
+            }
+            w[3*n+i] -> scale;
+        }
+        m;
+    }
+
+    // Every valid table offset is at most 201326592.
+    _complexMode = 0xffff_ffff;
+    workspaceComplex(n,m)? noalloc = {
+        n == 0 or m == 0 => fail 65;
+        n > 100663296 or m > 100663296 => fail 75;
+        workspace(2*n,2*m)?;
+    }
+    _prepareComplex(edit w:[f64],width,offsets:[u32],c:[f64],powers:[u32])? noalloc = {
+        (width&1) != 0 or offsets.size < 2 => fail 65;
+        cols = width>>1;
+        need = workspaceComplex(cols,offsets.size-1)?;
+        w.size < need => fail 75;
+        rows = _prepare(edit w,cols,offsets,c,powers)?;
+        // The doubled real system shares one scale per pair of rows.
+        // Copy backwards in case these regions overlap.
+        each i < rows {
+            j = rows-1-i;
+            w[3*width+j] -> w[3*cols+j];
+        }
+        rows*2;
+    }
+    // The scalar paths handle degrees zero through two inline.
+    _lower(x:f64,e) pure = {
+        e == 3 => x*x;
+        e == 4 => x*(x*x);
+        _pow(x,e-1);
+    }
+    // For two variables the entire row fits in scalars. This avoids
+    // both temporary vectors and traversing every monomial twice.
+    _two(edit w:[f64],m,offsets:[u32],c:[f64],powers:[u32],base) noalloc = {
+        x = w[base]; y = w[base+1];
+        worst := 0.0;
+        each i < m {
+            scale = w[6+i];
+            sum := 0.0; dx := 0.0; dy := 0.0;
+            each t in offsets[i]..offsets[i+1] {
+                raw = c[t];
+                when raw != 0.0 {
+                    a = raw/scale;
+                    r = powers[t*2]; s = powers[t*2+1];
+                    when r == 0 {
+                        when s == 0 { sum -> sum+a; }
+                        when s == 1 { sum -> sum+a*y; dy -> dy+a; }
+                        when s >= 2 {
+                            v = { s == 2 => y; _lower(y,s); };
+                            sum -> sum+a*v*y;
+                            dy -> dy+a*f64.cast(s)*v;
+                        }
+                    }
+                    when r != 0 {
+                        u = { r == 1 => 1.0; r == 2 => x; _lower(x,r); };
+                        ax = a*u*x;
+                        grad = a*f64.cast(r)*u;
+                        when s == 0 { sum -> sum+ax; dx -> dx+grad; }
+                        when s != 0 {
+                            v = { s == 1 => 1.0; s == 2 => y; _lower(y,s); };
+                            sum -> sum+ax*v*y;
+                            dy -> dy+ax*f64.cast(s)*v;
+                            dx -> dx+(v*y)*grad;
+                        }
+                    }
+                }
+            }
+            !f64.isFinite(sum) => f64.fromBits(0x7ff0000000000000);
+            row = 6+m+3*i;
+            w[row] -> dx; w[row+1] -> dy; w[row+2] -> 0.0-sum;
+            magnitude = f64.abs(sum);
+            when magnitude > worst { worst -> magnitude; }
+        }
+        worst;
+    }
+    // Three coordinates fit in scalar locals, including prefix and
+    // suffix products. Preserve the same multiplication order as the
+    // sparse and dense evaluators, even at a zero coordinate.
+    _three(edit w:[f64],m,offsets:[u32],c:[f64],powers:[u32],base) noalloc = {
+        x = w[base]; y = w[base+1]; z = w[base+2];
+        worst := 0.0;
+        each i < m {
+            scale = w[9+i];
+            sum := 0.0; dx := 0.0; dy := 0.0; dz := 0.0;
+            each t in offsets[i]..offsets[i+1] {
+                raw = c[t];
+                when raw != 0.0 {
+                    a = raw/scale;
+                    r = powers[t*3]; s = powers[t*3+1]; h = powers[t*3+2];
+                    when (r|s|h) == 0 { sum -> sum+a; }
+                    when (r|s|h) != 0 {
+                        u = { r < 2 => 1.0; r == 2 => x; r == 3 => x*x; _lower(x,r); };
+                        v = { s < 2 => 1.0; s == 2 => y; s == 3 => y*y; _lower(y,s); };
+                        q = { h < 2 => 1.0; h == 2 => z; h == 3 => z*z; _lower(z,h); };
+                        ax = { r == 0 => a; a*u*x; };
+                        ay = { s == 0 => ax; ax*v*y; };
+                        az = { h == 0 => ay; ay*q*z; };
+                        sum -> sum+az;
+                        after = { h == 0 => 1.0; q*z; };
+                        when h != 0 { dz -> dz+ay*f64.cast(h)*q; }
+                        when s != 0 { dy -> dy+after*(ax*f64.cast(s)*v); }
+                        when r != 0 {
+                            tail = { s == 0 => after; after*(v*y); };
+                            dx -> dx+tail*(a*f64.cast(r)*u);
+                        }
+                    }
+                }
+            }
+            !f64.isFinite(sum) => f64.fromBits(0x7ff0000000000000);
+            row = 9+m+4*i;
+            w[row] -> dx; w[row+1] -> dy; w[row+2] -> dz; w[row+3] -> 0.0-sum;
+            size = f64.abs(sum);
+            when size > worst { worst -> size; }
+        }
+        worst;
+    }
+    _nextNonzero(powers:[u32],first,stop) noalloc = {
+        each index in first..stop { powers[index] != 0 => index; }
+        stop;
+    }
+    // Terms with at most two factors need no partial-product vectors.
+    // Reuse that 2*n space and any extra capacity supplied by the
+    // caller to store two 16-bit column pairs per word. A
+    // missing factor is 255. A single linear factor uses the second
+    // byte alone, avoiding a second exponent lookup on each iteration.
+    // Adding a u32 to 2^52 is exact and puts it in the low word of an
+    // f64. bits() recovers it directly, including the all-ones sentinel.
+    _columns(edit w:[f64],n,m,terms,powers:[u32]) noalloc = {
+        n <= 3 or n > 255 => 0;
+        table = 3*n+m+m*(n+1);
+        ((terms+1)>>1) > w.size-table => 0;
+        lo := 0;
+        // Carry the next nonzero exponent across term boundaries.
+        // _prepare has already checked that terms*n == powers.size.
+        limit = powers.size;
+        nextCol := _nextNonzero(powers,0,limit);
+        each t < terms {
+            col = t*%n;
+            stop = col+%n;
+            tag := 0xffff;
+            a = nextCol;
+            when a < stop {
+                b = _nextNonzero(powers,a+%1,limit);
+                nextCol -> b;
+                when b >= stop {
+                    j = a-%col;
+                    single = { powers[a] == 1 => 0xff|(j<<8); 0xff00|j; };
+                    tag -> single;
+                }
+                when b < stop {
+                    c = _nextNonzero(powers,b+%1,limit);
+                    c < stop => 0;
+                    nextCol -> c;
+                    tag -> (a-%col)|((b-%col)<<8);
+                }
+            }
+            when (t&1) == 0 {
+                lo -> tag;
+                when t+1 == terms { w[table+(t>>1)] -> 4503599627370496.0+f64.cast(tag); }
+            }
+            when (t&1) != 0 {
+                w[table+(t>>1)] -> 4503599627370496.0+f64.cast(lo|(tag<<16));
+            }
+        }
+        table;
+    }
+    _sparse(edit w:[f64],n,m,offsets:[u32],c:[f64],powers:[u32],base,table) noalloc = {
+        matrix = 3*n+m;
+        compact = table >= 0x8000_0000;
+        cols = table&0x7fff_ffff;
+        worst := 0.0;
+        each i < m {
+            row = matrix+i*(n+1);
+            scale = w[3*n+i];
+            when compact and i+1 < n { w[row+i] -> 0.0; w[row+i+1] -> 0.0; }
+            when !compact or i+1 == n { each j < n { w[row+j] -> 0.0; } }
+            value := 0.0;
+            each t in offsets[i]..offsets[i+1] {
+                raw = c[t];
+                when raw != 0.0 {
+                    term = raw/scale;
+                    pair = bits(w[cols+(t>>1)]);
+                    tag = pair>>((t&1)<<4);
+                    j = tag&255;
+                    when j == 255 {
+                        at = (tag>>8)&255;
+                        when at == 255 { value -> value+term; }
+                        when at != 255 {
+                            w[row+at] -> w[row+at]+term;
+                            value -> value+term*w[base+at];
+                        }
+                    }
+                    when j != 255 {
+                        e = powers[t*n+j];
+                        x = w[base+j];
+                        p = { e == 1 => 1.0; e == 2 => x; _lower(x,e); };
+                        grad = term*f64.cast(e)*p;
+                        ax = term*p*x;
+                        k = (tag>>8)&255;
+                        when k == 255 {
+                            w[row+j] -> w[row+j]+grad;
+                            value -> value+ax;
+                        }
+                        when k != 255 {
+                            s = powers[t*n+k]; y = w[base+k];
+                            z = { s == 1 => 1.0; s == 2 => y; _lower(y,s); };
+                            w[row+j] -> w[row+j]+(z*y)*grad;
+                            w[row+k] -> w[row+k]+ax*f64.cast(s)*z;
+                            value -> value+ax*z*y;
+                        }
+                    }
+                }
+            }
+            !f64.isFinite(value) => f64.fromBits(0x7ff0000000000000);
+            w[row+n] -> 0.0-value;
+            magnitude = f64.abs(value);
+            when magnitude > worst { worst -> magnitude; }
+        }
+        worst;
+    }
+    // z^(e-1) by squaring for a nonzero exponent. The caller handles
+    // e=1 and e=2 inline. Both factors are read before either is changed.
+    _complexPower(edit w:[f64],dst,x:f64,y:f64,e) noalloc [r=x,s=y,k=e-1,u=1.0,v=0.0] = {
+        k == 1 => {
+            w[dst] -> u*r-v*s;
+            w[dst+1] -> u*s+v*r;
+            0;
+        }
+        a = r*r-s*s; b = 2.0*(r*s);
+        (k&1) == 0 => next a,b,k>>1,u,v;
+        next a,b,k>>1,u*r-v*s,u*s+v*r;
+    }
+    // With two complex unknowns, the prefix for the first derivative
+    // and the suffix for the second are one. Accumulate both derivative
+    // pairs in scalars, including when a coordinate is zero. No division
+    // by a variable and no second pass over the exponent row. Keep
+    // the zero products in (u+iv)*(1+0i) to propagate overflow from
+    // either part of a derivative in the same way as _complex.
+    _complexPair(edit w:[f64],m,offsets:[u32],c:[f64],powers:[u32],base) noalloc = {
+        x = w[base]; y = w[base+1]; z = w[base+2]; h = w[base+3];
+        tmp = 12+6*m;
+        worst := 0.0;
+        each i < (m>>1) {
+            scale = w[12+i];
+            real := 0.0; imag := 0.0;
+            ax := 0.0; ay := 0.0; bx := 0.0; by := 0.0;
+            each t in offsets[i]..offsets[i+1] {
+                raw = c[t];
+                when raw != 0.0 {
+                    r := raw/scale; s := 0.0;
+                    e = powers[2*t]; f = powers[2*t+1];
+                    dx := 0.0; dy := 0.0;
+                    when e == 1 {
+                        dx -> r;
+                        s -> r*y;
+                        r -> r*x;
+                    }
+                    when e > 1 {
+                        when e > 2 { do _complexPower(edit w,tmp,x,y,e); }
+                        a = { e == 2 => x; w[tmp]; };
+                        b = { e == 2 => y; w[tmp+1]; };
+                        u = r*a; v = r*b;
+                        dx -> u*f64.cast(e);
+                        dy -> v*f64.cast(e);
+                        r -> u*x-v*y;
+                        s -> u*y+v*x;
+                    }
+                    when f == 0 and e != 0 {
+                        ax -> ax+(dx-dy*0.0);
+                        ay -> ay+(dx*0.0+dy);
+                    }
+                    when f == 1 {
+                        bx -> bx+(r-s*0.0);
+                        by -> by+(r*0.0+s);
+                        when e != 0 {
+                            ax -> ax+(dx*z-dy*h);
+                            ay -> ay+(dx*h+dy*z);
+                        }
+                        nr = r*z-s*h;
+                        s -> r*h+s*z;
+                        r -> nr;
+                    }
+                    when f > 1 {
+                        when f > 2 { do _complexPower(edit w,tmp,z,h,f); }
+                        a = { f == 2 => z; w[tmp]; };
+                        b = { f == 2 => h; w[tmp+1]; };
+                        u = r*a-s*b; v = r*b+s*a;
+                        dr = u*f64.cast(f); di = v*f64.cast(f);
+                        bx -> bx+(dr-di*0.0);
+                        by -> by+(dr*0.0+di);
+                        when e != 0 {
+                            p = a*z-b*h; q = a*h+b*z;
+                            ax -> ax+(dx*p-dy*q);
+                            ay -> ay+(dx*q+dy*p);
+                        }
+                        r -> u*z-v*h;
+                        s -> u*h+v*z;
+                    }
+                    real -> real+r;
+                    imag -> imag+s;
+                }
+            }
+            !f64.isFinite(real) or !f64.isFinite(imag) => f64.fromBits(0x7ff0000000000000);
+            row = 12+m+10*i;
+            w[row] -> ax; w[row+1] -> 0.0-ay; w[row+2] -> bx; w[row+3] -> 0.0-by;
+            w[row+4] -> 0.0-real;
+            w[row+5] -> ay; w[row+6] -> ax; w[row+7] -> by; w[row+8] -> bx;
+            w[row+9] -> 0.0-imag;
+            when f64.abs(real) > worst { worst -> f64.abs(real); }
+            when f64.abs(imag) > worst { worst -> f64.abs(imag); }
+        }
+        worst;
+    }
+    // Interleaved real/imaginary coordinates. The two rows of a complex
+    // derivative u+iv contain [u,-v] and [v,u]. Accumulate one pair per
+    // variable and expand the second row only after summing each equation.
+    _complex(edit w:[f64],n,m,offsets:[u32],c:[f64],powers:[u32],base) noalloc = {
+        n == 4 => _complexPair(edit w,m,offsets,c,powers,base);
+        cols = n>>1;
+        matrix = 3*n+m;
+        tmp = matrix+m*(n+1);
+        worst := 0.0;
+        each i < (m>>1) {
+            row = matrix+2*i*(n+1);
+            other = row+n+1;
+            scale = w[3*n+i];
+            each j < n { w[row+j] -> 0.0; }
+            real := 0.0; imag := 0.0;
+            each t in offsets[i]..offsets[i+1] {
+                coeff = c[t];
+                when coeff != 0.0 {
+                    r := coeff/scale; s := 0.0;
+                    at = t*cols;
+                    each k < cols {
+                        e = powers[at+k];
+                        when e != 0 {
+                            j = k*2;
+                            x = w[base+j]; y = w[base+j+1];
+                            when e > 2 { do _complexPower(edit w,tmp+j,x,y,e); }
+                            a = { e == 1 => 1.0; e == 2 => x; w[tmp+j]; };
+                            b = { e == 1 => 0.0; e == 2 => y; w[tmp+j+1]; };
+                            u = r*a-s*b; v = r*b+s*a;
+                            w[tmp+j] -> u*f64.cast(e);
+                            w[tmp+j+1] -> v*f64.cast(e);
+                            w[tmp+n+j] -> a*x-b*y;
+                            w[tmp+n+j+1] -> a*y+b*x;
+                            r -> u*x-v*y;
+                            s -> u*y+v*x;
+                        }
+                    }
+                    real -> real+r; imag -> imag+s;
+                    p := 1.0; q := 0.0;
+                    each k < cols {
+                        index = cols-1-k;
+                        when powers[at+index] != 0 {
+                            j = 2*index;
+                            u = w[tmp+j]; v = w[tmp+j+1];
+                            w[row+j] -> w[row+j]+(u*p-v*q);
+                            w[row+j+1] -> w[row+j+1]+(u*q+v*p);
+                            x = w[tmp+n+j]; y = w[tmp+n+j+1];
+                            nextP = p*x-q*y;
+                            q -> p*y+q*x; p -> nextP;
+                        }
+                    }
+                }
+            }
+            !f64.isFinite(real) or !f64.isFinite(imag) => f64.fromBits(0x7ff0000000000000);
+            each k < cols {
+                j = 2*k;
+                v = w[row+j+1];
+                w[other+j] -> v;
+                w[other+j+1] -> w[row+j];
+                w[row+j+1] -> 0.0-v;
+            }
+            w[row+n] -> 0.0-real;
+            w[other+n] -> 0.0-imag;
+            when f64.abs(real) > worst { worst -> f64.abs(real); }
+            when f64.abs(imag) > worst { worst -> f64.abs(imag); }
+        }
+        worst;
+    }
+    // A closed chain of equations a*x^r + b*y^s + c = 0 needs
+    // two derivatives per row. Here y is the next coordinate (the
+    // first one after the last row). Each row has its own coefficients
+    // and powers. Preserve the grouping of the three additions.
+    _cycleMode = 0xffff_fffe;
+    _cyclePlan(edit w:[f64],n,offsets:[u32],c:[f64],powers:[u32],table) noalloc = {
+        src = 7*n;
+        src+4*n > table => false;
+        each i < n {
+            left = offsets[i]; right = offsets[i+1];
+            right-left < 2 or right-left > 3 => false;
+            scale = w[3*n+i];
+            nextCol = { i+1 == n => 0; i+1; };
+            a := 0.0; b := 0.0; free := 0.0;
+            r := 0; s := 0; last := 0;
+            each t in left..right {
+                tag = bits(w[table+(t>>1)])>>((t&1)<<4);
+                u = tag&255; v = (tag>>8)&255;
+                u != 255 and v != 255 => false;
+                col = { u == 255 => v; u; };
+                col != 255 and col != i and col != nextCol => false;
+                value = c[t]/scale;
+                degree = { u == 255 => 1; powers[t*%n+%col]; };
+                degree > 32767 => false;
+                when col == 255 { free -> value; last -> 0; }
+                when col == i {
+                    r != 0 => false;
+                    a -> value; r -> degree; last -> 2;
+                }
+                when col == nextCol {
+                    s != 0 => false;
+                    b -> value; s -> degree; last -> 1;
+                }
+            }
+            a == 0.0 or b == 0.0 => false;
+            order = { free == 0.0 => 0; last; };
+            key = f64.fromBits(r|(s<<15)|(order<<30),0x3ff0_0000);
+            at = src+4*i;
+            w[at] -> a; w[at+1] -> b; w[at+2] -> free; w[at+3] -> key;
+        }
+        true;
+    }
+    _cycleValues(edit w:[f64],n,base) noalloc = {
+        src = 7*n;
+        worst := 0.0; x := w[base];
+        each i < n {
+            j = { i+1 == n => 0; i+1; };
+            y = w[base+j];
+            at = src+4*i;
+            a = w[at]; b = w[at+1]; free = w[at+2]; header = w[at+3];
+            key = bits(header);
+            r = key&32767; s = (key>>15)&32767;
+            p = { r == 1 => 1.0; r == 2 => x; r == 3 => x*x; r == 4 => x*(x*x); _lower(x,r); };
+            q = { s == 1 => 1.0; s == 2 => y; s == 3 => y*y; s == 4 => y*(y*y); _lower(y,s); };
+            u = a*p*x; v = b*q*y;
+            value = { key>>30 == 0 => u+v+free; key>>30 == 1 => u+free+v; v+free+u; };
+            !f64.isFinite(value) => f64.fromBits(0x7ff0000000000000);
+            dx = a*f64.cast(r)*p; dy = b*f64.cast(s)*q; rhs = 0.0-value;
+            row = 4*n+3*i;
+            w[row] -> dx; w[row+1] -> dy; w[row+2] -> rhs;
+            magnitude = f64.abs(value);
+            when magnitude > worst { worst -> magnitude; }
+            x -> y;
+        }
+        worst;
+    }
+    // Retain the evolving last equation in scalars. Returning one
+    // requests pivoting, before committing any changes to the estimate.
+    _cycleStep(edit w:[f64],n)? noalloc = {
+        matrix = 4*n;
+        end = 7*n-3;
+        d := w[end]; b := w[end+1]; rhs := w[end+2];
+        each k < n-1 {
+            row = matrix+3*k;
+            a = w[row]; edge = w[row+1]; value = w[row+2];
+            !f64.isFinite(a) or !f64.isFinite(b) => fail 75;
+            f64.abs(b) > f64.abs(a) => 1;
+            a == 0.0 => fail 81;
+            when b != 0.0 {
+                ratio = b/a;
+                rhs -> rhs-ratio*value;
+                when k+2 < n { b -> 0.0-ratio*edge; }
+                when k+2 == n { d -> d-ratio*edge; }
+            }
+        }
+        !f64.isFinite(d) => fail 75;
+        d == 0.0 => fail 81;
+        x := rhs/d;
+        !f64.isFinite(x) => fail 75;
+        w[3*n-1] -> x;
+        each k < n-1 {
+            i = n-2-k;
+            row = matrix+3*i;
+            a = w[row]; edge = w[row+1]; v := w[row+2];
+            when edge != 0.0 { v -> v-edge*x; }
+            x -> v/a;
+            !f64.isFinite(x) => fail 75;
+            w[2*n+i] -> x;
+        }
+        0;
+    }
+    // Residual and analytic Jacobian in one pass. Prefix and suffix
+    // products differentiate a term in O(n), even at x[j] == 0.
+    _evaluate(edit w:[f64],n,m,offsets:[u32],c:[f64],powers:[u32],base,table) noalloc = {
+        table == _complexMode => _complex(edit w,n,m,offsets,c,powers,base);
+        table == _cycleMode => _cycleValues(edit w,n,base);
+        n == 2 => _two(edit w,m,offsets,c,powers,base);
+        n == 3 => _three(edit w,m,offsets,c,powers,base);
+        table != 0 => _sparse(edit w,n,m,offsets,c,powers,base,table);
+        matrix = 3*n+m;
+        tmp = matrix + m*(n+1);
+        worst := 0.0;
+        each i < m {
+            row = matrix+i*(n+1);
+            scale = w[3*n+i];
+            each j < n { w[row+j] -> 0.0; }
+            value := 0.0;
+            each t in offsets[i]..offsets[i+1] {
+                raw = c[t];
+                when raw != 0.0 {
+                    term := raw/scale;
+                    col = t*n;
+                    // Spill only when another variable follows. A constant
+                    // or single-variable term needs no scratch or reverse scan.
+                    first := n; last := 0;
+                    grad := 0.0; suffix := 1.0;
+                    // A gap of two zeros can start a long empty run.
+                    // Keep isolated zeros and the short tail inline.
+                    stop = col+%n;
+                    found [at=col] = {
+                        at >= stop => 0;
+                        e = powers[at];
+                        e == 0 => {
+                            at+%4 >= stop or powers[at+%1] != 0 => next at+%1;
+                            next _nextNonzero(powers,at+%2,stop);
+                        }
+                        j = at-%col;
+                        when first != n {
+                            w[tmp+last] -> grad;
+                            w[tmp+n+last] -> suffix;
+                        }
+                        when first == n { first -> j; }
+                        last -> j;
+                        x = w[base+j];
+                        p = { e == 1 => 1.0; e == 2 => x; _lower(x,e); };
+                        grad -> term*f64.cast(e)*p;
+                        suffix -> p*x;
+                        term -> term*p*x;
+                        next at+%1;
+                    };
+                    value -> value + term;
+                    when first < n {
+                        w[row+last] -> w[row+last]+grad;
+                        each k in first..last {
+                            j = last-1-(k-first);
+                            when powers[col+j] != 0 {
+                                w[row+j] -> w[row+j]+suffix*w[tmp+j];
+                                suffix -> suffix*w[tmp+n+j];
+                            }
+                        }
+                    }
+                }
+            }
+            !f64.isFinite(value) => f64.fromBits(0x7ff0000000000000);
+            w[row+n] -> 0.0-value;
+            magnitude = f64.abs(value);
+            when magnitude > worst { worst -> magnitude; }
+        }
+        worst;
+    }
+    // Partial pivoting for square systems. For a taller matrix use
+    // Givens rotations so least squares does not square the condition
+    // number. Always eliminate the RHS along with the columns.
+    _linear(edit w:[f64],matrix,rows,cols,dest)? noalloc = {
+        stride = cols+1;
+        each k < cols {
+            row = matrix+k*stride;
+            pivot := row;
+            each i in k+1..rows {
+                p = matrix+i*stride;
+                when f64.abs(w[p+k]) > f64.abs(w[pivot+k]) { pivot -> p; }
+            }
+            w[pivot+k] == 0.0 => fail 81;
+            !f64.isFinite(w[pivot+k]) => fail 75;
+            when row != pivot {
+                each j in k..stride {
+                    a = w[row+j];
+                    w[row+j] -> w[pivot+j];
+                    w[pivot+j] -> a;
+                }
+            }
+            each i in k+1..rows {
+                p = matrix+i*stride;
+                when w[p+k] != 0.0 {
+                    ratio = w[p+k]/w[row+k];
+                    when rows == cols {
+                        each j in k+1..stride { w[p+j] -> w[p+j]-ratio*w[row+j]; }
+                    }
+                    when rows != cols {
+                        cs = 1.0/f64.sqrt(1.0+ratio*ratio);
+                        sn = cs*ratio;
+                        each j in k..stride {
+                            a = w[row+j]; b = w[p+j];
+                            w[row+j] -> cs*a+sn*b;
+                            w[p+j] -> cs*b-sn*a;
+                        }
+                    }
+                }
+            }
+        }
+        each k < cols {
+            i = cols-1-k;
+            row = matrix+i*stride;
+            v := w[row+cols];
+            each j in i+1..cols { v -> v - w[row+j]*w[dest+j]; }
+            step = v/w[row+i];
+            !f64.isFinite(step) => fail 75;
+            w[dest+i] -> step;
+        }
+        0;
+    }
+    // The trial and direction vectors are free until back substitution.
+    // Record only the rows below each pivot that need elimination, and
+    // rescan the pivot row after a swap to include new nonzero entries.
+    // Both lists stay in index order. Dense rows use the contiguous loop.
+    _sparseSquare(edit w:[f64],matrix,n,dest)? noalloc = {
+        stride = n+1;
+        each k < n {
+            row = matrix+k*stride;
+            best := 0.0; pivot := row;
+            count := 0;
+            each i in k..n {
+                p = matrix+i*stride;
+                x = w[p+k];
+                when x != 0.0 {
+                    v = { x < 0.0 => 0.0-x; x; };
+                    (bits(x,1)&0x7ff00000) == 0x7ff00000 => fail 75;
+                    when v > best { best -> v; pivot -> p; }
+                    when i != k {
+                        w[dest+count] -> 4503599627370496.0+f64.cast(p);
+                        count -> count+1;
+                    }
+                }
+            }
+            best == 0.0 => fail 81;
+            when pivot != row {
+                each j in k..stride {
+                    tmp = w[row+j]; w[row+j] -> w[pivot+j]; w[pivot+j] -> tmp;
+                }
+            }
+            when count != 0 {
+                width := 0;
+                each j in k+1..n {
+                    when w[row+j] != 0.0 {
+                        w[n+width] -> 4503599627370496.0+f64.cast(j);
+                        width -> width+1;
+                    }
+                }
+                diagonal = w[row+k]; rhs = w[row+n];
+                each a < count {
+                    p = bits(w[dest+a]);
+                    // Swapping k with the pivot may put a zero here.
+                    when w[p+k] != 0.0 {
+                        ratio = w[p+k]/diagonal;
+                        when width*2 >= n-k {
+                            each j in k+1..n { w[p+j] -> w[p+j]-ratio*w[row+j]; }
+                        }
+                        when width*2 < n-k {
+                            each t < width {
+                                j = bits(w[n+t]);
+                                w[p+j] -> w[p+j]-ratio*w[row+j];
+                            }
+                        }
+                        w[p+n] -> w[p+n]-ratio*rhs;
+                    }
+                }
+            }
+        }
+        each k < n {
+            i = n-1-k;
+            row = matrix+i*stride;
+            v := w[row+n];
+            each j in i+1..n {
+                x = w[row+j];
+                when x != 0.0 { v -> v-x*w[dest+j]; }
+            }
+            step = v/w[row+i];
+            !f64.isFinite(step) => fail 75;
+            w[dest+i] -> step;
+        }
+        0;
+    }
+    // A chain of pairwise constraints can end in a dense boundary
+    // condition. Read the structural columns once. Include terms with
+    // zero coefficients so a later evaluation cannot widen the band.
+    _chain(w:[f64],n,offsets:[u32],table) noalloc = {
+        each i < n-1 {
+            each t in offsets[i]..offsets[i+1] {
+                pair = bits(w[table+(t>>1)])>>((t&1)<<4);
+                a = pair&255; b = (pair>>8)&255;
+                a != 255 and a-%i > 1 or b != 255 and b-%i > 1 => false;
+            }
+        }
+        true;
+    }
+    // Eliminate an upper bidiagonal block with one arbitrary last row
+    // in linear time. Only the last row can need elimination. A pivot
+    // swap would widen the active band. At that point all prior columns
+    // below the diagonal are zero and ordinary pivoting can resume.
+    _chainStep(edit w:[f64],matrix,n,dest)? noalloc = {
+        stride = n+1;
+        last = matrix+(n-1)*stride;
+        rhs := w[last+n];
+        each k < n-1 {
+            row = matrix+k*stride;
+            d = w[row+k];
+            b = w[last+k];
+            !f64.isFinite(d) or !f64.isFinite(b) => fail 75;
+            when f64.abs(b) > f64.abs(d) {
+                // The two active entries are already in place. Only
+                // now must the other positions be materialized.
+                each i < n-1 {
+                    p = matrix+i*stride;
+                    each j < n { when j-%i > 1 { w[p+j] -> 0.0; } }
+                }
+                w[last+n] -> rhs;
+                true => _sparseSquare(edit w,matrix,n,dest)?;
+            }
+            d == 0.0 => fail 81;
+            when b != 0.0 {
+                ratio = b/d;
+                w[last+k] -> 0.0;
+                edge = w[row+k+1];
+                when edge != 0.0 { w[last+k+1] -> w[last+k+1]-ratio*edge; }
+                rhs -> rhs-ratio*w[row+n];
+            }
+        }
+        d = w[last+n-1];
+        !f64.isFinite(d) => fail 75;
+        d == 0.0 => fail 81;
+        x := rhs/d;
+        !f64.isFinite(x) => fail 75;
+        w[dest+n-1] -> x;
+        each k < n-1 {
+            i = n-2-k;
+            row = matrix+i*stride;
+            v := w[row+n];
+            edge = w[row+i+1];
+            when edge != 0.0 { v -> v-edge*x; }
+            x -> v/w[row+i];
+            !f64.isFinite(x) => fail 75;
+            w[dest+i] -> x;
+        }
+        0;
+    }
+    // Keep a small augmented matrix in scalars. Both pivot choices,
+    // skip-zero decisions and the subtraction order match _linear.
+    _threeStep(edit w:[f64])? noalloc = {
+        p := 12; q := 16; r := 20;
+        ifB = f64.abs(w[q]) > f64.abs(w[p]);
+        when ifB { p -> 16; q -> 12; }
+        when f64.abs(w[r]) > f64.abs(w[p]) {
+            // Swapping with the third row leaves the second in place.
+            p -> 20; q -> 16; r -> 12;
+        }
+        a = w[p]; b = w[p+1]; c = w[p+2]; d = w[p+3];
+        a == 0.0 => fail 81;
+        !f64.isFinite(a) => fail 75;
+        f = w[q]; g := w[q+1]; h := w[q+2]; u := w[q+3];
+        j = w[r]; k := w[r+1]; l := w[r+2]; v := w[r+3];
+        when f != 0.0 {
+            t = f/a;
+            g -> g-t*b; h -> h-t*c; u -> u-t*d;
+        }
+        when j != 0.0 {
+            t = j/a;
+            k -> k-t*b; l -> l-t*c; v -> v-t*d;
+        }
+        when f64.abs(k) > f64.abs(g) {
+            t = g; g -> k; k -> t;
+            s = h; h -> l; l -> s;
+            y = u; u -> v; v -> y;
+        }
+        g == 0.0 => fail 81;
+        !f64.isFinite(g) => fail 75;
+        when k != 0.0 {
+            t = k/g;
+            l -> l-t*h; v -> v-t*u;
+        }
+        l == 0.0 => fail 81;
+        !f64.isFinite(l) => fail 75;
+        z = v/l;
+        y = (u-h*z)/g;
+        x = (d-b*y-c*z)/a;
+        !f64.isFinite(z) or !f64.isFinite(y) or !f64.isFinite(x) => fail 75;
+        w[6] -> x; w[7] -> y; w[8] -> z;
+        0;
+    }
+    // A four-row real system also represents two complex coordinates.
+    // Pivot by row index before unpacking, then exchange only the
+    // remaining columns. A strict comparison preserves ties and the
+    // row order after every exchange.
+    _fourStep(edit w:[f64])? noalloc = {
+        p := 16; q := 21; r := 26; s := 31;
+        when f64.abs(w[q]) > f64.abs(w[p]) { p -> 21; q -> 16; }
+        when f64.abs(w[r]) > f64.abs(w[p]) { p -> 26; q -> 21; r -> 16; }
+        when f64.abs(w[s]) > f64.abs(w[p]) { p -> 31; q -> 21; r -> 26; s -> 16; }
+        aa = w[p]; ab = w[p+1]; ac = w[p+2]; ad = w[p+3]; ae = w[p+4];
+        aa == 0.0 => fail 81;
+        !f64.isFinite(aa) => fail 75;
+        ba = w[q]; bb := w[q+1]; bc := w[q+2]; bd := w[q+3]; be := w[q+4];
+        ca = w[r]; cb := w[r+1]; cc := w[r+2]; cd := w[r+3]; ce := w[r+4];
+        da = w[s]; db := w[s+1]; dc := w[s+2]; dd := w[s+3]; de := w[s+4];
+        when ba != 0.0 {
+            v = ba/aa;
+            bb -> bb-v*ab; bc -> bc-v*ac; bd -> bd-v*ad; be -> be-v*ae;
+        }
+        when ca != 0.0 {
+            v = ca/aa;
+            cb -> cb-v*ab; cc -> cc-v*ac; cd -> cd-v*ad; ce -> ce-v*ae;
+        }
+        when da != 0.0 {
+            v = da/aa;
+            db -> db-v*ab; dc -> dc-v*ac; dd -> dd-v*ad; de -> de-v*ae;
+        }
+        useC = f64.abs(cb)>f64.abs(bb);
+        best = { useC => cb; bb; };
+        useD = f64.abs(db)>f64.abs(best);
+        when useD {
+            k = bb; bb -> db; db -> k;
+            l = bc; bc -> dc; dc -> l;
+            m = bd; bd -> dd; dd -> m;
+            z = be; be -> de; de -> z;
+        }
+        when useC and !useD {
+            k = bb; bb -> cb; cb -> k;
+            l = bc; bc -> cc; cc -> l;
+            m = bd; bd -> cd; cd -> m;
+            z = be; be -> ce; ce -> z;
+        }
+        bb == 0.0 => fail 81;
+        !f64.isFinite(bb) => fail 75;
+        when cb != 0.0 {
+            v = cb/bb;
+            cc -> cc-v*bc; cd -> cd-v*bd; ce -> ce-v*be;
+        }
+        when db != 0.0 {
+            v = db/bb;
+            dc -> dc-v*bc; dd -> dd-v*bd; de -> de-v*be;
+        }
+        when f64.abs(dc)>f64.abs(cc) {
+            k = cc; cc -> dc; dc -> k;
+            l = cd; cd -> dd; dd -> l;
+            m = ce; ce -> de; de -> m;
+        }
+        cc == 0.0 => fail 81;
+        !f64.isFinite(cc) => fail 75;
+        when dc != 0.0 {
+            v = dc/cc;
+            dd -> dd-v*cd; de -> de-v*ce;
+        }
+        dd == 0.0 => fail 81;
+        !f64.isFinite(dd) => fail 75;
+        t = de/dd;
+        z = (ce-cd*t)/cc;
+        y = (be-bc*z-bd*t)/bb;
+        x = (ae-ab*y-ac*z-ad*t)/aa;
+        !f64.isFinite(x) or !f64.isFinite(y) or !f64.isFinite(z) or !f64.isFinite(t) => fail 75;
+        w[8] -> x; w[9] -> y; w[10] -> z; w[11] -> t;
+        0;
+    }
+    _direction(edit w:[f64],n,m,sparse:bool)? noalloc = {
+        n == 3 and m == 3 => _threeStep(edit w)?;
+        n == 4 and m == 4 => _fourStep(edit w)?;
+        n == 2 and m == 2 => {
+            a = { f64.abs(w[11]) > f64.abs(w[8]) => 11; 8; };
+            b = 19-a;
+            aa = w[a];
+            aa == 0.0 => fail 81;
+            !f64.isFinite(aa) => fail 75;
+            ab = w[a+1]; ac = w[a+2];
+            r = w[b]/aa;
+            pivot = w[b+1]-r*ab;
+            pivot == 0.0 => fail 81;
+            !f64.isFinite(pivot) => fail 75;
+            y = (w[b+2]-r*ac)/pivot;
+            w[4] -> (ac-ab*y)/aa;
+            w[5] -> y;
+            0;
+        }
+        matrix = 3*n+m;
+        m == n and n >= 6 and sparse => _sparseSquare(edit w,matrix,n,2*n)?;
+        m >= n => _linear(edit w,matrix,m,n,2*n)?;
+        // In a wide system, factor J Q = [L 0] with right Householder
+        // reflectors. Solve L y = -f, then return Q [y; 0]. Avoid forming
+        // J J^T, which can lose independent rows to roundoff.
+        stride = n+1;
+        each k < m {
+            row = matrix+k*stride;
+            scale := 0.0;
+            each j in k..n {
+                t = f64.abs(w[row+j]);
+                !f64.isFinite(t) => fail 75;
+                when t > scale { scale -> t; }
+            }
+            scale == 0.0 => fail 81;
+            length := 0.0;
+            each j in k..n {
+                u = w[row+j]/scale;
+                length -> length+u*u;
+            }
+            m == 1 => {
+                a = w[row+n]/scale/length;
+                each j < n { w[2*n+j] -> a*(w[row+j]/scale); }
+                0;
+            }
+            x = w[row+k]/scale;
+            norm = f64.sqrt(length);
+            diag = { x < 0.0 => norm; 0.0-norm; };
+            tau = 1.0-x/diag;
+            w[n+k] -> tau;
+            each j in k+1..n { w[row+j] -> (w[row+j]/scale)/(x-diag); }
+            each i in k+1..m {
+                p = matrix+i*stride;
+                dot := w[p+k];
+                each j in k+1..n { dot -> dot+w[p+j]*w[row+j]; }
+                factor = dot*tau;
+                w[p+k] -> w[p+k]-factor;
+                each j in k+1..n { w[p+j] -> w[p+j]-factor*w[row+j]; }
+            }
+            rhs := w[row+n];
+            each j < k { rhs -> rhs-w[row+j]*w[2*n+j]; }
+            w[2*n+k] -> (rhs/scale)/diag;
+        }
+        each j in m..n { w[2*n+j] -> 0.0; }
+        each i < m {
+            k = m-1-i;
+            row = matrix+k*stride;
+            dot := w[2*n+k];
+            each j in k+1..n { dot -> dot+w[2*n+j]*w[row+j]; }
+            factor = dot*w[n+k];
+            w[2*n+k] -> w[2*n+k]-factor;
+            each j in k+1..n { w[2*n+j] -> w[2*n+j]-factor*w[row+j]; }
+        }
+        0;
+    }
+
+    // The trial overwrites the Jacobian, never the current point or
+    // direction. An accepted trial already contains the next Jacobian.
+    // The two rows fit in the minimum workspace for a real pair. Slots
+    // 2..13 hold the two normalized triangles in descending total degree
+    // and descending x degree. Fill gaps, never combine or permute terms.
+    _conics(edit w:[f64],offsets:[u32],c:[f64],powers:[u32]) noalloc = {
+        w.size < 18 or offsets.size != 3 or offsets[0] != 0 or offsets[2] != c.size
+            or c.size > 12 or powers.size != 2*c.size => false;
+        mid = offsets[1];
+        mid == 0 or mid >= c.size => false;
+        each j in 2..14 { w[j] -> 0.0; }
+        each i < 2 {
+            scale := 0.0;
+            from = offsets[i]; to = offsets[i+1];
+            each t in from..to {
+                mag = f64.abs(c[t]);
+                !f64.isFinite(mag) => false;
+                when mag > scale { scale -> mag; }
+            }
+            scale == 0.0 => false;
+            last := 0;
+            each t in from..to {
+                raw = c[t];
+                when raw != 0.0 {
+                    value = raw/scale;
+                    value == 0.0 => false;
+                    r = powers[2*t]; s = powers[2*t+1];
+                    r > 2 or s > 2 or r+s > 2 => false;
+                    // Descending total degree, then descending x degree.
+                    d = r+%s;
+                    j = 6 - ((d*(d+1))>>1) - r;
+                    j <= last => false;
+                    last -> j;
+                    w[1+6*i+j] -> value;
+                }
+            }
+        }
+        true;
+    }
+    // Use the same arithmetic as _two and _direction. A damped step,
+    // singularity, nonfinite value or exhausted budget retries the full
+    // solver from the original point. Only a converged result is stored.
+    // Zero is a retry marker. The callers exclude a limit of UINT_MAX
+    // so that a successful step count plus one always fits.
+    _conicSteps(edit w:[f64],tolerance:f64,limit) noalloc = {
+        axx = w[2]; axy = w[3]; ayy = w[4];
+        ax = w[5]; ay = w[6]; a0 = w[7];
+        bxx = w[8]; bxy = w[9]; byy = w[10];
+        bx = w[11]; by = w[12]; b0 = w[13];
+        done [x=w[0],y=w[1],last=f64.fromBits(0x7ff0000000000000),steps=0] = {
+            a = axx*x*x+axy*x*y+ayy*y*y+ax*x+ay*y+a0;
+            b = bxx*x*x+bxy*x*y+byy*y*y+bx*x+by*y+b0;
+            ma = f64.abs(a); mb = f64.abs(b);
+            !(ma < last) => 0;
+            !(mb < last) => 0;
+            norm = { ma > mb => ma; mb; };
+            norm <= tolerance => { w[0] -> x; w[1] -> y; steps+%1; }
+            steps >= limit => 0;
+            u = axx*2.0*x+y*axy+ax;
+            v = axy*x+ayy*2.0*y+ay;
+            p = bxx*2.0*x+y*bxy+bx;
+            q = bxy*x+byy*2.0*y+by;
+            f64.abs(p)>f64.abs(u) => {
+                !f64.isFinite(p) => 0;
+                r = u/p;
+                pivot = v-r*q;
+                pivot == 0.0 => 0;
+                !f64.isFinite(pivot) => 0;
+                dy = (0.0-a-r*(0.0-b))/pivot;
+                dx = (0.0-b-q*dy)/p;
+                next x+dx,y+dy,norm,steps+%1;
+            }
+            u == 0.0 => 0;
+            !f64.isFinite(u) => 0;
+            r = p/u;
+            pivot = q-r*v;
+            pivot == 0.0 => 0;
+            !f64.isFinite(pivot) => 0;
+            dy = (0.0-b-r*(0.0-a))/pivot;
+            dx = (0.0-a-v*dy)/u;
+            next x+dx,y+dy,norm,steps+%1;
+        };
+        done;
+    }
+    // Two complex quadratics share the same normalized coefficient
+    // table as two real ones. Preserve each multiply and the order of
+    // the two real rows. Reuse the ordinary four-variable pivoting code.
+    _complexConicSteps(edit w:[f64],start:[f64],tolerance:f64,limit)? noalloc = {
+        axx = w[2]; axy = w[3]; ayy = w[4];
+        ax = w[5]; ay = w[6]; a0 = w[7];
+        bxx = w[8]; bxy = w[9]; byy = w[10];
+        bx = w[11]; by = w[12]; b0 = w[13];
+        done [x=start[0],y=start[1],z=start[2],h=start[3],
+                last=f64.fromBits(0x7ff0000000000000),steps=0] = {
+            // Keep all quadratic products and derivatives finite.
+            !(f64.abs(x)<1e100) or !(f64.abs(y)<1e100)
+                or !(f64.abs(z)<1e100) or !(f64.abs(h)<1e100) => 0;
+            ar = axx*x; ai = axx*y; cr = axy*x; ci = axy*y; er = ayy*z; ei = ayy*h;
+            br = bxx*x; bi = bxx*y; dr = bxy*x; di = bxy*y; fr = byy*z; fi = byy*h;
+            a = (ar*x-ai*y)+(cr*z-ci*h)+(er*z-ei*h)+ax*x+ay*z+a0;
+            b = (ar*y+ai*x)+(cr*h+ci*z)+(er*h+ei*z)+ax*y+ay*h;
+            c = (br*x-bi*y)+(dr*z-di*h)+(fr*z-fi*h)+bx*x+by*z+b0;
+            d = (br*y+bi*x)+(dr*h+di*z)+(fr*h+fi*z)+bx*y+by*h;
+            norm := f64.abs(a);
+            when f64.abs(b)>norm { norm -> f64.abs(b); }
+            when f64.abs(c)>norm { norm -> f64.abs(c); }
+            when f64.abs(d)>norm { norm -> f64.abs(d); }
+            norm >= last => 0;
+            norm <= tolerance => {
+                w[0] -> x; w[1] -> y; w[2] -> z; w[3] -> h;
+                steps+%1;
+            }
+            steps >= limit => 0;
+            aa = ar*2.0+axy*z+ax; ab = ai*2.0+axy*h;
+            ac = cr+er*2.0+ay; ad = ci+ei*2.0;
+            ba = br*2.0+bxy*z+bx; bb = bi*2.0+bxy*h;
+            bc = dr+fr*2.0+by; bd = di+fi*2.0;
+            w[16] -> aa; w[17] -> 0.0-ab; w[18] -> ac; w[19] -> 0.0-ad; w[20] -> 0.0-a;
+            w[21] -> ab; w[22] -> aa; w[23] -> ad; w[24] -> ac; w[25] -> 0.0-b;
+            w[26] -> ba; w[27] -> 0.0-bb; w[28] -> bc; w[29] -> 0.0-bd; w[30] -> 0.0-c;
+            w[31] -> bb; w[32] -> ba; w[33] -> bd; w[34] -> bc; w[35] -> 0.0-d;
+            do _fourStep(edit w)?;
+            next x+w[8],y+w[9],z+w[10],h+w[11],norm,steps+%1;
+        };
+        done;
+    }
+    // A sparse polynomial in three variables can use seven columns:
+    // one power per variable, xy, xz, yz and the constant. Remember
+    // the three exponents once. Absent columns are zero. Preserve
+    // term order and use the generic solver for repeated columns.
+    _triplePlan(edit w:[f64],offsets:[u32],c:[f64],powers:[u32]) noalloc = {
+        w.size < 30 or offsets.size != 4 or offsets[0] != 0 or offsets[3] != c.size
+            or c.size > 21 or powers.size != 3*c.size => 0;
+        each j < 21 { w[j] -> 0.0; }
+        degrees := 0;
+        each i < 3 {
+            lo = offsets[i]; hi = offsets[i+1];
+            lo >= hi or hi > c.size => 0;
+            scale := 0.0;
+            each t in lo..hi {
+                mag = f64.abs(c[t]);
+                !f64.isFinite(mag) => 0;
+                when mag > scale { scale -> mag; }
+            }
+            scale == 0.0 => 0;
+            last := 0;
+            each t in lo..hi {
+                raw = c[t];
+                when raw != 0.0 {
+                    a = raw/scale;
+                    a == 0.0 => 0;
+                    r = powers[3*t]; s = powers[3*t+1]; h = powers[3*t+2];
+                    (r|s|h)>4 => 0;
+                    j = {
+                        (r|s|h) == 0 => 7;
+                        (s|h) == 0 => 1;
+                        (r|h) == 0 => 2;
+                        (r|s) == 0 => 3;
+                        (r|s|h) != 1 => 0;
+                        h == 0 => 4;
+                        s == 0 => 5;
+                        r == 0 => 6;
+                        0;
+                    };
+                    j <= last => 0;
+                    last -> j;
+                    when j < 4 {
+                        bit = (j-1)*4;
+                        e = (degrees>>bit)&15;
+                        e != 0 and e != (r|s|h) => 0;
+                        degrees -> degrees|((r|s|h)<<bit);
+                    }
+                    w[7*i+j-1] -> a;
+                }
+            }
+        }
+        4096|degrees;
+    }
+    _tripleSteps(edit w:[f64],start:[f64],degrees,tolerance:f64,limit)? noalloc = {
+        ax = w[0]; ay = w[1]; az = w[2]; axy = w[3]; axz = w[4]; ayz = w[5]; a0 = w[6];
+        bx = w[7]; by = w[8]; bz = w[9]; bxy = w[10]; bxz = w[11]; byz = w[12]; b0 = w[13];
+        cx = w[14]; cy = w[15]; cz = w[16]; cxy = w[17]; cxz = w[18]; cyz = w[19]; c0 = w[20];
+        r = degrees&15; s = (degrees>>4)&15; h = (degrees>>8)&15;
+        ar = ax*f64.cast(r); asy = ay*f64.cast(s); ah = az*f64.cast(h);
+        br = bx*f64.cast(r); bsy = by*f64.cast(s); bh = bz*f64.cast(h);
+        cr = cx*f64.cast(r); csy = cy*f64.cast(s); ch = cz*f64.cast(h);
+        done [x=start[0],y=start[1],z=start[2],last=f64.fromBits(0x7ff0000000000000),steps=0] = {
+            !(f64.abs(x)<1e70) or !(f64.abs(y)<1e70) or !(f64.abs(z)<1e70) => 0;
+            u = { r < 2 => 1.0; r == 2 => x; r == 3 => x*x; x*(x*x); };
+            v = { s < 2 => 1.0; s == 2 => y; s == 3 => y*y; y*(y*y); };
+            q = { h < 2 => 1.0; h == 2 => z; h == 3 => z*z; z*(z*z); };
+            a = ax*u*x+ay*v*y+az*q*z+axy*x*y+axz*x*z+ayz*y*z+a0;
+            b = bx*u*x+by*v*y+bz*q*z+bxy*x*y+bxz*x*z+byz*y*z+b0;
+            c = cx*u*x+cy*v*y+cz*q*z+cxy*x*y+cxz*x*z+cyz*y*z+c0;
+            norm := f64.abs(a);
+            when f64.abs(b)>norm { norm -> f64.abs(b); }
+            when f64.abs(c)>norm { norm -> f64.abs(c); }
+            norm >= last => 0;
+            norm <= tolerance => {
+                w[0] -> x; w[1] -> y; w[2] -> z;
+                steps+%1;
+            }
+            steps >= limit => 0;
+            w[12] -> ar*u+y*axy+z*axz; w[13] -> asy*v+axy*x+z*ayz; w[14] -> ah*q+axz*x+ayz*y; w[15] -> 0.0-a;
+            w[16] -> br*u+y*bxy+z*bxz; w[17] -> bsy*v+bxy*x+z*byz; w[18] -> bh*q+bxz*x+byz*y; w[19] -> 0.0-b;
+            w[20] -> cr*u+y*cxy+z*cxz; w[21] -> csy*v+cxy*x+z*cyz; w[22] -> ch*q+cxz*x+cyz*y; w[23] -> 0.0-c;
+            do _threeStep(edit w)?;
+            next x+w[6],y+w[7],z+w[8],norm,steps+%1;
+        };
+        done;
+    }
+    _iterate(edit w:[f64],n,m,table,offsets:[u32],c:[f64],powers:[u32],tolerance:f64,limit)? noalloc = {
+        // Sparse monomials can still give a dense Jacobian. Only build
+        // elimination lists when the number of terms is also small.
+        sparse = table != 0 and table != _complexMode and c.size <= 4*n;
+        chain = sparse and n >= 6 and m == n and _chain(w,n,offsets,table);
+        plan := {
+            chain and _cyclePlan(edit w,n,offsets,c,powers,table) => _cycleMode;
+            chain => table|0x8000_0000;
+            table;
+        };
+        first = _evaluate(edit w,n,m,offsets,c,powers,0,plan);
+        !f64.isFinite(first) => fail 75;
+        result [iteration=0,norm=first] = {
+            norm <= tolerance => iteration;
+            iteration >= limit => fail 80;
+            when plan == _cycleMode {
+                retry = _cycleStep(edit w,n)?;
+                when retry != 0 {
+                    plan -> table|0x8000_0000;
+                    do _sparse(edit w,n,m,offsets,c,powers,0,plan);
+                }
+            }
+            when chain and plan != _cycleMode { do _chainStep(edit w,4*n,n,2*n)?; }
+            when !chain { do _direction(edit w,n,m,sparse)?; }
+            // The first trial doubles as a finiteness check. Every
+            // current coordinate is finite. A nonfinite step always
+            // makes the trial nonfinite, even after damping.
+            delta = 2*n;
+            accepted [factor=1.0,attempt=0] = {
+                valid := true;
+                each j < n {
+                    step = w[delta+j];
+                    value = w[j]+factor*step;
+                    when !f64.isFinite(value) {
+                        !f64.isFinite(step) => fail 75;
+                        valid -> false;
+                    }
+                    w[n+j] -> value;
+                }
+                trial = {
+                    valid => _evaluate(edit w,n,m,offsets,c,powers,n,plan);
+                    f64.fromBits(0x7ff0000000000000);
+                };
+                trial < norm => trial;
+                attempt == 23 => norm;
+                next factor*0.5,attempt+1;
+            };
+            accepted >= norm => fail 80;
+            each j < n { w[j] -> w[n+j]; }
+            next iteration+1,accepted;
+        };
+        result;
+    }
+    // Keep the caller's estimate untouched on every failure. A small
+    // step alone is never evidence that the equations are satisfied.
+    solve(edit x:[f64],edit w:[f64],offsets:[u32],c:[f64],powers:[u32],tolerance:f64,limit)? noalloc = {
+        !f64.isFinite(tolerance) or tolerance <= 0.0 => fail 65;
+        n = x.size;
+        when n == 3 and limit < 0xffff_ffff {
+            degrees = _triplePlan(edit w,offsets,c,powers);
+            when degrees != 0 {
+                count = _tripleSteps(edit w,x,degrees,tolerance,limit)?;
+                count != 0 => { x[0] -> w[0]; x[1] -> w[1]; x[2] -> w[2]; count-1; }
+            }
+        }
+        when n == 2 and limit < 0xffff_ffff and _conics(edit w,offsets,c,powers) {
+            a = x[0]; b = x[1];
+            !f64.isFinite(a) or !f64.isFinite(b) => fail 65;
+            w[0] -> a; w[1] -> b;
+            result = _conicSteps(edit w,tolerance,limit);
+            result != 0 => { x[0] -> w[0]; x[1] -> w[1]; result-1; }
+        }
+        m = _prepare(edit w,n,offsets,c,powers)?;
+        table = _columns(edit w,n,m,c.size,powers);
+        each i < n {
+            !f64.isFinite(x[i]) => fail 65;
+            w[i] -> x[i];
+        }
+        iterations = _iterate(edit w,n,m,table,offsets,c,powers,tolerance,limit)?;
+        each i < n { x[i] -> w[i]; }
+        iterations;
+    }
+
+    solveComplex(edit x:[f64],edit w:[f64],offsets:[u32],c:[f64],powers:[u32],tolerance:f64,limit)? noalloc = {
+        !f64.isFinite(tolerance) or tolerance <= 0.0 => fail 65;
+        n = x.size;
+        when n == 4 and w.size >= 44 and limit < 0xffff_ffff and _conics(edit w,offsets,c,powers) {
+            result = _complexConicSteps(edit w,x,tolerance,limit)?;
+            result != 0 => {
+                x[0] -> w[0]; x[1] -> w[1]; x[2] -> w[2]; x[3] -> w[3];
+                result-1;
+            }
+        }
+        m = _prepareComplex(edit w,n,offsets,c,powers)?;
+        each i < n {
+            !f64.isFinite(x[i]) => fail 65;
+            w[i] -> x[i];
+        }
+        iterations = _iterate(edit w,n,m,_complexMode,offsets,c,powers,tolerance,limit)?;
+        each i < n { x[i] -> w[i]; }
+        iterations;
+    }
+
+    // One row per initial point. Keep the first representative of each
+    // cluster. A count of zero refers only to the supplied starts.
+    _duplicate(roots:[f64],candidate:[f64],n,count,merge:f64) noalloc = {
+        each i < count {
+            same := true;
+            each j < n {
+                a = roots[n*i+j];
+                when f64.abs(a-candidate[j]) > merge*(1.0+f64.abs(a)) { same -> false; }
+            }
+            same => true;
+        }
+        false;
+    }
+    _attempt(edit w:[f64],n,m,table,offsets:[u32],c:[f64],powers:[u32],tolerance:f64,limit)? noalloc = {
+        do _iterate(edit w,n,m,table,offsets,c,powers,tolerance,limit)?;
+        0;
+    }
+    _many(edit roots:[f64],edit w:[f64],starts:[f64],n,offsets:[u32],c:[f64],powers:[u32],tolerance:f64,merge:f64,limit,complex:bool)? noalloc = {
+        n == 0 or starts.size == 0 or starts.size%n != 0 => fail 65;
+        !f64.isFinite(tolerance) or tolerance <= 0.0 or merge < 0.0 or !f64.isFinite(merge) => fail 65;
+        roots.size < starts.size => fail 75;
+        m = {
+            complex => _prepareComplex(edit w,n,offsets,c,powers)?;
+            _prepare(edit w,n,offsets,c,powers)?;
+        };
+        table = { complex => _complexMode; _columns(edit w,n,m,c.size,powers); };
+        each v in starts { !f64.isFinite(v) => fail 65; }
+        count := 0;
+        each i < starts.size/n {
+            each j < n { w[j] -> starts[i*n+j]; }
+            status = _attempt(edit w,n,m,table,offsets,c,powers,tolerance,limit) catch code=>code;
+            status != 0 and status != 80 and status != 81 => fail status;
+            when status == 0 and !_duplicate(roots,w,n,count,merge) {
+                each j < n { roots[count*n+j] -> w[j]; }
+                count -> count+1;
+            }
+        }
+        count;
+    }
+    solveMany(edit roots:[f64],edit w:[f64],starts:[f64],n,offsets:[u32],c:[f64],powers:[u32],tolerance:f64,merge:f64,limit)? noalloc = {
+        _many(edit roots,edit w,starts,n,offsets,c,powers,tolerance,merge,limit,false)?;
+    }
+    solveManyComplex(edit roots:[f64],edit w:[f64],starts:[f64],n,offsets:[u32],c:[f64],powers:[u32],tolerance:f64,merge:f64,limit)? noalloc = {
+        n == 0 => fail 65;
+        n > 100663296 => fail 75;
+        _many(edit roots,edit w,starts,n*2,offsets,c,powers,tolerance,merge,limit,true)?;
+    }
+}

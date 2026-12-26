@@ -2,6 +2,7 @@
 // Keep the expected Gallery output independent of its Jalium implementation.
 import {strict as assert} from "node:assert"
 import {readFileSync, readdirSync} from "node:fs"
+import { mayUseStandard } from "../web/compiler.mjs"
 
 const read = path => readFileSync(path, "utf8")
 const files = path => readdirSync(path).sort().map(name => path + "/" + name)
@@ -65,7 +66,7 @@ export function verifySources({all, build, compile, execute, format, check, sour
         }
         // Supply the same package as the CLI to both compiler hosts.
         const pkg = /\buse\s+(?:::\s*)?Std\s*\.\s*UI\b/.test(text) ? "Std.UI" : "Std"
-        const options = /\buse\s+(?:::\s*)?Std\b/.test(text)
+        const options = mayUseStandard(Buffer.from(text))
           ? {stdlib: readFileSync("stdlib/" + pkg + ".jalpkg")} : {}
         const bytes = build(text, "wasm32", options)
         format("wasm32", bytes)

@@ -2,17 +2,15 @@
 // module bodies for delimiters. Re-encoding checks the whole input.
 import {readFileSync as read,readdirSync,writeFileSync} from "node:fs"
 import {strict as assert} from "node:assert"
-import {packStandard,unpack} from "./standard-package.mjs"
+import {compact,packStandard,unpack} from "./standard-package.mjs"
 
 const path=name=>new URL("../stdlib/"+name,import.meta.url)
 const [option,...roots]=process.argv.slice(2)
 assert(!option||option==="--check"&&!roots.length||option==="--select"&&roots.length,
        "Usage: node tools/pack-ui.mjs [--check | --select Std.Module ...]")
-const sources=unpack(read(path("Std.jalpkg")))
+const sources=unpack(read(path("Std.jalpkg"))).map(compact)
 for(const name of readdirSync(path("ui/")).filter(name=>name.endsWith(".jal")).sort())
-  // The Std2 reader accepts 256 KiB. Preserve line numbers and module
-  // declarations, elide indents inside functions and comment-only lines.
-  sources.push(Buffer.from(read(path("ui/"+name),"utf8").replace(/^ +\/\/[^\n]*|^ {8,}/gm,"")))
+  sources.push(compact(read(path("ui/"+name))))
 const {bytes,catalogue}=packStandard(sources,option==="--select"?roots:undefined)
 if(option==="--select"){
   process.stdout.write(bytes)

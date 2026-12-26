@@ -20,8 +20,55 @@ numericShape(id) = {
     word3(id, le"f64") => 576;
     0;
 }
-// A floating literal requires the qualified fromBits form. In particular
-// f16(x) can still be a forward call to an ordinary user function.
+// Only unbound type names introduce intrinsics. Tags 17 and 18
+// lower to word operations here, the others use JIR 149.
+numericUnaryTag(id) = {
+    id < 65536 or kind(id) != 0 or mem[cursor()] != '.' => 0;
+    at = cursor() + 1;
+    name = mem[at:le32];
+    word3(id,le"u32") => {
+        (name & 16777215) == le"clz" and !isWord(mem[at+3]) => 11;
+        (name & 16777215) == le"ctz" and !isWord(mem[at+3]) => 12;
+        name == le"popc" and mem[at+4:le32] == le"ount" and !isWord(mem[at+8]) => 13;
+        0;
+    }
+    tag = {
+        name == le"sqrt" and !isWord(mem[at+4]) => 10;
+        (name&16777215) == le"abs" and !isWord(mem[at+3]) => 17;
+        name == le"isFi" and mem[at+4:le32] == le"nite" and !isWord(mem[at+8]) => 18;
+        0;
+    };
+    tag == 0 => 0;
+    word3(id,le"f32") => tag;
+    word3(id,le"f64") => tag+256;
+    0;
+}
+numericUnary(tag) = {
+    do advance(); do need('.'); do advance(); do need('(');
+    start = here();
+    shape = { tag >= 256 => 576; tag == 10 or tag >= 17 => 544; 32; };
+    mem[8676:le32] -> shape;
+    value = expression();
+    do need(')');
+    value != nmType(shape) => failType();
+    // These two operations inspect the sign or exponent word only.
+    // Keep every other bit, including a signaling NaN payload. Retain
+    // evaluation of both halves when the argument has effects.
+    (tag&255) == 17 => {
+        do emit(105,0x7fff_ffff); do simple(38);
+        value;
+    }
+    (tag&255) == 18 => {
+        when shape == 576 and !nmProject(start,2,1) { do selectWord(2,1); }
+        mask = { shape == 544 => 0x7f80_0000; 0x7ff0_0000; };
+        do emit(105,mask); do simple(38);
+        do emit(105,mask); do simple(2);
+        2;
+    }
+    do emit(149,tag);
+    value;
+}
+// Bare f16(x) can still be a forward call to an ordinary user function.
 castShape(id) = {
     id < 65536 or kind(id) != 0 => 0;
     at = cursor();
@@ -41,7 +88,13 @@ literalShape(id) = {
     shape = numericShape(id);
     shape == 0 => 0;
     at = gap(cursor(), false);
-    shape >= 512 => { mem[at] == '.' => shape; 0; }
+    // Binary16 has no whole-word input. The other float types also
+    // accept u32 expressions, just like i32 and u64.
+    shape >= 512 => {
+        mem[at] != '.' => 0;
+        shape == 528 => shape;
+        shape+1024;
+    }
     // The 1024 tag selects raw u32 components instead of a magnitude.
     (shape & 255) >= 32 and mem[at] == '.' => shape + 1024;
     mem[at] != '(' => 0;
@@ -67,6 +120,15 @@ numericLiteral(shape) = {
     id = numericType(shape);
     when shape >= 512 { do fromBitsName(); }
     do need('(');
+    numericPayload(id,shape);
+}
+// Keep the original single raw literal form, including a 64-bit
+// literal too wide to first evaluate as a u32 expression.
+singleFloatWord(tag) = {
+    tag < 1568 => false;
+    token() == '-' or (token() == 'N' or token() == 'W') and mem[gap(cursor(),false)] == ')';
+}
+numericPayload(id,shape) = {
     negative = token() == '-';
     when negative {
         (shape & 256) == 0 => failNumericRange();

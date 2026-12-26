@@ -61,11 +61,20 @@ def packed(name, code):
         for i in range(0,len(code),32)) + "')\n"
 
 tcp = (root / 'tools/host/tcp.js').read_text()
-literal = 'scriptTcp = ' + json.dumps(tcp) + ';\nscriptSystem = ' + json.dumps(script) + ';'
-output = packed('script_tcp', tcp) + packed('script_system', script)
+io = (root / 'tools/host/io.js').read_text()
+io = ''.join(line + '\n' for line in io.splitlines()
+             if not line.strip().startswith('//') or line.startswith('// -- '))
+base, io = io.split('// -- IO\n')
+io, inp = io.split('// -- Input\n')
+inp, out = inp.split('// -- Output\n')
+fragments = [('Base', '",0)\n' + base), ('IO', io), ('Input', inp),
+             ('Output', out), ('Tcp', tcp), ('System', script)]
+literal = ''.join('script' + key + ' = ' + json.dumps(value) + ';\n'
+                  for key, value in fragments)
+output = ''.join(packed('script_' + key.lower(), value) for key, value in fragments)
 for file, start, end, content in [
-    ('self/61-macos-system.jal','scriptTcp = ', 'scriptEnd = ',literal + '\n'),
-    ('wasm.jas',':script_tcp\n',':script_end\n',output)]:
+    ('self/61-macos-system.jal','scriptBase = ', 'scriptEnd = ',literal),
+    ('wasm.jas',':script_base\n',':script_end\n',output)]:
     path = root / 'compiler' / file
     source = path.read_text()
     result = source.split(end)[0].split(start)[0] + content + end + source.split(end,1)[1]

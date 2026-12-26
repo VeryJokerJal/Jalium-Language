@@ -1,0 +1,196 @@
+// Clear exactly 8..64 words. The overlapping stores stay in [base,end)
+// even at unaligned offsets. X9 is base, W13 length. Clobber X10,Q0.
+armStreamShortZero() = {
+    do word32(0x4f00_e400);  // movi v0.16b,#0
+    do word32(0x8b0d_092a);  // add x10,x9,x13,lsl #2
+    do word32(0x7100_41bf);  // cmp w13,#16
+    do word32(0xad00_0120);  // stp q0,q0,[x9]
+    do word32(0x5400_0129);  // b.ls Llast
+    do word32(0x7100_81bf);  // cmp w13,#32
+    do word32(0xad01_0120);  // stp q0,q0,[x9,#32]
+    do word32(0xad3e_0140);  // stp q0,q0,[x10,#-64]
+    do word32(0x5400_00a9);  // b.ls Llast
+    do word32(0xad02_0120);  // stp q0,q0,[x9,#64]
+    do word32(0xad03_0120);  // stp q0,q0,[x9,#96]
+    do word32(0xad3c_0140);  // stp q0,q0,[x10,#-128]
+    do word32(0xad3d_0140);  // stp q0,q0,[x10,#-96]
+    // Llast
+    do word32(0xad3f_0140);  // stp q0,q0,[x10,#-32]
+    0;
+}
+// Fuse a checked temporary allocation, one optional write, indexed
+// reads, arithmetic and final cleanup. Inspect the linked JIR of all
+// four callees. The success arm never passes the owner to user code.
+// It still updates every observable arena word, even the released
+// payload. Nothing is changed until all cold edges have been tested.
+armStreamOwnerFresh(frame,shape) = {
+    arena = mem[OwnerCode.arena:le32];
+    args = (shape>>8)&255;
+    arena >= 32 or shape>>16 != 1 or args > 6 or frame+90 >= here()
+        or !scanOp(frame,3,126,0) or !scanOp(frame,4,115,1)
+        or opcode(frame+10) != 99 or opcode(frame+5) != 103 and opcode(frame+5) != 105
+        or entryBody() or cAbiMode() or directory() != 0 or mem[8700:le32] != 4
+        or mem[8484:le32] != 0 => 0;
+    request = operand(frame+5);
+    local = opcode(frame+5) == 103;
+    local and (request <= 128 or request > 128+args)
+        or !local and (request < 8 or request > 64) => 0;
+    claim = operand(frame+10);
+    claim < 10 or claim >= here() or !scanOp(claim,0,70,65799)
+        or armStreamOwnerClaimIR(claim) != arena => 0;
+
+    local and armStreamLogged(frame,args,request) != 0 => 1;
+    // The prologue has not run. W3..W8 still hold the arguments.
+    // Use W10 as the owner key and W13 as length. Leave all argument
+    // registers intact on every fallback edge to the ordinary frame.
+    mem[Window.count] -> 0;
+    mem[Window.role] -> 0;
+    mem[Window.nextReg] -> 5;
+    mem[OwnerRun.touch] -> 0;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    each i < 33 { mem[OwnerRun.blocked+4*i:le32] -> 0x0101_0101; }
+    mem[OwnerRun.blocked+1] -> 0;
+    key = armPinWinSlot(0,1);
+    mem[key+1] -> 10;
+    mem[OwnerRun.key:le32] -> key;
+    each i < args {
+        entrySlot = armPinWinSlot(0,129+i);
+        mem[entrySlot+1] -> 2+args-i;
+    }
+    mem[Window.nextReg] -> 9;
+    tail = armStreamOwnerTailPlan(frame+25,true,0);
+    tail == 0 or operand(tail+15) != 256+args => 0;
+    drop = operand(tail);
+    !scanOp(drop,0,70,259) or armStreamOwnerReleaseIR(drop) != arena => 0;
+    count = (mem[DoubleFrame.code:le32]-DoubleFrame.first)/4;
+    // Only the final result move may write an incoming argument.
+    each i < count-1 {
+        inst = mem[DoubleFrame.first+4*i:le32];
+        dst = inst&31;
+        inst != 0x5400_0003 and dst >= 3 and dst <= 8 => 0;
+    }
+    each i < mem[Window.count] {
+        q = Window.entries+12*i;
+        mem[q] == 0 and i > args => 0;
+    }
+    when local { do word32(0x2a00_03ed+(131+args-request)*65536); }
+    when !local { do armLiteral(13,request); }
+    do armAddress(14,bufferBase(arena));
+    do word32(0xb940_15c9);  // ldr w9,[x14,#20]
+    do word32(0xb940_21cb);  // ldr w11,[x14,#32]
+    do word32(0xb940_0dcc);  // ldr w12,[x14,#12]
+    do word32(0xb940_01cf);  // ldr w15,[x14]
+    do word32(0x5100_21a0);  // sub w0,w13,#8
+    do word32(0x7100_e01f);  // cmp w0,#56
+    range = position(); do word32(0);
+    do word32(0x7100_053f);  // cmp w9,#1
+    do word32(0x7a40_0960);  // ccmp w11,#0,#0,eq
+    do word32(0x7a40_0980);  // ccmp w12,#0,#0,eq
+    busy = position(); do word32(0);
+    do word32(0x3100_05ef);  // adds w15,w15,#1
+    full = position(); do word32(0);
+    do armLiteral(10,8);
+    each i < mem[Window.count] {
+        q = Window.entries+12*i;
+        when mem[q] == 2 and mem[q+1] != 31 { do armLiteral(mem[q+1],mem[q+4:le32]); }
+    }
+    first = position();
+    each i < count { do word32(mem[DoubleFrame.first+4*i:le32]); }
+    do word32(0x2900_3dcf);  // stp w15,w15,[x14]
+    do word32(0x2905_35cf);  // stp w15,w13,[x14,#40]
+    do word32(0xb900_09df);  // str wzr,[x14,#8]
+    do word32(0x5282_9749);  // mov w9,#5306
+    do word32(0x8b09_09c9);  // add x9,x14,x9,lsl #2
+    do armStreamShortZero();
+    when mem[OwnerRun.touch] != 0 { do word32(0xb830_7931); }
+    do word32(0x2a1f_03e4);
+    do word32(0xd65f_03c0);
+    do image32(range,0x5400_0008+(position()-range)*8);
+    do image32(busy,0x5400_0001+(position()-busy)*8);
+    do image32(full,0x5400_0000+(position()-full)*8);
+    armStreamOwnerEdges(first,count);
+}
+
+// The compiler has substituted the fixed buffer for the borrowed
+// slice. Match both complete success and failure paths, including
+// the empty loop, before using the short in-place clear.
+armStreamArenaStart(p,a,n) =
+    scanOp(p,1,103,129) and scanOp(p,2,105,n) and scanOp(p,3,4,0)
+        and scanOp(p,4,90,p+40) and scanOp(p,5,89,1) and scanOp(p,6,105,77)
+        and scanOp(p,7,82,257) and scanOp(p,8,105,1) and scanOp(p,9,103,129)
+        and scanOp(p,10,105,1) and scanOp(p,11,43,0) and scanOp(p,12,115,1)
+        and scanOp(p,13,115,2) and scanOp(p,14,103,2) and scanOp(p,15,103,1)
+        and scanOp(p,16,60,0) and scanOp(p,17,90,p+115) and scanOp(p,18,103,2)
+        and scanOp(p,19,105,0) and scanOp(p,20,112,a) and scanOp(p,21,65,258)
+        and scanOp(p,22,74,p+70) and scanOp(p,23,105,0) and scanOp(p,24,103,129)
+        and scanOp(p,25,112,a) and scanOp(p,26,105,1) and scanOp(p,27,105,0)
+        and scanOp(p,28,82,257);
+armStreamArenaTake(p,a,n) =
+    scanOp(p,1,105,0) and scanOp(p,2,111,a) and scanOp(p,3,115,1)
+        and scanOp(p,4,103,1) and scanOp(p,5,105,n) and scanOp(p,6,4,0)
+        and scanOp(p,7,90,p+55) and scanOp(p,8,89,1) and scanOp(p,9,105,75)
+        and scanOp(p,10,82,257) and scanOp(p,11,103,129) and scanOp(p,12,105,n)
+        and scanOp(p,13,103,1) and scanOp(p,14,45,0) and scanOp(p,15,4,0)
+        and scanOp(p,16,90,p+100) and scanOp(p,17,89,1) and scanOp(p,18,105,77)
+        and scanOp(p,19,82,257) and scanOp(p,20,103,1) and scanOp(p,21,103,129)
+        and scanOp(p,22,43,0) and scanOp(p,23,115,2) and scanOp(p,24,103,1)
+        and scanOp(p,25,105,1) and scanOp(p,26,43,0) and scanOp(p,27,103,2)
+        and scanOp(p,28,105,1) and scanOp(p,29,43,0) and scanOp(p,30,115,3)
+        and scanOp(p,31,115,4) and scanOp(p,32,103,4) and scanOp(p,33,103,3)
+        and scanOp(p,34,60,0) and scanOp(p,35,90,p+205) and scanOp(p,36,103,4)
+        and scanOp(p,37,105,0) and scanOp(p,38,112,a) and scanOp(p,39,65,260)
+        and scanOp(p,40,74,p+160) and scanOp(p,41,105,0) and scanOp(p,42,103,2)
+        and scanOp(p,43,112,a) and scanOp(p,44,103,1) and scanOp(p,45,105,1)
+        and scanOp(p,46,43,0) and scanOp(p,47,105,0) and scanOp(p,48,82,257);
+armStreamArenaBuffer(frame,shape) = {
+    shape != 65795 and shape != 65797 => 32;
+    take = shape == 65797;
+    size = { take => 49; 29; };
+    frame+size*5 > here() => 32;
+    a = { take => operand(frame+10); operand(frame+100); };
+    a >= bufferCount() or stride(a) != 4 or automatic(a) or isList(a) => 32;
+    n = bufferSize(a);
+    n <= 8 or take and !armStreamArenaTake(frame,a,n)
+        or !take and !armStreamArenaStart(frame,a,n) => 32;
+    a;
+}
+armStreamArena(frame,shape) = {
+    shape == 259 => armStreamOwnerRelease(frame);
+    cAbiMode() or directory() != 0 or entryBody() or mem[8700:le32] != 4 => 0;
+    a = armStreamArenaBuffer(frame,shape);
+    a >= 32 => 0;
+    n = bufferSize(a);
+    take = shape == 65797;
+    do armAddress(14,bufferBase(a));
+    when take { do word32(0xb940_01cf); }
+    // W11 is the incoming length. Guard the addition without wrapping:
+    // used < capacity - size. Leave W11 and the pool untouched on failure.
+    limit = { n <= 64 => n-9; 56; };
+    do word32(0x5100_2160);  // sub w0,w11,#8
+    do word32(0x7100_001f+limit*1024);
+    range = position(); do word32(0);
+    do word32(0x2a0b_03ed);
+    more := 0;
+    when take {
+        do armLiteral(12,n);
+        do word32(0x4b0b_018c);  // sub w12,w12,w11
+        do word32(0x6b0c_01ff);  // cmp w15,w12
+        where = position(); do word32(0);
+        more -> where;
+        do word32(0x1100_05e3);  // add w3,w15,#1
+        do word32(0x0b0b_01ef);  // add w15,w15,w11
+        do word32(0x8b03_09c9);  // add x9,x14,x3,lsl #2
+    }
+    when !take {
+        do word32(0x5280_0023);  // mov w3,#1
+        do word32(0x2a0b_03ef);  // mov w15,w11
+        do word32(0x9100_11c9);  // add x9,x14,#4
+    }
+    do armStreamShortZero();
+    do word32(0xb900_01cf);  // str w15,[x14]
+    do word32(0x2a1f_03e4);  // mov w4,wzr
+    do word32(0xd65f_03c0);  // ret
+    do image32(range,0x5400_0008+(position()-range)*8);
+    when take { do image32(more,0x5400_0002+(position()-more)*8); }
+    0;
+}

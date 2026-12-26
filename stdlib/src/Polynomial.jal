@@ -1,0 +1,968 @@
+module Polynomial {
+    // Real coefficients, constant term first. No global workspace.
+    evaluate(c:[f64], x:f64) noalloc = {
+        value := 0.0;
+        each i < c.size { value -> value*x + c[c.size-1-i]; }
+        value;
+    }
+    derivative(c:[f64], x:f64) noalloc = {
+        c.size < 2 => 0.0;
+        value := 0.0;
+        each i in 1..c.size {
+            k = c.size-i;
+            value -> value*x + f64.cast(k)*c[k];
+        }
+        value;
+    }
+    // x^2+y^2=s, x*y=p. The signs of x+y and x-y give the
+    // interchange and simultaneous negation of one ordered pair.
+    // Each component is stored as (real,imaginary).
+    _representative(edit dst:[f64],x:f64,u:f64,y:f64,v:f64,n)? noalloc = {
+        dst.size < 4 => fail 75;
+        dst[0] -> x; dst[1] -> u; dst[2] -> y; dst[3] -> v;
+        n;
+    }
+    _coordinates(edit dst:[f64],s:f64,p:f64,complex:bool)? noalloc = {
+        !f64.isFinite(s) or !f64.isFinite(p) => fail 65;
+        a = f64.abs(s); b = f64.abs(p);
+        twice = b+b;
+        !complex and s < twice => 0;
+        a == 0.0 and b == 0.0 => _representative(edit dst,0.0,0.0,0.0,0.0,1)?;
+        // Divide after sqrt near zero. Use quarter-size radicands
+        // only if adding before the square root would overflow.
+        wide = !f64.isFinite(a+twice);
+        large = { wide => f64.sqrt(0.25*a+0.5*b); 0.5*f64.sqrt(a+twice); };
+        when a < twice {
+            small = { !f64.isFinite(twice) => f64.sqrt(0.5*b-0.25*a); 0.5*f64.sqrt(twice-a); };
+            re = { s < 0.0 => small; large; };
+            im = { s < 0.0 => large; small; };
+            p < 0.0 => _representative(edit dst,re,im,0.0-re,im,4)?;
+            true => _representative(edit dst,re,im,re,0.0-im,4)?;
+        }
+        // Avoid loss of the smaller coordinate when |p| << |s|.
+        x = large+0.5*f64.sqrt(a-twice);
+        n = { a == twice => 2; 4; };
+        other = { n == 2 => x; b/x; };
+        other == 0.0 and b != 0.0 => fail 75;
+        y = { (p < 0.0) == (s < 0.0) => other; 0.0-other; };
+        s < 0.0 => _representative(edit dst,0.0,x,0.0,y,n)?;
+        _representative(edit dst,x,0.0,y,0.0,n)?;
+    }
+    _symmetric(edit dst:[f64],s:f64,p:f64,complex:bool)? noalloc = {
+        n = _coordinates(edit dst,s,p,complex)?;
+        n < 2 => n;
+        dst.size < n*4 => fail 75;
+        x = dst[0]; u = dst[1]; y = dst[2]; v = dst[3];
+        j = { n == 4 => 8; 4; };
+        dst[j] -> 0.0-x; dst[j+1] -> 0.0-u; dst[j+2] -> 0.0-y; dst[j+3] -> 0.0-v;
+        n == 2 => 2;
+        dst[4] -> y; dst[5] -> v; dst[6] -> x; dst[7] -> u;
+        dst[12] -> 0.0-y; dst[13] -> 0.0-v; dst[14] -> 0.0-x; dst[15] -> 0.0-u;
+        4;
+    }
+    _max(x:f64,y:f64) pure = { x > y => x; y; }
+    _norm(x:f64,y:f64) pure = {
+        a = f64.abs(x);
+        b = f64.abs(y);
+        a == 0.0 => b;
+        a >= b => { r = b/a; a*f64.sqrt(1.0+r*r); }
+        r = a/b;
+        b*f64.sqrt(1.0+r*r);
+    }
+
+    // Exact powers of two bring a common magnitude into range even
+    // when all coefficients are subnormal, without forming 1/m.
+    _scale(m:f64) pure = {
+        m > 1.0e250 => f64.fromBits(0x0010000000000000);
+        m > 1.0e100 => f64.fromBits(0x1ff0000000000000);
+        m < 1.0e-250 => f64.fromBits(0x7fe0000000000000);
+        m < 1.0e-100 => f64.fromBits(0x5ff0000000000000);
+        1.0;
+    }
+    // Error-free product split for the nearly cancelling case.
+    _tail(a:f64,b:f64,product:f64) pure = {
+        x = 134217729.0*a; y = 134217729.0*b;
+        u = x-(x-a); v = y-(y-b);
+        r = a-u; s = b-v;
+        ((u*v-product+u*s)+v*r)+r*s;
+    }
+    _standard(edit re:[f64],edit im:[f64],a:f64,b:f64,c:f64) noalloc = {
+        h = b*0.5;
+        hh = h*h; ac = a*c;
+        diff = hh-ac;
+        threshold = 0.5*ac;
+        d = {
+            diff <= threshold and 0.0-diff <= threshold => diff+(_tail(h,h,hh)-_tail(a,c,ac));
+            diff;
+        };
+        d < 0.0 => {
+            x = (0.0-b)/(a+a);
+            y = f64.sqrt(0.0-d)/f64.abs(a);
+            re[0] -> x; re[1] -> x;
+            im[0] -> y; im[1] -> 0.0-y;
+            0;
+        }
+        // q/a and c/q avoid subtracting nearly equal numbers.
+        s = f64.sqrt(d);
+        q = { h < 0.0 => s-h; 0.0-h-s; };
+        re[0] -> q/a; re[1] -> c/q;
+        im[0] -> 0.0; im[1] -> 0.0;
+        0;
+    }
+
+    // For x = s^2 z, solve (aa s^2) z^2 + bb z + cc/s^2 = 0.
+    // With an exponent gap of at least 128, scaling a and c toward
+    // each other by 64 bits is exact, even for a subnormal input.
+    // Storing s keeps it finite for a total shift of 1024 bits.
+    _quadratic(edit re:[f64],edit im:[f64],aa:f64,bb:f64,cc:f64)? noalloc [a=aa,c=cc,s=1.0] = {
+        ea = bits(a,1)&0x7ff00000;
+        eb = bits(bb,1)&0x7ff00000;
+        ec = bits(c,1)&0x7ff00000;
+        ea == 0x7ff00000 or eb == 0x7ff00000 or ec == 0x7ff00000 or a == 0.0 => fail 75;
+        c == 0.0 => {
+            re[0] -> (0.0-bb)/aa; re[1] -> 0.0;
+            im[0] -> 0.0; im[1] -> 0.0;
+            0;
+        }
+        ea >= ec+0x08000000 => next a*f64.fromBits(0x3bf0000000000000),
+            c*f64.fromBits(0x43f0000000000000),s*f64.fromBits(0x3df0000000000000);
+        ec >= ea+0x08000000 => next a*f64.fromBits(0x43f0000000000000),
+            c*f64.fromBits(0x3bf0000000000000),s*f64.fromBits(0x41f0000000000000);
+        // If |4ac/b^2| < 2^-124, the correction to -b is below half
+        // an ulp. Divide in the original units to avoid overflow.
+        eb >= ea+0x04000000 and eb >= ec+0x04000000 => {
+            q = 0.0-bb;
+            re[0] -> q/aa; re[1] -> cc/q;
+            im[0] -> 0.0; im[1] -> 0.0;
+            0;
+        }
+        f = _scale(_max(f64.abs(a),f64.abs(c)));
+        do _standard(edit re,edit im,a*f,bb*f,c*f);
+        im[0] != 0.0 => {
+            // Scaling a very small b can lose the real component.
+            x = {
+                (bits(aa,1)&0x7ff00000) < 0x7fe00000 => (0.0-bb)/(aa+aa);
+                (0.0-bb*0.5)/aa;
+            };
+            y = im[0]*s*s;
+            y == 0.0 => fail 75;
+            re[0] -> x; re[1] -> x;
+            im[0] -> y; im[1] -> 0.0-y;
+            0;
+        }
+        re[0] -> re[0]*s*s; re[1] -> re[1]*s*s;
+        0;
+    }
+
+    // Laguerre's correction nP / (P' +/- sqrt((n-1)((n-1)P'^2-nPP''))).
+    // The sign maximises the denominator. Normalising its inputs keeps
+    // the complex squares bounded. A zero correction restarts off axis.
+    _step(edit v:[f64],n:f64,p:f64,q:f64,d:f64,e:f64,h:f64,k:f64) noalloc = {
+        m = _max(_max(f64.abs(p),f64.abs(q)),_max(_max(f64.abs(d),f64.abs(e)),_max(f64.abs(h),f64.abs(k))));
+        m == 0.0 => false;
+        a = p/m; b = q/m; u = d/m; w = e/m; r = h/m; s = k/m;
+        t = n-1.0;
+        real = t*(t*(u*u-w*w)-2.0*n*(a*r-b*s));
+        imag = 2.0*t*(t*u*w-n*(a*s+b*r));
+        length = _norm(real,imag);
+        z = f64.sqrt(0.5*(length+f64.abs(real)));
+        other = { z == 0.0 => 0.0; 0.5*imag/z; };
+        x = { real < 0.0 => other; z; };
+        y = { real < 0.0 => z; other; };
+        sign = { x*u+y*w < 0.0 => -1.0; 1.0; };
+        dx = u + sign*x; dy = w + sign*y;
+        denom = dx*dx+dy*dy;
+        denom == 0.0 => false;
+        v[0] -> n*(a*dx+b*dy)/denom;
+        v[1] -> n*(b*dx-a*dy)/denom;
+        true;
+    }
+    // The error of t = a+b, including cancellation.
+    _sumTail(a:f64,b:f64,t:f64) pure = {
+        v = t-a;
+        (a-(t-v))+(b-v);
+    }
+    _safeProduct(a:f64,b:f64,t:f64) pure = a == 0.0 or b == 0.0
+        or f64.abs(t) >= 1.0e-260 and f64.abs(t) <= 1.0e260;
+    // Synthetic division by X-x or (X-x)^2+y^2 using the unused
+    // imaginary prefix as scratch. Keep the quotient only if all
+    // roundoff is accounted for and every remainder is exactly zero.
+    _exactFactor(edit v:[f64],c:[f64],lead:f64,n,x:f64,y:f64) noalloc = {
+        x == 0.0 and y == 0.0 => 0;
+        a = { y == 0.0 => x; x+x; };
+        b = { y == 0.0 => 0.0; x*x+y*y; };
+        when y != 0.0 {
+            !_safeProduct(x,x,x*x) or !_safeProduct(y,y,y*y) or _tail(x,x,x*x) != 0.0
+                or _tail(y,y,y*y) != 0.0 or _sumTail(x*x,y*y,b) != 0.0 => 0;
+        }
+        p := lead; q := 0.0;
+        each j < n {
+            i = n-1-j;
+            f = c[i];
+            u = p*a; t = q*b;
+            !_safeProduct(p,a,u) or !_safeProduct(q,b,t) => 0;
+            s = f+u;
+            z = s-t;
+            e = _tail(p,a,u); h = _sumTail(f,u,s);
+            g = _tail(q,b,t); l = _sumTail(s,0.0-t,z);
+            m = e+h; w = l-g;
+            err = m+w;
+            value = z+err;
+            _sumTail(e,h,m) != 0.0 or _sumTail(l,0.0-g,w) != 0.0
+                or _sumTail(m,w,err) != 0.0 or _sumTail(z,err,value) != 0.0 => 0;
+            v[i] -> value;
+            q -> p; p -> value;
+        }
+        p != 0.0 or y != 0.0 and q != 0.0 => 0;
+        v[0] -> x;
+        y == 0.0 => 1;
+        v[1] -> y;
+        2;
+    }
+    _power(x:f64,n) pure [a=x,k=n,r=1.0] = {
+        k == 0 => r;
+        k == 1 => r*a;
+        (k&1) == 0 => next a*a,k>>1,r;
+        next a*a,k>>1,r*a;
+    }
+    // Unit spacing at the exponent of a positive search radius.
+    _grid(r:f64) pure = {
+        e = (bits(r,1)>>20)&2047;
+        e >= 1023 => _power(2.0,e-1023);
+        _power(0.5,1023-e);
+    }
+    // Refine the grid near a candidate with small derivative. Proximity
+    // suggests factors to test. Only exact division can accept a factor.
+    _near(edit v:[f64],c:[f64],lead:f64,n,x:f64,y:f64,unit:f64) noalloc [k=0,step=unit] = {
+        a = step*4503599627370496.0;
+        r = (a+f64.abs(x))-a;
+        t = (a+f64.abs(y))-a;
+        f = { x < 0.0 => 0.0-r; r; };
+        each i < 9 {
+            u = { i%3 == 1 => f+step; i%3 == 2 => f-step; f; };
+            w = { i/3 == 1 => t+step; i/3 == 2 => t-step; t; };
+            when w >= 0.0 {
+                degree = _exactFactor(edit v,c,lead,n,u,w);
+                degree != 0 => degree;
+            }
+        }
+        k >= 16 => 0;
+        next k+1,step*0.5;
+    }
+    // 0: numerical zero, 1 or 2: exact divisor degree, 3: a zero
+    // with a small derivative. In the exact case v holds the root
+    // components followed by the quotient without its leading term.
+    _laguerre(edit v:[f64],c:[f64],lead:f64,n,u:f64,w:f64,first)? noalloc [x=u,y=w,iter=first] = {
+        iter == 96 => fail 80;
+        // Deterministic off-axis restarts break rare correction cycles.
+        when iter >= 24 {
+            reach = { first != 0 => _norm(u,w); 1.0; };
+            iter == 24 => next 0.6875*reach,0.125*reach,25;
+            iter == 48 => next -0.6875*reach,0.125*reach,49;
+            iter == 72 => next -0.125,-1.0,73;
+        }
+        // At zero, P, P' and P''/2 are already in the first three
+        // slots. Deflation has left at least three coefficients.
+        iter == 0 and c[0] != 0.0 => {
+            !_step(edit v,f64.cast(n),c[0],0.0,c[1],0.0,c[2],0.0) => next 0.75,0.625,1;
+            next 0.0-v[0],0.0-v[1],1;
+        }
+        p := lead; q := 0.0; d := 0.0; e := 0.0; h := 0.0; k := 0.0;
+        radius = _norm(x,y);
+        bound := f64.abs(lead);
+        when y == 0.0 {
+            each j < n {
+                f = c[n-1-j];
+                bound -> bound*radius+f64.abs(f);
+                h -> h*x+d; d -> d*x+p; p -> p*x+f;
+            }
+        }
+        when y != 0.0 {
+            each j < n {
+                f = c[n-1-j];
+                bound -> bound*radius+f64.abs(f);
+                hh = h*x-k*y+d; k -> h*y+k*x+e; h -> hh;
+                dd = d*x-e*y+p; e -> d*y+e*x+q; d -> dd;
+                pp = p*x-q*y+f; q -> p*y+q*x; p -> pp;
+            }
+        }
+        !f64.isFinite(bound) or !f64.isFinite(p) or !f64.isFinite(q) => {
+            iter < 72 => next 0.0,0.0,24*(iter/24+1);
+            fail 75;
+        }
+        f64.abs(p)+f64.abs(q) <= 2.0e-15*bound => {
+            sensitive = n <= 128 and (f64.abs(d)+f64.abs(e))*radius < 1.0e-5*bound;
+            when radius < 1.0e12 {
+                when sensitive {
+                    degree = _near(edit v,c,lead,n,x,y,_grid(radius));
+                    degree != 0 => degree;
+                    mean = 0.0-c[n-1]/lead/f64.cast(n);
+                    when f64.abs(mean) > 0.0 and f64.abs(mean) < 1.0e12 {
+                        width = _near(edit v,c,lead,n,mean,0.0,_grid(f64.abs(mean)));
+                        width != 0 => width;
+                    }
+                }
+                when f64.abs(y) < 0.02 {
+                    a = 4503599627370496.0;
+                    rounded = ((a+f64.abs(x)*16.0)-a)*0.0625;
+                    root = { x < 0.0 => 0.0-rounded; rounded; };
+                    f64.abs(root-x) <= 1.0e-10*radius
+                        and _exactFactor(edit v,c,lead,n,root,0.0) != 0 => 1;
+                }
+            }
+            v[0] -> x;
+            v[2] -> radius;
+            // At a simple real zero the derivative is nearly real.
+            // At a tight conjugate pair the imaginary part dominates.
+            v[1] -> y;
+            when y != 0.0 and f64.abs(y) <= 1.0e-7*radius and f64.abs(d) > 8.0*f64.abs(e) {
+                v[1] -> 0.0;
+            }
+            sensitive => 3;
+            0;
+        }
+        !_step(edit v,f64.cast(n),p,q,d,e,h,k) => next x+0.75,y+0.625,iter+1;
+        frac = { iter%12 == 11 => 0.5; 1.0; };
+        next x-frac*v[0],y-frac*v[1],iter+1;
+    }
+    // If the nearby quotient needs more precision than f64, a
+    // factor in a different cluster may still divide exactly.
+    _find(edit v:[f64],c:[f64],lead:f64,n,u:f64,w:f64,first)? noalloc = {
+        width = _laguerre(edit v,c,lead,n,u,w,first)?;
+        width != 3 => width;
+        x = v[0]; y = v[1]; r = v[2];
+        mean = 0.0-c[n-1]/lead/f64.cast(n);
+        other = _laguerre(edit v,c,lead,n,mean+mean-x,r+f64.abs(mean),1) catch e=>0;
+        other == 1 or other == 2 => other;
+        v[0] -> x; v[1] -> y; v[2] -> r;
+        0;
+    }
+    // Place the quotient in the low end of re, the accepted roots
+    // at the high end. Dividing conjugates together keeps c real.
+    // If |lead z^n| dominates the constant, sweep from the constant
+    // term to avoid amplifying roundoff by successive powers of z.
+    _deflate(edit re:[f64],edit im:[f64],lead:f64,n,x:f64,y:f64,reverse:bool) noalloc = {
+        reHigh := lead;
+        y == 0.0 => {
+            reverse => {
+                q := 0.0;
+                each i < n-1 {
+                    q -> (q-re[i])/x;
+                    re[i] -> q;
+                }
+                re[n-1] -> x; im[n-1] -> 0.0;
+                n-1;
+            }
+            old := re[n-1];
+            each j in 1..n {
+                i = n-1-j;
+                reHigh -> old + x*reHigh;
+                old -> re[i];
+                re[i] -> reHigh;
+            }
+            re[n-1] -> x; im[n-1] -> 0.0;
+            n-1;
+        }
+        norm = x*x+y*y;
+        reverse => {
+            one := 0.0; two := 0.0;
+            each i < n-2 {
+                q = (re[i]+2.0*x*one-two)/norm;
+                two -> one; one -> q;
+                re[i] -> q;
+            }
+            re[n-1] -> x; im[n-1] -> y;
+            re[n-2] -> x; im[n-2] -> 0.0-y;
+            n-2;
+        }
+        prev := 0.0;
+        a := re[n-1]; b := re[n-2];
+        each j in 2..n {
+            i = n-1-j;
+            t = a + 2.0*x*reHigh - norm*prev;
+            prev -> reHigh; reHigh -> t;
+            a -> b; b -> re[i];
+            re[i] -> t;
+        }
+        re[n-1] -> x; im[n-1] -> y;
+        re[n-2] -> x; im[n-2] -> 0.0-y;
+        n-2;
+    }
+    // Lift the roots of Q through P(z) = Q(z^2). Scale before
+    // computing the complex modulus to avoid squaring large roots.
+    _lift(edit re:[f64],edit im:[f64],count,degree) noalloc [m=count] = {
+        m == degree => 0;
+        each i < m {
+            x = re[i]; y = im[i];
+            a = f64.abs(x); b = f64.abs(y);
+            when y == 0.0 {
+                real = { x >= 0.0 => f64.sqrt(a); 0.0; };
+                imag = { x < 0.0 => f64.sqrt(a); 0.0; };
+                re[i] -> real; im[i] -> imag;
+            }
+            when y != 0.0 {
+                scale = _max(a,b);
+                u = a/scale; v = b/scale;
+                t = f64.sqrt(scale)*f64.sqrt(0.5*(f64.sqrt(u*u+v*v)+u));
+                when x >= 0.0 { re[i] -> t; im[i] -> y/(2.0*t); }
+                when x < 0.0 {
+                    re[i] -> b/(2.0*t);
+                    signed = { y < 0.0 => 0.0-t; t; };
+                    im[i] -> signed;
+                }
+            }
+            re[m+i] -> 0.0-re[i]; im[m+i] -> 0.0-im[i];
+        }
+        next 2*m;
+    }
+    // P(z)/z^n is evaluated at 1/z when a large finite root would
+    // overflow direct Horner evaluation. Its relative bound is the
+    // original bound divided by |z|^n.
+    _inversePart(x:f64,y:f64) pure = {
+        scale = _max(f64.abs(x),f64.abs(y));
+        a = x/scale; b = y/scale;
+        (a/(a*a+b*b))/scale;
+    }
+    // Polish against the original coefficients. Only accept a root
+    // whose residual is small relative to sum |c_i| |z|^i.
+    _polish(edit re:[f64],edit im:[f64],i,c:[f64],n,factor:f64)? noalloc [x=re[i],y=im[i],iter=0,inverted=false] = {
+        !f64.isFinite(x) or !f64.isFinite(y) => fail 75;
+        radius = _norm(x,y);
+        at := { inverted => 0; n; };
+        stride = { inverted => 1; 0xffffffff; };
+        p := c[at]*factor; bound := f64.abs(p); q := 0.0; d := 0.0; e := 0.0;
+        each j < n {
+            at -> at+%stride;
+            f = c[at]*factor;
+            bound -> bound*radius+f64.abs(f);
+            dd = d*x-e*y+p; e -> d*y+e*x+q; d -> dd;
+            pp = p*x-q*y+f; q -> p*y+q*x; p -> pp;
+        }
+        !f64.isFinite(bound) or !f64.isFinite(p) or !f64.isFinite(q) => {
+            inverted or radius <= 1.0 => fail 75;
+            next _inversePart(x,y),0.0-_inversePart(y,x),0,true;
+        }
+        error = f64.abs(p)+f64.abs(q);
+        // In a tight cluster the uncertainty in ordinary Horner
+        // evaluation can exceed the residual. A Newton correction
+        // would amplify the evaluation error by the inverse slope.
+        error <= 1.0e-15*bound or iter == 8 or error <= 1.0e-14*bound
+            and (f64.abs(d)+f64.abs(e))*radius < 1.0e-5*bound => {
+            error > 2.0e-13*bound => fail 80;
+            inverted => {
+                u = _inversePart(x,y); v = 0.0-_inversePart(y,x);
+                !f64.isFinite(u) or !f64.isFinite(v) => fail 75;
+                re[i] -> u; im[i] -> v;
+                0;
+            }
+            re[i] -> x; im[i] -> y;
+            0;
+        }
+        scale = _max(f64.abs(d),f64.abs(e));
+        scale == 0.0 => fail 80;
+        a = d/scale; b = e/scale;
+        den = a*a+b*b;
+        next x-((p/scale)*a+(q/scale)*b)/den,y-((q/scale)*a-(p/scale)*b)/den,iter+1,inverted;
+    }
+    // Nonzero finite magnitudes have at most 2098 powers of two
+    // between them. Separate that exponent from the significand
+    // before taking an nth root. The final power of two is exact.
+    _unit(e) pure = f64.fromBits(0,e<<20);
+    _mant(x:f64) pure = f64.fromBits(bits(x),(bits(x,1)&0xfffff)|0x3ff00000);
+    _binaryRoot(x:f64,n) pure [r=x,k=n] = {
+        k == 1 => r;
+        next f64.sqrt(r),k>>1;
+    }
+    // e is biased by 3072. Keep signed arithmetic in the interval
+    // 0..6144 so this works for any length accepted by roots().
+    _scaled(m:f64,e,n) pure = {
+        neg = e < 3072;
+        magnitude = { neg => 3072-e; e-3072; };
+        k = magnitude%n;
+        shift = magnitude/n;
+        unit = { neg => _unit(1023-shift); _unit(1023+shift); };
+        d = f64.cast(n);
+        tail = { neg => 0.0-f64.cast(k); f64.cast(k); };
+        t = (tail+(m-1.0))*(0.6931471805599453/d);
+        p = 0.001388888888888889+t*(0.0001984126984126984
+            +t*(2.48015873015873e-5+t*2.7557319223985893e-6));
+        q = 1.0+t*(1.0+t*(0.5+t*(0.16666666666666666
+            +t*(0.041666666666666664+t*(0.008333333333333333+t*p)))));
+        k < 960 => {
+            r = { neg => m*_unit(1023-k); m*_unit(1023+k); };
+            refine [x=q,step=0] = {
+                y = x+x*((r/_power(x,n)-1.0)/d);
+                x == y or step >= 5 => unit*y;
+                next y,step+1;
+            };
+            refine;
+        }
+        // In the extreme case x^n and the ratio can both be out of
+        // range. Split the exponent before evaluating the correction.
+        a = { neg => _unit(1023-(k>>2)); _unit(1023+(k>>2)); };
+        r = { neg => m*_unit(1023-(k&3)); m*_unit(1023+(k&3)); };
+        refine [x=q,step=0] = {
+            z = a/_power(x,n>>2);
+            y = x+x*((r*z*z*z*z/_power(x,n&3)-1.0)/d);
+            x == y or step >= 5 => unit*y;
+            next y,step+1;
+        };
+        refine;
+    }
+    _magnitude(constant:f64,lead:f64,n) pure = {
+        a = f64.abs(constant); b = f64.abs(lead);
+        a == b => 1.0;
+        r = a/b;
+        exp = bits(r,1)>>20;
+        exp > 0 and exp < 2047 => {
+            (n&(n-1)) == 0 => _binaryRoot(r,n);
+            _scaled(_mant(r),2049+exp,n);
+        }
+        up = _unit(1077);
+        lowA = bits(a,1)>>20 == 0;
+        lowB = bits(b,1)>>20 == 0;
+        x = { lowA => a*up; a; }; y = { lowB => b*up; b; };
+        bias = { lowA => 3018; lowB => 3126; 3072; };
+        _scaled(_mant(x)/_mant(y),bias+(bits(x,1)>>20)-(bits(y,1)>>20),n);
+    }
+    _solve(edit re:[f64],edit im:[f64],lead:f64,n,rad:f64)? noalloc [count=n,u=0.0,w=rad] = {
+        count == 1 => {
+            re[0] -> (0.0-re[0])/lead;
+            im[0] -> 0.0;
+            0;
+        }
+        count == 2 => {
+            b = re[1]; c = re[0];
+            _quadratic(edit re,edit im,lead,b,c)?;
+        }
+        // For high degrees, spread the seeds around the geometric
+        // mean root radius by rotating through the golden angle.
+        // Taking many neighbouring pairs first can leave a badly
+        // conditioned quotient even if the original roots are simple.
+        start = { rad != 0.0 => 1; 0; };
+        exact = _find(edit im,re,lead,count,u,w,start)?;
+        x = im[0];
+        exact != 0 => {
+            t = { exact == 2 => im[1]; 0.0; };
+            more [j=count] = {
+                left = j-exact;
+                each i < left { re[i] -> im[exact+i]; }
+                re[left] -> x; im[left] -> t;
+                when exact == 2 { re[left+1] -> x; im[left+1] -> 0.0-t; }
+                left <= 2 or _exactFactor(edit im,re,lead,left,x,t) == 0 => left;
+                next left;
+            };
+            next more,u,w;
+        }
+        y = im[1];
+        reverse = f64.abs(lead)*_power(im[2],count) > 4.0*f64.abs(re[0]);
+        left = _deflate(edit re,edit im,lead,count,x,y,reverse);
+        next left,-0.7373688780783197*u-0.6754902942615238*w,
+                  0.6754902942615238*u-0.7373688780783197*w;
+    }
+
+    // Reflect k*pi/n to [0,pi/4] before evaluating the two Taylor
+    // series with the reciprocal factorials through 16! and 17!.
+    _turn(edit re:[f64],edit im:[f64],i,r:f64,t:f64,flip:bool,negativeX:bool,negativeY:bool) noalloc = {
+        t2 = 0.0-t*t;
+        cc = 2.48015873015873e-5+t2*(2.755731922398589e-7+t2*(2.08767569878681e-9
+            +t2*(1.1470745597729725e-11+t2*4.779477332387385e-14)));
+        ss = 2.7557319223985893e-6+t2*(2.505210838544172e-8+t2*(1.6059043836821613e-10
+            +t2*(7.647163731819816e-13+t2*2.8114572543455206e-15)));
+        c = 1.0+t2*(0.5+t2*(0.041666666666666664+t2*(0.001388888888888889+t2*cc)));
+        s = 1.0+t2*(0.16666666666666666+t2*(0.008333333333333333+t2*(0.0001984126984126984+t2*ss)));
+        cr = { flip => r*t*s; r*c; };
+        x = { negativeX => 0.0-cr; cr; };
+        y = { flip => r*c; r*t*s; };
+        outY = { negativeY => 0.0-y; y; };
+        re[i] -> x; im[i] -> outY;
+        0;
+    }
+    _angle(edit re:[f64],edit im:[f64],i,k,n,r:f64,a:f64) noalloc = {
+        j = { k > n-k => n-k; k; };
+        flip = j > n>>2;
+        t = { flip => f64.cast(n-2*j)*(0.5*a); f64.cast(j)*a; };
+        _turn(edit re,edit im,i,r,t,flip,k > n-k,false);
+    }
+    // |x| <= 1. Two half-angle steps give |v| <= tan(pi/16).
+    _atanUnit(x:f64) pure = {
+        u = x/(1.0+f64.sqrt(1.0+x*x));
+        v = u/(1.0+f64.sqrt(1.0+u*u));
+        tt = 0.0-v*v;
+        a0 = 0.037037037037037035;
+        a1 = 0.04+tt*a0;
+        a2 = 0.043478260869565216+tt*a1;
+        a3 = 0.047619047619047616+tt*a2;
+        a4 = 0.05263157894736842+tt*a3;
+        a5 = 0.058823529411764705+tt*a4;
+        a6 = 0.06666666666666667+tt*a5;
+        a7 = 0.07692307692307693+tt*a6;
+        a8 = 0.09090909090909091+tt*a7;
+        a9 = 0.1111111111111111+tt*a8;
+        a10 = 0.14285714285714285+tt*a9;
+        a11 = 0.2+tt*a10;
+        4.0*v*(1.0+tt*(0.3333333333333333+tt*a11));
+    }
+    // The coordinate in the upper half plane has phase p*pi/2+t.
+    // Keep the small offset from the nearer axis even at tangencies.
+    // Emit each point and its exact conjugate together.
+    _conjugates(edit re:[f64],edit im:[f64],m,x:f64,y:f64,r:f64) noalloc = {
+        p = { y >= f64.abs(x) => 1; x < 0.0 => 2; 0; };
+        t = { p == 1 => _atanUnit((0.0-x)/y); _atanUnit(y/x); };
+        width = f64.cast(m);
+        do _angle(edit re,edit im,0,2,m,1.0,3.141592653589793/width);
+        cs = re[0]; sn = im[0];
+        each i < m {
+            k = 4*i+p;
+            when (i&15) == 0 or k%m == 0 {
+                j = k/m; left = k%m;
+                q = { left > m-left or left == m-left and t > 0.0 => j+1; j; };
+                sign = q&3;
+                angle = ((f64.cast(k)-f64.cast(q*m))*1.5707963267948966+t)/width;
+                do _turn(edit re,edit im,i,r,angle,(sign&1) != 0,sign == 1 or sign == 2,sign >= 2);
+            }
+            when (i&15) != 0 and k%m != 0 {
+                u = re[i-1]; v = im[i-1];
+                re[i] -> u*cs-v*sn; im[i] -> u*sn+v*cs;
+            }
+            re[m+i] -> re[i]; im[m+i] -> 0.0-im[i];
+        }
+        0;
+    }
+    // Rotate by 2*pi/n. Recompute every 16th phase directly to bound
+    // drift, and set the real and imaginary axes exactly.
+    _ring(edit re:[f64],edit im:[f64],n,r:f64,shift) noalloc = {
+        a = 3.141592653589793/f64.cast(n);
+        do _angle(edit re,edit im,0,2,n,1.0,a);
+        cs = re[0]; sn = im[0];
+        each i < (n+2-shift)/2 {
+            k = 2*i+shift;
+            anchor = (i&15) == 0 or k == n-k or k == n;
+            when anchor { do _angle(edit re,edit im,i,k,n,r,a); }
+            when !anchor {
+                u0 = re[i-1]; v0 = im[i-1];
+                re[i] -> u0*cs-v0*sn;
+                im[i] -> u0*sn+v0*cs;
+            }
+            when k != 0 and k != n {
+                re[n-i-shift] -> re[i];
+                im[n-i-shift] -> 0.0-im[i];
+            }
+        }
+        0;
+    }
+    _binomial(edit re:[f64],edit im:[f64],n,constant:f64,lead:f64) noalloc = {
+        r = _magnitude(constant,lead,n);
+        shift = { (constant < 0.0) == (lead < 0.0) => 1; 0; };
+        _ring(edit re,edit im,n,r,shift);
+    }
+    // A signed radius records the sign of the coordinate t=x^m.
+    // Take the root of a ratio before rounding a huge or tiny quotient.
+    // The extra exponent in `bias` scales a balanced quadratic back.
+    _radius(num:f64,den:f64,m,bias,positiveOnly:bool)? noalloc = {
+        // When m is even, a negative level has no real branch. Skip
+        // it before range checks on a potentially enormous magnitude.
+        negative = (num < 0.0) != (den < 0.0);
+        positiveOnly and negative => 0.0-1.0;
+        u = f64.abs(num); v = f64.abs(den);
+        r = {
+            m == 2 => {
+                ratio = u/v;
+                e = bits(ratio,1)>>20;
+                t = { e == 0 or e == 2047 => f64.sqrt(u)/f64.sqrt(v); f64.sqrt(ratio); };
+                t*_unit(1023+(bias>>1)-1536);
+            }
+            bias == 3072 => _magnitude(u,v,m);
+            // Both values come from a balanced quadratic. The quotient
+            // is normal even if the corresponding unscaled t is not.
+            t = u/v;
+            _scaled(_mant(t),bias+(bits(t,1)>>20)-1023,m);
+        };
+        r == 0.0 or !f64.isFinite(r) => fail 75;
+        negative => 0.0-r;
+        r;
+    }
+
+    // Reduce a*x^(2m)+b*x^m+c with a,c nonzero. Real coordinates
+    // need at most two signed radii. For nonreal coordinates we can
+    // either stop here or directly write their two conjugate orbits.
+    _levels(edit re:[f64],edit im:[f64],aa:f64,b:f64,cc:f64,m,realOnly:bool)? noalloc
+            [a=aa,c=cc,bias=3072] = {
+        positiveOnly = realOnly and (m&1) == 0;
+        ea = bits(a,1)&0x7ff00000;
+        eb = bits(b,1)&0x7ff00000;
+        ec = bits(c,1)&0x7ff00000;
+        ea >= ec+0x08000000 => next a*_unit(959),c*_unit(1087),bias-64;
+        ec >= ea+0x08000000 => next a*_unit(1087),c*_unit(959),bias+64;
+        eb >= ea+0x04000000 and eb >= ec+0x04000000 => {
+            q = 0.0-b;
+            re[0] -> _radius(q,aa,m,3072,positiveOnly)?;
+            re[1] -> _radius(cc,q,m,3072,positiveOnly)?;
+            2;
+        }
+        f = _scale(_max(f64.abs(a),f64.abs(c)));
+        u = a*f; v = c*f; h = 0.5*(b*f);
+        hh = h*h; ac = u*v; diff = hh-ac;
+        d = {
+            f64.abs(diff) <= 0.5*ac => diff+(_tail(h,h,hh)-_tail(u,v,ac));
+            diff;
+        };
+        d < 0.0 => {
+            realOnly => 0;
+            x = { a < 0.0 => h; 0.0-h; };
+            do _conjugates(edit re,edit im,m,x,f64.sqrt(0.0-d),_magnitude(cc,aa,2*m));
+            0;
+        }
+        s = f64.sqrt(d);
+        q = { h < 0.0 => s-h; 0.0-h-s; };
+        r = _radius(q,u,m,bias,positiveOnly)?;
+        re[0] -> r;
+        d == 0.0 => { re[1] -> r; 1; }
+        re[1] -> _radius(v,q,m,bias,positiveOnly)?;
+        2;
+    }
+    _triple(edit re:[f64],edit im:[f64],a:f64,b:f64,c:f64,m)? noalloc = {
+        count = _levels(edit re,edit im,a,b,c,m,false)?;
+        count == 0 => 0;
+        x = re[0]; y = re[1];
+        first = { x < 0.0 => 1; 0; };
+        second = { y < 0.0 => 1; 0; };
+        do _ring(edit re,edit im,m,f64.abs(x),first);
+        do _ring(edit re[m..2*m],edit im[m..2*m],m,f64.abs(y),second);
+        0;
+    }
+    _twoRoots(edit re:[f64],edit im:[f64],a:f64,b:f64,c:f64)? noalloc = {
+        do _quadratic(edit re,edit im,a,b,c)?;
+        // If |c/b| is exactly half the least subnormal, the sign
+        // of ac decides the side of the rounding midpoint. For ac>0
+        // the exact |q| is strictly less than |b| even if they have
+        // rounded to the same value. Compare in units of 2^-1023.
+        when re[1] == 0.0 and im[1] == 0.0 and (a < 0.0) == (c < 0.0)
+            and f64.abs(c)*f64.fromBits(0x7fe0000000000000) == f64.abs(b)*f64.fromBits(0x3cb0000000000000) {
+            least = f64.fromBits(0x0000000000000001);
+            value = { (c < 0.0) == (b < 0.0) => 0.0-least; least; };
+            re[1] -> value;
+        }
+        each i < 2 {
+            x = re[i]; y = im[i];
+            !f64.isFinite(x) or !f64.isFinite(y) or x == 0.0 and y == 0.0 => fail 75;
+        }
+        2;
+    }
+    // If (X-a)^(n-2) divides P then c[n-j]/(C(n,j)(-a)^j)
+    // is quadratic in j. Check the third differences across every
+    // coefficient before changing the origin. Never drop a remainder.
+    _candidate(c:[f64],lead:f64,n,a:f64) noalloc = {
+        r = f64.abs(a);
+        !(r > 1.0e-90 and r < 1.0e90) => 0.0;
+        h = _grid(r)*1099511627776.0;
+        z = (h+r)-h;
+        f = { a < 0.0 => 0.0-z; z; };
+        f64.abs(a-f) > r*1.0e-6 => 0.0;
+        p := lead; u := 0.0; v := 0.0; w := 1.0;
+        each j < n {
+            p -> p*(0.0-f)*(f64.cast(n-j)/f64.cast(j+1));
+            !(f64.abs(p) > 0.0 and f64.isFinite(p)) => 0.0;
+            b = c[n-1-j]/p;
+            f64.abs(b) > 1.0e7 => 0.0;
+            j >= 2 and f64.abs(b-u+3.0*(v-w)) > 1.0e-8 => 0.0;
+            n == 3 and j == 1 and f64.abs(b-2.0*w+v) > 1.0e-8 => 0.0;
+            u -> v; v -> w; w -> b;
+        }
+        f;
+    }
+    // Let x,y,z,w be the first four signed coefficients divided by
+    // the leading term and the corresponding binomial coefficients.
+    // Vanishing third differences give a^3-3xa^2+3ya-z = 0 and
+    // xa^3-3ya^2+3za-w = 0. Eliminate the cubic term, then check
+    // both possible origins against all the other coefficients.
+    _center(c:[f64],lead:f64,n) noalloc = {
+        n < 3 or n > 64 or f64.abs(lead) > 1.0e180 or f64.abs(lead) < 1.0e-308 => 0.0;
+        d = f64.cast(n);
+        x = 0.0-c[n-1]/lead/d;
+        y = c[n-2]/lead*(2.0/(d*(d-1.0)));
+        t = x*x-y;
+        f64.abs(t) <= 1.0e-12*f64.abs(y) => _candidate(c,lead,n,x);
+        z = 0.0-c[n-3]/lead*(6.0/(d*(d-1.0)*(d-2.0)));
+        mid = (x*y-z)/(2.0*t);
+        n == 3 => _candidate(c,lead,n,mid);
+        w = c[n-4]/lead*(24.0/(d*(d-1.0)*(d-2.0)*(d-3.0)));
+        disc = mid*mid-(x*z-w)/(3.0*t);
+        f64.abs(disc) <= 1.0e-10*mid*mid => _candidate(c,lead,n,mid);
+        !(disc > 0.0) => 0.0;
+        s = f64.sqrt(disc);
+        f = _candidate(c,lead,n,mid+s);
+        f != 0.0 => f;
+        _candidate(c,lead,n,mid-s);
+    }
+    // Evaluate P(unit*(t+x))/unit^n by successive synthetic division.
+    // Keep low parts in im for the duration of the Taylor shift.
+    _translate(edit re:[f64],edit im:[f64],lead:f64,n,x:f64,unit:f64) noalloc = {
+        each j < n {
+            t := re[j];
+            each k < n-j { t -> t/unit; }
+            re[j] -> t; im[j] -> 0.0;
+        }
+        each i < n {
+            u := lead; v := 0.0;
+            each k < n-i {
+                j = n-1-k;
+                t = u*x;
+                r = _tail(u,x,t)+v*x;
+                a = re[j];
+                s = a+t;
+                p = s-t;
+                e = ((t-(s-p))+(a-p))+(r+im[j]);
+                z = s+e;
+                q = z-s;
+                u -> z; v -> (s-(z-q))+(e-q);
+                re[j] -> u; im[j] -> v;
+            }
+        }
+        0;
+    }
+    roots(edit re:[f64], edit im:[f64], c:[f64])? noalloc = {
+        when c.size == 3 {
+            d = c[0]; b = c[1]; a = c[2];
+            // Leading and constant exponents in [-319,320] keep
+            // ac normal. With |b| < 2^321 both roots are finite and
+            // nonzero, so no rescaling or second output scan is needed.
+            ea = bits(a,1)&0x7ff00000;
+            ed = bits(d,1)&0x7ff00000;
+            ea-%0x2c000000 < 0x28000000 and ed-%0x2c000000 < 0x28000000
+                and (bits(b,1)&0x7ff00000) < 0x54000000 => {
+                re.size < 2 or im.size < 2 => fail 75;
+                // For a well separated real pair the correction in
+                // _standard is zero. Keep the two divisions local.
+                h = b*0.5;
+                p = a*d;
+                det = h*h-p;
+                det > 0.5*p => {
+                    s = f64.sqrt(det);
+                    q = { h < 0.0 => s-h; 0.0-h-s; };
+                    re[0] -> q/a; re[1] -> d/q;
+                    im[0] -> 0.0; im[1] -> 0.0;
+                    2;
+                }
+                do _standard(edit re,edit im,a,b,d);
+                2;
+            }
+            a != 0.0 and d != 0.0 => {
+                !f64.isFinite(a) or !f64.isFinite(b) or !f64.isFinite(d) => fail 65;
+                re.size < 2 or im.size < 2 => fail 75;
+                _twoRoots(edit re,edit im,a,b,d)?;
+            }
+        }
+        size := 0; terms := 0; largest := 0.0;
+        each i,v in c {
+            !f64.isFinite(v) => fail 65;
+            when v != 0.0 {
+                m = f64.abs(v);
+                when m > largest { largest -> m; }
+                size -> i+%1; terms -> terms+%1;
+            }
+        }
+        size == 0 => fail 65;
+        n = size-1;
+        re.size < n or im.size < n => fail 75;
+        n == 0 => 0;
+        low [k=0] = { c[k] != 0.0 => k; next k+1; };
+        degree = n-low;
+        each i in degree..n { re[i] -> 0.0; im[i] -> 0.0; }
+        degree == 0 => n;
+        degree == 1 => {
+            x = (0.0-c[low])/c[n];
+            !f64.isFinite(x) or x == 0.0 => fail 75;
+            re[0] -> x; im[0] -> 0.0;
+            n;
+        }
+        degree == 2 => {
+            do _twoRoots(edit re,edit im,c[n],c[n-1],c[low])?;
+            n;
+        }
+        terms == 2 and degree > 2 => {
+            do _binomial(edit re,edit im,degree,c[low],c[n]);
+            n;
+        }
+        // The stride need not be a power of two. Solve for the two
+        // levels before expanding them, retaining repeated factors.
+        when terms == 3 and (degree&1) == 0 {
+            m = degree>>1;
+            middle = c[low+m];
+            middle != 0.0 => {
+                do _triple(edit re,edit im,c[n],middle,c[low],m)?;
+                n;
+            }
+        }
+        mask := degree;
+        when (degree&1) == 0 {
+            each j in 1..degree { when c[low+j] != 0.0 { mask -> mask|j; } }
+        }
+        shift = u32.ctz(mask);
+        reduced = degree>>shift;
+        factor = _scale(largest);
+        each i < reduced {
+            raw = c[low+(i<<shift)];
+            value = raw*factor;
+            value == 0.0 and raw != 0.0 => fail 75;
+            re[i] -> value;
+        }
+        lead = c[n]*factor;
+        lead == 0.0 => fail 75;
+        center = _center(re,lead,reduced);
+        unit = { center != 0.0 => _grid(f64.abs(center)); 1.0; };
+        first := 0; nonzero := 0; high := lead; reciprocal := false;
+        when center != 0.0 {
+            do _translate(edit re,edit im,lead,reduced,center/unit,unit);
+            // If the low Taylor coefficients grow steeply, translate
+            // the reciprocal polynomial instead. Only invert an exact
+            // power-of-two origin, with no large outlying top terms.
+            when reduced >= 32 and f64.abs(center) == unit and re[0] != 0.0
+               and f64.abs(re[reduced-1])+f64.abs(re[reduced-2]) <= 8.0*f64.abs(lead)
+               and f64.abs(re[1]) > 0.5*f64.cast(reduced)*f64.abs(re[0]) {
+                each j < reduced { re[j] -> c[low+((reduced-j)<<shift)]*factor; }
+                high -> c[low]*factor;
+                do _translate(edit re,edit im,high,reduced,center/unit,1.0/unit);
+                reciprocal -> true;
+            }
+            each k < reduced {
+                when re[k] != 0.0 { nonzero -> nonzero+1; }
+                when k == first and re[k] == 0.0 { im[k] -> 0.0; first -> k+1; }
+            }
+        }
+        remain = reduced-first;
+        pair = remain >= 3 and nonzero == 1;
+        when pair {
+            constant = re[first];
+            do _binomial(edit re[first..reduced],edit im[first..reduced],remain,constant,high);
+        }
+        when remain != 0 and !pair {
+            rad := 0.0;
+            when remain >= 32 or remain >= 3 and center != 0.0 {
+                r = _magnitude(re[first],high,remain);
+                rad -> r;
+            }
+            do _solve(edit re[first..reduced],edit im[first..reduced],high,remain,rad)?;
+        }
+        when center != 0.0 {
+            each k < reduced {
+                when reciprocal {
+                    x = re[k]+center/unit; y = im[k];
+                    re[k] -> unit*_inversePart(x,y);
+                    im[k] -> 0.0-unit*_inversePart(y,x);
+                }
+                when !reciprocal {
+                    re[k] -> center+re[k]*unit;
+                    im[k] -> im[k]*unit;
+                }
+            }
+        }
+        when shift != 0 { do _lift(edit re,edit im,reduced,degree); }
+        each i < degree {
+            !f64.isFinite(re[i]) or !f64.isFinite(im[i]) => fail 75;
+            do _polish(edit re,edit im,i,c[low..size],degree,factor)?;
+            re[i] == 0.0 and im[i] == 0.0 => fail 75;
+        }
+        n;
+    }
+}

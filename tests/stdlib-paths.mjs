@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert"
-import {packStandard} from "../tools/standard-package.mjs"
+import {compact,packStandard,unpack} from "../tools/standard-package.mjs"
 import {standardHeader} from "../web/compiler.mjs"
 
 // Hand-built frames bypass the packer's validation to test both compiler
@@ -159,10 +159,45 @@ export async function verifyPaths({compile, check, invalid, execute, stdlib, cod
   const {bytes,catalogue}=packStandard([a,c,b,spare],roots)
   assert.deepEqual(Object.keys(catalogue.modules),[roots[1],roots[0],"Std.Other.Leaf"])
   assert.deepEqual(bytes,packStandard([a,c,b,spare],roots.slice().reverse()).bytes)
+  // The compact, installable sources must preserve import closure,
+  // declaration names, line numbers and the insides of literals.
+  const packed=packStandard([a,c,b,spare].map(compact),roots)
+  const modules=unpack(packed.bytes)
+  assert.deepEqual(modules,[a,c,b].map(compact))
+  assert.deepEqual(Object.keys(packed.catalogue.modules),Object.keys(catalogue.modules))
+  for(const [key,m] of Object.entries(packed.catalogue.modules)){
+    assert.deepEqual(m.dependencies,catalogue.modules[key].dependencies)
+    assert.deepEqual(m.functions,catalogue.modules[key].functions)
+  }
+  const literal=Buffer.from('module Literal {\n    text() = {\n        // discarded\n        write "a = b; { } // c";\n        42;\n    }\n}\n')
+  const small=compact(literal)
+  assert.equal(small.toString().split("\n").length,literal.toString().split("\n").length)
+  assert(small.includes('write "a = b; { } // c";'))
+  assert.deepEqual(compact(small),small)
+  const compare=Buffer.from(`module Logic {
+    same(x,y) = {
+        // This comment must preserve the line number.
+        x == y and x >= y and x <= y and !(x != y);
+    }
+    text() = {
+        write "x == y; x >= y; x <= y; x != y";
+        0;
+    }
+}
+`)
+  const comp=compact(compare)
+  assert(comp.includes("x==y and x>=y and x<=y and !(x!=y);"))
+  assert(comp.includes('"x == y; x >= y; x <= y; x != y"'))
+  assert.deepEqual(compact(comp),comp)
   const src="use Std.One.Two.Three.Leaf as A; use Std.Other.Leaf as B; use Std.One.Two; main=A.answer()+Two.value()+B.answer()-22;"
   for (const release of [false,true]) {
     const build=(text,pkg)=>compile(text,"wasm32",{stdlib:pkg,release})
+    for(const logic of [compare,comp]) {
+      const pkg=packStandard([logic]).bytes
+      assert.equal(execute(build("use Std.Logic; main={Logic.same(7,7) and !Logic.same(7,8)=>42;1;}",pkg))[0],42)
+    }
     assert.equal(execute(build(src,bytes))[0],42)
+    assert.equal(execute(build(src,packed.bytes))[0],42)
     for (const group of ["use Std.One;", "use Std.One.*;", "use Std.One.Two;", "use Std.One.Two.Three;use Std.One.Two as Two;"]) {
       assert.equal(execute(build(group+"main=Leaf.answer()+Two.value();",bytes))[0],42)
     }

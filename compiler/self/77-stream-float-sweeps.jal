@@ -1,0 +1,125 @@
+// Join consecutive, pointwise sweeps over fixed floating buffers.
+// Each one reads only the preceding destination at the same index.
+// An overwritten intermediate is private to the chain. All remaining
+// outputs are stored, including the intermediate arrays seen by callers.
+
+// 'each i<n' binds n before zero. A range pushes the start before n.
+armStreamSweepBound(p,index) = {
+    p+20 > here() or !scanOp(p,3,115,index) => 0;
+    scanOp(p,1,115,index-1) and armStreamScalar(p,index) and armStreamScalar(p+10,index) => p;
+    scanOp(p,2,115,index-1) and armStreamScalar(p,index) and armStreamScalar(p+5,index) => p+5;
+    0;
+}
+armStreamSweepStart(p,bound) = { bound == p => p+10; p; }
+armStreamSweepEnd(at,index,width,base,bound) [p=at,n=0,reg=20] = {
+    n == 5 => p-20;
+    when n > 1 {
+        high = armStreamSweepBound(p-20,index);
+        high == 0 or !scanOp(high,0,opcode(bound),operand(bound)) => p-20;
+        low = armStreamSweepStart(p-20,high);
+        !scanOp(low,0,opcode(base),operand(base)) => p-20;
+    }
+    end = armStreamMeasureHead(p,index);
+    end == 0 or !scanOp(p,4,103,index) or !scanOp(p,5,103,index)
+        or opcode(p+30) != 75 or opcode(end-15) != 68
+        or !armStreamFixed(p+30,width) or !armStreamFixed(end-15,width)
+        or automatic(operand(p+30)) or automatic(operand(end-15))
+        or n != 0 and operand(p+30) != operand(p-35) => p-20;
+    slots = armStreamFloatRun(p+25,end-15,index,0,end-15,reg,16*(n&1));
+    slots == 0 => p-20;
+    next end+20,n+1,slots;
+}
+armStreamSweepLive(p,end) [q=p] = {
+    q == end => true;
+    more = operand(q+35);
+    operand(p-15) == operand(more-15) => false;
+    next more;
+}
+armStreamSweepCursor(n) = { n < 3 => 8+n; n == 3 => 6; 2; }
+armStreamSweepSetup(at,end,shift) [p=at,n=0] = {
+    last = operand(p+15);
+    when armStreamSweepLive(last,end) {
+        ptr = armStreamSweepCursor(n);
+        do armAddress(ptr,bufferBase(operand(last-15)));
+        do word32(0x8b03_0000+shift+ptr*33);
+    }
+    last == end => 0;
+    next last+20,n+1;
+}
+armStreamSweepBody(at,index,end,phase,width) [p=at,n=0,reg=20] = {
+    last = operand(p+15);
+    input = 16*(n&1);
+    slots = armStreamFloatRun(p+25,last-15,index,phase,last-15,reg,input);
+    when phase != 1 and armStreamSweepLive(last,end) {
+        bits = { phase == 2 => 0x4c9f_2000; width == 8 => 0xfc00_8400; 0xbc00_4400; };
+        do word32(bits+armStreamSweepCursor(n)*32+(16-input));
+    }
+    last == end => 0;
+    next last+20,n+1,slots;
+}
+armStreamSweepLimit(at,end) [p=at,limit=bufferSize(operand(at+30))] = {
+    last = operand(p+15);
+    size = bufferSize(operand(last-15));
+    cap = { size < limit => size; limit; };
+    last == end => cap;
+    next last+20,cap;
+}
+armStreamSweeps(at,index,exit) = {
+    at < 20 or index > 127 or exit+75 >= here() or cAbiMode()
+        or operand(exit-15) >= bufferCount() => false;
+    width = stride(operand(exit-15));
+    width != 4 and width != 8 => false;
+    bound = armStreamSweepBound(exit,index);
+    bound == 0 => false;
+    base = armStreamSweepStart(exit,bound);
+    end = armStreamSweepEnd(at,index,width,base,bound);
+    end <= exit => false;
+    limit = armStreamSweepLimit(at,end);
+    step = 64/width;
+    limit < step => false;
+    // Require matching starts and bounds, even on a late entry.
+    // All length checks precede all writes. The untouched loops below
+    // retain their original failure order and partial results.
+    do armLocal(103,index,3);
+    do armLocal(103,index-1,4);
+    do armStreamValue(base,6); do word32(0x6b06_007f);
+    skip = position(); do word32(0);
+    do armStreamValue(bound,6); do word32(0x6b06_009f);
+    mismatch = position(); do word32(0);
+    do armCompareLimit(4,limit);
+    outside = position(); do word32(0);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do word32(0x7100_00bf+step*1024);
+    short = position(); do word32(0);
+    do armStreamSweepBody(at,index,end,1,width);
+    do armAddress(7,bufferBase(operand(at+30)));
+    shift = { width == 8 => 3072; 2048; };
+    do word32(0x8b03_00e7+shift);
+    do armStreamSweepSetup(at,end,shift);
+    do word32(0xd53b_4400); do word32(0xb267_0001); do word32(0xd51b_4401);
+    batch = position();
+    do armStreamLoad(7,0,false);
+    do armStreamSweepBody(at,index,end,2,width);
+    do armStreamNext(batch,step);
+    done = position(); do word32(0);
+    // Broadcast a single input for the tail. The extra lanes run
+    // exactly the same operations, including division and square root.
+    tail = position();
+    when width == 8 { do word32(0xfc40_84e0); do word32(0x4e08_0400); }
+    when width == 4 { do word32(0xbc40_44e0); do word32(0x4e04_0400); }
+    do armStreamSweepBody(at,index,end,3,width);
+    do word32(0x7100_04a5);
+    do armStreamRecurGuard(1,tail);
+    do image32(done,0x3400_0005+(position()-done)*8);
+    do word32(0xd51b_4400);
+    do armLocal(115,index,4);
+    do armBranch(at,end,0x3400_001f);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(skip,0x5400_0001+(position()-skip)*8);
+    do image32(mismatch,0x5400_0001+(position()-mismatch)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do setLabel(at,position());
+    true;
+}

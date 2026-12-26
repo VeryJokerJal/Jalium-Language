@@ -1,0 +1,1319 @@
+// Batch independent iterations of a numeric reduction. Each plan follows
+// a single path through a counted loop. Recheck the path on all four lanes
+// before committing a batch. A failed predicate resumes the original code
+// at the first uncommitted index, preserving failure and cleanup order.
+// Loads are range-checked. Stores stay after the final lane guard. A
+// wrapping word reduction may be accumulated across successful batches.
+//
+// Reuse Flow's bounded scratch at code generation only. Word values are
+// node addresses. Bits 0 and 1 mark the two halves of one double. Keep
+// them together through assignments, extracting only at a word operation.
+// A nonzero tag in the last field (until allocation) proves that every
+// possible value is an integer multiple of 2^-(tag-1). Rounding to
+// binary64 can coarsen a dyadic grid, never make it finer. Only small
+// denominators can be useful for exact products and discriminants.
+armStreamLaneGrid(op,a,b) = {
+    when op == 4 {
+        (b&0x7fff_ffff) == 0 and a == 0 => 1;
+        mag = (b&0x7fff_ffff)>>20;
+        mag == 2047 or mag < 1004 => 0;
+        // Include the hidden leading one for exact powers of two.
+        sig = 0x100000|(b&0xfffff);
+        zeros = { a == 0 => 32+armBitIndex(sig&(0-%sig)); armBitIndex(a&(0-%a)); };
+        shift = mag+zeros;
+        shift >= 1075 => 1;
+        shift < 1056 => 0;
+        true => 1076-shift;
+    }
+    when op >= Lane.from and op < 900 {
+        scale = (op-Lane.from)%40;
+        scale > 19 => 0;
+        true => scale+1;
+    }
+    op == Lane.negative or op == Lane.absolute => mem[a+28:le32];
+    op != 298 and op != 299 and op != 301 => 0;
+    l = mem[a+28:le32]; r = mem[b+28:le32];
+    l == 0 or r == 0 => 0;
+    op == 298 => { l+r > 21 => 0; l+r-1; }
+    l < r => r;
+    l;
+}
+armStreamLaneExactPair(a,b) =
+    mem[a+28:le32] != 0 and mem[b+28:le32] != 0
+    and mem[a+12:le32] > Lane.bias and mem[a+16:le32] < Lane.bias+65536
+    and mem[b+12:le32] > Lane.bias and mem[b+16:le32] < Lane.bias+65536;
+armStreamLaneOpposite(a,b) = {
+    mem[a:le32] == Lane.negative => mem[a+4:le32] == b;
+    mem[a:le32] == 4 and mem[b:le32] == 4 and mem[a+4:le32] == mem[b+4:le32]
+        and (mem[a+8:le32]^mem[b+8:le32]) == 0x8000_0000;
+}
+// Match h*h - a*b for h = +/-(a+b)/2. The two inputs are positive,
+// strictly separated and <64 on a 2^-19 grid. Both squares, the product
+// and the difference fit in 52 bits on a 2^-40 grid, including after
+// cancellation. sqrt therefore recovers exactly |a-b|/2.
+armStreamLaneLarger(square,product) = {
+    mem[square:le32] != 298 or mem[product:le32] != 298 => 0;
+    h = mem[square+4:le32];
+    h != mem[square+8:le32] or mem[h:le32] != 298 => 0;
+    half = mem[h+8:le32];
+    mem[half:le32] != 4 or mem[half+4:le32] != 0 or mem[half+8:le32] != 0x3fe0_0000 => 0;
+    body = mem[h+4:le32];
+    sum = { mem[body:le32] == Lane.negative => mem[body+4:le32]; body; };
+    op = mem[sum:le32];
+    op != 299 and op != 301 => 0;
+    x = mem[product+4:le32]; y = mem[product+8:le32];
+    !armStreamLaneExactPair(x,y) => 0;
+    left = mem[sum+4:le32]; right = mem[sum+8:le32];
+    right != x and right != y => 0;
+    other = { right == y => x; y; };
+    op == 299 and left != other or op == 301 and !armStreamLaneOpposite(left,other) => 0;
+    mem[x+12:le32] > mem[y+16:le32] => x;
+    mem[y+12:le32] > mem[x+16:le32] => y;
+    0;
+}
+armStreamLaneRecover(a,b,subtract:bool) = {
+    mem[b:le32] != 266 => 0;
+    d = mem[b+4:le32];
+    mem[d:le32] != 301 => 0;
+    square = mem[d+4:le32];
+    mem[square:le32] != 298 => 0;
+    h = mem[square+4:le32];
+    subtract => {
+        a != h or mem[h+12:le32] < Lane.min or mem[h+16:le32] >= Lane.bias => 0;
+        armStreamLaneLarger(square,mem[d+8:le32]);
+    }
+    a != h and !(mem[a:le32] == Lane.absolute and mem[a+4:le32] == h) => 0;
+    a == h and mem[h+12:le32] <= Lane.bias => 0;
+    armStreamLaneLarger(square,mem[d+8:le32]);
+}
+armStreamLaneNode(op,a,b,lo,hi) = {
+    // Small expression tables are cheaper to search than to hash.
+    // Bound the search even for an unfavourable body.
+    end = mem[Flow.cursor:le32];
+    count = (end-Flow.nodes)>>5;
+    // Share double constants across the whole expression. Keeping
+    // two copies pinned across a long polynomial can prevent batching.
+    n = { op == 4 or count < 192 => count; 192; };
+    each i < n {
+        p = end-32-32*i;
+        mem[p:le32] == op and mem[p+4:le32] == a and mem[p+8:le32] == b => p;
+    }
+    node = flowNode(op,a,b,lo,hi);
+    node == 0 => 0;
+    step = armStreamLaneGrid(op,a,b);
+    mem[node+28:le32] -> step;
+    node;
+}
+armStreamLaneWord(v) = {
+    (v&3) == 0 => v;
+    p = v&0xffff_fffc;
+    mem[p:le32] == 4 => flowLiteral(mem[p+4*(v&3):le32]);
+    (v&3) == 1 => armStreamLaneNode(Lane.low,p,0,0,Lane.empty);
+    lo = mem[p+12:le32]; hi = mem[p+16:le32];
+    lo > Lane.bias => armStreamLaneNode(Lane.high,p,0,0,0x7fef_ffff);
+    lo >= Lane.min and hi < Lane.bias => armStreamLaneNode(Lane.high,p,0,0x8000_0000,0xffef_ffff);
+    armStreamLaneNode(Lane.high,p,0,0,Lane.empty);
+}
+armStreamLaneGet(slotNo) = {
+    frame = mem[LaneCells.frame:le32];
+    frame != 0 => {
+        shape = operand(frame);
+        slotNo == 0 or slotNo > (shape&255) and (slotNo <= 128 or slotNo > 128+((shape>>8)&255)) => 0;
+        mem[LaneCells.slots+4*slotNo:le32];
+    }
+    slotNo == mem[Flow.index:le32] => mem[Lane.index:le32];
+    // Body-private temporaries must be defined on this path before use.
+    slotNo > mem[Flow.index:le32] and slotNo <= 128 => mem[flowSlot(slotNo)+4:le32];
+    flowGet(slotNo);
+}
+armStreamLaneRaw(a,b,op) = {
+    l = mem[a+12:le32]; h = mem[a+16:le32];
+    u = mem[b+12:le32]; v = mem[b+16:le32];
+    l == h and u == v => flowLiteral(constantOp(op,l,u));
+    op == 1 or op == 2 => {
+        h < u or v < l => flowLiteral(op-1);
+        a == b => flowLiteral(2-op);
+        armStreamLaneNode(512+op,a,b,0,1);
+    }
+    op == 60 or op == 62 or op == 3 or op == 4 => {
+        constantOp(op,l,u) == constantOp(op,h,v)
+            and constantOp(op,l,v) == constantOp(op,h,u)
+            and constantOp(op,l,u) == constantOp(op,l,v) => flowLiteral(constantOp(op,l,u));
+        armStreamLaneNode(512+op,a,b,0,1);
+    }
+    when u == v {
+        u == 0 and (op == 43 or op == 45 or op == 94 or op == 124) => a;
+        op == 42 and u == 1 or op == 38 and h <= u and (u&(u+%1)) == 0 => a;
+        u == 0 and (op == 42 or op == 38) => b;
+        when op == 38 and mem[a:le32] == Lane.high {
+            x = mem[a+4:le32];
+            lower = mem[x+12:le32]; upper = mem[x+16:le32];
+            when u == 0x7ff0_0000 and lower != 0 {
+                lower >= Lane.min and (lower > Lane.bias or upper < Lane.bias) =>
+                    armStreamLaneNode(550,a,b,0x3f50_0000,0x4120_0000);
+                lower >= Lane.min => armStreamLaneNode(550,a,b,0,0x4120_0000);
+                true => armStreamLaneNode(550,a,b,0,0x7fe0_0000);
+            }
+            u == 0x8000_0000 and lower > Lane.bias => flowLiteral(0);
+            u == 0x8000_0000 and lower >= Lane.min and upper < Lane.bias => flowLiteral(u);
+        }
+        when op == 5 or op == 6 {
+            shift = u&31;
+            shift == 0 => a;
+            limit = { op == 6 => h>>shift; Lane.empty; };
+            true => armStreamLaneNode(900+32*(op-5)+shift,a,0,0,limit);
+        }
+    }
+    op == 5 or op == 6 => 0;
+    op == 38 and v == 1 and u == 1 and h <= 1 => a;
+    op == 38 and h == 1 and l == 1 and v <= 1 => b;
+    op == 124 and h == 0 => b;
+    op == 38 and h == 0 => a;
+    overflow = { op == 45 => l < v; integerOverflow(op,h,v); };
+    low = {
+        overflow => 0;
+        op == 43 => l+u;
+        op == 45 => l-v;
+        op == 42 => l*u;
+        0;
+    };
+    high = {
+        overflow => Lane.empty;
+        op == 43 => h+v;
+        op == 45 => h-u;
+        op == 42 => h*v;
+        op == 38 => { h < v => h; v; }
+        Lane.empty;
+    };
+    armStreamLaneNode(512+op,a,b,low,high);
+}
+// Keep a single trailing literal on XOR expressions. Bit extracts
+// with a different sign then share their underlying dataflow even
+// after a rotate moves the sign away from the top bit.
+armStreamLaneXor(a,b) = {
+    a == b => flowLiteral(0);
+    left = mem[a:le32] == 606 and mem[mem[a+8:le32]:le32] == 1;
+    right = mem[b:le32] == 606 and mem[mem[b+8:le32]:le32] == 1;
+    x = { left => mem[a+4:le32]; a; };
+    y = { right => mem[b+4:le32]; b; };
+    u = { left => mem[mem[a+8:le32]+12:le32]; 0; };
+    v = { right => mem[mem[b+8:le32]+12:le32]; 0; };
+    base = {
+        x == y => flowLiteral(0);
+        mem[x:le32] == 1 => y;
+        mem[y:le32] == 1 => x;
+        mem[x:le32] == 606 and mem[x+8:le32] == y => mem[x+4:le32];
+        armStreamLaneRaw(x,y,94);
+    };
+    base == 0 => 0;
+    mask = {
+        x == y => u^v;
+        mem[x:le32] == 1 => u^v^mem[x+12:le32];
+        mem[y:le32] == 1 => u^v^mem[y+12:le32];
+        u^v;
+    };
+    mask == 0 => base;
+    toggle = flowLiteral(mask);
+    toggle == 0 => 0;
+    armStreamLaneRaw(base,toggle,94);
+}
+// Flipping bit 31 is addition of 2^31 modulo 2^32. Carry the
+// toggle through word operations so sign variants share their
+// numerical work. A checked operation is range-checked first.
+armStreamLaneRange(a,b,op) = {
+    op == 94 => armStreamLaneXor(a,b);
+    mem[a:le32] != 606 => armStreamLaneRaw(a,b,op);
+    x = mem[a+4:le32];
+    mask = mem[a+8:le32];
+    mem[mask:le32] != 1 => armStreamLaneRaw(a,b,op);
+    flip = mem[mask+12:le32];
+    literal = mem[b:le32] == 1;
+    u = mem[b+12:le32];
+    when flip == 0x8000_0000 and (op == 43 or op == 45
+            or literal and (op == 42 or op == 5 or op == 6 or op == 38 or op == 124)) {
+        result = armStreamLaneRaw(x,b,op);
+        result == 0 => 0;
+        op == 42 and (u&1) == 0 or op == 5 and (u&31) != 0
+            or op == 38 and u < flip or op == 124 and u >= flip => result;
+        shifted = { op == 6 => flowLiteral(flip>>(u&31)); mask; };
+        shifted == 0 => 0;
+        true => armStreamLaneRaw(result,shifted,94);
+    }
+    armStreamLaneRaw(a,b,op);
+}
+armStreamLaneOp(left,right,op) = {
+    left == 0 or right == 0 => 0;
+    a = armStreamLaneWord(left); b = armStreamLaneWord(right);
+    a == 0 or b == 0 => 0;
+    when op >= 141 and op <= 146 {
+        tag = wordOperator(141+(op-141)%3);
+        x = { tag == 45 => mem[a+12:le32]; mem[a+16:le32]; };
+        integerOverflow(tag,x,mem[b+16:le32]) => 0;
+        true => armStreamLaneRange(a,b,tag);
+    }
+    !regOperation(op) and op != 1 and op != 2 and op != 3 and op != 4 and op != 60 and op != 62 => 0;
+    armStreamLaneRange(a,b,op);
+}
+armStreamLaneSteps(value,op,pair) = {
+    a := value;
+    each j < 2 {
+        step = (pair>>(16*j))&65535;
+        when step != 0 {
+            sourceSlot = op == 130 and (j == 0 or (pair&32768) != 0);
+            tag = {
+                sourceSlot => (step>>8)&127;
+                step < 8192 => 43;
+                step < 16384 => 45;
+                step < 24576 => 42;
+                step < 32768 => 38;
+                step < 40960 => 124;
+                step < 49152 => 94;
+                (step>>13)-1;
+            };
+            ref = { sourceSlot => armStreamLaneGet(step&255); flowLiteral(step&8191); };
+            result = armStreamLaneOp(a,ref,tag);
+            result == 0 => 0;
+            a -> result;
+        }
+    }
+    a;
+}
+
+// Bounds for binary64 use a grid of 1/1024, biased to permit unsigned
+// comparisons. All endpoints are exactly representable. A zero lower
+// bound encodes "unknown", one means finite without a grid enclosure.
+// Underflow and all unsupported ranges retain the original guards.
+armStreamLaneBound(op,a,b,l,h) = {
+    l >= Lane.min and h <= Lane.max => armStreamLaneNode(op,a,b,l,h);
+    armStreamLaneNode(op,a,b,1,Lane.empty);
+}
+armStreamLaneLiteral(low,high) = {
+    mag = high&0x7fff_ffff;
+    e = mag>>20;
+    e >= 1042 => {
+        finite = { e == 2047 => 0; 1; };
+        armStreamLaneNode(4,low,high,finite,Lane.empty);
+    }
+    bits = 0x100000|(mag&0xfffff);
+    whole = {
+        e < 1013 => 0;
+        e <= 1033 => bits>>(1033-e);
+        (bits<<(e-1033))|(low>>(1065-e));
+    };
+    fraction = {
+        mag == 0 and low == 0 => 0;
+        e < 1013 or low != 0 => 1;
+        e < 1033 and (whole<<(1033-e)) != bits => 1;
+        0;
+    };
+    high>>31 == 0 => armStreamLaneBound(4,low,high,Lane.bias+whole,Lane.bias+whole+fraction);
+    armStreamLaneBound(4,low,high,Lane.bias-whole-fraction,Lane.bias-whole);
+}
+armStreamLaneCombine(low,high) = {
+    low == 0 or high == 0 => 0;
+    (low&3) == 1 and high == low+1 => low-1;
+    a = armStreamLaneWord(low); b = armStreamLaneWord(high);
+    a == 0 or b == 0 => 0;
+    mem[a:le32] == 1 and mem[b:le32] == 1 => armStreamLaneLiteral(mem[a+12:le32],mem[b+12:le32]);
+    (low&3) == 1 and mem[b:le32] == Lane.high and mem[b+4:le32] == low-1 => low-1;
+    when (low&3) == 1 and (mem[b:le32] == 550 or mem[b:le32] == 606) {
+        x = low-1; y = mem[b+4:le32]; z = mem[b+8:le32];
+        when mem[y:le32] == Lane.high and mem[y+4:le32] == x and mem[z:le32] == 1 {
+            l = mem[x+12:le32]; h = mem[x+16:le32];
+            v = mem[z+12:le32];
+            when mem[b:le32] == 550 and v == 0x7fff_ffff {
+                l > Lane.bias => x;
+                l >= Lane.min and h < Lane.bias => armStreamLaneBound(Lane.absolute,x,0,2*Lane.bias-h,2*Lane.bias-l);
+                l >= Lane.min => armStreamLaneBound(Lane.absolute,x,0,Lane.bias,Lane.max);
+                true => armStreamLaneNode(Lane.absolute,x,0,l,h);
+            }
+            when mem[b:le32] == 606 and v == 0x8000_0000 {
+                l >= Lane.min => armStreamLaneBound(Lane.negative,x,0,2*Lane.bias-h,2*Lane.bias-l);
+                true => armStreamLaneNode(Lane.negative,x,0,l,h);
+            }
+        }
+    }
+    armStreamLaneNode(Lane.join,a,b,0,Lane.empty);
+}
+armStreamLaneCast(x,signed,scale) = {
+    op = Lane.from+signed*40+scale;
+    l = mem[x+12:le32]; h = mem[x+16:le32];
+    signed != 0 and h >= 0x8000_0000 => armStreamLaneNode(op,x,0,1,Lane.empty);
+    when scale >= 10 {
+        k = scale-10;
+        q = h>>k;
+        q > Lane.max-Lane.bias => armStreamLaneNode(op,x,0,1,Lane.empty);
+        ceil = { q<<k == h => q; q+1; };
+        true => armStreamLaneBound(op,x,0,Lane.bias+(l>>k),Lane.bias+ceil);
+    }
+    h > ((Lane.max-Lane.bias)>>(10-scale)) => armStreamLaneNode(op,x,0,1,Lane.empty);
+    armStreamLaneBound(op,x,0,Lane.bias+(l<<(10-scale)),Lane.bias+(h<<(10-scale)));
+}
+armStreamLaneProduct(x,y,up:bool) = {
+    a = { x >= Lane.bias => x-Lane.bias; Lane.bias-x; };
+    b = { y >= Lane.bias => y-Lane.bias; Lane.bias-y; };
+    v = a*b;
+    positive = (x >= Lane.bias) == (y >= Lane.bias);
+    rounded = { up == positive and (v&1023) != 0 => (v>>10)+1; v>>10; };
+    positive => Lane.bias+rounded;
+    Lane.bias-rounded;
+}
+armStreamLaneReal(op,a,b) = {
+    l = mem[a+12:le32]; h = mem[a+16:le32];
+    u = { b == 0 => Lane.bias; mem[b+12:le32]; };
+    v = { b == 0 => Lane.bias; mem[b+16:le32]; };
+    bounded = l >= Lane.min and u >= Lane.min;
+    // Drop neutral factors only for finite inputs. A raw NaN still
+    // has to pass through the arithmetic to canonicalize its payload.
+    when bounded {
+        (op == 298 or op == 303) and mem[b:le32] == 4
+            and mem[b+4:le32] == 0 and mem[b+8:le32] == 0x3ff0_0000 => a;
+        op == 298 and mem[a:le32] == 4 and mem[a+4:le32] == 0 and mem[a+8:le32] == 0x3ff0_0000 => b;
+    }
+    when comparison(op&255) {
+        a == b and bounded => flowLiteral(constantOp(op&255,0,0));
+        when bounded {
+            h < u => flowLiteral(constantOp(op&255,0,1));
+            l > v => flowLiteral(constantOp(op&255,1,0));
+            l == h and u == v => flowLiteral(constantOp(op&255,l,u));
+            op == 260 and l >= v => flowLiteral(1);
+            op == 316 and l >= v => flowLiteral(0);
+            op == 259 and h <= u => flowLiteral(1);
+            op == 318 and h <= u => flowLiteral(0);
+        }
+        true => armStreamLaneNode(op,a,b,0,1);
+    }
+    op == 266 => {
+        when bounded and l >= Lane.bias {
+            top = { h >= Lane.bias+1024 => h; Lane.bias+1024; };
+            true => armStreamLaneBound(op,a,0,Lane.bias,top);
+        }
+        armStreamLaneNode(op,a,0,0,Lane.empty);
+    }
+    // Convert a scaled 32-bit integer in one instruction after widening.
+    when op == 298 and mem[a:le32] >= Lane.from and (mem[a:le32] == Lane.from
+            or mem[a:le32] == Lane.from+40) and mem[b:le32] == 4 and mem[b+4:le32] == 0 {
+        bits = mem[b+8:le32]; e = bits>>20;
+        e >= 991 and e < 1023 and (bits&0xfffff) == 0 =>
+            armStreamLaneCast(mem[a+4:le32],(mem[a:le32]-Lane.from)/40,1023-e);
+    }
+    when (op == 299 or op == 301) and mem[a:le32] == 266 or op == 299 and mem[b:le32] == 266 {
+        root = {
+            op == 299 and mem[b:le32] == 266 => armStreamLaneRecover(a,b,false);
+            armStreamLaneRecover(b,a,op == 301);
+        };
+        root != 0 => root;
+    }
+    when op == 303 and mem[a:le32] == 298 {
+        x = mem[a+4:le32]; y = mem[a+8:le32];
+        when armStreamLaneExactPair(x,y) {
+            b == x => y;
+            b == y => x;
+        }
+    }
+    !bounded => armStreamLaneNode(op,a,b,0,Lane.empty);
+    op == 299 => armStreamLaneBound(op,a,b,l+u-Lane.bias,h+v-Lane.bias);
+    op == 301 => {
+        // Intervals for the two terms overlap even when their difference
+        // is strictly positive. Reuse the proven square to tighten it.
+        larger = armStreamLaneLarger(a,b);
+        when larger != 0 {
+            other = { mem[b+4:le32] == larger => mem[b+8:le32]; mem[b+4:le32]; };
+            distanceApart = mem[larger+12:le32]-mem[other+16:le32];
+            lower = Lane.bias+((distanceApart*distanceApart)>>12);
+            lower > l+Lane.bias-v => armStreamLaneBound(op,a,b,lower,h+Lane.bias-u);
+        }
+        armStreamLaneBound(op,a,b,l+Lane.bias-v,h+Lane.bias-u);
+    }
+    op == 303 => {
+        finite = { u > Lane.bias or v < Lane.bias => 1; 0; };
+        armStreamLaneNode(op,a,b,finite,Lane.empty);
+    }
+    when l > Lane.bias-65536 and h < Lane.bias+65536 and u > Lane.bias-65536 and v < Lane.bias+65536 {
+        lo := Lane.max; hi := Lane.min;
+        each i < 4 {
+            x = { (i&1) == 0 => l; h; };
+            y = { (i&2) == 0 => u; v; };
+            lower = armStreamLaneProduct(x,y,false);
+            upper = armStreamLaneProduct(x,y,true);
+            when lower < lo { lo -> lower; }
+            when upper > hi { hi -> upper; }
+        }
+        true => armStreamLaneBound(op,a,b,lo,hi);
+    }
+    armStreamLaneNode(op,a,b,1,Lane.empty);
+}
+
+armStreamLaneFp(top,op) = {
+    cast = op == 264 or op == 265;
+    single = op == 266;
+    cmp = comparison(op&255);
+    op < 256 or op >= 512 or !cast and !single and !cmp and op != 298 and op != 299 and op != 301 and op != 303 => 0;
+    count = { cast => 1; single => 2; 4; };
+    top < Flow.stack+count*4 => 0;
+    p = top-count*4;
+    a = {
+        cast => armStreamLaneWord(mem[p:le32]);
+        armStreamLaneCombine(mem[p:le32],mem[p+4:le32]);
+    };
+    a == 0 => 0;
+    b = {
+        single or cast => 0;
+        armStreamLaneCombine(mem[p+8:le32],mem[p+12:le32]);
+    };
+    !single and !cast and b == 0 => 0;
+    result = {
+        cast => armStreamLaneCast(a,op-264,0);
+        // Division by an exact power of two has one final rounding,
+        // just like multiplication by its representable reciprocal.
+        // Keep the interval of the scaled value for later guards.
+        op == 303 and mem[b:le32] == 4 and mem[b+4:le32] == 0
+            and mem[b+8:le32] > 0x3ff0_0000 and mem[b+8:le32] <= 0x7fd0_0000
+            and (mem[b+8:le32]&0xfffff) == 0 => {
+            reciprocal = armStreamLaneLiteral(0,0x7fe0_0000-mem[b+8:le32]);
+            reciprocal == 0 => 0;
+            armStreamLaneReal(298,a,reciprocal);
+        }
+        armStreamLaneReal(op,a,b);
+    };
+    result == 0 => 0;
+    mem[Lane.fields:le32] -> mem[Lane.fields:le32]+1;
+    cmp => { mem[p:le32] -> result; p+4; }
+    mem[p:le32] -> result+1;
+    mem[p+4:le32] -> result+2;
+    p+8;
+}
+// Direct fixed arrays have immutable extents. Use one cursor per
+// distinct read and one per write. Reads after a write to the same
+// buffer are rejected. Indexing strictly by i excludes inter-iteration
+// aliasing, even for an in-place transform.
+armStreamLaneCursor(key,value) = {
+    n = mem[Lane.count:le32];
+    n >= 6 => 0;
+    addr = Lane.inputs+n*16;
+    mem[addr:le32] -> key;
+    mem[addr+4:le32] -> (7+n)%10;
+    mem[addr+8:le32] -> 0;
+    mem[addr+12:le32] -> value;
+    mem[Lane.count:le32] -> n+1;
+    size = bufferSize(key);
+    when size < mem[Lane.limit:le32] { mem[Lane.limit:le32] -> size; }
+    addr;
+}
+armStreamLaneInput(op,key,top) = {
+    key >= bufferCount() or isList(key) or automatic(key) or mem[top-4:le32] != mem[Lane.index:le32] => 0;
+    width = stride(key);
+    !(op == 75 and width == 8 or op == 111 and width == 4
+        or op == 108 and width == 1) => 0;
+    getRef [i=mem[Lane.count:le32]] = {
+        i == 0 => {
+            ptr = armStreamLaneCursor(key,0);
+            ptr == 0 => 0;
+            maxValue = { width == 1 => 255; Lane.empty; };
+            p = flowNode(Lane.wordLoad+width/8,key,mem[ptr+4:le32],0,maxValue);
+            mem[ptr+8:le32] -> p;
+            p;
+        }
+        prev = Lane.inputs+(i-1)*16;
+        mem[prev:le32] == key => mem[prev+8:le32];
+        next i-1;
+    };
+    v = getRef;
+    v == 0 => 0;
+    width == 8 => { mem[top-4:le32] -> v+1; mem[top:le32] -> v+2; top+4; }
+    mem[top-4:le32] -> v;
+    top;
+}
+armStreamLaneOutput(op,key,top) = {
+    key >= bufferCount() or isList(key) or automatic(key) => 0;
+    width = stride(key);
+    !(op == 68 and width == 8 or op == 112 and width == 4
+        or op == 118 and width == 1) => 0;
+    first = top-8-4*(width/8);
+    first < Flow.stack or mem[first:le32] != mem[Lane.index:le32] => 0;
+    value = {
+        width == 8 => armStreamLaneCombine(mem[first+4:le32],mem[first+8:le32]);
+        armStreamLaneWord(mem[first+4:le32]);
+    };
+    value == 0 or armStreamLaneCursor(key,value) == 0 => 0;
+    mem[Lane.stores:le32] -> mem[Lane.stores:le32]+1;
+    first;
+}
+armStreamLaneExpect(test,yes:bool) = {
+    test == 0 => false;
+    bit = armStreamLaneWord(test);
+    bit == 0 => false;
+    mem[bit:le32] == 1 => (mem[bit+12:le32] != 0) == yes;
+    failIf = {
+        yes => armStreamLaneOp(bit,flowLiteral(0),1);
+        bit;
+    };
+    prior = mem[Lane.invalidLane:le32];
+    value = { prior == 0 => failIf; armStreamLaneOp(prior,failIf,124); };
+    mem[Lane.invalidLane:le32] -> value;
+    value != 0;
+}
+armStreamLaneValue(op,arg,top) = {
+    top+8 > Flow.slots => 0;
+    op == 149 => armStreamLaneFp(top,arg);
+    op == 103 or op == 105 => {
+        x = { op == 103 => armStreamLaneGet(arg); flowLiteral(arg); };
+        x == 0 => 0;
+        mem[top:le32] -> x;
+        top+4;
+    }
+    op == 86 => {
+        arg >= bufferCount() or isList(arg) or automatic(arg) => 0;
+        v = flowLiteral(bufferBase(arg));
+        v == 0 => 0;
+        mem[top:le32] -> v; top+4;
+    }
+    top <= Flow.stack => 0;
+    right = mem[top-4:le32];
+    op == 72 or op == 126 => {
+        !armStreamLaneExpect(right,false) => 0;
+        top-4;
+    }
+    op == 122 => {
+        width = (arg>>8)*4;
+        slice = (arg&255)*4;
+        slice >= width or top < Flow.stack+width => 0;
+        mem[top-width:le32] -> mem[top-width+slice:le32];
+        top-width+4;
+    }
+    op == 47 and arg == 0 and top >= Flow.stack+8 => {
+        a = armStreamLaneWord(mem[top-8:le32]); b = armStreamLaneWord(right);
+        a == 0 or b == 0 or mem[a:le32] != 1 or mem[b:le32] != 1 or mem[b+12:le32] == 0 => 0;
+        v = flowLiteral(mem[a+12:le32]/mem[b+12:le32]);
+        v == 0 => 0;
+        mem[top-8:le32] -> v; top-4;
+    }
+    op == 111 and (arg == 32 or arg == 288) or op == 75 and right != mem[Lane.index:le32]
+        or op == 68 and top >= Flow.stack+12 and mem[top-12:le32] != mem[Lane.index:le32] =>
+            armStreamCellAccess(op,arg,top);
+    op == 75 or op == 111 or op == 108 => armStreamLaneInput(op,arg,top);
+    op == 68 or op == 112 or op == 118 => armStreamLaneOutput(op,arg,top);
+    op == 100 => top-4;
+    op == 115 => {
+        frame = mem[LaneCells.frame:le32];
+        frame != 0 => {
+            arg == 0 or arg > (operand(frame)&255) => 0;
+            mem[LaneCells.slots+4*arg:le32] -> right;
+            top-4;
+        }
+        arg > 127 or !flowSet(arg,right) => 0;
+        when arg < mem[Flow.index:le32] {
+            prior = mem[Lane.accumulator:le32];
+            end = mem[Lane.last:le32];
+            low = { prior == 0 or arg < prior => arg; prior; };
+            high = { arg > end => arg; end; };
+            high-low > 1 => 0;
+            mem[Lane.accumulator:le32] -> low;
+            mem[Lane.last:le32] -> high;
+        }
+        top-4;
+    }
+    op == 97 or op == 130 => {
+        value = armStreamLaneSteps(right,op,arg);
+        value == 0 => 0;
+        mem[top-4:le32] -> value;
+        top;
+    }
+    top < Flow.stack+8 or arg != 0 => 0;
+    node = armStreamLaneOp(mem[top-8:le32],right,op);
+    node == 0 => 0;
+    mem[top-8:le32] -> node;
+    top-4;
+}
+// Inner loops with a variable trip count may be traced twice under an
+// explicit check for a count of two. Static trip counts fall out of constant folding.
+// A branch past a return is the successful continuation of a checked call.
+armStreamLaneTrace(first,end) [p=first,top=Flow.stack,fuel=3072,resume=0,base=Flow.stack] = {
+    frame = mem[LaneCells.frame:le32];
+    p == end and frame == 0 => top == Flow.stack;
+    fuel == 0 or frame == 0 and (p < first or p > end)
+        or frame != 0 and (p <= frame or p >= first) => false;
+    op = opcode(p); arg = operand(p);
+    op == 99 => {
+        frame != 0 or arg >= first or arg < 10 => false;
+        args = armStreamCellCall(arg,top);
+        args == 0 => false;
+        next arg+5,args,fuel-1,p+5,args;
+    }
+    op == 82 => {
+        frame == 0 or arg != operand(frame)>>8 or top != base+4+4*(arg>>8) => false;
+        mem[LaneCells.frame:le32] -> 0;
+        next resume,top,fuel-1,0,Flow.stack;
+    }
+    op == 74 => next arg&0x7fff_ffff,top,fuel-1,resume,base;
+    op == 65 => {
+        slotNo = arg&255;
+        frame != 0 or slotNo <= mem[Flow.index:le32] or slotNo > 127 or arg>>8 != 1 => false;
+        v = armStreamLaneOp(armStreamLaneGet(slotNo),flowLiteral(1),43);
+        !flowSet(slotNo,v) => false;
+        next p+5,top,fuel-1,resume,base;
+    }
+    op == 90 => {
+        dest = arg&0x7fff_ffff;
+        top <= base or dest <= p or dest > end => false;
+        x = armStreamLaneWord(mem[top-4:le32]);
+        x == 0 => false;
+        mem[x:le32] == 1 => {
+            edge = { mem[x+12:le32] == 0 => dest; p+5; };
+            next edge,top-4,fuel-1,resume,base;
+        }
+        frame == 0 and p >= first+15 and dest >= p+15 and scanOp(dest-5,0,74,p-15)
+                and opcode(p-15) == 103 and opcode(p-10) == 103 and scanOp(p-5,0,60,0)
+                and scanOp(dest-10,0,65,256+operand(p-15)) => {
+            i = armStreamLaneGet(operand(p-15));
+            i == 0 or mem[i:le32] != 1 or mem[i+12:le32] > 2 => false;
+            n = armStreamLaneGet(operand(p-10));
+            !armStreamLaneExpect(armStreamLaneOp(n,flowLiteral(2),1),true) => false;
+            edge = { mem[i+12:le32] == 2 => dest; p+5; };
+            next edge,top-4,fuel-1,resume,base;
+        }
+        stop = opcode(dest-5);
+        more = dest == p+15 and scanOp(p,1,105,1) and stop == 74;
+        yes = (stop != 82 or frame != 0 and dest > p+25) and stop != 120 and !more;
+        !armStreamLaneExpect(x,yes) => false;
+        edge = { yes => p+5; dest; };
+        next edge,top-4,fuel-1,resume,base;
+    }
+    // Keep a literal pair together when the next operation consumes
+    // a complete f64. Polynomial evaluations can otherwise use three
+    // descriptors per coefficient, even though neither word escapes.
+    when op == 105 and p+10 < end and opcode(p+5) == 105 and opcode(p+10) == 149 {
+        math = operand(p+10);
+        when math >= 256 and math != 264 and math != 265 {
+            top+8 > Flow.slots => false;
+            pair = armStreamLaneLiteral(arg,operand(p+5));
+            pair == 0 => false;
+            mem[top:le32] -> pair+1; mem[top+4:le32] -> pair+2;
+            true => next p+10,top+8,fuel-1,resume,base;
+        }
+    }
+    // A literal or local f64 store can also be emitted as two word
+    // stores. Accept only adjacent halves with the same fixed index.
+    op == 112 and arg < bufferCount() and stride(arg) == 8 => {
+        top < base+8 or top+4 > Flow.slots or p+15 >= end
+            or frame != 0 and p+15 >= first or opcode(p+5) != 105
+            or !scanOp(p,3,112,arg+256) => false;
+        idx = armStreamLaneWord(mem[top-8:le32]);
+        idx == 0 or mem[idx:le32] != 1 or mem[idx+12:le32] != operand(p+5) => false;
+        high = {
+            opcode(p+10) == 105 => flowLiteral(operand(p+10));
+            opcode(p+10) == 103 => armStreamLaneGet(operand(p+10));
+            0;
+        };
+        high == 0 => false;
+        mem[top:le32] -> high;
+        armStreamCellAccess(68,arg,top+4) == 0 => false;
+        next p+20,top-8,fuel-1,resume,base;
+    }
+    t = armStreamLaneValue(op,arg,top);
+    t < base => false;
+    next p+5,t,fuel-1,resume,base;
+}
+// A wrapping sum of the same word with different bits toggled has a
+// constant contribution wherever exactly half of the terms flip a bit.
+// Check every such bit independently. The masks need not be disjoint.
+armStreamLaneHalfSet(root,input,bits,half) [p=root,left=bits,count=0] = {
+    left == 0 => true;
+    bit = left&(0-%left);
+    when p == input {
+        count != half => false;
+        true => next root,left^bit,0;
+    }
+    rhs = mem[p+8:le32];
+    add = mem[rhs:le32] == 606 and mem[mem[rhs+8:le32]:le32] == 1
+        and (mem[mem[rhs+8:le32]+12:le32]&bit) != 0;
+    value = { add => count+1; count; };
+    next mem[p+4:le32],left,value;
+}
+armStreamLaneBalanced(root,input) [p=root,x=0,n=0,all=0xffff_ffff,any=0] = {
+    when p == input {
+        n < 2 => 0;
+        bits = all^any;
+        bits != 0 and ((n&1) != 0 or !armStreamLaneHalfSet(root,input,bits,n>>1)) => 0;
+        common = { all == 0 => x; armStreamLaneOp(x,flowLiteral(all),94); };
+        word = { bits == 0 => common; armStreamLaneOp(common,flowLiteral(bits^0xffff_ffff),38); };
+        product = {
+            (n&(n-1)) == 0 => armStreamLaneOp(word,flowLiteral(armBitIndex(n)),5);
+            armStreamLaneOp(word,flowLiteral(n),42);
+        };
+        bias = bits*%(n>>1);
+        bias == 0 => product;
+        true => armStreamLaneOp(product,flowLiteral(bias),43);
+    }
+    p == 0 or (p&3) != 0 or mem[p:le32] != 555 => 0;
+    rhs = mem[p+8:le32];
+    literal = mem[rhs:le32] == 606 and mem[mem[rhs+8:le32]:le32] == 1;
+    base = { literal => mem[rhs+4:le32]; rhs; };
+    n != 0 and base != x => 0;
+    mask = { literal => mem[mem[rhs+8:le32]+12:le32]; 0; };
+    next mem[p+4:le32],base,n+1,all&mask,any|mask;
+}
+
+// Split a left-associated chain of wrapping additions from its initial
+// scalar. Any other live use of the accumulator is rejected by liveness.
+armStreamLaneReduce(root,input) [p=root,sum=0] = {
+    p == input => sum;
+    p == 0 or (p&3) != 0 or mem[p:le32] != 555 => 0;
+    rhs = mem[p+8:le32];
+    value = { sum == 0 => rhs; armStreamLaneOp(sum,rhs,43); };
+    value == 0 => 0;
+    next mem[p+4:le32],value;
+}
+
+// Keep the accumulator in D30. The graph computes only independent
+// operands. Replay all scalar operations in source order, even when an
+// iteration contributes multiple roots. No reassociation or FMA.
+armStreamLaneTerms(first,low,high) [p=first,n=0] = {
+    op = mem[p:le32];
+    a = mem[p+4:le32]; b = mem[p+8:le32];
+    op == Lane.join => {
+        n == 0 or a != low or b != high => false;
+        mem[Lane.ordered:le32] -> n;
+        true;
+    }
+    n >= 6 or op != 299 and op != 301 and op != 298 and op != 303 => false;
+    inst = {
+        op == 299 => 0x1e60_2bde;
+        op == 301 => 0x1e60_3bde;
+        op == 298 => 0x1e60_0bde;
+        0x1e60_1bde;
+    };
+    termAddr = Lane.terms+8*n;
+    mem[termAddr:le32] -> b;
+    mem[termAddr+4:le32] -> inst;
+    next a,n+1;
+}
+armStreamLaneOrdered(addr) = {
+    low = mem[addr+4:le32]; high = mem[addr+16:le32];
+    (low&3) != 1 or high != low+1 or mem[addr+12:le32] == 0 => false;
+    armStreamLaneTerms(low-1,mem[addr:le32],mem[addr+12:le32]);
+}
+armStreamLaneAccumulate() = {
+    n = mem[Lane.ordered:le32];
+    each lane < 4 {
+        each i < n {
+            termAddr = Lane.terms+8*(n-1-i);
+            value = mem[termAddr:le32];
+            inst = mem[termAddr+4:le32];
+            reg = mem[value+20+8*(lane>>1):le32];
+            when (lane&1) == 0 { do word32(inst+reg*65536); }
+            when (lane&1) != 0 {
+                do word32(0x5e18_041f+reg*32);
+                do word32(inst+31*65536);
+            }
+        }
+    }
+    0;
+}
+armStreamLaneFlush(acc) = {
+    // Canonical arithmetic NaN only on a nonempty committed prefix.
+    do word32(0x1e7e_23c0); do word32(0x5400_0087);
+    do word32(0x1e27_03fe); do word32(0x52af_ff00); do word32(0x4e0c_1c1e);
+    do word32(0x1e26_03c0); do armLocal(115,acc,0);
+    do word32(0x0e0c_3fc0); armLocal(115,acc+1,0);
+}
+
+// Count the low bits of the induction variable that can affect either
+// the answer or a path predicate. Addition, subtraction, multiplication
+// and bitwise operations preserve congruence modulo 2^k. All floating
+// operations and comparisons require the full input. An array read has
+// no such guarantee. This is a proof over the graph, never sampling.
+armStreamLaneNeed(node,n) = {
+    when node != 0 and n > mem[node+20:le32] { mem[node+20:le32] -> n; }
+    0;
+}
+armStreamLanePeriod(sum,invalidLane) = {
+    mem[Lane.count:le32] != 0 or mem[Lane.ordered:le32] != 0 => 32;
+    do armStreamLaneNeed(sum,32);
+    do armStreamLaneNeed(invalidLane,32);
+    n = (mem[Flow.cursor:le32]-Flow.nodes)>>5;
+    each i < n {
+        p = Flow.nodes+(n-i-1)*32;
+        op = mem[p:le32]; wanted = mem[p+20:le32];
+        when wanted != 0 and op > 4 {
+            a = mem[p+4:le32]; b = mem[p+8:le32];
+            depth = {
+                op >= 932 => { wanted+op-932 > 32 => 32; wanted+op-932; }
+                op >= 900 => { wanted < op-900 => 0; wanted-(op-900); }
+                op == 550 => {
+                    m = { mem[a+16:le32] < mem[b+16:le32] => mem[a+16:le32]; mem[b+16:le32]; };
+                    k [w=m,j=0] = { w == 0 => j; next w>>1,j+1; };
+                    k < wanted => k;
+                    wanted;
+                }
+                op == 554 or op == 555 or op == 557 or op == 606 or op == 636 => wanted;
+                32;
+            };
+            do armStreamLaneNeed(a,depth);
+            do armStreamLaneNeed(b,depth);
+        }
+    }
+    bits = mem[mem[Lane.index:le32]+20:le32];
+    bits < 2 => 2;
+    bits;
+}
+// Run one complete period and then the residual prefix. W7 counts
+// periods, W8 is the uncommitted suffix. If the speculative path fails
+// before a complete period, no result has been multiplied yet.
+armStreamLaneOpenPeriod(bits) = {
+    do word32(0x5300_7ca7+bits*65536);
+    do word32(0x5280_0008);
+    skip = position(); do word32(0);
+    do armLiteral(6,1<<bits);
+    do word32(0x4b06_00a8);
+    do word32(0x2a06_03e5);
+    image32(skip,0x3400_0007+(position()-skip)*8);
+}
+armStreamLaneClosePeriod(bits,batch) = {
+    skip = position(); do word32(0);
+    do word32(0x4e04_0cff);
+    do word32(0x4ebf_9fde);
+    do word32(0x5300_0105+(bits-1)*1024);
+    do word32(0x5280_0007); do word32(0x5280_0008);
+    do word32(0x7100_10bf);
+    do word32(0x5500_0002-(position()-batch)*8);
+    image32(skip,0x3400_0007+(position()-skip)*8);
+}
+
+// Number the live results backwards. All leaves stay in registers across
+// the back edge. After its last consumer each temporary may be reused.
+armStreamLaneUse(id,at) = {
+    when id != 0 {
+        // Range analysis is over. Count literal references before
+        // choosing which constants should stay in registers.
+        when mem[id:le32] == 1 or mem[id:le32] == 4 {
+            when mem[id+24:le32] == 0 { mem[id+16:le32] -> 0; }
+            mem[id+16:le32] -> mem[id+16:le32]+1;
+        }
+        when mem[id+24:le32] == 0 { mem[id+24:le32] -> at; }
+    }
+    0;
+}
+armStreamLaneWide(op) = op == 4 or op == Lane.join or op == Lane.negative
+    or op == Lane.absolute or op == Lane.doubleLoad
+    or op >= 256 and op < 512 and !comparison(op&255)
+    or op >= Lane.from and op < 900;
+armStreamLaneRelease(id,at) = {
+    id == 0 or mem[id:le32] <= 4 or mem[id+24:le32] != at => 0;
+    (1<<mem[id+20:le32])|(1<<mem[id+28:le32]);
+}
+armStreamLaneRegs(sum,invalidLane) = {
+    stopAt = mem[Flow.cursor:le32];
+    do armStreamLaneUse(sum,stopAt);
+    each i < mem[Lane.ordered:le32] {
+        do armStreamLaneUse(mem[Lane.terms+8*i:le32],stopAt);
+    }
+    each i < mem[Lane.count:le32] {
+        do armStreamLaneUse(mem[Lane.inputs+16*i+12:le32],stopAt);
+    }
+    do armStreamLaneUse(invalidLane,stopAt);
+    n = (stopAt-Flow.nodes)>>5;
+    each i < n {
+        p = stopAt-32-32*i;
+        when mem[p+24:le32] != 0 {
+            op = mem[p:le32];
+            a = mem[p+4:le32];
+            op == 2 and a >= mem[Lane.accumulator:le32] and a <= mem[Lane.last:le32] => false;
+            when op > 4 and op != Lane.wordLoad and op != Lane.doubleLoad {
+                do armStreamLaneUse(a,p);
+                do armStreamLaneUse(mem[p+8:le32],p);
+                when op >= 256 and op < 512 and mem[p+12:le32] == 0 and !comparison(op&255) {
+                    mem[Lane.nan:le32] -> 1;
+                }
+            }
+            when op == 3 { mem[p+20:le32] -> 29; mem[p+28:le32] -> 29; }
+            when op <= 4 and op != 3 {
+                rank = {
+                    op == 2 or mem[p+24:le32] == stopAt => 0;
+                    mem[p+16:le32] > 1 => 1;
+                    2;
+                };
+                mem[p+20:le32] -> rank+32;
+            }
+        }
+    }
+    // Allocate transient values first so the peak live set, not the
+    // number of distinct literals in the body, determines capacity.
+    // A reduction through fixed cells keeps the most recent successful
+    // contribution in V26 for a four-iteration scalar replay.
+    available = { mem[LaneCells.dirty:le32] != 0 => 0x03ff_ffff; 0x07ff_ffff; };
+    free := available;
+    used := 0;
+    each i < n {
+        p = Flow.nodes+32*i;
+        op = mem[p:le32];
+        when mem[p+24:le32] != 0 and op > 4 {
+            free == 0 => false;
+            first = free&(0-%free);
+            rest = free^first;
+            second = { armStreamLaneWide(op) => rest&(0-%rest); first; };
+            second == 0 => false;
+            lo = armBitIndex(first); hi = armBitIndex(second);
+            mem[p+20:le32] -> lo;
+            mem[p+28:le32] -> hi;
+            used -> used|first|second;
+            free -> free&(~(first|second));
+            when op != Lane.wordLoad and op != Lane.doubleLoad {
+                x = armStreamLaneRelease(mem[p+4:le32],p);
+                y = armStreamLaneRelease(mem[p+8:le32],p);
+                free -> free|x|y;
+            }
+        }
+    }
+    pins := available^used;
+    // Invariants and roots of the graph must be pinned. Give reused
+    // constants preference over literals with a single consumer.
+    each rank in 32..35 {
+        each i < n {
+            p = stopAt-32-32*i;
+            when mem[p+24:le32] != 0 and mem[p+20:le32] == rank {
+                bit = pins&(0-%pins);
+                bit == 0 and rank == 32 => false;
+                reg = { bit == 0 => 27; armBitIndex(bit); };
+                mem[p+20:le32] -> reg;
+                mem[p+28:le32] -> reg;
+                pins -> pins^bit;
+            }
+        }
+    }
+    // V27 can supply at most one distinct literal per instruction.
+    each i < n {
+        p = Flow.nodes+32*i;
+        op = mem[p:le32];
+        when mem[p+24:le32] != 0 and op > 4 and op != Lane.wordLoad and op != Lane.doubleLoad {
+            a = mem[p+4:le32]; b = mem[p+8:le32];
+            a != b and b != 0 and mem[a+20:le32] == 27 and mem[b+20:le32] == 27 => false;
+        }
+    }
+    true;
+}
+
+// V0..26 hold live nodes, V27 supplies constants, V28 holds the
+// induction step, V29 the four indices, V30 the reduction and V31 scratch.
+// Each .4S input becomes a low and a high .2D pair for floating math.
+armStreamLaneDouble(dst,lo,hi) = {
+    do armLiteral(0,lo);
+    do word32(0x1e27_0000+dst);
+    do armLiteral(0,hi);
+    do word32(0x4e0c_1c00+dst);
+    word32(0x4e08_0400+dst*33);
+}
+armStreamLaneLeaf(p,op,reg) = {
+    op == 4 => armStreamLaneDouble(reg,mem[p+4:le32],mem[p+8:le32]);
+    op == 3 => 0;
+    when op == 1 { do armLiteral(0,mem[p+12:le32]); }
+    when op == 2 {
+        source = mem[p+4:le32];
+        when source < 256 { do armLocal(103,source,0); }
+        when source >= 256 { do armAddress(0,source-256); do word32(0xb940_0000); }
+    }
+    word32(0x4e04_0c00+reg);
+}
+armStreamLaneCompare(p,op,d,a,b) = {
+    real = op < 512;
+    cmp = op&255;
+    swap = cmp == 60 or cmp == 3;
+    left = { swap => b; a; };
+    right = { swap => a; b; };
+    kindNo = {
+        cmp == 1 or cmp == 2 => { real => 0x4e60_e400; 0x6ea0_8c00; }
+        cmp == 3 or cmp == 4 => { real => 0x6e60_e400; 0x6ea0_3c00; }
+        real => 0x6ee0_e400;
+        0x6ea0_3400;
+    };
+    do word32(kindNo+left*32+right*65536+d);
+    when real {
+        ah = mem[mem[p+4:le32]+28:le32]; bh = mem[mem[p+8:le32]+28:le32];
+        l = { swap => bh; ah; };
+        r = { swap => ah; bh; };
+        do word32(kindNo+l*32+r*65536+31);
+        do word32(0x4e9f_1800+d*33);
+    }
+    when cmp == 2 { do word32(0x6e20_5800+d*33); }
+    word32(0x6f21_0400+d*33);
+}
+armStreamLaneHalf(p,op,d,upper) = {
+    off = 20+8*upper;
+    src = mem[p+4:le32];
+    a = mem[src+off:le32];
+    ref = mem[p+8:le32];
+    b = { ref == 0 => 0; mem[ref+off:le32]; };
+    pair = d+a*32;
+    op == Lane.low => word32(0x4e80_1800+pair+mem[src+28:le32]*65536);
+    op == Lane.high => word32(0x4e80_5800+pair+mem[src+28:le32]*65536);
+    op == Lane.join => word32(0x4e80_3800+upper*16384+pair+b*65536);
+    op == Lane.absolute => word32(0x4ee0_f800+pair);
+    op == Lane.negative => word32(0x6ee0_f800+pair);
+    op >= 932 => word32(0x6f40_0400-(op-932)*65536+pair);
+    op >= 900 => word32(0x4f20_5400+(op-900)*65536+pair);
+    op >= Lane.from => {
+        flag = { op < Lane.from+40 => 0x2000_0000; 0; };
+        scale = (op-Lane.from)%40;
+        do word32(0x0f20_a400+flag+pair+upper*0x4000_0000);
+        scale == 0 => word32(0x4e61_d800+flag+d*33);
+        word32(0x4f80_e400-scale*65536+flag+d*33);
+    }
+    comparison(op&255) => armStreamLaneCompare(p,op,d,a,b);
+    inst = {
+        op == 266 => 0x6ee1_f800;
+        op == 298 => 0x6e60_dc00;
+        op == 299 => 0x4e60_d400;
+        op == 301 => 0x4ee0_d400;
+        op == 303 => 0x6e60_fc00;
+        op == 550 => 0x4e20_1c00;
+        op == 554 => 0x4ea0_9c00;
+        op == 555 => 0x4ea0_8400;
+        op == 557 => 0x6ea0_8400;
+        op == 606 => 0x6e20_1c00;
+        0x4ea0_1c00;
+    };
+    word32(inst+pair+b*65536);
+}
+// Emit a pool in the code image, skipped once before entering the
+// batch. A single PC-relative vector load recovers all four words
+// without touching the stack, base registers, or the input cursors.
+armStreamLanePool(n) = {
+    head = position();
+    each i < n {
+        p = Flow.nodes+32*i;
+        when mem[p+24:le32] != 0 and mem[p+20:le32] == 27 {
+            when head == position() {
+                do word32(0);
+                each j < (((0-%position())&15)>>2) { do word32(0); }
+            }
+            mem[p+16:le32] -> position();
+            when mem[p:le32] == 1 {
+                each j < 4 { do word32(mem[p+12:le32]); }
+            }
+            when mem[p:le32] == 4 {
+                each j < 2 { do word32(mem[p+4:le32]); do word32(mem[p+8:le32]); }
+            }
+        }
+    }
+    when head != position() { do image32(head,0x1400_0000+(position()-head)/4); }
+    0;
+}
+armStreamLaneEmit(p,op,d) = {
+    hi = mem[p+28:le32];
+    op == Lane.wordLoad or op == Lane.doubleLoad => {
+        baseReg = mem[p+8:le32];
+        stride(mem[p+4:le32]) == 1 => {
+            do word32(0xbc40_4400+baseReg*32+d);
+            do word32(0x2f08_a400+d*33);
+            word32(0x2f10_a400+d*33);
+        }
+        do word32(0x3cc1_0400+baseReg*32+d);
+        hi == d => 0;
+        word32(0x3cc1_0400+baseReg*32+hi);
+    }
+    left = mem[p+4:le32]; right = mem[p+8:le32];
+    lit = { mem[left+20:le32] == 27 => left; right; };
+    when lit != 0 and mem[lit+20:le32] == 27 {
+        do word32(0x9d00_001b-(position()-mem[lit+16:le32])*8);
+    }
+    do armStreamLaneHalf(p,op,d,0);
+    hi == d => 0;
+    armStreamLaneHalf(p,op,hi,1);
+}
+armStreamLanePointers() = {
+    each i < mem[Lane.count:le32] {
+        addr = Lane.inputs+16*i;
+        key = mem[addr:le32]; reg = mem[addr+4:le32];
+        width = stride(key);
+        shift = { width == 8 => 3; width == 4 => 2; 0; };
+        do armAddress(reg,bufferBase(key));
+        do word32(0x8b03_0000+shift*1024+reg*33);
+    }
+    0;
+}
+armStreamLaneStores() = {
+    each i < mem[Lane.count:le32] {
+        addr = Lane.inputs+16*i;
+        value = mem[addr+12:le32];
+        when value != 0 {
+            width = stride(mem[addr:le32]);
+            baseReg = mem[addr+4:le32];
+            lo = mem[value+20:le32]; hi = mem[value+28:le32];
+            when width == 1 {
+                do word32(0x0e61_281f+lo*32);
+                do word32(0x0e21_2bff);
+                do word32(0xbc00_441f+baseReg*32);
+            }
+            when width != 1 {
+                do word32(0x3c81_0400+baseReg*32+lo);
+                when width == 8 { do word32(0x3c81_0400+baseReg*32+hi); }
+            }
+        }
+    }
+    0;
+}
+armStreamLaneWrite(at,index,sum,invalidLane,period) = {
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do word32(0x7100_40bf);
+    few = position(); do word32(0);
+    count = mem[Lane.count:le32];
+    when count > 0 { do armCompareLimit(4,mem[Lane.limit:le32]); }
+    outside = position();
+    when count > 0 { do word32(0); }
+    do armStreamCellGuards(false);
+    replay = mem[LaneCells.dirty:le32] != 0;
+    when period < 31 { do armStreamLaneOpenPeriod(period); }
+    acc = mem[Lane.accumulator:le32];
+    ordered = mem[Lane.ordered:le32] != 0;
+    when sum != 0 { do word32(0x4f00_041e); }
+    when ordered {
+        do armLocal(103,acc,0); do word32(0x1e27_001e);
+        do armLocal(103,acc+1,0); do word32(0x4e0c_1c1e);
+    }
+    do armLiteral(0,4); do word32(0x4e04_0c1c);
+    do word32(0x4e04_0c7d); do word32(0x1100_0466); do word32(0x4e0c_1cdd);
+    do word32(0x1100_0866); do word32(0x4e14_1cdd);
+    do word32(0x1100_0c66); do word32(0x4e1c_1cdd);
+    n = (mem[Flow.cursor:le32]-Flow.nodes)>>5;
+    each i < n {
+        p = Flow.nodes+32*i;
+        when mem[p+24:le32] != 0 and mem[p:le32] <= 4 and mem[p+20:le32] != 27 {
+            do armStreamLaneLeaf(p,mem[p:le32],mem[p+20:le32]);
+        }
+    }
+    do armStreamLanePool(n);
+    // Like armStreamFloatBatch, scope default NaN to the call-free
+    // arithmetic region. Moves and bitwise sign changes preserve payloads.
+    defaultNaN = mem[Lane.nan:le32] != 0;
+    when defaultNaN {
+        do word32(0xd53b_4400); do word32(0xb267_0001); do word32(0xd51b_4401);
+        // Cursors use X7, X8, X9, X0, X1, X2 in that order.
+        when count > 3 { do word32(0xf81f_0fe0); }
+    }
+    do armStreamLanePointers();
+    batch = position();
+    each i < n {
+        p = Flow.nodes+32*i;
+        when mem[p+24:le32] != 0 and mem[p:le32] > 4 {
+            do armStreamLaneEmit(p,mem[p:le32],mem[p+20:le32]);
+        }
+    }
+    when invalidLane != 0 {
+        do word32(0x6eb0_a81f+mem[invalidLane+20:le32]*32);
+        do word32(0x1e26_03e6);
+    }
+    failAt = position();
+    when invalidLane != 0 { do word32(0); }
+    do armStreamLaneStores();
+    when ordered { do armStreamLaneAccumulate(); }
+    when replay { do word32(0x4ea0_1c1a+mem[sum+20:le32]*65568); }
+    when sum != 0 { do word32(0x4ea0_87de+mem[sum+20:le32]*65536); }
+    do word32(0x4ebc_87bd);
+    do word32(0x5100_10a5);
+    do word32(0x7100_10bf);
+    do word32(0x5500_0002-(position()-batch)*8);
+    when period < 31 { do armStreamLaneClosePeriod(period,batch); }
+    when invalidLane != 0 {
+        do image32(failAt,0x3500_0006+(position()-failAt)*8);
+        when period < 31 { do word32(0x0b08_00a5); }
+    }
+    when defaultNaN {
+        when count > 3 { do word32(0xf841_07e0); }
+        do word32(0xd51b_4400);
+    }
+    // Fixed writes stay virtual. Roll back one successful batch, even
+    // after folding complete periods. Replaying it restores the precise
+    // cell contents before any scalar tail, failure or cleanup can see
+    // them. If the first guard failed, no rollback is needed.
+    when replay {
+        do word32(0x4b03_0086); do word32(0x6b06_00bf); do word32(0x5400_0060);
+        do word32(0x6eba_87de); do word32(0x1100_10a5);
+    }
+    when ordered and invalidLane != 0 {
+        do word32(0x4b03_0086); do word32(0x6b06_00bf);
+    }
+    untouched = position();
+    when ordered and invalidLane != 0 { do word32(0); }
+    do word32(0x4b05_0083);
+    do armLocal(115,index,3);
+    when sum != 0 {
+        do word32(0x4eb1_bbc0); do word32(0x1e26_0006);
+        do armLocal(103,acc,0);
+        do word32(0x0b06_0000);
+        do armLocal(115,acc,0);
+    }
+    when ordered {
+        do armStreamLaneFlush(acc);
+        when invalidLane != 0 { do image32(untouched,0x5400_0000+(position()-untouched)*8); }
+    }
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(few,0x5400_0003+(position()-few)*8);
+    when count > 0 { do image32(outside,0x5400_0008+(position()-outside)*8); }
+    do armStreamCellGuards(true);
+    setLabel(at,position());
+}
+armStreamLanes(at,index,exit) = {
+    cAbiMode() or index < 2 or index > 125 or at < 15 or exit > here()
+        or exit < at+110 or exit > at+7680 or !scanOp(at,1,103,index-1)
+        or !scanOp(at-5,0,115,index) or opcode(at-10) != 105
+        or !scanOp(at-15,0,115,index-1) or !scanOp(exit-10,0,65,256+index)
+        or !scanOp(exit-5,0,74,at) => false;
+    // Only numerical bodies merit building a speculative graph.
+    hasReal [p=at+20] = {
+        p+15 >= exit => false;
+        opcode(p) == 149 and operand(p) >= 256 => true;
+        next p+5;
+    };
+    !hasReal => false;
+    // A lane plan never builds the scalar transition table. Reuse
+    // its last 4 KiB for a second long expression, up to 384 nodes.
+    mem[Flow.cursor:le32] -> Flow.nodes;
+    mem[Flow.ceiling:le32] -> Flow.work+16384;
+    mem[Flow.index:le32] -> index;
+    mem[Flow.bound:le32] -> index-1;
+    mem[Flow.width:le32] -> 0;
+    mem[Flow.receiver:le32] -> 0;
+    each i < 256*3 { mem[Flow.slots+4*i:le32] -> 0; }
+    mem[LaneCells.start:le32] -> at;
+    mem[LaneCells.end:le32] -> LaneCells.first;
+    mem[LaneCells.frame:le32] -> 0;
+    mem[LaneCells.dirty:le32] -> 0;
+    mem[Lane.index:le32] -> 0;
+    mem[Lane.invalidLane:le32] -> 0;
+    mem[Lane.accumulator:le32] -> 0;
+    mem[Lane.fields:le32] -> 0;
+    mem[Lane.nan:le32] -> 0;
+    mem[Lane.count:le32] -> 0;
+    mem[Lane.stores:le32] -> 0;
+    mem[Lane.last:le32] -> 0;
+    mem[Lane.ordered:le32] -> 0;
+    mem[Lane.limit:le32] -> Lane.empty;
+    cursorNode = flowNode(3,0,0,0,Lane.empty);
+    mem[Lane.index:le32] -> cursorNode;
+    !armStreamLaneTrace(at+20,exit-10) or mem[Lane.fields:le32] < 2 => false;
+    acc = mem[Lane.accumulator:le32];
+    acc == 0 and mem[Lane.stores:le32] == 0 => false;
+    sourceSlot = flowSlot(acc);
+    input = mem[sourceSlot:le32];
+    acc != 0 and input == 0 => false;
+    ordered = mem[Lane.last:le32] != acc;
+    ordered and !armStreamLaneOrdered(sourceSlot) => false;
+    reduce = acc != 0 and !ordered;
+    sum = {
+        reduce => {
+            root = mem[sourceSlot+4:le32];
+            folded = armStreamLaneBalanced(root,input);
+            folded != 0 => folded;
+            armStreamLaneReduce(root,input);
+        }
+        0;
+    };
+    invalidLane = mem[Lane.invalidLane:le32];
+    reduce and sum == 0 or !armStreamCellSafe() => false;
+    period = armStreamLanePeriod(sum,invalidLane);
+    !armStreamLaneRegs(sum,invalidLane) => false;
+    do armStreamLaneWrite(at,index,sum,invalidLane,period);
+    true;
+}

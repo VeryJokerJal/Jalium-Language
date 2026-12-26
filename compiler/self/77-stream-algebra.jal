@@ -1,0 +1,346 @@
+// Recognize the entire read, including both loads for binary64.
+// A displacement cannot depend on a changing accumulator.
+armStreamSliceRead(p,after,index,width,fixed:bool,low,high) = {
+    p+10 > after => false;
+    bias = armStreamSliceBias(p,index);
+    head = armStreamSliceHead(p,index,bias);
+    head == 0 or head >= after or bias != 0 and opcode(bias) == 103
+        and (operand(bias) == low or operand(bias) == high) => false;
+    fixed => head+10 == after and opcode(head+5) == 75 and armStreamFixed(head+5,width)
+        and !automatic(operand(head+5));
+    addr = armStreamSliceAddress(head,after,index,width);
+    addr == 0 => false;
+    width == 4 => addr+5 == after and scanOp(addr,0,111,32);
+    addr+25 == after and armStreamViewWide(addr-5) and operand(addr) == index+1;
+}
+// W3..5 hold first, exclusive end and remaining. Reject a reversed
+// view, a carry or an element beyond the view before the first store.
+armStreamSlicePointer(p,index,ptr,shift,fixed:bool,failAt) = {
+    bias = armStreamSliceBias(p,index);
+    head = { bias == 0 => p; p+10; };
+    when !fixed {
+        end = operand(head+15);
+        do armLocal(103,end,6); do armLocal(103,end+1,ptr);
+        do armCompareLimit(6,capacity());
+        do word32(0x5500_0008-(position()-failAt)*8);
+        do word32(0x6b00_00c6+ptr*65536);
+        do word32(0x5500_0003-(position()-failAt)*8);
+    }
+    stop = {
+        bias == 0 => 4;
+        do armStreamValue(bias,0);
+        do word32(0x2b04_0001);
+        do word32(0x5500_0002-(position()-failAt)*8);
+        do word32(0x0b03_0000);
+        1;
+    };
+    when fixed { do armCompareLimit(stop,bufferSize(operand(head+5))); }
+    when !fixed { do word32(0x6b46_001f+stop*32+shift*1024); }
+    do word32(0x5500_0008-(position()-failAt)*8);
+    k = { bias == 0 => 3; 0; };
+    when fixed { do armAddress(ptr,bufferBase(operand(head+5))); }
+    when !fixed { do word32(0x8b00_0260+ptr*65537); }
+    word32(0x8b00_0000+k*65536+ptr*33+shift*1024);
+}
+// The two streams can be identical or disjoint. Also permit the write
+// cursor to trail the read cursor. No future read then sees a new value.
+// All byte offsets and lengths are below 2^31. A negative difference
+// looks larger than every possible interval in an unsigned comparison.
+armStreamSliceUpdate(factor,op,wide:bool,failAt) = {
+    extra = { wide => 0x400000; 0; };
+    step = { wide => 8; 16; };
+    shift = { wide => 3072; 2048; };
+    do word32(0x4b08_00e9);
+    do word32(0x3400_0069);
+    do word32(0x6b05_013f+shift);
+    do word32(0x5500_0003-(position()-failAt)*8);
+    do armStreamBroadcast(factor,16,wide);
+    do word32(0xaa07_03ea);
+    // Select the canonical quiet NaN only for unordered lanes. Small
+    // row operations do not need floating-control register writes.
+    when wide {
+        do word32(0x1e27_03f1); do word32(0x52af_ff06);
+        do word32(0x4e0c_1cd1); do word32(0x4e08_0631);
+    }
+    when !wide { do word32(0x52af_f806); do word32(0x4e04_0cd1); }
+    do word32(0x7100_00bf+step*1024);
+    short = position(); do word32(0);
+    batch = position();
+    do armStreamLoad(7,0,false); do armStreamLoad(8,4,false);
+    each j < 4 { do word32(0x6e30_dc84+extra+j*33); }
+    opBits = armStreamFloatOp(op)+extra+0x40000;
+    each j < 4 { do word32(opBits+j*65569); }
+    each j < 4 { do word32(0x4e20_e404+extra+j*65569); }
+    each j < 4 { do word32(0x6ee4_1e20+j*65537); }
+    do word32(0x4c9f_2140);
+    do armStreamNext(batch,step);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    done = position(); do word32(0);
+    transfer = { wide => 0xfc00_8400; 0xbc00_4400; };
+    tail = position();
+    do word32(transfer+0x4000e0); do word32(transfer+0x400101);
+    do word32(0x1e30_0821+extra); do word32(fpArmOp(op)+extra+65536);
+    do word32(0x1e20_2000+extra); do word32(0x5400_0047); do word32(0x4eb1_1e20);
+    do word32(transfer+320); do word32(0x7100_04a5);
+    do word32(0x5500_0001-(position()-tail)*8);
+    image32(done,0x3400_0005+(position()-done)*8);
+}
+// Multiply independently. Add one at a time in index order. A NaN
+// continues to propagate until the final scalar store.
+armStreamSliceSum(first,op,wide:bool) = {
+    words = { wide => 2; 1; };
+    extra = { wide => 0x400000; 0; };
+    pair = { wide => 0x6cc1_0000; 0x2cc1_0000; };
+    transfer = { wide => 0xfc40_8400; 0xbc40_4400; };
+    do armStreamFloatInput(first,words,0);
+    opBits = fpArmOp(op)+extra+65536;
+    do word32(0x7100_10bf);
+    short = position(); do word32(0);
+    batch = position();
+    do word32(pair+0x08e1); do word32(pair+0x10e3);
+    do word32(pair+0x4510); do word32(pair+0x4d12);
+    each j < 4 { do word32(0x1e30_0821+extra+j*65569); }
+    each j < 4 { do word32(opBits+j*65536); }
+    do armStreamNext(batch,4);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    done = position(); do word32(0);
+    tail = position();
+    do word32(transfer+225); do word32(transfer+258);
+    do word32(0x1e22_0821+extra); do word32(opBits);
+    do word32(0x7100_04a5);
+    do word32(0x5500_0001-(position()-tail)*8);
+    do image32(done,0x3400_0005+(position()-done)*8);
+    low = operand(first); high = operand(first+5);
+    when wide {
+        place = armStreamFloatHome(low,high);
+        place != 0 => armStreamFloatSave(place,0);
+    }
+    do word32(0x1e26_0000);
+    when wide { do word32(0x0e0c_3c01); }
+    do word32(0x1e20_2000+extra);
+    when wide {
+        do word32(0x5400_0067);
+        do word32(0x2a1f_03e0); do word32(0x52af_ff01);
+        do armLocal(115,high,1);
+    }
+    when !wide { do word32(0x5400_0047); do word32(0x52af_f800); }
+    armLocal(115,low,0);
+}
+// y[i] = y[i] +/- k*x[i] and s = s +/- x[i]*y[i]. Require the
+// same view or fixed-buffer convention throughout a loop. Nothing
+// can enter the body independently or observe a partial result.
+armStreamSlices(at,index,first,last) = {
+    index >= 128 or last-first < 35 => false;
+    update = opcode(last) == 68;
+    !update and opcode(last) != 115 => false;
+    plus = { !update and opcode(last-5) == 115 => last-10; last-5; };
+    mul = plus-5;
+    wide = operand(plus) >= 256;
+    tag = { wide => 256; 0; };
+    width = { wide => 8; 4; };
+    !scanOp(mul,0,149,tag+42) or !scanOp(plus,0,149,tag+43) and !scanOp(plus,0,149,tag+45) => false;
+    low = { update => 0; operand(first); };
+    high = { update or !wide => 0; operand(first+5); };
+    !update and (opcode(first) != 103 or low == 0 or low > 128 or low-%(index-1) < 3
+        or operand(last) != low or wide and (opcode(first+5) != 103 or low == high
+        or high == 0 or high > 128 or high-%(index-1) < 3 or !scanOp(last-5,0,115,high))
+        or !wide and plus != last-5) => false;
+    fixed = { update => operand(last) < 32; opcode(mul-5) == 75; };
+    bytes = { wide => 10; 5; };
+    lhs = {
+        !update => first+bytes;
+        head = armStreamSliceHead(first,index,armStreamSliceBias(first,index));
+        head == 0 => 0;
+        fixed => head+5;
+        operand(last) != 288+tag => 0;
+        armStreamSliceAddress(head,mul,index,width);
+    };
+    lhs == 0 or lhs+10 > mul => false;
+    span = { fixed => 10; wide => 100; 80; };
+    mid = { armStreamSliceBias(lhs,index) == 0 => lhs+span; lhs+10+span; };
+    mid+10 > mul or !armStreamSliceRead(lhs,mid,index,width,fixed,low,high) => false;
+    when update {
+        // The input of the add or subtract must be the old destination.
+        tail = { fixed or !wide => 5; 25; };
+        mid-lhs != lhs-first+tail or fixed and operand(mid-5) != operand(last) => false;
+        each i < (lhs-first)/5 {
+            !scanOp(lhs,i,opcode(first+5*i),operand(first+5*i)) => false;
+        }
+    }
+    rhs = {
+        !update => mid;
+        mid+bytes+10 > mul => 0;
+        armStreamSliceRead(mid+bytes,mul,index,width,fixed,0,0) => mid+bytes;
+        mid;
+    };
+    rhs == 0 => false;
+    factor = { update and rhs == mid => mul-bytes; mid; };
+    after = { update and rhs == mid => factor; mul; };
+    !armStreamSliceRead(rhs,after,index,width,fixed,low,high) => false;
+    when update {
+        each i < bytes/5 {
+            !armStreamScalar(factor+i*5,index) or scanOp(factor,i,103,index+1) => false;
+        }
+    }
+    each j in 1..(last+15-at)/5 { mem[labelBase()+4+at+j*5] == 1 => false; }
+    shift = { wide => 3; 2; };
+    op = operand(plus)&255;
+    do word32(0x1400_0002);
+    failAt = position(); do word32(0);
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    do word32(0x5500_0009-(position()-failAt)*8);
+    do armStreamSlicePointer(lhs,index,7,shift,fixed,failAt);
+    do armStreamSlicePointer(rhs,index,8,shift,fixed,failAt);
+    when update { do armStreamSliceUpdate(factor,op,wide,failAt); }
+    when !update { do armStreamSliceSum(first,op,wide); }
+    // Leave the final view temporary and loop index exactly as a
+    // complete scalar iteration would, even for an exact vector length.
+    when !fixed and !armPinDead(last+15,index+1) {
+        when wide { do word32(0x4b13_0101); do word32(0x5100_2021); }
+        when !wide {
+            bias = armStreamSliceBias(rhs,index);
+            do word32(0x5100_0481);
+            when bias != 0 { do armStreamValue(bias,0); do word32(0x0b00_0021); }
+        }
+        do armLocal(115,index+1,1);
+    }
+    do armLocal(115,index,4);
+    do image32(failAt,0x1400_0000+(position()-failAt)/4);
+    do setLabel(at,position());
+    true;
+}
+// Search for the first nonzero byte or word. Require an immediate
+// return of the induction variable. A general conditional body might
+// write the next element or visit every lane of a dense array.
+armStreamNonzero(at,index,first,last) = {
+    last < first+30 or index >= 128 or !scanOp(first,0,103,index) => false;
+    fixed = opcode(first+5) != 115;
+    bytes = { fixed => opcode(first+5) == 108; scanOp(first,6,4,0); };
+    width = { bytes => 1; 4; };
+    op = { bytes => 108; 111; };
+    load = {
+        fixed => {
+            opcode(first+5) == op and memoryOwner(first+5) and !automatic(operand(first+5)) => first+5;
+            0;
+        }
+        p = armStreamSliceAddress(first,last,index,width);
+        p == 0 or !scanOp(p,0,op,32) => 0;
+        p;
+    };
+    load == 0 or load+25 != last or !scanOp(load,1,105,0) or !scanOp(load,2,2,0)
+        or !scanOp(load,3,90,last+5) or !scanOp(load,4,103,index) => false;
+    each i in 1..(last+5-at)/5 { mem[labelBase()+4+at+5*i] == 1 => false; }
+    group = 16/width;
+    shift = { bytes => 0; 2; };
+    do word32(0x1400_0002);
+    failAt = position(); do word32(0);
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    do word32(0x5500_0009-(position()-failAt)*8);
+    do word32(0x7100_00bf+group*1024);
+    do word32(0x5500_0003-(position()-failAt)*8);
+    do armStreamSlicePointer(first,index,7,shift,fixed,failAt);
+    // Load only complete 16-byte groups. The scalar tail is also the
+    // fallback for invalid ranges, where an early hit can precede a trap.
+    do word32(0x5100_00a5+(group-1)*1024);
+    again = position();
+    do word32(0xa8c1_04e0); do word32(0xaa01_0002);
+    hit = position(); do word32(0);
+    do word32(0x1100_0063+group*1024);
+    do word32(0x7100_00a5+group*1024);
+    do word32(0x5500_0008-(position()-again)*8);
+    when !bytes {
+        // Select the first nonzero half, then its low or high word.
+        do word32(0x1400_0006);
+        do image32(hit,0xb500_0002+(position()-hit)*8);
+        do word32(0xb500_0060);
+        do word32(0x1100_0863);
+        do word32(0x2a01_03e0);
+        do word32(0x7100_001f);
+        do word32(0x1a83_1463);
+    }
+    when bytes { do image32(hit,0xb500_0002+(position()-hit)*8); }
+    when !fixed and !armPinDead(last+15,index+1) {
+        do word32(0x5100_0461);
+        do armLocal(115,index+1,1);
+    }
+    do armLocal(115,index,3);
+    do image32(failAt,0x1400_0000+(position()-failAt)/4);
+    do setLabel(at,position());
+    true;
+}
+
+// Scan for the first match or mismatch with an invariant scalar. The
+// original loop resolves the first candidate in the selected block.
+// No stores, calls or other observable actions may precede the return.
+armStreamFind(at,index,first,last) = {
+    last < first+30 or index >= 128 or !scanOp(first,0,103,index)
+        or !scanOp(at,3,90,last+15) or !scanOp(last,2,74,at) => false;
+    load = last-25;
+    testOp = opcode(load+10);
+    testOp != 1 and testOp != 2 or !scanOp(load,3,90,last+5)
+        or opcode(last-5) != 103 and opcode(last-5) != 105
+        or !armStreamScalar(load+5,index) => false;
+    fixed = opcode(first+5) != 115;
+    packed = load == first+15;
+    bytes = opcode(load) == 108;
+    width = { bytes => 1; 4; };
+    shift = { bytes => 0; 2; };
+    owner = operand(load);
+    when fixed {
+        when packed {
+            !scanOp(first,1,105,2) or !scanOp(first,2,5,0) or opcode(load) != 111
+                or !armStreamFixed(load,1) => false;
+        }
+        !packed and (load != first+5 or !memoryOwner(load)) or automatic(owner) => false;
+    }
+    when !fixed {
+        armStreamSliceAddress(first,last,index,width) != load or owner != 32
+            or !bytes and opcode(load) != 111 or scanOp(load,1,103,index+1) => false;
+    }
+    each i in 1..(last+5-at)/5 { following(at+5*(i-1)) == 0 => false; }
+    group = 128/width;
+    do word32(0x1400_0002);
+    back = position(); do word32(0);
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    do word32(0x5500_0009-(position()-back)*8);
+    do word32(0x7100_00bf+group*1024);
+    do word32(0x5500_0003-(position()-back)*8);
+    when fixed {
+        limit = { packed => bufferSize(owner)>>2; bufferSize(owner); };
+        do armCompareLimit(4,limit);
+        do word32(0x5500_0008-(position()-back)*8);
+        do armAddress(7,bufferBase(owner));
+        do word32(0x8b03_00e7+shift*1024);
+    }
+    when !fixed { do armStreamSlicePointer(first,index,7,shift,false,back); }
+    do armStreamValue(load+5,0);
+    when bytes {
+        do word32(0x7103_fc1f);
+        do word32(0x5500_0008-(position()-back)*8);
+        do word32(0x4e01_0c10);
+    }
+    when !bytes { do word32(0x4e04_0c10); }
+    do word32(0x5100_00a5+(group-1)*1024);
+    test = { testOp == 2 => 0x6e30_1c00; bytes => 0x6e30_8c00; 0x6eb0_8c00; };
+    loop = position();
+    do armStreamLoad(7,0,false); do armStreamLoad(7,4,false);
+    each i < 8 { do word32(test+i*33); }
+    each i < 4 { do word32(0x4ea4_1c00+i*65569); }
+    do word32(0x4ea2_1c00); do word32(0x4ea3_1c21);
+    do word32(0x4ea1_1c00); do word32(0x6e30_a800);
+    do word32(0x1e26_0000); do word32(0x3500_0080);
+    do word32(0x1100_0063+group*1024);
+    do word32(0x7100_00a5+group*1024);
+    do word32(0x5500_0008-(position()-loop)*8);
+    when !fixed and !armPinDead(last+15,index+1) {
+        do word32(0x5100_0461);
+        do armLocal(115,index+1,1);
+    }
+    do armLocal(115,index,3);
+    do image32(back,0x1400_0000+(position()-back)/4);
+    do setLabel(at,position());
+    true;
+}

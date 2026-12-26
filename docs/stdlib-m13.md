@@ -2,7 +2,9 @@
 
 在[原生互调模式](interop.md#构建边界与测试)下，网络连接由宿主负责。要直接在 Jalium 中监听端口，请使用[库存服务的构建和运行方式](network.md)。
 
-[核心包](../stdlib/Std.jalpkg)共 22 个模块，176,608 字节。[索引](../stdlib/Std.index.json)列出 595 个公开函数声明，包含[按单字节切分](stdlib.md#文本与存储)的 `Text.splitByteInto`。安装时使用 M13 编译器和对应的运行宿主。沿用 Std2 格式，工程级 `use Std.Net.Http;` 只引入模块短名 `Http`。可选 UI 包包含核心包和另外三个 UI 模块。
+当前[核心包](../stdlib/Std.jalpkg)包含 27 个公共模块和 2 个内部模块，含[多项式求根、实数与复数方程组和素数统计](numerics.md)。函数声明、包长和摘要以[索引](../stdlib/Std.index.json)为准。使用带有位计数、浮点开方、绝对值和有限性判断的配套编译器。工程级 `use Std.Net.Http;` 只引入模块短名 `Http`。可选的界面模块见[当前标准库](stdlib.md)。
+
+下文的 M13 发行验收记录使用当时的 Std2 包，含 22 个模块、595 个公开函数声明，共 176,608 字节。
 
 ## 运行 HTTP 服务
 

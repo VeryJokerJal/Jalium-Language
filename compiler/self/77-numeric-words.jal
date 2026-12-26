@@ -1,0 +1,293 @@
+// Plan a stack expression over two word arrays, invariant words and a
+// single index. V0..7 retain the inputs for repeated references, V16..19
+// hold partial sums, V20..27 are two results and V28..31 are broadcasts.
+// The stack packs register numbers in five-bit slots, top at the low end.
+// Keep a byte offset (in IR instructions, plus one) per broadcast. The
+// enclosing window bounds the entire loop to at most 152 instructions.
+armStreamWordSlot(start,at,slots) [k=0] = {
+    k == 4 => 4;
+    offset = (slots>>(k*8))&255;
+    offset == 0 => k;
+    prior = start+(offset-1)*5;
+    opcode(prior) == opcode(at) and operand(prior) == operand(at) => k;
+    next k+1;
+}
+armStreamWordUnary(op,arg,src,dst,add:bool) = {
+    op == 5 or op == 6 => {
+        shift = arg & 31;
+        add => word32(0x6f40_1400-(shift<<16)+src*32+dst);
+        code = { op == 5 or shift == 0 => 0x4f20_5400+(shift<<16); 0x6f40_0400-(shift<<16); };
+        word32(code+src*32+dst);
+    }
+    op == 94 => word32(0x6e20_5800+src*32+dst);
+    arg == 13 => {
+        // Keep the addend alive through CNT and the first pairwise sum.
+        scratch = { add => dst+4; dst; };
+        do word32(0x4e20_5800+src*32+scratch);
+        do word32(0x6e20_2800+scratch*33);
+        opCode = { add => 0x6e60_6800; 0x6e60_2800; };
+        word32(opCode+scratch*32+dst);
+    }
+    arg == 12 => {
+        do word32(0x6e60_5800+src*32+dst);
+        do word32(0x6e20_0800+dst*33);
+        word32(0x6ea0_4800+dst*33);
+    }
+    word32(0x6ea0_4800+src*32+dst);
+}
+// Phase zero proves the whole expression before either code generation
+// phase can emit anything. The second phase hoists pointers and constants.
+armStreamWordPlan(start,end,index,state,temp,src,phase)
+    [p=start,depth=0,stack=0,other=32,limit=bufferSize(src),slots=0,special=false] = {
+    p == end => {
+        !special or depth != 1 or stack != 20 and (state == 0 or stack != 16) => 0;
+        when phase == 2 and state != 0 and stack == 20 {
+            each j < 4 { do word32(0x4eb4_8610+j*65569); }
+        }
+        limit;
+    }
+    p > end => 0;
+    op = opcode(p); arg = operand(p);
+    top = stack&31;
+    local = temp != 0 and op == 103 and arg == temp;
+    local or op == 103 and arg == index => {
+        depth >= 3 or !local and (p+10 > end or opcode(p+5) != 111 or !memoryOwner(p+5)) => 0;
+        key = { local => src; operand(p+5); };
+        key != src and other != 32 and key != other => 0;
+        when key != src and other == 32 {
+            when phase == 1 { do armStreamPointer(8,key); }
+            when phase == 2 { do armStreamLoad(8,4,false); }
+        }
+        second = { key == src => other; key; };
+        reg = { key == src => 0; 4; };
+        nextPos = { local => p+5; p+10; };
+        size = { bufferSize(key) < limit => bufferSize(key); limit; };
+        next nextPos,depth+1,(stack<<5)|reg,second,size,slots,special;
+    }
+    immediate = op == 105 and p+10 <= end and operand(p+5) == 0;
+    tag = { immediate => opcode(p+5); op; };
+    op == 149 or immediate and (tag == 5 or tag == 6 or tag == 94 and arg == 0xffff_ffff) => {
+        depth == 0 or depth > 2 or op == 149 and (arg < 11 or arg > 13) => 0;
+        nextPos = { op == 149 => p+5; p+10; };
+        // USRA and UADALP can update either the previous temporary
+        // or the loop sum. Only absorb an unchecked wrapping addition.
+        extra = depth == 2 and (stack>>5) == 20 and nextPos < end and scanOp(nextPos,0,43,0);
+        final = depth == 1 and state != 0 and nextPos == end;
+        add = (extra or final) and (tag == 6 and (arg&31) != 0 or tag == 149 and arg == 13);
+        dst = { add => 12+4*depth; 16+4*depth; };
+        when phase == 2 {
+            each j < 4 {
+                reg = { top < 28 => top+j; top; };
+                do armStreamWordUnary(tag,arg,reg,dst+j,add);
+            }
+        }
+        add and extra => next nextPos+5,1,20,other,limit,slots,true;
+        next nextPos,depth,(stack&0xffff_ffe0)|dst,other,limit,slots,true;
+    }
+    armStreamScalar(p,index) => {
+        depth >= 3 or op == 103 and arg == state => 0;
+        k = armStreamWordSlot(start,p,slots);
+        k >= 4 => 0;
+        fresh = (slots>>(k*8)) == 0;
+        when fresh and phase == 1 { do armStreamBroadcast(p,28+k,false); }
+        added = { fresh => slots|(((p-start)/5+1)<<(k*8)); slots; };
+        next p+5,depth+1,(stack<<5)|(28+k),other,limit,added,special;
+    }
+    depth < 2 or !memoryWord(op) or arg != 0 => 0;
+    dst = 12+4*depth;
+    lhs = (stack>>5)&31;
+    fuse = depth == 3 and op == 42 and (stack>>10) == 20 and p+10 <= end and scanOp(p,1,43,0);
+    total = depth == 2 and op == 42 and state != 0 and p+5 == end;
+    when phase == 2 {
+        bits = { fuse or total => 0x4ea0_9400; armPinRowMath(op); };
+        into = { fuse => 20; total => 16; dst; };
+        each j < 4 {
+            a = { lhs < 28 => lhs+j; lhs; };
+            b = { top < 28 => top+j; top; };
+            do word32(bits+(b<<16)+a*32+into+j);
+        }
+    }
+    total => next p+5,1,16,other,limit,slots,special;
+    fuse => next p+10,1,20,other,limit,slots,special;
+    next p+5,depth-1,((stack>>10)<<5)|dst,other,limit,slots,special;
+}
+// A weighted sum of individual bytes in a word is a four-lane dot
+// product. Match any order and any subset, including repeated fields.
+// Each byte's combined coefficient must fit u8, so every intermediate
+// product and sum fits u32 even when the source uses checked math.
+armStreamWeights(start,end,index,temp,source) [p=start,depth=0,weights=0] = {
+    p == end => { depth == 1 => weights; 0; };
+    p > end => 0;
+    opcode(p) == 43 or opcode(p) == 141 or opcode(p) == 144 => {
+        depth < 2 or operand(p) != 0 => 0;
+        next p+5,depth-1,weights;
+    }
+    opcode(p) != 103 => 0;
+    cached = temp != 0 and operand(p) == temp;
+    !cached and (operand(p) != index or p+10 > end or !scanOp(p,1,111,source)) => 0;
+    q = { cached => p+5; p+10; };
+    shift = q+10 <= end and opcode(q) == 105 and scanOp(q,1,6,0);
+    offset = { shift => operand(q)&31; 0; };
+    (offset&7) != 0 => 0;
+    mask = { shift => q+10; q; };
+    byte = mask+10 <= end and scanOp(mask,0,105,255) and scanOp(mask,1,38,0);
+    !byte and offset != 24 => 0;
+    scale = { byte => mask+10; mask; };
+    factor = scale+10 <= end and opcode(scale) == 105 and operand(scale+5) == 0
+        and (opcode(scale+5) == 42 or opcode(scale+5) == 143 or opcode(scale+5) == 146);
+    n = { factor => operand(scale); 1; };
+    n > 255-((weights>>offset)&255) => 0;
+    after = { factor => scale+10; scale; };
+    next after,depth+1,weights+(n<<offset);
+}
+armStreamWeighted(sum:bool,shift,rounded:bool) = {
+    direct = sum and shift == 0;
+    into = { direct => 16; 20; };
+    when !direct { each j < 4 { do word32(0x4f00_0414+j); } }
+    each j < 4 { do word32(0x6e9e_9400+into+j*33); }
+    when shift != 0 {
+        code = { sum => 0x6f40_1690; 0x6f40_0694; };
+        flag = { rounded => 0x2000; 0; };
+        each j < 4 { do word32(code+flag-(shift<<16)+j*33); }
+    }
+    0;
+}
+// Wrapping sums commute with left shifts. Right shifts need the
+// original lanes, but can accumulate independently using USRA. Each
+// descriptor byte holds a valid bit, inversion, direction and distance.
+armStreamShiftTerms(start,end,index,temp,src) [p=start,depth=0,terms=0] = {
+    p == end => { depth == 1 => terms; 0; };
+    p > end => 0;
+    scanOp(p,0,43,0) and depth >= 2 => next p+5,depth-1,terms;
+    terms >= 0x100_0000 or opcode(p) != 103 => 0;
+    cached = temp != 0 and operand(p) == temp;
+    !cached and (operand(p) != index or p+10 > end or !scanOp(p,1,111,src)) => 0;
+    q = { cached => p+5; p+10; };
+    shift = q+10 <= end and opcode(q) == 105 and (scanOp(q,1,5,0) or scanOp(q,1,6,0));
+    tag = { !shift => 0; opcode(q+5) == 5 => 32+(operand(q)&31); operand(q)&31; };
+    r = { shift => q+10; q; };
+    invert = r+10 <= end and scanOp(r,0,105,0xffff_ffff) and scanOp(r,1,94,0);
+    flag = { invert => 192; 128; };
+    after = { invert => r+10; r; };
+    next after,depth+1,(terms<<8)|flag|tag;
+}
+// Repeated right shifts share a partial sum. All left shifts can
+// share the raw sum, including an unshifted term.
+armStreamShiftBank(terms,amount) [bits=terms,bank=0] = {
+    bits == 0 or bank == 3 => bank;
+    current = { (bits&32) != 0 => 0; bits&31; };
+    current == amount => bank;
+    next bits>>8,bank+1;
+}
+// ~x = -x-1. Account for each complemented term by subtracting its
+// reduced sum and the exact vectorized length from the original state.
+// The scalar tail (including a cached local's last iteration) is separate.
+armStreamShiftSum(terms,state,phase) [rest=terms,ordinal=0] = {
+    when ordinal == 0 and phase == 2 {
+        do armLocal(103,state,6);
+        do word32(0x4b05_0080);
+        do word32(0x4b03_0000);
+    }
+    rest == 0 => {
+        when phase == 2 { do armLocal(115,state,6); }
+        0;
+    }
+    shift = rest&31;
+    left = (rest&32) != 0;
+    distance = { left => 0; shift; };
+    bank = armStreamShiftBank(terms,distance);
+    reg = 16+bank*4;
+    when phase == 0 and ordinal == bank {
+        each j < 4 { do word32(0x4f00_0400+reg+j); }
+    }
+    when phase == 1 and ordinal == bank {
+        each j < 4 {
+            bits = {
+                distance == 0 => 0x4ea0_8400+((reg+j)<<16);
+                0x6f40_1400-(distance<<16);
+            };
+            do word32(bits+reg+j*33);
+        }
+    }
+    when phase == 2 {
+        // W0 holds the vectorized count. W7..10 retain reduced totals.
+        when ordinal == bank { do armStreamReduce4(reg,7+bank); }
+        code = { (rest&64) != 0 => 0x4b07_00c6; 0x0b07_00c6; };
+        amount = { left => shift; 0; };
+        do word32(code+(bank<<16)+(amount<<10));
+        when (rest&64) != 0 { do word32(0x4b00_00c6); }
+    }
+    next rest>>8,ordinal+1;
+}
+// Per-element updates may target the source itself. There is no alias
+// between different fixed buffers. If a local caches the current word,
+// leave at least one iteration to the scalar loop to restore that local.
+armStreamFields(at,index,first,last) = {
+    last-first < 25 => false;
+    cached = scanOp(first,0,103,index) and opcode(first+5) == 111 and opcode(first+10) == 115;
+    temp = { cached => operand(first+10); 0; };
+    cached and (temp <= index or temp > 128 or !memoryOwner(first+5)) => false;
+    head = { cached => first+15; first; };
+    last-head < 15 or opcode(head) != 103 => false;
+    sum = opcode(last) == 115;
+    owner = operand(last);
+    sum and (owner == 0 or owner >= index-1 or operand(head) != owner or !scanOp(last-5,0,43,0)) => false;
+    !sum and (opcode(last) != 112 or operand(head) != index or !memoryOwner(last)) => false;
+    start = head+5;
+    end = { sum => last-5; last; };
+    !cached and (start+10 > end or !scanOp(start,0,103,index)
+        or opcode(start+5) != 111 or !memoryOwner(start+5)) => false;
+    src = { cached => operand(first+5); operand(start+5); };
+    state = { sum => owner; 0; };
+    full = { isDarwin() => armStreamWeights(start,end,index,temp,src); 0; };
+    shifted = full == 0 and isDarwin() and end-start >= 15
+        and opcode(end-10) == 105 and scanOp(end-5,0,6,0);
+    shift = { shifted => operand(end-10)&31; 0; };
+    // A rounding bias adds at most 2^30 to at most 4*255^2. Even
+    // checked source operations can safely use URSHR or URSRA.
+    rounded = shift != 0 and end >= start+25 and scanOp(end-20,0,105,1<<(shift-1))
+        and (scanOp(end-15,0,43,0) or scanOp(end-15,0,141,0) or scanOp(end-15,0,144,0));
+    weights = {
+        rounded => armStreamWeights(start,end-20,index,temp,src);
+        shifted => armStreamWeights(start,end-10,index,temp,src);
+        full;
+    };
+    terms = { sum and weights == 0 => armStreamShiftTerms(start,end,index,temp,src); 0; };
+    general = weights == 0 and terms == 0;
+    len = { !general => bufferSize(src); armStreamWordPlan(start,end,index,state,temp,src,0); };
+    limit = { !sum and bufferSize(owner)<len => bufferSize(owner); len; };
+    minimum = { cached => 17; 16; };
+    limit < minimum => false;
+    each j in 1..(last+15-at)/5 { mem[labelBase()+4+at+j*5] == 1 => false; }
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do armCompareLimit(4,limit);
+    outside = position(); do word32(0);
+    do word32(0x7100_00bf+minimum*1024);
+    short = position(); do word32(0);
+    when cached { do word32(0x5100_04a5); }
+    do armStreamPointer(7,src);
+    when !sum { do armStreamPointer(10,owner); }
+    when sum and terms == 0 { each j < 4 { do word32(0x4f00_0410+j); } }
+    when terms != 0 { do armStreamShiftSum(terms,state,0); }
+    when general { do armStreamWordPlan(start,end,index,state,temp,src,1); }
+    when weights != 0 { do armLiteral(6,weights); do word32(0x4e04_0cde); }
+    batch = position();
+    do armStreamLoad(7,0,false);
+    when terms != 0 { do armStreamShiftSum(terms,state,1); }
+    when general { do armStreamWordPlan(start,end,index,state,temp,src,2); }
+    when weights != 0 { do armStreamWeighted(sum,shift,rounded); }
+    when !sum { do word32(0x4c9f_2154); }
+    do armStreamNext(batch,16);
+    when cached { do word32(0x1100_04a5); }
+    when terms != 0 { do armStreamShiftSum(terms,state,2); }
+    when sum and terms == 0 { do armStreamTotal(state,false,false); }
+    do word32(0x4b05_0083);
+    do armLocal(115,index,3);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do setLabel(at,position());
+    true;
+}

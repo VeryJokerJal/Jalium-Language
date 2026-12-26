@@ -1,0 +1,112 @@
+// Follow only the proven success path of a fallible indexed setter.
+// The first argument selects the fast descriptor. An out-of-range
+// index or a nonzero flag must use the original call, including any
+// logging, failures or cleanups. Match instructions, never names.
+armStreamPutFrame(frame) = {
+    frame >= here() or here()-frame < 50 or !scanOp(frame,0,70,66305)
+        or !scanOp(frame,1,103,131) or opcode(frame+10) != 105
+        or !scanOp(frame,3,1,0) or opcode(frame+20) != 90
+        or !scanOp(frame,5,103,130) or opcode(frame+30) != 105
+        or opcode(frame+35) != 111 or !memoryOwner(frame+35)
+        or !scanOp(frame,8,4,0) or opcode(frame+45) != 90 => 0;
+    owner = operand(frame+35);
+    flag = operand(frame+45)&0x7fff_ffff;
+    flag < frame+50 or flag >= here() or here()-flag < 35
+        or opcode(flag) != 105 or !scanOp(flag,1,111,owner)
+        or !scanOp(flag,2,115,1) or !scanOp(flag,3,103,1)
+        or !scanOp(flag,4,105,0) or !scanOp(flag,5,2,0)
+        or opcode(flag+30) != 90 => 0;
+    dst = operand(flag+30)&0x7fff_ffff;
+    dst < flag+35 or dst >= here() or here()-dst < 55
+        or opcode(dst) != 105 or !scanOp(dst,1,111,owner)
+        or opcode(dst+10) != 105 or !scanOp(dst,3,43,0)
+        or !scanOp(dst,4,103,130) or !scanOp(dst,5,43,0)
+        or !scanOp(dst,6,103,129) or !scanOp(dst,7,112,owner)
+        or !scanOp(dst,8,103,129) or !scanOp(dst,9,105,0)
+        or !scanOp(dst,10,82,259) => 0;
+    flag;
+}
+
+// A vector prefix runs only while the tag, bound, flag and destination
+// stay invariant. Prove the whole suffix fits after the metadata and
+// that neither address addition can wrap. A scalar store can disable
+// logging, so its back edge must re-enter the dispatcher.
+armStreamCheckedPut(at,index,first,last) = {
+    last-first < 25 or !scanOp(last,0,100,0) or !armStreamScalar(first,index)
+        or !scanOp(first,1,103,index) => false;
+    call = {
+        opcode(first+15) == 99 => first+15;
+        last-first >= 35 and opcode(first+25) == 99 => first+25;
+        last-first >= 45 and opcode(first+35) == 99 => first+35;
+        0;
+    };
+    call == 0 => false;
+    status = {
+        call+10 == last and scanOp(call,1,126,0) => 0;
+        call+15 < last and opcode(call+5) == 115 and scanOp(call,2,103,operand(call+5))
+            and opcode(call+15) == 90 and (operand(call+15)&0x7fff_ffff) == last => operand(call+5);
+        256;
+    };
+    status > 128 or status != 0 and status != index+1 => false;
+    each j < (call-first)/5 { scanOp(first,j,103,status) => false; }
+    splat = call == first+15 and armStreamScalar(first+10,index);
+    !splat and !armStreamSequence(first+5,call,index,0) => false;
+    frame = operand(call);
+    flag = armStreamPutFrame(frame);
+    flag == 0 => false;
+    owner = operand(frame+35);
+    size = bufferSize(owner);
+    dst = operand(flag+30)&0x7fff_ffff;
+    ptr = operand(dst);
+    test = operand(flag);
+    len = operand(frame+30);
+    bias = operand(dst+10);
+    top = { len >= test and len >= ptr => len; test >= ptr => test; ptr; };
+    top >= size or top >= 4096 or bias >= size or bias >= 4096 => false;
+
+    do setLabel(at,position());
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do word32(0x7100_40bf);
+    short = position(); do word32(0);
+    do armStreamValue(first,6);
+    do armCompareLimit(6,operand(frame+10));
+    other = position(); do word32(0);
+    do armAddress(10,bufferBase(owner));
+    do word32(0xb940_0146+test*1024);
+    do word32(0x7100_00df);
+    active = position(); do word32(0);
+    do word32(0xb940_0146+len*1024);
+    do word32(0x6b04_00df);
+    outside = position(); do word32(0);
+    do word32(0xb940_0146+ptr*1024);
+    do armCompareLimit(6,top);
+    aliases = position(); do word32(0);
+    do armLiteral(7,size-bias);
+    do word32(0x6b06_00e7);
+    invalid = position(); do word32(0);
+    do word32(0x6b04_00ff);
+    over = position(); do word32(0);
+    do word32(0x1100_00c6+bias*1024);
+    do word32(0x8b06_094a);
+    do word32(0x8b03_094a);
+    when splat {
+        do armStreamValue(first+10,6);
+        do word32(0x4e04_0cc0);
+        do armStreamCover(8,2048);
+    }
+    when !splat { do armStreamSequence(first+5,call,index,2); }
+    do word32(0x4b05_0083);
+    do armLocal(115,index,3);
+    when status != 0 { do armLiteral(6,0); do armLocal(115,status,6); }
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do image32(other,0x5400_0001+(position()-other)*8);
+    do image32(active,0x5400_0001+(position()-active)*8);
+    do image32(outside,0x5400_0003+(position()-outside)*8);
+    do image32(aliases,0x5400_0009+(position()-aliases)*8);
+    do image32(invalid,0x5400_0003+(position()-invalid)*8);
+    do image32(over,0x5400_0003+(position()-over)*8);
+    true;
+}

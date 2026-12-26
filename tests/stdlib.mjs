@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert"
-import { readFileSync as read, existsSync } from "node:fs"
+import { readFileSync as read, readdirSync, existsSync } from "node:fs"
 import { fileURLToPath } from "node:url"
 import { createHash } from "node:crypto"
 import { runChild } from "./child.mjs"
@@ -35,13 +35,13 @@ function execute(image, input = "") {
 function checkStdHints() {
   // Compare byte offsets, including views that start in the middle of a
   // word and tokens straddling either end of a group.
-  const match = /Std|Big|Dec|[0-9a-fA-F_]{32}/
+  const match = /Std|Big|Dec|\?[a-zA-Z_]|[0-9a-fA-F_]{32}/
   function check(b) {
     const expected = match.test(b.toString("latin1"))
     assert.equal(mayUseStandard(b), expected)
     assert.equal(mayUseStandard(new Uint8Array(b.buffer, b.byteOffset, b.length)), expected)
   }
-  for (const token of ["Std", "Big", "Dec", "St", "Bi", "De", "Z".repeat(33),
+  for (const token of ["Std", "Big", "Dec", "St", "Bi", "De", "?x", "?_", "?A", "?9", "?", "Z".repeat(33),
                        "09_Af".repeat(6)+"_", "aF_0".repeat(8), "1".repeat(33)]) {
     for (let i=0; i<100; i++) {
       const data = Buffer.from("Std" + " ".repeat(i) + token + " ".repeat(65) + "Big")
@@ -128,7 +128,11 @@ export async function verifyStdlib({directCompile, seedCompile, selfWasm, format
   const catalogue = JSON.parse(bytes("stdlib/Std.index.json"))
   assert.equal(catalogue.bytes,stdlib.length)
   assert.equal(catalogue.sha256,createHash("sha256").update(stdlib).digest("hex"))
-  assert.equal(Object.keys(catalogue.modules).length,22)
+  const sources = readdirSync(root+"stdlib/src").filter(path=>path.endsWith(".jal"))
+    .map(path=>"Std."+bytes("stdlib/src/"+path).toString().match(/^module ([\w.]+) /)[1])
+  assert.deepEqual(Object.keys(catalogue.modules).sort(),sources.sort())
+  for (const name of ["Paths","RealIO","Roots","SystemRoots","Primes","Polynomial","Equations"])
+    assert.ok(catalogue.modules["Std."+name], name)
   for (const [module,{functions}] of Object.entries(catalogue.modules)) {
     const names=functions.map(fn=>fn.split("(")[0])
     assert.equal(new Set(names).size,names.length)
@@ -397,7 +401,7 @@ export async function verifyStdlib({directCompile, seedCompile, selfWasm, format
       } finally { await session.close() }
     }
   }
-  console.log("ok  Std package, twenty-two modules, aliases, errors, wrapping, sessions and targets")
+  console.log("ok  Std package, "+sources.length+" modules, aliases, errors, wrapping, sessions and targets")
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

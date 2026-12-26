@@ -4,7 +4,13 @@ import {strict as assert} from "node:assert"
 import {machine} from "./isa/host.mjs"
 
 export function verifyFloating({all,directCompile,seedCompile,execute}) {
+  verifyFloatWords({all,directCompile,seedCompile,execute})
+  verifyScaledCasts({all,directCompile,seedCompile,execute})
+  verifyCheckedFloatCasts({all,directCompile,seedCompile,execute})
+  verifyBitCounts({all,directCompile,seedCompile,execute})
   verifyFloatFrames({all,directCompile,seedCompile,execute})
+  verifyFloatLeaves({all,directCompile,seedCompile,execute})
+  verifyScalarFloatRuns({all,directCompile,seedCompile,execute})
   verifyFloatPacks({all,directCompile,seedCompile,execute})
   verifyFloatRanges({all,directCompile,seedCompile,execute})
   let words=0,programs=0,state=0x672bf01d
@@ -39,12 +45,16 @@ export function verifyFloating({all,directCompile,seedCompile,execute}) {
       flag(b:bool)={b=>1;0;}
       word(v)={write v;write v>>8;write v>>16;write v>>24;0;}
       send(v:${t})={do word(bits(v));${wide?"do word(bits(v,1));":""}0;}
+      tap(x:${t})={write 97;x;}
       pair(x:${t},y:${t})={
         do send(x+y);do send(x-y);do send(x*y);do send(x/y);
-        do send(x*y+x);
+        do send(x*y+x);do send(${t}.sqrt(x));
         write flag(x==y);write flag(x!=y);
         write flag(x<y);write flag(x<=y);
         write flag(x>y);write flag(x>=y);
+        do send(${t}.abs(x));write flag(${t}.isFinite(x));
+        write flag(${t}.isFinite(tap(y)));do send(${t}.abs(tap(y)));
+        write flag(${t}.isFinite(x/y));
         0;
       }
       unsigned(n)=send(${t}.cast(n));
@@ -53,8 +63,18 @@ export function verifyFloating({all,directCompile,seedCompile,execute}) {
     const check=(a,b)=>{
       src+="do pair("+raw(a)+","+raw(b)+");\n"
       const x=decode(a),y=decode(b)
-      for(const v of [x+y,x-y,x*y,x/y,decode(encode(x*y))+x])record(v)
+      for(const v of [x+y,x-y,x*y,x/y,decode(encode(x*y))+x,Math.sqrt(x)])record(v)
       for(const v of [x===y,x!==y,x<y,x<=y,x>y,x>=y])want.push(+v)
+      // Absolute value clears just the sign. Check the full payload
+      // of signaling NaNs before any JS float conversion can quiet it.
+      const abs=n=>{
+        for(let i=0,bits=n&~neg;i<width/8;i++,bits>>=8n)want.push(Number(bits&255n))
+        words+=width/32
+      }
+      abs(a)
+      want.push(+Number.isFinite(x),97,+Number.isFinite(y),97)
+      abs(b)
+      want.push(+Number.isFinite(decode(encode(x/y))))
     }
     for(const [i,a] of values.entries()) {
       for(const b of [a,values[(i+3)%values.length],0n,inf,inf|neg|7n])check(a,b)
@@ -81,6 +101,344 @@ export function verifyFloating({all,directCompile,seedCompile,execute}) {
     }
   }
   console.log("ok ",words,"runtime floating result words and ordered comparisons in",programs,"images")
+}
+
+// Reassemble actual input without numerical conversion. Signaling NaNs,
+// NaN payloads and both signs of zero must survive the round trip.
+function verifyFloatWords({all,directCompile,seedCompile,execute}) {
+  const src=`
+    buffer data[8];
+    saved=f64.fromBits(0x07654321,0x7ff12345);
+    sign=f32.fromBits(0x80000000);
+    tiny=f64.fromBits(1);
+    raw(x:f64)={print bits(x);print bits(x,1);0;}
+    main={
+      n=read into data[0..8];
+      n!=8=>65;
+      x=f64.fromBits(data[0:le32],data[4:le32]);
+      y=f32.fromBits(data[4:le32]);
+      do raw(x);print bits(y);
+      do raw(f64.fromBits(read,read));
+      print bits(f32.fromBits(read+%1));
+      do raw(f64.fromBits(0 // raw words
+                        ,bits(y)));
+      do raw(saved);print bits(sign);do raw(tiny);
+      do raw(f64.fromBits(0xffffffffffffffff // raw literal
+                        ));
+      0;
+    }`
+  const words=[0,1,0x80000000,0xffffffff,0x800fffff,0x00100000,0x7f800000,
+               0xff800001,0x7ff00000,0x7ff00001,0xfff8abcd,0xfff12345]
+  let checks=0
+  for(const target of all)for(const release of [false,true]) {
+    const image=Buffer.from(directCompile(src,target,{release}))
+    if(seedCompile)assert(image.equals(Buffer.from(seedCompile(src,target,{release}))),target+" float words seed")
+    const run=target==="wasm32"?null:machine(target,image)
+    for(const hi of words)for(const lo of [0,1,0x88888888,0xffffffff]){
+      const input=Buffer.alloc(11)
+      input.writeUInt32LE(lo);input.writeUInt32LE(hi,4);input.set([7,42,239],8)
+      const r=run?.(input)
+      const [status,out]=r?[r.status,r.stdout]:execute(image,input)
+      const label=target+" float words "+[release,lo,hi]
+      assert.equal(status,0,label)
+      const want=[lo,hi,hi,7,42,240,0,hi,0x07654321,0x7ff12345,0x80000000,1,0,0xffffffff,0xffffffff]
+      assert.equal(out.toString(),want.join("\n")+"\n",label)
+      checks++
+    }
+  }
+  for(const expr of ["f64.fromBits(read)","f64.fromBits(0,read,1)","f32.fromBits(true)",
+                     "f32.fromBits(read,2)","f64.fromBits(read,1.0)","f16.fromBits(read)",
+                     "f64.fromBits(0x1_00000000,0)","f32.fromBits(0x1_00000000)"]){
+    for(const compile of [directCompile,seedCompile].filter(Boolean))
+      assert.throws(()=>compile("main=bits("+expr+");","check"),/type mismatch|unexpected token|out of range/,expr)
+  }
+  console.log("ok ",checks,"raw floating bit round trips")
+}
+
+// Rounding an integer to binary32 before exact power-of-two scaling
+// must match a fixed-point conversion, including ties and signed limits.
+function verifyScaledCasts({all,directCompile,seedCompile,execute}) {
+  const samples=[0,1,3,0x1000001,0x1000003,0x7fffffbf,0x7fffffff,
+                 0x80000000,0x80000041,0xfeffffff,0xfffffffd,0xffffffff]
+  let checks=0
+  for(const wide of [true,false]) {
+    const type=wide?"f64":"f32",bytes=wide?8:4
+    const round=wide?x=>x:Math.fround
+    const raw=x=>{
+      const b=Buffer.alloc(bytes)
+      if(wide)b.writeDoubleLE(x)
+      else b.writeFloatLE(x)
+      return b
+    }
+    const literal=x=>{
+      const b=raw(x)
+      return type+".fromBits(0x"+(wide?b.readBigUInt64LE():b.readUInt32LE()).toString(16)+")"
+    }
+    const output=[]
+    let src="word(w)={write w;write w>>8;write w>>16;write w>>24;0;}"+
+      "send(f:"+type+")={do word(bits(f));"+(wide?"do word(bits(f,1));":"")+"0;}"+
+      "main={x=(read<<24)|(read<<16)|(read<<8)|read;"
+    const add=(expression,fn)=>{src+="do send("+expression+");\n";output.push(fn)}
+    for(const signed of [false,true]) {
+      const cast=type+".cast("+(signed?"i32.fromBits(x)":"x")+")"
+      const input=x=>round(signed?x|0:x)
+      for(let bits=1;bits<=32;bits++) {
+        const factor=2**-bits
+        const scaled=cast+(bits%2?"*"+literal(factor):"/"+literal(1/factor))
+        add(scaled,x=>round(input(x)*factor))
+      }
+      for(const factor of [2**-33,-(2**-16),2**-9*(1+2**(wide?-52:-23)),2**9,0]) {
+        add(cast+"*"+literal(factor),x=>round(input(x)*factor))
+      }
+      const part=cast+"*"+literal(2**-23)
+      add(literal(1.25)+"-"+part,x=>round(1.25-round(input(x)*2**-23)))
+      add(literal(1.25)+"+("+literal(3)+"+"+part+")",
+          x=>round(1.25+round(3+round(input(x)*2**-23))))
+      if(!signed)add(type+".sqrt("+part+")",x=>round(Math.sqrt(input(x)*2**-23)))
+    }
+    src+="0;}"
+    for(const target of all)for(const release of [false,true]) {
+      const label=target+" "+type+" scaled release="+release
+      const image=Buffer.from(directCompile(src,target,{release}))
+      if(seedCompile)assert(image.equals(Buffer.from(seedCompile(src,target,{release}))),label+" seed")
+      if(release&&target.endsWith("arm64")) {
+        const found=new Set()
+        for(let p=0;p+4<=image.length;p+=4) {
+          const op=image.readUInt32LE(p)
+          if((op&0xffbe8000)===0x1e028000&&!!(op&0x400000)===wide)
+            found.add((op>>>10)&127)
+        }
+        assert.equal(found.size,64,label+" fixed point instruction count")
+      }
+      const run=target==="wasm32"?null:machine(target,image)
+      for(const x of samples) {
+        const input=Buffer.alloc(4)
+        input.writeUInt32BE(x)
+        const r=run?.(input)
+        const [status,out]=r?[r.status,r.stdout]:execute(image,input)
+        assert.equal(status,0,label)
+        const want=Buffer.concat(output.map(f=>raw(f(x))))
+        assert.equal(out.length,want.length,label)
+        const mismatch=want.findIndex((v,i)=>out[i]!==v)
+        assert.equal(mismatch,-1,label+" input "+x+" at result "+Math.floor(mismatch/bytes))
+        checks+=output.length
+      }
+    }
+  }
+  console.log("ok ",checks,"scaled casts, signed limits and rounding")
+}
+
+function verifyCheckedFloatCasts({all,directCompile,seedCompile,execute}) {
+  let cases=0,programs=0
+  for(const wide of [false,true]){
+    const type=wide?"f64":"f32"
+    const buf=Buffer.alloc(8)
+    const raw=x=>{
+      if(wide)buf.writeDoubleLE(x)
+      else buf.writeFloatLE(x)
+      return wide?buf.readBigUInt64LE():BigInt(buf.readUInt32LE())
+    }
+    const data=new Set([0n,1n,raw(-0),raw(-0)|1n,raw(Infinity)|1n,raw(-Infinity)|123n,
+      ...[0.5,-0.5,-42.875,42.875,75,Number.MAX_VALUE,Infinity,-Infinity,NaN].map(raw)])
+    for(const x of [-1,-2147483649,-2147483648,2147483647,2147483648,4294967295,4294967296]){
+      for(let i=-3n;i<=3n;i++)data.add(raw(x)+i)
+    }
+    let src=`
+      mark(b)={write b;0;}
+      unsigned(x:${type})?={defer mark(65);defer mark(66);
+        v=u32.cast(x);print v;0;}
+      signed(x:${type})?={v=i32.cast(x);print bits(v);0;}
+      both(x:${type})={print unsigned(x) catch e=>e;print signed(x) catch e=>e;0;}
+      main={`
+    let expected=""
+    for(const bits of data){
+      src+="do both("+type+".fromBits(0x"+bits.toString(16)+"));\n"
+      buf.writeBigUInt64LE(bits)
+      const v=Math.trunc(wide?buf.readDoubleLE():buf.readFloatLE())
+      expected+=v>=0&&v<2**32?(v>>>0)+"\nBA0\n":"BA75\n"
+      expected+=v>=-(2**31)&&v<2**31?(v>>>0)+"\n0\n":"75\n"
+    }
+    src+="0;}"
+    for(const target of all)for(const release of [false,true]){
+      const label=target+" "+type+" release="+release
+      const image=Buffer.from(directCompile(src,target,{release}))
+      if(seedCompile)assert(image.equals(Buffer.from(seedCompile(src,target,{release}))),label+" seed")
+      const r=target==="wasm32"?null:machine(target,image)()
+      const [status,output]=r?[r.status,r.stdout]:execute(image)
+      assert.equal(status,0,label)
+      assert.equal(output.toString(),expected,label)
+      cases+=2*data.size
+      programs++
+    }
+  }
+  for(const target of all)for(const release of [false,true]){
+    const src="main={x=f64.cast(read);u32.cast(x-300.0);}"
+    const image=Buffer.from(directCompile(src,target,{release}))
+    if(seedCompile)assert(image.equals(Buffer.from(seedCompile(src,target,{release}))),target+" trap seed")
+    if(target==="wasm32")assert.throws(()=>execute(image),WebAssembly.RuntimeError)
+    else assert.equal(machine(target,image)().status,71,target)
+  }
+  console.log("ok ",cases,"float-to-word conversions, overflow and defer order in",programs,"images")
+}
+
+// A two-word result uses a different convention from a scalar flag.
+// Nested calls leave older operands alive while a leaf borrows W11..W16.
+function verifyFloatLeaves({all,directCompile,seedCompile,execute}) {
+  const patterns=["0","8000000000000000","1","8000000000000001","fffffffffffff",
+    "3ff0000000000000","bff0000000000001","7fefffffffffffff","7ff0000000000000",
+    "fff0000000000000","7ff8000000000123","fff0000000000432"]
+  const raw=i=>"f64.fromBits(0x"+patterns[i%patterns.length]+")"
+  const source=`
+    choose(x:f64,y:f64)={x>y=>x;y;}
+    f(x:f64,y:f64)={q:=x*y;when q<0.0{q->y-x;}q;}
+    triple(x:f64,y:f64,z:f64)=(x+y)*(x-z)/(z+y*x);
+    shift(a:f64,k)=a-f64.cast(k);
+    squared(x:f64)?={x<0.0=>fail 75;f64.sqrt(x);}
+    send(v:f64)={print bits(v);print bits(v,1);0;}
+    run(x:f64,y:f64,z:f64)={
+     do send(choose(x,y));
+     do send(choose((x+y)*z,f(y,z)));
+     do send(f(x,y));
+     do send(shift(y,bits(x,1)));
+     do send(triple(x,y,z));
+     do send(triple(z*y,choose(x,y),f(y,x)));
+     v=squared(x) catch code=>f64.cast(code);
+     do send(v);
+     do send(triple(y,z,x)+f(z,x)+x);
+     0;
+    }
+    main={
+      ${patterns.map((_,i)=>"do run("+[raw(i),raw(i+1),raw(i+5)].join(",")+");").join("\n")}
+      0;
+    }`
+  const [code,ref]=execute(directCompile(source,"wasm32",{release:false}),"")
+  assert.equal(code,0)
+  let cases=0
+  for(const target of all)for(const release of [false,true]) {
+    const image=Buffer.from(directCompile(source,target,{release}))
+    const label=target+" floating returns "+release
+    if(seedCompile)assert(image.equals(Buffer.from(seedCompile(source,target,{release}))),label)
+    if(release&&target.endsWith("arm64")){
+      // In triple the first pair is passed in W16 and W15.
+      assert(image.includes(Buffer.from("0002271ee01d0c4e","hex")),label+" missing register pair")
+    }
+    const result=target==="wasm32"?null:machine(target,image)()
+    const actual=result?[result.status,result.stdout]:execute(image,"")
+    assert.equal(actual[0],0,label)
+    assert.equal(actual[1].compare(ref),0,label)
+    cases+=patterns.length*8
+  }
+  console.log("ok ",cases,"two-word floating returns, nested callers and exceptional values")
+}
+
+// Exercise arithmetic runs with reassignments, raw bit observations,
+// a control-flow join and a block larger than the register budget.
+// A non-optimising Wasm image supplies the word-for-word reference.
+function verifyScalarFloatRuns({all,directCompile,seedCompile,execute}) {
+  let programs=0
+  for(const width of [32,64]){
+    const t="f"+width
+    const low=width===32?23n:52n
+    const inf=width===32?0x7f800000n:0x7ff0000000000000n
+    const neg=1n<<BigInt(width-1)
+    const one=(inf-(1n<<low))/2n
+    const values=[0n,neg,1n,neg+1n,(1n<<low)-1n,1n<<low,one,one+1n,
+      one-1n,neg+one,inf-1n,inf,neg+inf,inf+7n,neg+inf+1n,inf+(1n<<(low-1n))+0x71n]
+    const raw=n=>t+".fromBits(0x"+n.toString(16)+")"
+    // Force multiple register batches and both halves of a compact
+    // four-byte frame. Every value stays live through the last update.
+    const extra=Array.from({length:width===64?54:24},(_,i)=>"w"+i+"=x+y*"+raw(one+BigInt(i))+";")
+    const observe=extra.map((_,i)=>"do send(w"+i+");")
+    const reload=width===64?"do send(w0*w53+w11*w32-w28/w31);do send(w49-w7+w24*w39);":""
+    let source=`
+      word(v)={write v;write v>>8;write v>>16;write v>>24;0;}
+      send(x:${t})={do word(bits(x));${width===64?"do word(bits(x,1));":""}0;}
+      flag(b:bool)={b=>1;0;}
+      probe(x:${t},y:${t},a:${t},b:${t},t)={
+        u:=x*a-y*b;v:=x*b+y*a;
+        r=${t}.sqrt(u*u+v*v);d=${t}.sqrt(${t}.sqrt(r))/r;
+        q=(u+v)*(a-b)/(x*y);
+        u->(x+y)*(u-v)+${raw(one-(1n<<low))};
+        v->(x-y)*(v+u)-${raw(one)};
+        nextX=${t}.sqrt(v-u);
+        when t!=0 {u->u+a;v->u*${raw(one+(1n<<low))};r2=x+y+u;do send(r2);}
+        z=(b*a+u*v)-(v*a+x*y);f=${t}.sqrt(x)*${t}.sqrt(a);g=x*a+f;
+        do send(a);do send(b);do send(x);do send(y);
+        do send(u);do send(v);do send(r);do send(d);
+        do send(q);do send(nextX);do send(z);do send(f);do send(g);
+        k=(bits(a)^bits(y))+%t;
+        do send(x+(y*${t}.cast(k))*b);
+        do send(x-${t}.cast(i32.fromBits(k))*a);
+        do send((x+${t}.cast(k)*${raw(one-(7n<<low))})*y);
+        do send(${t}.cast(k)-${t}.cast(i32.fromBits(k)));
+        write flag(x*a>${t}.cast(k)*y);
+        write flag(${t}.cast(k)/(a+b)<=x-${t}.cast(i32.fromBits(k)));
+        write flag(x*a>v*b);write flag(y*b+f<=g);write flag(x+a==v-b);
+        write flag(u+x!=y*a);write flag(v*y<x*b);write flag(a*a+b*b>=x*y);
+        0;
+      }
+      many(x:${t},y:${t})={${extra.join("")}${reload}${observe.join("")}0;}
+      main={`
+    for(let i=0;i<values.length*3;i++){
+      const nums=[i,i*3+5,i*7+1,i+Math.floor(i/values.length)]
+      source+="do probe("+nums.map(j=>raw(values[j%values.length])).join(",")+","+(i&1)+");\n"
+    }
+    source+="do many("+raw(one+1n)+","+raw(one-1n)+");0;}"
+    const ref=execute(directCompile(source,"wasm32",{release:false}))
+    assert.equal(ref[0],0)
+    for(const target of all) {
+      const image=Buffer.from(directCompile(source,target,{release:true}))
+      if(seedCompile)assert(image.equals(Buffer.from(seedCompile(source,target,{release:true}))),target+" "+t+" seed")
+      if(width===64&&target.endsWith("-arm64")){
+        const op=Buffer.alloc(4)
+        let flush=false
+        for(let r=9;r<=31;r++){
+          op.writeUInt32LE(0x1e602000+r*65568) // FCMP Dn,Dn before exporting a dirty pair.
+          if(image.includes(op))flush=true
+        }
+        assert(flush,target+" missing register-resident f64 block")
+        let distant=0
+        for(let i=0;i+8<=image.length;i+=4){
+          if(image.readUInt32LE(i)===0xd10403aa&&
+              (image.readUInt32LE(i+4)&0xffa00fe0)>>>0===0xfc000140)distant++
+        }
+        assert(distant>=2,target+" missing double transfers beyond 256 bytes")
+      }
+      const result=target==="wasm32"?null:machine(target,image)()
+      const actual=result?[result.status,result.stdout]:execute(image)
+      assert.deepEqual(actual,ref,target+" "+t+" arithmetic run")
+      programs++
+    }
+  }
+  console.log("ok ",programs,"scalar floating expressions, local pairs, branch joins and raw word checks")
+}
+
+function verifyBitCounts({all,directCompile,seedCompile,execute}) {
+  const values=[0,1,0xffffffff,0xaaaaaaaa,0x12345678]
+  for(let i=0;i<32;i++)values.push(2**i,2**i-1,0xffffffff-2**i)
+  const source=`buffer input[4];
+    main={each i<${values.length} {
+      n=read into input[0..4]; n!=4=>91;
+      x=input[0:le32];
+      write u32.clz(x);write u32.ctz(x);write u32.popcount(x);
+      write u32.popcount(x^0xffffffff)+u32.popcount(x);
+    }0;}`
+  const input=Buffer.alloc(values.length*4)
+  const expected=Buffer.from(values.flatMap((v,i)=>{
+    input.writeUInt32LE(v,i*4)
+    return [Math.clz32(v),v?31-Math.clz32(v&-v):32,v.toString(2).replaceAll("0","").length,32]
+  }))
+  for(const target of all)for(const release of [true,false]) {
+    const image=Buffer.from(directCompile(source,target,{release}))
+    if(seedCompile)assert.deepEqual(image,Buffer.from(seedCompile(source,target,{release})))
+    const r=target==="wasm32"?null:machine(target,image)(input,{popcnt:false})
+    assert.deepEqual(r?[r.status,r.stdout]:execute(image,input),[0,expected],target)
+  }
+  for(const expr of ["u32.clz(true)","f32.sqrt(1.0,2.0)","u32.ctz(f64.cast(1))","f64.sqrt(f32.cast(1.0))",
+      "f32.abs(f64.cast(1))","f64.abs(false)","f64.isFinite(f32.cast(2))","f32.isFinite(1.0,2.0)",
+      "f64.isFiniteX(1.0)","f32.absolute(0.5)"])
+    for(const build of [directCompile,seedCompile].filter(Boolean))
+      assert.throws(()=>build("main={do "+expr+";0;}","wasm32"),SyntaxError)
 }
 
 // Compact scalar-returning leaves may use only registers. These cases
@@ -185,10 +543,36 @@ function verifyFloatFrames({all,directCompile,seedCompile,execute}) {
       if(target==="linux-arm64"&&index>=guardStart&&index<immEnd) {
         const mask=index<guardEnd?0xffe00c10:0xffe01fe0
         const op=index<guardEnd?0x1e600400:0x1e601000
-        let count=0
-        for(let pos=0;pos+4<=image.length;pos+=4)
-          if((image.readUInt32LE(pos)&mask)===op)count++
-        assert.equal(count,index<guardEnd?1:16,"conditional compare or literal "+index)
+        const matches=[]
+        for(let pos=0;pos+4<=image.length;pos+=4){
+          const w=image.readUInt32LE(pos)
+          if((w&mask)===op)matches.push(w)
+        }
+        if(index<guardEnd)assert.equal(matches.length,1,"conditional compare "+index)
+        else {
+          // The leaf reserves D9..D31. The caller can encode its
+          // multiplier too, using an independent expression register.
+          const row=index-guardEnd,exponent=(row&7)-3
+          const decode=w=>{
+            const imm=w>>>13&255
+            return (imm&128?-1:1)*(1+(imm&15)/16)*2**((imm>>>4&3)+(imm&64?-3:1))
+          }
+          const factor=2**(exponent-4)
+          assert.deepEqual(matches.filter(w=>(w&31)>=9).map(decode),
+            Array.from({length:16},(_,j)=>(row<8?-1:1)*(16+j)*factor),"grid "+index)
+          // Positive integer inputs use the exact fixed-point
+          // conversion instead of materializing a fractional scale.
+          const fixed=row>=8&&factor<1
+          assert.deepEqual(matches.filter(w=>(w&31)<9).map(decode),
+            !fixed&&factor>=0.125?[factor]:[],"multiplier "+index)
+          if(fixed) {
+            const code=0x1e430000+((60+exponent)<<10)
+            let count=0
+            for(let pos=0;pos+4<=image.length;pos+=4)
+              if((image.readUInt32LE(pos)&0xfffffc00)===code)count++
+            assert.equal(count,1,"grid fixed-point multiplier "+index)
+          }
+        }
       }
       for(const [k,input] of inputs.entries()) {
         const label=target+" frame "+index+" input "+input

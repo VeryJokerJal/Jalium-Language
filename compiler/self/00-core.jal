@@ -21,12 +21,19 @@ module Layout {
     // Last 4 KiB below the symbol table. Parse only, released before
     // the image writer can reuse the base64 output window.
     shortNames = 61440;
+    // A native frame can reuse these two 129-byte ranges after parsing.
+    // Both lie above the seed's lowering helpers and below its labels.
+    armPlaces = 65000;
+    armScores = 65200;
     MiB = 1 << 20;
     // The compiler's own arena and the generated program's fixed data
     // have independent limits. Leave room for text and image offsets
     // below the signed 32-bit displacements used by native targets.
     addressSpace = 64 * MiB;
     dataLimit = 1536 * MiB;
+    // Keep the complete package and scanner lookahead outside the
+    // transient 64 MiB arena. Session recompiles reuse its bytes.
+    stdBytes = MiB;
     source = MiB;
     directoryA = 27 * MiB;
     directoryB = directoryA + MiB;
@@ -52,7 +59,7 @@ module Layout {
     splitLimit = (instructionBytes - 128) / 2;
 }
 use Layout.addressSpace;
-buffer mem[addressSpace];
+buffer mem[addressSpace + Layout.stdBytes + 8];
 textOwner = 255;
 textView = 0xffff_ff00;
 

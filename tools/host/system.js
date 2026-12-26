@@ -35,11 +35,11 @@ const service=createSystem(()=>app.exports.memory.buffer,{
     },
     read(fd,n){
       const size=checked(+$.read(fd,bytes,n))
-      return Uint8Array.from({length:size},(_,i)=>bytes[i]&255)
+      return pull(area,bytes,size)
     },
     write(fd,data){
-      for(let i=0;i<data.length;i++)bytes[i]=data[i]
-      return checked(+$.write(fd,bytes,data.length))
+      const block=pack(data,area,bytes)
+      return checked(+$.write(fd,block===area?bytes:block.bytes,data.length))
     },
     publish(from,to){
       const path=alloc(to.length+1),dest=path.mutableBytes
@@ -54,7 +54,7 @@ const service=createSystem(()=>app.exports.memory.buffer,{
     entries(fd,n){
       const pos=alloc(8)
       const size=checked(+$.__getdirentries64(fd,bytes,n,pos.mutableBytes))
-      return Uint8Array.from({length:size},(_,i)=>bytes[i]&255)
+      return pull(area,bytes,size)
     },
     close(fd){checked(+$.close(fd))}
   }

@@ -116,6 +116,37 @@ export function verifyArithmetic({all, directCompile, seedCompile, execute}) {
   value("0.1+0.2",0x3fd3333333333334n,64)
   value("i32.cast(-42.875)",-42n,32)
   value("f64.cast(i64(9007199254740993))",0x4340000000000000n,64)
+  // Compare the literal divisor path with an independent IEEE
+  // division. Include the two normal exponent boundaries, a single-bit
+  // mantissa change, exact half-way underflow, signed zero and NaN.
+  for(const width of [32,64]){
+    const wide = width===64
+    const sig = wide?52n:23n
+    const sign = 1n<<BigInt(width-1)
+    const min = 1n<<sig
+    const inf = sign-min
+    const unit = (wide?1023n:127n)<<sig
+    const nan = inf+(min>>1n)
+    const data = Buffer.alloc(8)
+    const num = bits=>{
+      data.writeBigUInt64LE(bits)
+      return wide ? data.readDoubleLE() : data.readFloatLE()
+    }
+    const typed = v=>"f"+width+".fromBits(0x"+v.toString(16)+")"
+    for(const y of [0n,1n,min,unit-min,unit,unit+min,unit+min+1n,
+                     inf-2n*min,inf-min,inf,sign,sign+unit+min,sign+min]){
+      const name = "divisor"+(serial++)
+      functions+=name+"(x:f"+width+")=x/"+typed(y)+";\n"
+      for(const x of [0n,sign,1n,3n,sign+1n,min-1n,min,min+1n,unit+1n,
+                       sign+unit,inf-1n,inf,inf+sign,inf+1n,nan+7n]){
+        const quotient=num(x)/num(y)
+        if(wide)data.writeDoubleLE(quotient)
+        else data.writeFloatLE(quotient)
+        const raw=wide?data.readBigUInt64LE():BigInt(data.readUInt32LE())
+        value(name+"("+typed(x)+")",Number.isNaN(quotient)?nan:raw,width)
+      }
+    }
+  }
   word("choose(negzero,0.0)",9)
   word("choose(ratio(0.0,0.0),0.0)",7)
   word("choose(-2.0,-1.0)",1)

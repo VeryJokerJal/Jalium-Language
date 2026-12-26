@@ -9,6 +9,20 @@ function checkPath(path) {
   assert(path.split(".").every(part => identifier.test(part)), "Invalid module path "+path)
 }
 
+// Mirror sdk/pack-buffer.jal. Preserve line numbers, token boundaries
+// and literal contents. Use one tab for a top-level declaration so
+// catalogue extraction can still distinguish it from an inner line.
+export const compact=bytes=>Buffer.from(bytes.toString().split("\n").map(line=>{
+  if(/^ +\/\//.test(line))return ""
+  if(line==="    }")return "}"
+  if(/^    [A-Za-z_]/.test(line))return "\t"+line.slice(4)
+  if(!line.startsWith("        "))return line
+  const text=line.replace(/^ +/,"")
+  if(/["']|\/\//.test(text))return text
+  return text.replace(/([\w)\]]) (=>|->|[=!<>]=|=) /g,"$1$2")
+    .replace(/([,;{]) /g,"$1").replace(/ (?=[{}])/g,"")
+}).join("\n"))
+
 function describe(bytes) {
   const text = bytes.toString()
   const match = /^module ([\w.]+) \{\n/.exec(text)
@@ -20,7 +34,8 @@ function describe(bytes) {
   const body = bytes.subarray(match[0].length-2)
   const header = Buffer.from("module "+path+" "+body.length)
   const dependencies=[], records=[], functions=[], members=new Set()
-  for (const line of text.split("\n").slice(1,-2)) {
+  for (const raw of text.split("\n").slice(1,-2)) {
+    const line = raw.startsWith("\t") ? "    "+raw.slice(1) : raw
     if (!/^    [A-Za-z_]/.test(line)) continue
     const dep = /^    use ([\w.]+);$/.exec(line)
     if (dep) {
@@ -86,7 +101,7 @@ export function packStandard(sources, roots) {
   let checksum=0
   for (const chunk of chunks) for (const byte of chunk) checksum=(checksum*31+byte)>>>0
   const bytes=Buffer.concat([Buffer.from("Std2\n"+checksum+"\n"),...chunks])
-  assert(bytes.length<=262144,"Std package exceeds 256 KiB")
+  assert(bytes.length<=1048576,"Std package exceeds 1 MiB")
   const catalogue={
     format:"Std2", milestone:"M13", compatibility:"docs/stdlib-m13.md",
     bytes:bytes.length, sha256:createHash("sha256").update(bytes).digest("hex"),

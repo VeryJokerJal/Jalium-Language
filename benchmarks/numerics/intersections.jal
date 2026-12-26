@@ -1,0 +1,63 @@
+// Source-level intersections. The low and high halves of each mixed
+// input word supply independent dyadic coefficients. Both solutions
+// contribute to the digest. Round to the nearest high word so a one-ULP
+// deviation at an integer need not alter the digest. Trace all 64 bits.
+buffer request[9];
+
+lineSum(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        s = 0.5+f64.cast(j&65535)/131072.0;
+        t = 1.5+f64.cast(j>>16)/131072.0;
+        each { ?x+?y=s; ?x^2+?y^2=t; } {
+            // @coordinates print bits(x); print bits(x,1); print bits(y); print bits(y,1);
+            hash -> hash+%((bits(x,1)+%(bits(x)>>31))^((bits(y,1)+%(bits(y)>>31))*%31));
+        }
+    }
+    hash;
+}
+lineDifference(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        s = 0.5+f64.cast(j&65535)/131072.0;
+        t = 1.5+f64.cast(j>>16)/131072.0;
+        each { ?x^2+?y^2=t; ?x-?y=s; } {
+            // @coordinates print bits(x); print bits(x,1); print bits(y); print bits(y,1);
+            hash -> hash+%((bits(x,1)+%(bits(x)>>31))^((bits(y,1)+%(bits(y)>>31))*%31));
+        }
+    }
+    hash;
+}
+productDifference(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        s = 0.5+f64.cast(j&65535)/131072.0;
+        t = 1.5+f64.cast(j>>16)/131072.0;
+        each { ?x-?y=s; ?x?y=t; } {
+            // @coordinates print bits(x); print bits(x,1); print bits(y); print bits(y,1);
+            hash -> hash+%((bits(x,1)+%(bits(x)>>31))^((bits(y,1)+%(bits(y)>>31))*%31));
+        }
+    }
+    hash;
+}
+main [ready=false] = {
+    !ready => { write 1; next true; }
+    size = read into request[0..9];
+    size == 0 => 0;
+    size != 9 => 65;
+    op = request[0]; seed = request[1:le32]; n = request[5:le32];
+    op < 1 or op > 3 or n == 0 => 65;
+    answer = {
+        op == 1 => lineSum(seed,n)?;
+        op == 2 => lineDifference(seed,n)?;
+        productDifference(seed,n)?;
+    };
+    print answer;
+    next true;
+}

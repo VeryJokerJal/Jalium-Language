@@ -47,7 +47,7 @@ export function joinSources(units) {
 // supplied package. The compiler validates it only on a matching import.
 export function standardHeader(stdlib = new Uint8Array()) {
   if (!(stdlib instanceof Uint8Array)) throw new TypeError("Expected Std.jalpkg bytes")
-  if (stdlib.length > 262144) throw new RangeError("Std package exceeds 256 KiB")
+  if (stdlib.length > 1048576) throw new RangeError("Std package exceeds 1 MiB")
   const count = new TextEncoder().encode("S" + stdlib.length + "\n")
   const header = new Uint8Array(count.length + stdlib.length)
   header.set(count)
@@ -64,7 +64,9 @@ function wideDigit(c) {
 
 function standardWord(bytes, i) {
   const c = bytes[i]
-  return c === 83 && bytes[i+1] === 116 && bytes[i+2] === 100 ||
+  return c === 63 && ((bytes[i+1] | 32) - 97 >>> 0) < 26 ||
+         c === 63 && bytes[i+1] === 95 ||
+         c === 83 && bytes[i+1] === 116 && bytes[i+2] === 100 ||
          c === 66 && bytes[i+1] === 105 && bytes[i+2] === 103 ||
          c === 68 && bytes[i+1] === 101 && bytes[i+2] === 99
 }
@@ -89,11 +91,13 @@ export function mayUseStandard(bytes) {
     const view = new DataView(bytes.buffer, bytes.byteOffset, n)
     for (; i+4 <= n; i += 4) {
       const word = view.getUint32(i, true)
-      if (!(word & ~(word << 1) & 0x4040_4040)) continue
+      const mark = word ^ 0x3f3f_3f3f
+      if (!(word & ~(word << 1) & 0x4040_4040) &&
+          !((mark - 0x0101_0101) & ~mark & 0x8080_8080)) continue
       for (let j = i; j < i+4; j++) if (standardWord(bytes, j)) return true
     }
   }
-  for (; i+3 <= n; i++) if (standardWord(bytes, i)) return true
+  for (; i+2 <= n; i++) if (standardWord(bytes, i)) return true
   return false
 }
 

@@ -4,12 +4,23 @@
 ownershipReset() = {
     each i < 35 { mem[23000 + i * 4:le32] -> 0; }
     mem[23140:le32] -> 0; // JIR 110 import mask, including incremental sessions.
+    // Frame offsets follow all decimal output chains.
+    each i < 4 { mem[23348 + i*4:le32] -> 0; }
     0;
 }
 ownershipError() = { do location(); print "invalid ownership or escaping borrow"; stop 65; }
 storageMember(id) = {
+    do eqObserve(id);
     mem[23000:le32] == 0 or currentModule() != mem[23000:le32] => 0;
     name = mem[id:le32];
+    // Frame offsets survive reuse of the symbol table during linking.
+    // A package opts into total initialization with its private _ini.
+    when word4(id, le"_ini") { mem[23348:le32] -> here(); }
+    when word3(id, le"put") { mem[23352:le32] -> here(); }
+    when word3(id, le"get") { mem[23360:le32] -> here(); }
+    when mem[name:le32] == le"allo" and mem[name+4:le32] == le"cate" and !isWord(mem[name+8]) {
+        mem[23356:le32] -> here();
+    }
     when mem[name:le32] == le"Owne" and mem[name + 4] == 'd' and !isWord(mem[name + 5]) { mem[23004:le32] -> id; }
     when mem[name:le32] == le"Shar" and (mem[name + 4:le32] & 65535) == le"ed" and !isWord(mem[name + 6]) { mem[23008:le32] -> id; }
     when mem[name:le32] == le"BigI" and (mem[name + 4:le32] & 65535) == le"nt" and !isWord(mem[name + 6]) { mem[23052:le32] -> id; }
@@ -46,11 +57,13 @@ managedType(type) = type >= 65536 and mem[8560] == 0
         or type == mem[23120:le32] or type == mem[23124:le32]);
 owningType(type) = managedType(type) and type != mem[23012:le32] and type != mem[23124:le32];
 publicStorage(id) = {
-    mem[23000:le32] == 0 or mem[8560] != 0 or id < 65536 => id;
+    mem[8560] != 0 or id < 65536 => id;
     managedType(id) and (mem[23048] == 0 or id == mem[23004:le32] or id == mem[23120:le32]) => ownershipError();
     mem[mem[id:le32]] != '_' => id;
     scope = mem[327680 + (id - 65536) / 4:le32];
-    scope != 0 and 65536 + ((scope - 1) >> 14) * 16 == mem[23000:le32] => ownershipError();
+    scope == 0 or scope > 268435456 => id;
+    owner = 65536 + ((scope-1)>>14)*16;
+    kind(owner) == 12 and (flags(owner)&8) != 0 => ownershipError();
     id;
 }
 // Immutable numeric intermediates have full-expression lifetime. Register

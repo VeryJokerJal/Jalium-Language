@@ -1,0 +1,195 @@
+// A non-tail countdown can suspend one checked owner per level.
+// First prove that every short claim will succeed without a hole,
+// injection or wrap. W3 (value) and W4 (depth) are still intact at
+// Lreject. The two loops use the allocator's actual descriptors as
+// the continuation stack. There is no callback between the passes.
+armStreamOwnerDescend(branch,base,mask,index) = {
+    do armAddress(14,bufferBase(mem[OwnerCode.arena:le32]));
+    do armLiteral(2,base+mask+2);
+    stopAt = operand(branch+5);
+    do word32(0x1100_0091+(1-stopAt)*1024);  // add w17,w4,#1-stopAt
+    do word32(0x2940_31cb);  // ldp w11,w12,[x14]
+    do word32(0xb940_0dc0);  // ldr w0,[x14,#12]
+    do word32(0xb940_1dc1);  // ldr w1,[x14,#28]
+    do word32(0x2942_a9c5);  // ldp w5,w10,[x14,#20]
+    do word32(0x5100_0626);  // sub w6,w17,#1
+    do word32(0x710f_fcdf);  // cmp w6,#1023
+    do word32(0x5400_0462);  // b.hs Lreject
+    do word32(0x2a01_0000);  // orr w0,w0,w1
+    do word32(0x3500_0420);  // cbnz w0,Lreject
+    do word32(0x6b0c_017f);  // cmp w11,w12
+    do word32(0x5400_03e9);  // b.ls Lreject
+    do word32(0x2b11_0160);  // adds w0,w11,w17
+    do word32(0x5400_03a2);  // b.hs Lreject
+    do word32(0x5100_2540);  // sub w0,w10,#9
+    do word32(0x713f_fc1f);  // cmp w0,#4095
+    do word32(0x5400_0342);  // b.hs Lreject
+    do word32(0x0b11_0940);  // add w0,w10,w17,lsl #2
+    do word32(0x5282_0101);  // mov w1,#4104
+    do word32(0x6b01_001f);  // cmp w0,w1
+    do word32(0x5400_02c8);  // b.hi Lreject
+    do word32(0x5282_9701);  // mov w1,#5304
+    do word32(0x6b01_00bf);  // cmp w5,w1
+    do word32(0x5400_0263);  // b.lo Lreject
+    do word32(0x7141_00bf);  // cmp w5,#64,lsl #12
+    do word32(0x5400_0222);  // b.hs Lreject
+    do word32(0x1b02_1621);  // madd w1,w17,w2,w5
+    do word32(0x7141_003f);  // cmp w1,#64,lsl #12
+    do word32(0x5400_01c8);  // b.hi Lreject
+    // Check every free link, including the successor of the last one.
+    do word32(0x8b0a_09d0);  // add x16,x14,x10,lsl #2
+    do word32(0x2a11_03e0);  // mov w0,w17
+    do word32(0xaa10_03e1);  // mov x1,x16
+    do word32(0x2a0a_03e2);  // mov w2,w10
+    // Llinks
+    do word32(0xb940_0426);  // ldr w6,[x1,#4]
+    do word32(0x1100_1042);  // add w2,w2,#4
+    do word32(0x9100_4021);  // add x1,x1,#16
+    do word32(0x6b02_00df);  // cmp w6,w2
+    do word32(0x7a40_18c4);  // ccmp w6,#0,#4,ne
+    do word32(0x5400_0081);  // b.ne Lreject
+    do word32(0x7100_0400);  // subs w0,w0,#1
+    do word32(0x54ff_ff21);  // b.ne Llinks
+    do word32(0x1400_0002);  // b Lgood
+    // Lreject
+    reject = position(); do word32(0);
+    // Lgood
+    do armLiteral(7,operand(branch+40));
+    do armLiteral(8,mask);
+    do word32(0x2a11_03e4);  // mov w4,w17
+    do word32(0x5280_0026);  // mov w6,#1
+    do word32(0x8b05_09c9);  // add x9,x14,x5,lsl #2
+    push = position();
+    do word32(0x0a08_006d);  // and w13,w3,w8
+    do word32(0x1100_01ad+base*1024);
+    do word32(0x1100_056b);  // add w11,w11,#1
+    do word32(0x2900_1606);  // stp w6,w5,[x16]
+    do word32(0x2901_360b);  // stp w11,w13,[x16,#8]
+    do word32(0x9100_4210);  // add x16,x16,#16
+    do word32(0x2881_192d);  // stp w13,w6,[x9],#8
+    do word32(0x0b0d_00a5);  // add w5,w5,w13
+    do word32(0x1100_08a5);  // add w5,w5,#2
+    do armStreamShortZero();
+    do word32(0xb900_0123+index*1024);  // str w3,[x9,#4*index]
+    do word32(armOpBits(opcode(branch+45))+0x0007_0063);
+    do word32(0xaa0a_03e9);  // mov x9,x10
+    do word32(0x7100_0484);  // subs w4,w4,#1
+    do armStreamRecurGuard(1,push);
+    // The cursor and free head return to their starting values.
+    // Update independent counters only once. Restore links in LIFO
+    // order, materializing the next key for previously virgin slots.
+    do word32(0x0b11_018c);  // add w12,w12,w17
+    do word32(0x2900_31cb);  // stp w11,w12,[x14]
+    do word32(0xb900_09df);  // str wzr,[x14,#8]
+    do word32(0xb940_19ca);  // ldr w10,[x14,#24]
+    do word32(0x0b11_094a);  // add w10,w10,w17,lsl #2
+    do armLiteral(11,operand(branch+20));
+    each i < mem[Window.count] {
+        q = Window.entries+12*i;
+        when mem[q] == 2 and mem[q+1] != 31 { do armLiteral(mem[q+1],mem[q+4:le32]); }
+    }
+    pop = position();
+    do word32(0xd100_4210);  // sub x16,x16,#16
+    do word32(0xb940_060c);  // ldr w12,[x16,#4]
+    do word32(0xb940_0e0d);  // ldr w13,[x16,#12]
+    do word32(0x5100_114a);  // sub w10,w10,#4
+    do word32(0x8b0c_09cf);  // add x15,x14,x12,lsl #2
+    do word32(0x9100_21ef);  // add x15,x15,#8
+    count = (mem[DoubleFrame.code:le32]-DoubleFrame.first)/4;
+    each i < count { do word32(mem[DoubleFrame.first+4*i:le32]); }
+    do word32(0x1100_114c);  // add w12,w10,#4
+    do word32(0x2900_321f);  // stp wzr,w12,[x16]
+    do word32(0x7100_0631);  // subs w17,w17,#1
+    do armStreamRecurGuard(1,pop);
+    do word32(0x2a0b_03e3);  // mov w3,w11
+    do word32(0x2a1f_03e4);  // mov w4,wzr
+    do word32(0xd65f_03c0);  // ret
+    image32(reject,0x1400_0000+(position()-reject)/4);
+}
+// The non-base arm must call this frame with one wrapping word
+// operation and a unit countdown. The branch test proves a checked
+// decrement cannot borrow. Match both edges into the same fold.
+armStreamOwnerCountdown(frame,b,result) = {
+    b+90 >= here() or !scanOp(b,0,103,129) or opcode(b+5) != 105 or operand(b+5) > 1
+        or !scanOp(b,2,1,0) or !scanOp(b,3,90,b+35) or opcode(b+20) != 105
+        or !scanOp(b,5,115,result) or opcode(b+30) != 74 or !scanOp(b,7,103,130)
+        or opcode(b+40) != 105 or !regOperation(opcode(b+45)) or operand(b+45) != 0
+        or !scanOp(b,10,103,129) or !scanOp(b,11,105,1) => 0;
+    x = result+1; y = x+1;
+    call = {
+        scanOp(b,12,45,0) => b+65;
+        !scanOp(b,12,115,y) or !scanOp(b,13,115,x)
+            or !scanOp(b,14,103,x) or !scanOp(b,15,103,y)
+            or !scanOp(b,16,60,0) or opcode(b+85) != 90 => 0;
+        ok = operand(b+85);
+        ok <= b+85 or ok+20 >= here() or !scanOp(ok,0,103,x)
+            or !scanOp(ok,1,103,y) or !scanOp(ok,2,45,0) => 0;
+        ok+15;
+    };
+    call == 0 or call+20 >= here() or !scanOp(call,0,99,frame) or !scanOp(call,1,115,x)
+        or !scanOp(call,2,103,x) or opcode(call+15) != 90 => 0;
+    join = operand(b+30);
+    step = operand(call+15);
+    step <= call+15 or step+10 >= here() or join != step+10 or !scanOp(step,0,115,result)
+        or !scanOp(step,1,74,join) => 0;
+    join;
+}
+// Use the ordinary checked read planner with a stricter proof:
+// every read is at a fixed offset from one end of this allocation.
+// W10, W11 and W13 hold key, accumulated result and actual length.
+// Only literal operands may occupy the remaining invariant registers.
+armStreamOwnerFold(join,owner,minimum) = {
+    mem[Window.count] -> 0;
+    mem[Window.role] -> 0;
+    mem[Window.nextReg] -> 5;
+    mem[OwnerRun.touch] -> 0;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    each i < 33 { mem[OwnerRun.blocked+4*i:le32] -> 0x0101_0101; }
+    each i < owner+1 { mem[OwnerRun.blocked+1+i] -> 0; }
+    key = armPinWinSlot(0,owner);
+    mem[key+1] -> 10;
+    mem[OwnerRun.key:le32] -> key;
+    previous = armPinWinSlot(0,owner+1);
+    mem[previous+1] -> 11;
+    when owner == 2 {
+        length = armPinWinSlot(0,1);
+        mem[length+1] -> 13;
+    }
+    mem[Window.nextReg] -> 5;
+    tail = armStreamOwnerTailPlan(join,false,minimum);
+    tail == 0 or mem[Window.nextReg] > 11 or operand(tail+15) != 258 => false;
+    each i < mem[Window.count] {
+        q = Window.entries+12*i;
+        mem[q] == 0 and i > owner => false;
+    }
+    drop = operand(tail);
+    scanOp(drop,0,70,259) and armStreamOwnerReleaseIR(drop) == mem[OwnerCode.arena:le32];
+}
+armStreamOwnerNest(frame,shape) = {
+    shape != 66052 and shape != 66053 or frame+160 >= here() or entryBody()
+        or cAbiMode() or directory() != 0 or mem[8700:le32] != 4 or mem[8484:le32] != 0
+        or opcode(frame+5) != 105 => 0;
+    arena = mem[OwnerCode.arena:le32];
+    base = operand(frame+5);
+    arena >= 32 or base < 8 or base > 64 or mem[OwnerCode.put:le32] == 0 => 0;
+    fixed = opcode(frame+10) == 99;
+    owner = { fixed => 1; 2; };
+    mask = { fixed => 0; operand(frame+15); };
+    !fixed and (!scanOp(frame,2,103,130) or opcode(frame+15) != 105 or mask > 64-base
+        or !scanOp(frame,4,38,0) or !scanOp(frame,5,144,0) and !scanOp(frame,5,43,0)
+        or !scanOp(frame,6,115,1) or !scanOp(frame,7,103,1)) => 0;
+    p = { fixed => frame+10; frame+40; };
+    claim = operand(p);
+    index = operand(p+20);
+    result = owner+1;
+    opcode(p) != 99 or claim < 10 or claim >= here() or !scanOp(claim,0,70,65799)
+        or !scanOp(p,1,126,0) or !scanOp(p,2,115,owner) or !scanOp(p,3,103,owner)
+        or opcode(p+20) != 105 or index >= base or !scanOp(p,5,103,130)
+        or !scanOp(p,6,99,mem[OwnerCode.put:le32]) or !scanOp(p,7,115,result)
+        or !scanOp(p,8,103,result) or opcode(p+45) != 90 => 0;
+    resume = operand(p+45);
+    resume <= p+45 or resume >= here() or !scanOp(resume,0,100,0) => 0;
+    join = armStreamOwnerCountdown(frame,resume+5,result);
+    join == 0 or armStreamOwnerClaimIR(claim) != arena or !armStreamOwnerFold(join,owner,base) => 0;
+    armStreamOwnerDescend(resume+5,base,mask,index);
+}

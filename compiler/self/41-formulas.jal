@@ -1,0 +1,2923 @@
+// Sparse polynomial front end for ?x + 4 = 2 and each { ... }.
+// Scratch is disjoint from the project planner and session directories.
+// A term occupies 256 bytes: coefficient, bucket, exponents, total
+// degree and the number of initialized columns. Earlier terms need no
+// rewriting when a subsequent factor introduces another unknown.
+failFormula() = { do location(); print "expected a polynomial with ?name and one = per equation"; stop 65; }
+failColumns() = { do location(); print "supply one equation per unknown, for example solve { ?x + ?y = 3; ?x - ?y = 1; }"; stop 65; }
+failPower() = { do location(); print "an equation power needs an integer literal from 0 to 4096"; stop 65; }
+failDenominator() = { do location(); print "divide a polynomial only by a nonzero known number"; stop 65; }
+failExpansion() = { do location(); print "equation expansion limit exceeded"; stop 65; }
+eqStart() = {
+    when mem[204] != 0 and mem[328:le32] > Formula.base - Layout.image {
+        mem[332:le32] -> 0;
+        mem[346] -> 0;
+    }
+    each i < 8 { mem[Formula.base+4*i:le32] -> 0; }
+    mem[Formula.base+4:le32] -> Formula.literals;
+    mem[Formula.base+12:le32] -> Formula.terms;
+    mem[Formula.base+16:le32] -> Formula.scratch;
+    mem[Formula.rows:le32] -> 0;
+    0;
+}
+eqClear() = {
+    input = mem[Formula.base+12:le32];
+    output = mem[Formula.base+16:le32];
+    literals = mem[Formula.base+4:le32];
+    lineCount = mem[Formula.base+20:le32];
+    when lineCount > 1 { each i < lineCount*3 { mem[Formula.lines+4*i:le32] -> 0; } }
+    each i < (input-Formula.terms)>>2 { mem[Formula.terms+4*i:le32] -> 0; }
+    each i < (output-Formula.scratch)>>2 { mem[Formula.scratch+4*i:le32] -> 0; }
+    each i < (literals-Formula.base)>>2 { mem[Formula.base+4*i:le32] -> 0; }
+    0;
+}
+eqWidth() = mem[Formula.base:le32];
+eqName(i) = mem[Formula.names+4*i:le32];
+eqColumn(id) = {
+    n = eqWidth();
+    each i < n { eqName(i) == id => i; }
+    n >= 60 => failExpansion();
+    kind(id) != 0 => failDuplicate();
+    mem[Formula.names+4*n:le32] -> id;
+    mem[Formula.base:le32] -> n+1;
+    n;
+}
+// A folded coefficient can remain exact until its first runtime use.
+// 0, 128, 384 encode zero, +1 and -1. Locals 1..127 use bit 8 for a
+// pending negation. The other codes are immediate small integers or
+// aligned addresses. Bit 0 selects rational storage, bit 1 negates and
+// bit 2 selects a pair of 128-bit words instead of two 32-bit words.
+eqStatic(c) = c == 0 or c == 128 or c >= 384;
+eqNegative(c) = {
+    c == 0 => 0;
+    c < 512 => c^256;
+    c^2;
+}
+eqReserve(size) = {
+    p = mem[Formula.base+4:le32];
+    p+size > Formula.buckets => failExpansion();
+    mem[Formula.base+4:le32] -> p+size;
+    p;
+}
+eqConstant(v:NumQuad) = {
+    (v.b&0x7ff00000) == 0x7ff00000 => failNumericRange();
+    v.a == 0 and (v.b&0x7fffffff) == 0 => 0;
+    v.a == 0 and (v.b&0x7fffffff) == 0x3ff00000 => 128+((v.b>>31)<<8);
+    p = eqReserve(8);
+    mem[p:le32] -> v.a; mem[p+4:le32] -> v.b;
+    p;
+}
+eqInteger(num,den,sign) = {
+    num == 0 => 0;
+    num == den => 128+(sign<<8);
+    den == 1 and num < 262080 => 513+(num<<3)+(sign<<1);
+    p = eqReserve(8);
+    mem[p:le32] -> num; mem[p+4:le32] -> den;
+    p+1+(sign<<1);
+}
+eqSaveWide(p,x:NumQuad) = {
+    mem[p:le32] -> x.a; mem[p+4:le32] -> x.b;
+    mem[p+8:le32] -> x.c; mem[p+12:le32] -> x.d;
+    0;
+}
+// Euclid's algorithm stays in one word as soon as the remainders fit.
+// Reducing wide fractions is especially important during elimination:
+// even a small integer matrix can otherwise exhaust 128 bits very early.
+eqGcd(a:NumQuad,b:NumQuad) = {
+    (a.b|a.c|a.d|b.b|b.c|b.d) == 0 => {
+        single [x=a.a,y=b.a] = { y == 0 => x; next y,x%y; };
+        nSmall(single);
+    }
+    nZero(b) => a;
+    nEqual(a,b) => a;
+    nEqual(b,nSmall(1)) => b;
+    nLess(a,b) => next b,a;
+    next b,nValue(nDivide(a,b,true));
+}
+eqQuotient(a:NumQuad,b:NumQuad) = {
+    nEqual(b,nSmall(1)) => a;
+    nEqual(a,b) => nSmall(1);
+    (a.b|a.c|a.d) == 0 => nSmall(a.a/b.a);
+    nValue(nDivide(a,b,false));
+}
+eqFraction(num:NumQuad,den:NumQuad,sign) = {
+    nZero(num) => 0;
+    nEqual(num,den) => 128+(sign<<8);
+    (num.b|num.c|num.d|den.b|den.c|den.d) == 0 => {
+        den.a == 1 => eqInteger(num.a,1,sign);
+        common [a=num.a,b=den.a] = { b == 0 => a; next b,a%b; };
+        eqInteger(num.a/common,den.a/common,sign);
+    }
+    when !nEqual(den,nSmall(1)) and !nEqual(num,nSmall(1)) {
+        g = eqGcd(num,den);
+        !nEqual(g,nSmall(1)) => next eqQuotient(num,g),eqQuotient(den,g),sign;
+    }
+    p = eqReserve(32);
+    do eqSaveWide(p,num);
+    do eqSaveWide(p+16,den);
+    p+5+(sign<<1);
+}
+eqReadPart(c,which) = {
+    c < 512 => nSmall(1);
+    c < Formula.literals => { which != 0 => nSmall(1); nSmall((c-512)>>3); }
+    p = c&0xfffffff8;
+    (c&4) == 0 => nSmall(mem[p+4*which:le32]);
+    q = p+16*which;
+    NumQuad(mem[q:le32],mem[q+4:le32],mem[q+8:le32],mem[q+12:le32]);
+}
+eqSign(c) = { c < 512 => c>>8; (c>>1)&1; }
+// Normalize both sides, retaining a carry when shifting a remainder
+// with its high bit set. Generate 53 significand bits, one rounding
+// bit and a sticky bit. No independently rounded numerator or divisor.
+eqRatio(a:NumQuad,b:NumQuad,sign) = {
+    nEqual(b,nSmall(1)) => nValue(nPack(nNormalize(a,4156,sign),576));
+    na = nLength(a); nb = nLength(b);
+    x = nLeft(a,128-na); y = nLeft(b,128-nb);
+    small = nLess(x,y);
+    first = { small => nLeft(x,1); x; };
+    rem := nSub(first,y);
+    v := nSmall(1);
+    each j < 53 {
+        shifted = nLeft(rem,1);
+        subtract = nMinus(rem) or !nLess(shifted,y);
+        nextVal = nAdd(nLeft(v,1),nSmall(nFlag(subtract)));
+        v -> nextVal;
+        when subtract { diff = nSub(shifted,y); rem -> diff; }
+        when !subtract { rem -> shifted; }
+    }
+    bits0 = nLeft(v,7);
+    raw = NumQuad(bits0.a|nFlag(!nZero(rem)),bits0.b,0,0);
+    e = 4096+na-nb-nFlag(small);
+    nValue(nPack(nResult(raw,2*e+sign),576));
+}
+eqNumber(c) = {
+    c == 0 => nSmall(0);
+    c == 128 => NumQuad(0,0x3ff00000,0,0);
+    c == 384 => NumQuad(0,0xbff00000,0,0);
+    (c&1) != 0 => eqRatio(eqReadPart(c,0),eqReadPart(c,1),eqSign(c));
+    p = c&0xfffffff8;
+    NumQuad(mem[p:le32],mem[p+4:le32]^((c&2)<<30),0,0);
+}
+eqMul(a:NumQuad,b:NumQuad) = {
+    nEqual(b,nSmall(1)) => nResult(a,0);
+    nEqual(a,nSmall(1)) => nResult(b,0);
+    nProduct(a,b);
+}
+// Cancel cross factors before a potentially overflowing multiplication.
+// Small coefficients use the ordinary multiply path with no extra gcd.
+eqTimes(x:NumQuad,y:NumQuad,u:NumQuad,v:NumQuad,sign) = {
+    r = eqMul(x,u); s = eqMul(y,v);
+    (r.status|s.status) == 0 => eqFraction(nValue(r),nValue(s),sign);
+    a = eqGcd(x,v); b = eqGcd(y,u);
+    nEqual(a,nSmall(1)) and nEqual(b,nSmall(1)) => 255;
+    next eqQuotient(x,a),eqQuotient(y,b),eqQuotient(u,b),eqQuotient(v,a),sign;
+}
+// 255 means that an intermediate exceeded the exact representation.
+// Retain the ordinary checked binary64 path for such expressions.
+eqExact(a,op,b) = {
+    (a >= 512 and (a&1) == 0) or (b >= 512 and (b&1) == 0) => 255;
+    x = eqReadPart(a,0); y = eqReadPart(a,1);
+    u = eqReadPart(b,0); v = eqReadPart(b,1);
+    left = eqSign(a);
+    right = eqSign(b)^nFlag(op == '-');
+    op == '*' => eqTimes(x,y,u,v,left^right);
+    op == '/' => eqTimes(x,y,v,u,left^right);
+    g = {
+        nEqual(y,v) => y;
+        (y.b|y.c|y.d|v.b|v.c|v.d) == 0 and (x.c|x.d|u.c|u.d) == 0 => nSmall(1);
+        eqGcd(y,v);
+    };
+    factor = eqQuotient(v,g);
+    l = eqMul(x,factor);
+    r = eqMul(u,eqQuotient(y,g));
+    d = eqMul(y,factor);
+    (l.status|r.status|d.status) != 0 => 255;
+    lhs = nValue(l); rhs = nValue(r);
+    left == right => {
+        sum = nAdd(lhs,rhs);
+        nLess(sum,lhs) => 255;
+        eqFraction(sum,nValue(d),left);
+    }
+    nLess(lhs,rhs) => eqFraction(nSub(rhs,lhs),nValue(d),right);
+    eqFraction(nSub(lhs,rhs),nValue(d),left);
+}
+eqPush(c) = {
+    eqStatic(c) => nmPush(eqNumber(c),576);
+    do emit(103,c&127);
+    do emit(103,(c&127)+1);
+    when c >= 256 { do emit(105,0x80000000); do simple(94); }
+    0;
+}
+eqSpill() = {
+    index = frameSlot(0);
+    do frameSlot(0);
+    do emit(115,index+1);
+    do emit(115,index);
+    index;
+}
+// Disallow a zero divisor before simplification, even when the
+// numerator cancels. The explicit status edge also runs defers.
+eqCheckCode(c,isDivisor:bool,code) = {
+    eqStatic(c) => 0;
+    high = (c&127)+1;
+    do emit(103,high); do emit(105,0x7ff00000); do simple(38);
+    do emit(105,0x7ff00000); do simple(1);
+    when isDivisor {
+        do emit(103,high); do emit(105,0x7fffffff); do simple(38);
+        do emit(103,c&127); do simple(124);
+        do emit(105,0); do simple(1); do simple(124);
+    }
+    do emit(105,code); do simple(42); eqStatus();
+}
+eqCheckNumber(c,isDivisor:bool) = eqCheckCode(c,isDivisor,65);
+eqCalculate(a,op,b) = {
+    when op == '*' {
+        a == 0 => eqCheckNumber(b,false);
+        b == 0 => eqCheckNumber(a,false);
+        a == 128 => b;
+        b == 128 => a;
+        a == 384 => eqNegative(b);
+        b == 384 => eqNegative(a);
+    }
+    op == '+' and a == 0 => b;
+    (op == '+' or op == '-') and b == 0 => a;
+    op == '/' and b == 0 => failDenominator();
+    op == '/' and b == 128 => a;
+    op == '/' and b == 384 => eqNegative(a);
+    a == 0 and op == '-' => eqNegative(b);
+    eqStatic(a) and eqStatic(b) => {
+        a == 0 => 0;
+        exact = eqExact(a,op,b);
+        exact != 255 => exact;
+        value = nCalculate(eqNumber(a),eqNumber(b),576,576,576,op);
+        do nmCheck(value,lineNumber());
+        result = eqConstant(nValue(value));
+        result == 0 and a != 0 and (op == '*' or op == '/') => failNumericRange();
+        result;
+    }
+    do eqPush(a);
+    when (op == '+' or op == '-') and !eqStatic(b) and b >= 256 {
+        do eqPush(b^256);
+        flipped = { op == '+' => 45; 43; };
+        do emit(149,256+flipped);
+        true => eqSpill();
+    }
+    rhs = here();
+    do eqPush(b);
+    do nmBinary(rhs,576,op);
+    eqSpill();
+}
+formulaNext(end) = {
+    mem[128:le32] -> end;
+    advance();
+}
+// The equation grammar accepts .25 and 1.e-3 in addition to the
+// ordinary Jalium decimal spelling. Use the same correctly rounded
+// converter. Outside equations the lexer still reserves '..' for ranges.
+// Read finite decimal fractions into bounded 128-bit storage. Large
+// exponents go through the general correctly rounded decimal reader.
+eqReadRatio(start,end) = {
+    mag := nSmall(0);
+    after := false;
+    fraction := 0;
+    exp [p=start] = {
+        p == end => 67108864;
+        ch = mem[p];
+        ch == '_' => next p+1;
+        ch == '.' => { after -> true; next p+1; }
+        (ch|32) == 'e' => nmDecExponent(p+1,end);
+        when after { fraction -> fraction+1; }
+        t = nProduct(mag,nSmall(10));
+        u = nAdd(nValue(t),nSmall(ch-'0'));
+        t.status != 0 or nLess(u,nValue(t)) => 0xffffffff;
+        mag -> u;
+        next p+1;
+    };
+    exp == 0xffffffff => 255;
+    nZero(mag) => 0;
+    point = 67108864+fraction;
+    exp+38 < point or exp > point+38 => 255;
+    adjusted = { exp < point => point-exp; exp-point; };
+    v := nSmall(1);
+    each j < adjusted {
+        t = nProduct(v,nSmall(10));
+        r = nValue(t);
+        v -> r;
+    }
+    exp <= point => eqFraction(mag,v,0);
+    scaled = eqMul(mag,v);
+    scaled.status != 0 => 255;
+    eqFraction(nValue(scaled),nSmall(1),0);
+}
+eqDecimal() = {
+    start = {
+        token() == 'F' => mem[8688:le32];
+        token() == '.' => cursor()-1;
+        mem[23076:le32];
+    };
+    dotEnd = {
+        token() == 'F' => cursor();
+        token() == '.' => nmDigits(cursor());
+        nmDigits(start) != cursor() => failFormula();
+        cursor()+1;
+    };
+    end = {
+        (mem[dotEnd]|32) != 'e' => dotEnd;
+        c = mem[dotEnd+1];
+        c == '+' or c == '-' => nmDigits(dotEnd+2);
+        nmDigits(dotEnd+1);
+    };
+    isWord(mem[end]) or mem[end] == '.' => failFormula();
+    raw = eqReadRatio(start,end);
+    v = { raw != 255 => raw; eqConstant(nValue(nPack(nmDecimal(start,end),576))); };
+    when v == 0 {
+        check [p=start] = {
+            p == end or (mem[p]|32) == 'e' => 0;
+            mem[p] >= '1' and mem[p] <= '9' => failNumericRange();
+            next p+1;
+        };
+    }
+    do formulaNext(end);
+    v;
+}
+eqKnown() = {
+    t = token();
+    t == 'F' or t == '.' and isDigit(mem[cursor()]) or (t == 'N' or t == 'W') and mem[cursor()] == '.'
+        and mem[cursor()+1] != '.' => eqDecimal();
+    t == 'N' or t == 'W' => {
+        c = {
+            t == 'N' => eqInteger(numberValue(),1,0);
+            eqFraction(nmMagnitude(),nSmall(1),0);
+        };
+        do advance();
+        c;
+    }
+    when t != 'D' {
+        t < 65536 => failFormula();
+        k = kind(t);
+        when k == 0 {
+            !word3(t,le"f64") and !word3(t,le"f32") => failUnknown();
+        }
+        k != 0 and k != 1 and k != 3 and k != 4 and k != 5 and k != 16
+            and k != 21 and k != 22 and k < 4096 => failFormula();
+    }
+    start = here();
+    line = lineNumber();
+    mem[8676:le32] -> 576;
+    actual = atom();
+    do nmCoerce(start,nmType(576),actual,line);
+    nmLiteral(start,here(),576) => {
+        c = eqConstant(nmLoad(start,576));
+        do nmRewind(start);
+        c;
+    }
+    here() == start+10 and opcode(start) == 103 and opcode(start+5) == 103
+        and operand(start) < 127 and operand(start+5) == operand(start)+1 => {
+        index = operand(start);
+        do nmRewind(start);
+        index;
+    }
+    eqSpill();
+}
+eqSlot(i) = {
+    i >= 8192 => failExpansion();
+    p = Formula.terms+(i<<8);
+    when p+256 > mem[Formula.base+12:le32] { mem[Formula.base+12:le32] -> p+256; }
+    p;
+}
+eqExp(p,j) = {
+    p == 0 or j >= mem[p+252:le32] => 0;
+    mem[p+8+4*j:le32];
+}
+eqSingle(start,c,column) = {
+    p = eqSlot(start);
+    mem[p:le32] -> c;
+    mem[p+248:le32] -> 0;
+    mem[p+252:le32] -> 0;
+    when column < 60 {
+        each i < column { mem[p+8+4*i:le32] -> 0; }
+        mem[p+8+4*column:le32] -> 1;
+        mem[p+248:le32] -> 1;
+        mem[p+252:le32] -> column+1;
+    }
+    start+1;
+}
+eqCopy(dest,src) = {
+    width = mem[src+252:le32];
+    mem[dest:le32] -> mem[src:le32];
+    mem[dest+248:le32] -> mem[src+248:le32];
+    mem[dest+252:le32] -> width;
+    each j < width { mem[dest+8+4*j:le32] -> mem[src+8+4*j:le32]; }
+    0;
+}
+eqMatches(p,a,b,n) = {
+    each j < n { mem[p+8+4*j:le32] != eqExp(a,j)+eqExp(b,j) => false; }
+    true;
+}
+// Validate bucket entries against the growing output prefix and their
+// back pointer. A merge never scans or clears an entire hash table.
+eqAdd(end,a,b,value) = {
+    value == 0 => end;
+    n = eqWidth();
+    extra = { b == 0 => 0; mem[b+248:le32]; };
+    degree = mem[a+248:le32]+extra;
+    degree > 4096 => failPower();
+    hash := 0;
+    each j < n { e = eqExp(a,j)+eqExp(b,j); hash -> hash*%65599+%e; }
+    at [key=(hash^(hash>>16))&8191] = {
+        slotAt = Formula.buckets+4*key;
+        p = mem[slotAt:le32];
+        p >= Formula.scratch and p < end and (p&255) == 0 and mem[p+4:le32] == slotAt => {
+            eqMatches(p,a,b,n) => p;
+            next (key+1)&8191;
+        }
+        end >= Formula.scratch+4097*256 => failExpansion();
+        mem[slotAt:le32] -> end; mem[end+4:le32] -> slotAt;
+        end;
+    };
+    at != end => {
+        mem[at:le32] -> eqCalculate(mem[at:le32],'+',value);
+        end;
+    }
+    mem[at:le32] -> value;
+    mem[at+248:le32] -> degree;
+    mem[at+252:le32] -> n;
+    each j < n { mem[at+8+4*j:le32] -> eqExp(a,j)+eqExp(b,j); }
+    when at+256 > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> at+256; }
+    at+256;
+}
+eqCombine(start,mid,stop,op) = {
+    op == '/' => {
+        b = eqSlot(mid);
+        stop != mid+1 or mem[b+248:le32] != 0 or mem[b:le32] == 0 => failDenominator();
+        do eqCheckNumber(mem[b:le32],true);
+        each i in start..mid {
+            p = eqSlot(i);
+            mem[p:le32] -> eqCalculate(mem[p:le32],'/',mem[b:le32]);
+        }
+        mid;
+    }
+    work = { op == '*' => (mid-start)*(stop-mid); stop-start; };
+    work+mem[Formula.base+8:le32] > 4194304 => failExpansion();
+    mem[Formula.base+8:le32] -> mem[Formula.base+8:le32]+work;
+    end := Formula.scratch;
+    when op == '*' {
+        each i in start..mid {
+            a = eqSlot(i);
+            each j in mid..stop {
+                b = eqSlot(j);
+                c = eqCalculate(mem[a:le32],'*',mem[b:le32]);
+                added = eqAdd(end,a,b,c); end -> added;
+            }
+        }
+    }
+    when op != '*' {
+        each i in start..stop {
+            a = eqSlot(i);
+            c = { op == '-' and i >= mid => eqCalculate(0,'-',mem[a:le32]); mem[a:le32]; };
+            added = eqAdd(end,a,0,c); end -> added;
+        }
+    }
+    nextSlot := start;
+    each i < (end-Formula.scratch)>>8 {
+        p = Formula.scratch+256*i;
+        mem[mem[p+4:le32]:le32] -> 0;
+        when mem[p:le32] != 0 {
+            do eqCopy(eqSlot(nextSlot),p);
+            nextSlot -> nextSlot+1;
+        }
+    }
+    nextSlot == start => eqSingle(start,0,60);
+    nextSlot;
+}
+eqDuplicate(start,end) = {
+    each i < end-start { do eqCopy(eqSlot(end+i),eqSlot(start+i)); }
+    end+(end-start);
+}
+eqPower(start,last,power) = {
+    power == 0 => {
+        each i in start..last { do eqCheckNumber(mem[eqSlot(i):le32],false); }
+        eqSingle(start,128,60);
+    }
+    power == 1 => last;
+    // Left-to-right binary powering keeps only one original factor.
+    top = nLength(nSmall(power))-1;
+    stop := eqDuplicate(start,last);
+    each i < top {
+        right = eqDuplicate(last,stop);
+        square = eqCombine(last,stop,right,'*'); stop -> square;
+        when ((power>>(top-i-1))&1) != 0 {
+            each j < last-start { do eqCopy(eqSlot(stop+j),eqSlot(start+j)); }
+            product = eqCombine(last,stop,stop+(last-start),'*'); stop -> product;
+        }
+    }
+    each j < stop-last { do eqCopy(eqSlot(start+j),eqSlot(last+j)); }
+    start+(stop-last);
+}
+
+// A product is zero iff one of its factors is zero. For distinct
+// solutions each positive power of a factor has the same zero set as
+// the factor itself. Prove that the remaining expression is a product
+// once, before dropping powers. Never cross a top-level + or -.
+eqZeroLiteral(pos) [p=gap(pos,false)] = {
+    c = mem[p];
+    c == '+' or c == '-' => next gap(p+1,false);
+    c != '0' and c != '.' => false;
+    tail [q=p] = {
+        ch = mem[q];
+        ch == '0' or ch == '.' or ch == '_' => next q+1;
+        mem[gap(q,false)];
+    };
+    tail == ';' or tail == '{' or tail == '}';
+}
+eqProductTail(side) = {
+    side == 3 => true;
+    first = token();
+    first == '=' => side == 1 and eqZeroLiteral(cursor());
+    first == ';' or first == '{' or first == '}' => side == 2;
+    first != '*' and first != '?' and first != '(' and first != '/' => false;
+    rest [p=cursor(),level=nFlag(first == '(')] = {
+        c = mem[p];
+        c == 0 or c == '"' or c == '\'' => false;
+        c == '/' and mem[p+1] == '/' => next gap(p,false),level;
+        c == '(' => next p+1,level+1;
+        c == ')' => { level == 0 => false; next p+1,level-1; }
+        level != 0 => next p+1,level;
+        c == '+' or c == '-' => false;
+        c == '=' => side == 1 and eqZeroLiteral(p+1);
+        c == ';' or c == '{' or c == '}' => side == 2;
+        next p+1,level;
+    };
+    rest;
+}
+eqZeroPower(start,end,power) = {
+    side = mem[Formula.base+24:le32];
+    power <= 1 or side == 0 => false;
+    !eqProductTail(side) => { mem[Formula.base+24:le32] -> 0; false; }
+    mem[Formula.base+24:le32] -> 3;
+    degree := 0;
+    each i in start..end {
+        d = mem[eqSlot(i)+248:le32];
+        when d > degree { degree -> d; }
+    }
+    degree == 0 => false;
+    extra = mem[Formula.base+28:le32]+degree*(power-1);
+    when extra >= 4096 { do failPower(); }
+    mem[Formula.base+28:le32] -> extra;
+    true;
+}
+eqFormal(start,end) = {
+    extra = mem[Formula.base+28:le32];
+    extra == 0 => 0;
+    each i in start..end { mem[eqSlot(i)+248:le32]+extra > 4096 => failPower(); }
+    0;
+}
+eqFactor(start) = {
+    negative [sign=false] = {
+        token() == '-' => { do advance(); next !sign; }
+        token() == '+' => { do advance(); next sign; }
+        sign;
+    };
+    end = {
+        token() == '(' => {
+            do enter();
+            do advance();
+            saved = mem[Formula.base+24:le32];
+            mem[Formula.base+24:le32] -> 0;
+            pos = eqSum(start);
+            mem[Formula.base+24:le32] -> saved;
+            do need(')');
+            do leave();
+            pos;
+        }
+        token() == '?' => {
+            do advance();
+            id = identifier();
+            when target()=='D' { do editorLocal(id); }
+            column = eqColumn(id);
+            do advance();
+            eqSingle(start,128,column);
+        }
+        eqSingle(start,eqKnown(),60);
+    };
+    stop = {
+        token() != '^' => end;
+        do advance();
+        token() != 'N' or numberValue() > 4096 => failPower();
+        power = numberValue();
+        do advance();
+        token() == '^' => failPower();
+        eqZeroPower(start,end,power) => end;
+        eqPower(start,end,power);
+    };
+    when negative {
+        each i in start..stop {
+            p = eqSlot(i);
+            mem[p:le32] -> eqCalculate(0,'-',mem[p:le32]);
+        }
+    }
+    stop;
+}
+// Retain a prefix of affine factors of a zero product. Coefficients
+// stay as codes, so this also works with runtime offsets. The original
+// order is needed if a later factor forces ordinary multiplication.
+eqKeepLine(start,end,used) = {
+    eqWidth() != 1 or end <= start or end > start+2 => false;
+    first = eqSlot(start);
+    reversed = mem[first+248:le32] == 0;
+    singleTerm = end == start+1;
+    reversed and singleTerm => false;
+    linear = { reversed => first+256; first; };
+    constant = { reversed => first; first+256; };
+    mem[linear+248:le32] != 1 or !singleTerm and mem[constant+248:le32] != 0 => false;
+    a = mem[linear:le32];
+    c = { singleTerm => 0; mem[constant:le32]; };
+    a == 0 or !eqStatic(a) => false;
+    v = {
+        a == 128 => eqNegative(c);
+        a == 384 => c;
+        c == 0 => 0;
+        !eqStatic(c) => 255;
+        eqExact(eqNegative(c),'/',a);
+    };
+    v == 255 => false;
+    when used >= 4096 { do failPower(); }
+    p = Formula.lines+used*12;
+    mem[p:le32] -> a|(nFlag(reversed)<<31);
+    mem[p+4:le32] -> c;
+    mem[p+8:le32] -> v;
+    true;
+}
+eqReplayLines(start,end,used) = {
+    used == 0 => end;
+    // Park the final operand just beyond the largest prefix workspace.
+    at = start+used+2;
+    length = end-start;
+    each i < length { do eqCopy(eqSlot(at+length-1-i),eqSlot(end-1-i)); }
+    mid := start;
+    each i < used {
+        p = Formula.lines+12*i;
+        tag = mem[p:le32]; a = tag&0x7fff_ffff; c = mem[p+4:le32];
+        rev = tag>>31;
+        do eqSingle(mid+rev,a,0);
+        when c != 0 { do eqSingle(mid+1-rev,c,60); }
+        stop = mid+1+nFlag(c != 0);
+        size = { i == 0 => stop; eqCombine(start,mid,stop,'*'); };
+        mid -> size;
+        each j < 3 { mem[p+4*j:le32] -> 0; }
+    }
+    each i < length { do eqCopy(eqSlot(mid+i),eqSlot(at+i)); }
+    eqCombine(start,mid,mid+length,'*');
+}
+eqProduct(start) [end=eqFactor(start),used=0] = {
+    t = token();
+    side = mem[Formula.base+24:le32];
+    multiply = t == '*' or t == '?' or t == '(';
+    when (used != 0 or multiply and side != 0 and mem[Formula.base+20:le32] == 1
+            and eqWidth() == 1 and eqProductTail(side)) and eqKeepLine(start,end,used) {
+        multiply => {
+            mem[Formula.base+24:le32] -> 3;
+            when t == '*' { do advance(); }
+            next eqFactor(start),used+1;
+        }
+        when used >= 2 and (t == '=' or t == ';' or t == '{' or t == '}') {
+            mem[Formula.base+20:le32] -> used+1;
+            mem[Formula.base+28:le32] -> mem[Formula.base+28:le32]+used;
+            true => eqSingle(start,128,0);
+        }
+        each i < 3 { mem[Formula.lines+12*used+4*i:le32] -> 0; }
+    }
+    left = eqReplayLines(start,end,used);
+    op = {
+        t == '*' or t == '/' => advance();
+        t == '?' or t == '(' => 42;
+        0;
+    };
+    op == 0 => left;
+    save = mem[Formula.base+24:le32];
+    when op == '/' { mem[Formula.base+24:le32] -> 0; }
+    right = eqFactor(left);
+    when op == '/' { mem[Formula.base+24:le32] -> save; }
+    next eqCombine(start,left,right,op),0;
+}
+eqSum(start) [end=eqProduct(start)] = {
+    token() != '+' and token() != '-' => end;
+    mem[Formula.base+24:le32] -> 0;
+    op = advance();
+    right = eqProduct(end);
+    next eqCombine(start,end,right,op);
+}
+eqRows(group:bool,loop:bool) [start=0,row=0] = {
+    row >= 60 => failColumns();
+    mem[Formula.base+24:le32] -> 1;
+    mem[Formula.base+28:le32] -> 0;
+    left = eqSum(start);
+    do eqFormal(start,left);
+    mem[Formula.base+24:le32] -> 0;
+    mem[Formula.base+28:le32] -> 0;
+    when left == start+1 and mem[eqSlot(start):le32] == 0 { mem[Formula.base+24:le32] -> 2; }
+    token() != '=' => failFormula();
+    do advance();
+    right = eqSum(left);
+    do eqFormal(left,right);
+    token() != ';' and token() != '}' and token() != '{' => failFormula();
+    stop = eqCombine(start,left,right,'-');
+    n = eqWidth();
+    stop > 4097 or n > 1 and stop > 4096 => failExpansion();
+    mem[Formula.rows+(row+1)*4:le32] -> stop;
+    when !loop or group { do endStatement(); }
+    group and token() != '}' => next stop,row+1;
+    !group and !loop and row+1 < n and (token() == '?' or eqOperand(token()) != 0) => next stop,row+1;
+    when group { do need('}'); when token() == ';' { do advance(); } }
+    n == 0 => failFormula();
+    row+1 != n => failColumns();
+    stop;
+}
+eqBind(i,type) = {
+    id = eqName(i);
+    first = localCount()+1;
+    do bindWords(id,type,0,first);
+    storeWords(first,type);
+}
+eqInitRuntime(n,count) = {
+    size := count;
+    when n == 1 {
+        size -> 1;
+        each i < count {
+            extent = mem[eqSlot(i)+248:le32]+1;
+            when extent > size { size -> extent; }
+        }
+    }
+    do emit(105,n*size);
+    when n == 1 { do eqCall(Formula.begin,1); }
+    when n > 1 {
+        do eqCall(Formula.system,1);
+        each r < n+1 {
+            do emit(105,245760+r);
+            do emit(105,mem[Formula.rows+4*r:le32]);
+            do eqCall(Formula.power,2);
+        }
+    }
+    setter = { n == 1 => Formula.set; Formula.put; };
+    each i < count {
+        p = eqSlot(i);
+        k = { n == 1 => mem[p+248:le32]; i; };
+        do emit(105,k);
+        do eqPush(mem[p:le32]);
+        do eqCall(setter,3);
+        when n > 1 {
+            each j < n {
+                e = eqExp(p,j);
+                when e != 0 {
+                    do emit(105,i*n+j); do emit(105,e);
+                    do eqCall(Formula.power,2);
+                }
+            }
+        }
+    }
+    size;
+}
+eqAnswerType(complex:bool) = {
+    !complex => nmType(576);
+    pair = mem[Formula.complex:le32];
+    pair == 0 or kind(pair) != 13 or flags(pair) != 4 => stdBad();
+    pair;
+}
+eqResults(n,index,complex:bool) = {
+    type = eqAnswerType(complex);
+    parts = { complex => 2; 1; };
+    each i < n {
+        each part < parts {
+            when index != 0 { do emit(103,index); }
+            do emit(105,2*i+part);
+            when index != 0 { do simple(43); }
+            do eqCall(Formula.get,1);
+        }
+        do eqBind(i,type);
+    }
+    eqClear();
+}
+eqLoop(ctx,depth,base,n,complex:bool) = {
+    // A normal defer record also covers guarded answers, next and ?.
+    clean = ruleEnd();
+    do appendPair(eqCallee(Formula.pop,0),0);
+    do appendPair(mem[496:le32],mem[1176:le32]);
+    do appendPair(mem[1184:le32],mem[1188:le32]);
+    limit = frameSlot(0);
+    index = frameSlot(0);
+    do emit(105,2*n); do simple(42); do emit(115,limit);
+    do emit(105,0); do emit(115,index);
+    do loopEnter();
+    head = here();
+    when isWasm() { do simple(76); }
+    do emit(103,index); do emit(103,limit); do simple(60);
+    end = { isWasm() => simple(87); simple(90); };
+    do eqResults(n,index,complex);
+    do suite(ctx,depth+2,1);
+    do emit(65,index+256*2*n);
+    do emit(74,head); do patch(end);
+    do loopLeave();
+    do emitCleanups(clean);
+    do closeCleanups(clean);
+    popScope(base);
+}
+// Functions with ? return the status to their caller. An unhandled
+// equation diagnostic includes the recovery syntax and the same code
+// on all targets. Preserve the enclosing cleanup path in either case.
+eqStatus() = {
+    tmp = localCount()+1;
+    fallible(functionName()) => nmStatus(tmp);
+    do remember(tmp);
+    do emit(115,tmp);
+    do emit(103,tmp);
+    branch = simple(90);
+    do emitCleanups(cleanupBase());
+    do emit(103,tmp); do eqCall(Formula.issue,1);
+    do emit(103,tmp); do simple(120);
+    do patch(branch);
+    when isWasm() { do simple(69); }
+    0;
+}
+// A single real answer or an ordered pair occupies only frame slots.
+// Bind the first solution in place, then reuse those same words for
+// the second. A nested call cannot overwrite either solution.
+// Mode 0 selects scalar roots, 1 permutes the coordinates of a pair,
+// 2 yields two real values as complex and 3 conjugates the first value.
+eqPairLoop(ctx,depth,mode,last) = {
+    real = { mode == 2 => eqNumber(last); nSmall(0); };
+    // Reflected pairs (x,y) have a second solution (-y,-x).
+    paired = mode == 1 or mode == 4;
+    base = live();
+    limit = frameSlot(0);
+    name = eqName(0);
+    first = localCount()+1;
+    do bindWords(name,eqAnswerType(mode == 2 or mode == 3),0,first);
+    second = localCount()+1;
+    when paired { do bindWords(eqName(1),nmType(576),0,second); }
+    when mode == 0 or mode >= 5 { do frameSlot(0); do frameSlot(0); }
+    each i < 5 { do emit(115,limit+4-i); }
+    index = frameSlot(0);
+    do emit(105,0); do emit(115,index);
+    do eqClear();
+    do loopEnter();
+    head = here();
+    when isWasm() { do simple(76); }
+    do emit(103,index); do emit(103,limit); do simple(60);
+    end = { isWasm() => simple(87); simple(90); };
+    do suite(ctx,depth+2,1);
+    when paired {
+        do emit(103,first); do emit(103,first+1);
+        when mode == 4 { do emit(105,0x80000000); do simple(94); }
+    }
+    when mode == 2 {
+        do nmPush(real,576); do emit(115,first+1); do emit(115,first);
+    }
+    when mode < 2 or mode == 4 {
+        do emit(103,second); do emit(115,first);
+        do emit(103,second+1);
+        when mode == 4 { do emit(105,0x80000000); do simple(94); }
+        do emit(115,first+1);
+    }
+    when mode == 3 {
+        do emit(103,first+3); do emit(105,0x80000000);
+        do simple(94); do emit(115,first+3);
+    }
+    // Odd powers consume one signed radius. Even powers visit
+    // both signs before advancing. Any final level is the origin.
+    when mode >= 5 {
+        change := 0;
+        when mode == 6 {
+            do emit(103,first+1); do emit(105,0x80000000); do simple(94); do emit(115,first+1);
+            do emit(103,index); do emit(105,1); do simple(38);
+            branch = simple(90); change -> branch;
+        }
+        each i < 2 {
+            do emit(103,second+i); do emit(115,first+i);
+            do emit(105,0); do emit(115,second+i);
+        }
+        when mode == 6 { do patch(change); when isWasm() { do simple(69); } }
+    }
+    when paired { do emit(115,second+1); do emit(115,second); }
+    do emit(65,index+256);
+    do emit(74,head); do patch(end);
+    do loopLeave();
+    popScope(base);
+}
+// A real square has zero, one or two roots depending on the sign.
+// Emit the hardware square root once. The ordered comparisons count
+// both signed zeroes as one root, and a negative right side as none.
+eqSquareValues(v,n) = {
+    when eqStatic(v) {
+        roots = { v == 0 => 1; (eqNumber(v).b>>31) != 0 => 0; 2; };
+        do emit(105,roots);
+    }
+    when !eqStatic(v) {
+        do eqPush(v); do eqPush(0); do emit(149,256+4);
+        do eqPush(v); do eqPush(0); do emit(149,256+62);
+        do simple(43);
+    }
+    do eqPush(v);
+    do emit(105,0x7fffffff); do simple(38);
+    // One instruction per power of two. Preserve the historical
+    // negative-first order for a square, positive-first above it.
+    chain [k=n] = {
+        do emit(149,256+10);
+        k == 2 => 0;
+        next k>>1;
+    };
+    root = eqSpill();
+    when n != 2 { do eqPush(root); }
+    do eqPush(0); do eqPush(root); do emit(149,256+45);
+    when n == 2 { do eqPush(root); }
+    0;
+}
+eqSquare(ctx,depth,base,v,loop:bool,n) = {
+    do eqCheckNumber(v,false);
+    !loop => {
+        when eqStatic(v) and v != 0 {
+            do emit(105,81-(eqNumber(v).b>>31));
+            do eqStatus();
+        }
+        when !eqStatic(v) {
+            do eqPush(v); do eqPush(0); do emit(149,256+2);
+            do emit(105,80); do simple(42);
+            do eqPush(v); do eqPush(0); do emit(149,256+62);
+            do simple(43); do eqStatus();
+        }
+        do popScope(base);
+        do eqPush(0);
+        do eqBind(0,nmType(576));
+        do eqClear();
+        0;
+    }
+    do eqSquareValues(v,n);
+    do popScope(base);
+    eqPairLoop(ctx,depth,0,0);
+}
+// Bound the input exponents before replacing a general solve by
+// rounded scalar operations. Nonzero values in [2^-255,2^257) leave
+// ample room for the discriminant, cancellation and the final quotient.
+// Zero, subnormal, infinite and NaN values use the library path.
+eqModerate(c,allowSmall:bool) = {
+    when !eqStatic(c) { do emit(103,(c&127)+1); }
+    when eqStatic(c) { do emit(105,eqNumber(c).b); }
+    do emit(105,0x7ff00000); do simple(38);
+    allowSmall => { do emit(105,0x50000000); simple(60); }
+    do emit(105,0x30000000); do simple(45);
+    do emit(105,0x20000000); simple(60);
+}
+eqPairValues(b,c,product:bool,unique:bool) = {
+    when !product {
+        do eqPush(b); do eqPush(c); do eqCall(Formula.mix,4);
+    }
+    when product {
+        do eqPush(128); do eqPush(b); do eqPush(c);
+        do emit(105,nFlag(unique)); do eqCall(Formula.pair,7);
+    }
+    eqStatus();
+}
+// The fast and slow edges join with five initialized local words.
+// This keeps a nested loop independent of other live equation results.
+eqInlinePair(b,c,product:bool,unique:bool) = {
+    product and unique or eqStatic(b) and eqStatic(c) or live() > 116
+        => eqPairValues(b,c,product,unique);
+    half = eqInteger(1,2,0);
+    h := 0; d := 0;
+    when product {
+        do eqPush(b); do eqPush(half); do emit(149,298);
+        mid = eqSpill(); h -> mid;
+        do eqPush(h); do eqPush(h); do emit(149,298);
+        do eqPush(c); do emit(149,301);
+        disc = eqSpill(); d -> disc;
+    }
+    first = localCount()+1;
+    each i < 5 { do frameSlot(0); }
+    // For (b+c)/2 and (b-c)/2 one normal operand suffices. Values
+    // of c near zero cannot cancel b or overflow either result.
+    do eqModerate(b,false); do eqModerate(c,!product); do simple(38);
+    when product {
+        // Match the separated-root branch of Roots._two. Close or
+        // repeated roots go through the compensated solver.
+        do eqPush(d); do eqPush(c); do eqPush(half); do emit(149,298);
+        do emit(149,318); do simple(38);
+    }
+    branch = simple(90);
+    when product {
+        do emit(105,2); do emit(115,first);
+        // q has magnitude abs(h)+sqrt(d) and the opposite sign to h.
+        do eqPush(h); do emit(105,0x7fffffff); do simple(38);
+        do eqPush(d); do emit(149,266); do emit(149,299);
+        do emit(103,h+1); do emit(105,0x80000000); do simple(38);
+        do emit(105,0x80000000); do simple(94); do simple(94);
+        do emit(115,first+2); do emit(115,first+1);
+        do eqPush(c); do eqPush(first+1); do emit(149,303);
+        do emit(115,first+4); do emit(115,first+3);
+    }
+    when !product {
+        do emit(105,1); do emit(115,first);
+        each i < 2 {
+            do eqPush(b); do eqPush(c); do emit(149,299+2*i);
+            do eqPush(half); do emit(149,298);
+            do emit(115,first+2+2*i); do emit(115,first+1+2*i);
+        }
+    }
+    jump = simple(74);
+    do patch(branch);
+    do eqPairValues(b,c,product,unique);
+    each i < 5 { do emit(115,first+4-i); }
+    do patch(jump);
+    when isWasm() { do simple(69); }
+    each i < 5 { do emit(103,first+i); }
+    0;
+}
+// Restoring integer square root. After each bit pair, r is the
+// unconsumed remainder and u is the square root of the prefix.
+// Both fit in 66 bits for a 128-bit input. Zero marks a nonsquare
+// when testing a strictly positive numerator or denominator.
+eqSquarePart(x:NumQuad) = {
+    nEqual(x,nSmall(1)) => x;
+    u := nSmall(0); r := nSmall(0);
+    size = (nLength(x)+1)>>1;
+    each i < size {
+        pair = nRight(x,2*(size-1-i)).a&3;
+        value = nAdd(nLeft(r,2),nSmall(pair));
+        trial = nAdd(nLeft(u,2),nSmall(1));
+        fit = !nLess(value,trial);
+        left = { fit => nSub(value,trial); value; };
+        root = nAdd(nLeft(u,1),nSmall(nFlag(fit)));
+        r -> left; u -> root;
+    }
+    nZero(r) => u;
+    nSmall(0);
+}
+eqRadical(c) = {
+    c == 0 or c == 128 => c;
+    x = eqSquarePart(eqReadPart(c,0));
+    nZero(x) => 255;
+    y = eqSquarePart(eqReadPart(c,1));
+    nZero(y) => 255;
+    eqFraction(x,y,0);
+}
+eqRational(c) = eqStatic(c) and (c < 512 or (c&1) != 0);
+eqReduced(a,op,b) = {
+    a == 255 or b == 255 => 255;
+    op == '-' => {
+        a == 0 => eqNegative(b);
+        b == 0 => a;
+        eqExact(a,op,b);
+    }
+    a == 0 or op == '*' and b == 0 => 0;
+    b == 128 => a;
+    b == 384 => eqNegative(a);
+    op == '*' and a == 128 => b;
+    eqExact(a,op,b);
+}
+// Clear denominators only inside this fallback. Three 128-bit factors
+// per coefficient give at most 384 bits, and |B^2-4AC| uses at most
+// 771 bits. Each workspace holds 63 base-65536 digits and a length.
+// A product, a digit and the carry always fit in one checked u32.
+record FormulaRoots(first,second,kind);
+eqBigTrim(p,n) = {
+    n == 0 or mem[p+4*n:le32] != 0 => { mem[p:le32] -> n; 0; }
+    next p,n-1;
+}
+eqBigBits(p) = {
+    n = mem[p:le32];
+    n == 0 => 0;
+    16*(n-1)+nBitLen(mem[p+4*n:le32]);
+}
+eqBigPart(p,c,part) = {
+    c == 0 and part == 0 => { mem[p:le32] -> 0; 0; }
+    x = eqReadPart(c,part);
+    n = (nLength(x)+15)>>4;
+    mem[p:le32] -> n;
+    each i < n { mem[p+4+4*i:le32] -> nRight(x,16*i).a&65535; }
+    0;
+}
+eqBigMul(dst,a,b) = {
+    m = mem[a:le32]; n = mem[b:le32];
+    m == 0 or n == 0 => { mem[dst:le32] -> 0; 0; }
+    each j < n { mem[dst+4+4*j:le32] -> 0; }
+    each i < m {
+        x = mem[a+4+4*i:le32];
+        carry := 0;
+        each j < n {
+            p = dst+4+4*(i+j);
+            v = x*mem[b+4+4*j:le32]+mem[p:le32]+carry;
+            mem[p:le32] -> v&65535;
+            carry -> v>>16;
+        }
+        mem[dst+4+4*(i+n):le32] -> carry;
+    }
+    eqBigTrim(dst,m+n);
+}
+eqBigCoefficient(dst,c,x,y,temp) = {
+    do eqBigPart(temp,c,0);
+    do eqBigPart(temp+256,x,1);
+    do eqBigMul(temp+512,temp,temp+256);
+    do eqBigPart(temp,y,1);
+    eqBigMul(dst,temp+512,temp);
+}
+eqBigLess(a,b) = {
+    m = mem[a:le32]; n = mem[b:le32];
+    m != n => m < n;
+    each i < n {
+        x = mem[a+4*(n-i):le32]; y = mem[b+4*(n-i):le32];
+        x != y => x < y;
+    }
+    false;
+}
+// dst may be a for shifts under 16 bits. Extra supplies new low bits.
+eqBigShift(dst,a,k,extra) = {
+    n = mem[a:le32]; s = k>>4; r = k&15;
+    n == 0 and extra == 0 => { mem[dst:le32] -> 0; 0; }
+    each i < s { mem[dst+4+4*i:le32] -> 0; }
+    carry := extra;
+    each i < n {
+        x = (mem[a+4+4*i:le32]<<r)+carry;
+        mem[dst+4+4*(s+i):le32] -> x&65535;
+        carry -> x>>16;
+    }
+    when carry != 0 { mem[dst+4+4*(s+n):le32] -> carry; }
+    mem[dst:le32] -> n+s+nFlag(carry != 0);
+    0;
+}
+// a = a +/- (b + extra). Subtraction requires a >= b + extra.
+eqBigUpdate(a,b,minus:bool,extra) = {
+    m = mem[a:le32]; n = mem[b:le32];
+    size = { n > m => n; m; };
+    borrow = nFlag(minus);
+    carry := extra;
+    each i < size {
+        at = a+4+4*i;
+        l = { i < m => mem[at:le32]; 0; };
+        r = { i < n => mem[b+4+4*i:le32]; 0; };
+        x = { minus => 65536+l-r-carry; l+r+carry; };
+        mem[at:le32] -> x&65535;
+        carry -> (x>>16)^borrow;
+    }
+    when carry != 0 { mem[a+4+4*size:le32] -> carry; }
+    eqBigTrim(a,size+carry);
+}
+// Integer square root of D*2^(2k). The nonzero remainder is exactly
+// the sticky bit needed below, including for a conjugate pair.
+eqBigSqrt(q,d,k,t,r) = {
+    mem[q:le32] -> 0; mem[r:le32] -> 0;
+    size = ((eqBigBits(d)+1)>>1)+k;
+    each i < size {
+        pos = size-1-i;
+        pair = {
+            pos < k => 0;
+            j = pos-k;
+            (mem[d+4+4*(j>>3):le32]>>((j&7)*2))&3;
+        };
+        do eqBigShift(r,r,2,pair);
+        do eqBigShift(t,q,2,1);
+        fit = !eqBigLess(r,t);
+        when fit { do eqBigUpdate(r,t,true,0); }
+        do eqBigShift(q,q,1,nFlag(fit));
+    }
+    nFlag(mem[r:le32] != 0);
+}
+// n is floor(numerator*2^k), sticky says if there was a fraction.
+// The scaling guarantees n/a >= 2^54. Divide through the rounding
+// bit and jam the exact remainder before a single ties-to-even pack.
+eqBigRatio(n,a,k,sign,sticky,t) = {
+    mem[n:le32] == 0 => 0;
+    e = eqBigBits(n)-eqBigBits(a);
+    lo := 0; hi := 0;
+    each i < 55 {
+        do eqBigShift(t,a,e-i,0);
+        bit = !eqBigLess(n,t);
+        when bit { do eqBigUpdate(n,t,true,0); }
+        digit = nFlag(bit);
+        hi -> (hi<<1)|(lo>>31);
+        lo -> (lo<<1)|digit;
+    }
+    jam = sticky|nFlag(mem[n:le32] != 0);
+    v = NumQuad((lo<<1)|jam,(hi<<1)|(lo>>31),0,0);
+    eqConstant(nValue(nPack(nNormalize(v,4100+e-k,sign),576)));
+}
+eqWideRoots(a,b,c,loop:bool,complex:bool) = {
+    x = eqReserve(9*256);
+    y = x+256; z = x+512; d = x+768; t = x+1024;
+    r = x+1280; q = x+1536; v = x+1792; w = x+2048;
+    do eqBigCoefficient(x,a,b,c,d);
+    do eqBigCoefficient(y,b,a,c,d);
+    do eqBigCoefficient(z,c,a,b,d);
+    do eqBigMul(d,y,y);
+    do eqBigMul(t,x,z);
+    do eqBigShift(t,t,2,0);
+    opposite = c != 0 and eqSign(a) != eqSign(c);
+    negative = !opposite and eqBigLess(d,t);
+    when negative {
+        !loop or !complex => FormulaRoots(0,0,2);
+        do eqBigUpdate(t,d,true,0);
+        do eqBigShift(d,t,0,0);
+    }
+    when !negative { do eqBigUpdate(d,t,!opposite,0); }
+    mem[d:le32] != 0 and !loop => FormulaRoots(0,0,1);
+    sign = nFlag(b == 0 or eqSign(a) == eqSign(b));
+    // For real roots U = B+sqrt(D) has s or s+1 bits, and the
+    // other numerator is 4AC/U. Scale both before the square root
+    // so cancellation, even through hundreds of bits, is exact.
+    lb = eqBigBits(y); lc = eqBigBits(z);
+    lr = (eqBigBits(d)+1)>>1;
+    s = {
+        negative and (lb == 0 or lr < lb) => lr;
+        negative or lb > lr => lb;
+        lr;
+    };
+    p = 56+eqBigBits(x);
+    k := { p > s => p-s; 0; };
+    when !negative and lc != 0 and 56+s > k+lc { k -> 56+s-lc; }
+    do eqBigShift(v,y,k,0);
+    mem[d:le32] == 0 => FormulaRoots(eqBigRatio(v,x,k,sign,0,t),0,0);
+    sticky = eqBigSqrt(q,d,k,t,r);
+    negative => {
+        real = eqBigRatio(v,x,k,sign,0,t);
+        imag = eqBigRatio(q,x,k,0,sticky,t);
+        FormulaRoots(real,imag,2);
+    }
+    do eqBigShift(w,v,0,0);
+    do eqBigUpdate(w,q,false,0);
+    first = eqBigRatio(w,x,k,sign,sticky,t);
+    c == 0 => FormulaRoots(first,0,1);
+    when opposite { do eqBigUpdate(q,v,true,0); }
+    when !opposite { do eqBigUpdate(v,q,true,sticky); }
+    small = { opposite => q; v; };
+    second = eqBigRatio(small,x,k,sign^nFlag(opposite),sticky,t);
+    FormulaRoots(first,second,1);
+}
+// Solve (x-p)^2=d with exact source fractions. A perfect square
+// needs only the ordinary small rational path. Wider intermediates
+// and irrational roots use the fixed workspace above.
+eqRationalRoots(a,b,c,loop:bool,complex:bool) = {
+    p = eqReduced(eqReduced(eqNegative(b),'/',a),'*',eqInteger(1,2,0));
+    product = eqReduced(c,'/',a);
+    d = eqReduced(eqReduced(p,'*',p),'-',product);
+    d == 255 => eqWideRoots(a,b,c,loop,complex);
+    d == 0 => FormulaRoots(p,p,0);
+    negative = eqSign(d) != 0;
+    negative and (!loop or !complex) => FormulaRoots(0,0,2);
+    !loop => FormulaRoots(0,0,1);
+    magnitude = { negative => eqNegative(d); d; };
+    radical = eqRadical(magnitude);
+    radical == 255 => eqWideRoots(a,b,c,loop,complex);
+    negative => FormulaRoots(p,radical,2);
+    step = { p != 0 and eqSign(p) == 0 => eqNegative(radical); radical; };
+    left = eqReduced(p,'-',step);
+    right = eqReduced(p,'-',eqNegative(step));
+    left == 255 or right == 255 => eqWideRoots(a,b,c,loop,complex);
+    FormulaRoots(left,right,1);
+}
+eqFixedRoots(ctx,depth,base,a,b,c,loop:bool,complex:bool,paired:bool) = {
+    a == 0 or !eqRational(a) or !eqRational(b) or !eqRational(c) => false;
+    answer = eqRationalRoots(a,b,c,loop,complex);
+    negative = answer.kind == 2;
+    first = answer.first;
+    second = { paired and answer.kind == 0 => first; answer.second; };
+    !loop => {
+        when answer.kind != 0 {
+            do emit(105,81-nFlag(negative and !complex)); do eqStatus();
+        }
+        do popScope(base);
+        do eqPush(first);
+        when complex { do eqPush(0); }
+        do eqBind(0,eqAnswerType(complex));
+        when paired { do eqPush(first); do eqBind(1,nmType(576)); }
+        do eqClear();
+        true;
+    }
+    // Distinct mathematical solutions must never turn into two visits
+    // to an identical binary64 value or be reported as a repeated root.
+    when answer.kind == 1 and nEqual(eqNumber(first),eqNumber(second)) {
+        do emit(105,75); do eqStatus();
+    }
+    roots = { answer.kind == 0 => 1; negative and !complex => 0; 2; };
+    mode = { paired => 1; !complex => 0; negative => 3; 2; };
+    do emit(105,roots);
+    do eqPush(first);
+    when mode != 2 { do eqPush(second); }
+    when mode == 2 { do eqPush(0); }
+    do popScope(base);
+    do eqPairLoop(ctx,depth,mode,second);
+    true;
+}
+eqFinishPair(ctx,depth,base,loop:bool) = {
+    do popScope(base);
+    loop => { do eqPairLoop(ctx,depth,0,0); true; }
+    do simple(100); do simple(100);
+    do eqBind(0,nmType(576));
+    do simple(100);
+    do eqClear();
+    true;
+}
+// In the real domain a*x^n+c has at most two distinct solutions.
+// Retain the full polynomial route for older packages and complex mode.
+eqNth(ctx,depth,base,count,loop:bool) = {
+    count == 0 or count > 2 or mem[Formula.nth:le32] == 0 or loop and base > 120 => false;
+    a := 0; c := 0; n := 0;
+    each i < count {
+        t = eqSlot(i);
+        k = mem[t+248:le32];
+        when k == 0 { c -> mem[t:le32]; }
+        when k != 0 {
+            k < 3 or n != 0 => false;
+            a -> mem[t:le32];
+            n -> k;
+        }
+    }
+    n == 0 => false;
+    ((n&(n-1)) == 0 or !loop and (n&1) == 0) and (a == 128 or a == 384) and (!loop or live() <= 125) => {
+        value = { a == 128 => eqNegative(c); c; };
+        do eqSquare(ctx,depth,base,value,loop,n);
+        true;
+    }
+    do eqRealPower(a,c,n,nFlag(loop));
+    eqFinishPair(ctx,depth,base,loop);
+}
+// Positive, separated coordinates have normal quotients. Invert
+// the power directly, keeping only the magnitude of each root.
+eqRadius(value,m) = {
+    (m&(m-1)) == 0 => {
+        do eqPush(value);
+        chain [k=m] = {
+            do emit(149,266);
+            k == 2 => 0;
+            next k>>1;
+        };
+        0;
+    }
+    m == 3 => eqRealPowerCube(value);
+    unit = eqRealPowerSplit(value,m);
+    part = eqRealPowerLog(unit+4,m);
+    eqRealPowerExp(unit,unit+2,part);
+}
+eqTriCall(a,b,c,step,mode) = {
+    do eqPush(a); do eqPush(b); do eqPush(c);
+    do emit(105,step);
+    do emit(105,mode);
+    do eqCall(Formula.trinomial,8);
+    eqStatus();
+}
+eqInlineTri(a,b,c,m,mode) = {
+    a != 128 or mode >= 2 or b == 0 or c == 0 or eqStatic(b) and eqStatic(c)
+        or live() > 86 or mem[Formula.base+4:le32]+8192 > Formula.buckets
+        => eqTriCall(a,b,c,m,mode);
+    half = eqInteger(1,2,0);
+    do eqPush(b); do eqPush(half); do emit(149,298);
+    h = eqSpill();
+    do eqPush(h); do eqPush(h); do emit(149,298);
+    do eqPush(c); do emit(149,301);
+    d = eqSpill();
+    first = localCount()+1;
+    each i < 5 { do frameSlot(0); }
+    // -b and c must be positive normals in the moderate exponent
+    // interval, with d sufficiently far from cancellation.
+    do emit(103,h+1); do emit(105,0xaff00000); do simple(45);
+    do emit(105,0x20000000); do simple(60);
+    when eqStatic(c) { do emit(105,eqNumber(c).b); }
+    when !eqStatic(c) {
+        do emit(103,(c&127)+1);
+        when c >= 256 { do emit(105,0x80000000); do simple(94); }
+    }
+    do emit(105,0x30000000); do simple(45);
+    do emit(105,0x20000000); do simple(60); do simple(38);
+    do eqPush(d); do eqPush(c); do eqPush(half); do emit(149,298);
+    do emit(149,318); do simple(38);
+    branch = simple(90);
+    limit = { (m&1) == 0 => 4; 2; };
+    do emit(105,limit+mode); do emit(115,first);
+    do eqPush(d); do emit(149,266); do eqPush(h); do emit(149,301);
+    left = eqSpill();
+    do eqPush(c); do eqPush(left); do emit(149,303);
+    right = eqSpill();
+    start = live();
+    do eqRadius(left,m); do emit(115,first+2); do emit(115,first+1);
+    do popScope(start);
+    do eqRadius(right,m); do emit(115,first+4); do emit(115,first+3);
+    do popScope(start);
+    jump = simple(74);
+    do patch(branch);
+    do eqTriCall(a,b,c,m,mode);
+    each i < 5 { do emit(115,first+4-i); }
+    do patch(jump);
+    when isWasm() { do simple(69); }
+    each i < 5 { do emit(103,first+i); }
+    0;
+}
+// Read the compact coefficients of x^j (a*x^(2m) + b*x^m + c).
+// Runtime zeros can still reduce the degree or add the origin. Avoid
+// materializing the intervening coefficients or any complex branches.
+eqProgression(ctx,depth,base,count,loop:bool) = {
+    count < 2 or count > 3 or mem[Formula.trinomial:le32] == 0 => false;
+    first := 4097; last := 0;
+    each i < count {
+        k = mem[eqSlot(i)+248:le32];
+        when k < first { first -> k; }
+        when k > last { last -> k; }
+    }
+    count == 2 and first == 0 or count == 3 and ((last-first)&1) != 0 => false;
+    step = (last-first)/(count-1);
+    step < 2 => false;
+    a := 0; b := 0; c := 0;
+    each i < count {
+        t = eqSlot(i);
+        k = mem[t+248:le32]-first;
+        when k == 0 { c -> mem[t:le32]; }
+        when k == step { b -> mem[t:le32]; }
+        when k == 2*step { a -> mem[t:le32]; }
+        k != 0 and k != step and k != 2*step => false;
+    }
+    loop and base > 120 => false;
+    do eqInlineTri(a,b,c,step,nFlag(first != 0)+2*nFlag(!loop));
+    !loop => eqFinishPair(ctx,depth,base,false);
+    do popScope(base);
+    do eqPairLoop(ctx,depth,5+nFlag((step&1) == 0),0);
+    true;
+}
+eqSmall(ctx,depth,base,count,loop:bool,complex:bool) = {
+    count > 3 => false;
+    a := 0; b := 0; c := 0;
+    each i < count {
+        p = eqSlot(i);
+        degree = mem[p+248:le32];
+        degree > 2 => false;
+        when degree == 0 { c -> mem[p:le32]; }
+        when degree == 1 { b -> mem[p:le32]; }
+        when degree == 2 { a -> mem[p:le32]; }
+    }
+    eqFixedRoots(ctx,depth,base,a,b,c,loop,complex,false) => true;
+    complex => false;
+    !loop and a == 0 and b != 0 => {
+        when eqStatic(b) and eqStatic(c) {
+            value = eqCalculate(eqCalculate(0,'-',c),'/',b);
+            when c != 0 and value == 0 { do failNumericRange(); }
+            do eqPush(value);
+        }
+        when !eqStatic(b) or !eqStatic(c) {
+            unit = eqUnit(b);
+            when unit != 0 {
+                do eqCheckNumber(c,false);
+                value = { unit == 1 => eqCalculate(0,'-',c); c; };
+                do eqPush(value);
+            }
+            when unit == 0 {
+                do eqPush(b); do eqPush(c);
+                do eqCall(Formula.line,4); do eqStatus();
+            }
+        }
+        do popScope(base);
+        do eqBind(0,nmType(576));
+        do eqClear();
+        true;
+    }
+    b == 0 and (a == 128 or a == 384) and (!loop or live() <= 125) => {
+        value = { a == 128 => eqNegative(c); c; };
+        do eqSquare(ctx,depth,base,value,loop,2);
+        true;
+    }
+    loop and a == 128 and b != 0 => {
+        do eqInlinePair(b,c,true,false);
+        do popScope(base);
+        do eqPairLoop(ctx,depth,0,0);
+        true;
+    }
+    fast = loop and a == 128 and b == 0;
+    when fast {
+        do eqPush(eqCalculate(0,'-',c));
+        do eqCall(Formula.square,2);
+    }
+    when !fast {
+        do eqPush(a); do eqPush(b); do eqPush(c); do emit(105,nFlag(!loop));
+        do eqCall(Formula.pair,7);
+    }
+    do eqStatus();
+    eqFinishPair(ctx,depth,base,loop);
+}
+// Recognize two symmetric equations after collecting like terms. A
+// sum and difference form a linear change of coordinates. A sum and
+// product give a single monic quadratic and its two permutations.
+eqUnit(c) = {
+    c == 128 => 1;
+    c == 384 => 2;
+    0;
+}
+// Use the cancellation-free quotient when the two intersections and
+// their coordinates are well separated. The scaled and compensated
+// library path also handles an empty set, a tangent and invalid inputs.
+eqCircleValues(s,t,unique:bool) = {
+    do eqPush(s); do eqPush(t); do emit(105,nFlag(unique));
+    do eqCall(Formula.circle,5);
+    eqStatus();
+}
+eqInlineCircle(s,t,unique:bool) = {
+    unique or live() > 116 => eqCircleValues(s,t,unique);
+    do eqPush(s); do eqPush(s); do emit(149,298);
+    square = eqSpill();
+    first = localCount()+1;
+    each i < 5 { do frameSlot(0); }
+    do eqModerate(t,false);
+    do eqPush(t); do eqPush(eqInteger(3,4,0)); do emit(149,298);
+    do eqPush(square); do emit(149,318); do simple(38);
+    branch = simple(90);
+    do emit(105,2); do emit(115,first);
+    do eqPush(s); do emit(105,0x7fffffff); do simple(38);
+    do eqPush(t); do eqPush(t); do emit(149,299);
+    do eqPush(square); do emit(149,301); do emit(149,266); do emit(149,299);
+    when !eqStatic(s) {
+        do emit(103,(s&127)+1); do emit(105,0x80000000); do simple(38);
+        do simple(94);
+    }
+    when eqSign(s) != 0 { do emit(105,0x80000000); do simple(94); }
+    q = eqSpill();
+    do eqPush(q); do eqPush(eqInteger(1,2,0)); do emit(149,298);
+    do emit(115,first+2); do emit(115,first+1);
+    do eqPush(square); do eqPush(t); do emit(149,301);
+    do eqPush(q); do emit(149,303);
+    do emit(115,first+4); do emit(115,first+3);
+    jump = simple(74);
+    do patch(branch);
+    do eqCircleValues(s,t,unique);
+    each i < 5 { do emit(115,first+4-i); }
+    do patch(jump);
+    when isWasm() { do simple(69); }
+    each i < 5 { do emit(103,first+i); }
+    0;
+}
+eqPairRows(ctx,depth,base,loop:bool) = {
+    // Each row is a sum, difference, product, or sum of squares.
+    // Require the unit coefficients after collection, independently
+    // of row order, names and which side the terms appeared on.
+    sum := 0; diff := 0; other := 0; seen := 0;
+    each i < 2 {
+        a := 0; b := 0; c := 0; p := 0; degree := 0;
+        begin = mem[Formula.rows+4*i:le32];
+        end = mem[Formula.rows+4*i+4:le32];
+        each j in begin..end {
+            t = eqSlot(j);
+            x = eqExp(t,0); y = eqExp(t,1);
+            k = x+y;
+            k > 2 => false;
+            when k == 0 { c -> mem[t:le32]; }
+            when k != 0 {
+                sign = eqUnit(mem[t:le32]);
+                sign == 0 or degree != 0 and k != degree => false;
+                degree -> k;
+                when y == 0 { a -> sign; }
+                when x == 0 { b -> sign; }
+                when x == 1 and y == 1 { p -> sign; }
+            }
+        }
+        p == 0 and (a == 0 or b == 0) or p != 0 and (a != 0 or b != 0) => false;
+        value = { a == 1 or p == 1 => eqNegative(c); c; };
+        when p != 0 { other -> value; seen -> seen|4; }
+        when degree == 1 and a != b { diff -> value; seen -> seen|2; }
+        when degree == 1 and a == b { sum -> value; seen -> seen|1; }
+        when degree == 2 and p == 0 {
+            a != b => false;
+            other -> value; seen -> seen|8;
+        }
+    }
+    seen != 3 and seen != 5 and seen != 6 and seen != 9 and seen != 10 => false;
+    circle = seen >= 8;
+    reflect = seen == 6 or seen == 10;
+    line = { reflect => diff; sum; };
+    // Leave constant conics to exact elimination. Older packages
+    // can use the general solver when the circle entry is absent.
+    (circle or reflect) and eqStatic(line) and eqStatic(other) => false;
+    when circle {
+        mem[Formula.circle:le32] == 0 => false;
+        do eqInlineCircle(line,other,!loop);
+    }
+    when !circle {
+        input = { seen == 3 => sum; eqNegative(line); };
+        out = { seen == 3 => diff; reflect => eqNegative(other); other; };
+        seen == 5 and eqFixedRoots(ctx,depth,base,128,input,out,loop,false,true) => true;
+        do eqInlinePair(input,out,seen != 3,!loop);
+    }
+    when reflect { do emit(105,0x80000000); do simple(94); }
+    do popScope(base);
+    loop => { do eqPairLoop(ctx,depth,1+3*nFlag(reflect),0); true; }
+    do eqBind(1,nmType(576));
+    do eqBind(0,nmType(576));
+    do simple(100);
+    do eqClear();
+    true;
+}
+// Rank-revealing elimination on a matrix of exact coefficient codes.
+eqEliminate(n,width,inverse:bool,skip) = {
+    pitch = 4*width;
+    end = Formula.scratch+pitch*n;
+    last = 4*n;
+    rank := 0; freeCol := 0;
+    each k < n {
+        col = 4*k;
+        lead = Formula.scratch+pitch*rank;
+        pivot [q=lead] = { q == end or mem[q+col:le32] != 0 => q; next q+pitch; };
+        when pivot == end { freeCol -> k; }
+        when pivot != end {
+            when pivot != lead {
+                each j in k..width {
+                    v = mem[pivot+4*j:le32];
+                    mem[pivot+4*j:le32] -> mem[lead+4*j:le32];
+                    mem[lead+4*j:le32] -> v;
+                }
+            }
+            scale = mem[lead+col:le32];
+            each j in k+1..width {
+                v = eqReduced(mem[lead+4*j:le32],'/',scale);
+                v == 255 => 0;
+                mem[lead+4*j:le32] -> v;
+            }
+            each i < n {
+                row = Formula.scratch+pitch*i;
+                factor = mem[row+col:le32];
+                when factor != 0 and row != lead {
+                    each j in k+1..width {
+                        extra = eqReduced(factor,'*',mem[lead+4*j:le32]);
+                        extra == 255 => 0;
+                        v = eqReduced(mem[row+4*j:le32],'-',extra);
+                        v == 255 => 0;
+                        mem[row+4*j:le32] -> v;
+                    }
+                }
+            }
+            rank -> rank+1;
+        }
+    }
+    skip < n => { rank+1 == n => freeCol+1; 0; };
+    rank == n => 1;
+    inverse => 0;
+    each i in rank..n { mem[Formula.scratch+pitch*i+last:le32] != 0 => 80; }
+    81;
+}
+// A constant affine system needs no solver in the application.
+// Reuse the collection scratch as an augmented matrix of coefficient
+// codes. If a rational intermediate overflows, leave the term list
+// intact for the ordinary pivoted floating-point solver.
+eqReduceAffine(n,count,inverse:bool,skip,powers:bool) = {
+    n > 24 => 0;
+    span = { inverse => 4*n; n+1; };
+    mem[Formula.base+4:le32]+32*n*n*span > Formula.buckets => 0;
+    each i < count {
+        t = eqSlot(i);
+        c = mem[t:le32];
+        degree = mem[t+248:le32];
+        degree > 1 and !powers => 0;
+        when degree != 0 or !inverse {
+            !eqStatic(c) or (c >= 512 and (c&1) == 0) => 0;
+        }
+    }
+    width = { inverse => 2*n; n+1; };
+    pitch = 4*width;
+    last = 4*n;
+    end = Formula.scratch+pitch*n;
+    when end > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> end; }
+    each i < n*width { mem[Formula.scratch+4*i:le32] -> 0; }
+    when inverse {
+        when Formula.scratch+1536+4*n > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> Formula.scratch+1536+4*n; }
+        each i < n {
+            mem[Formula.scratch+1536+4*i:le32] -> 0;
+            mem[Formula.scratch+pitch*i+4*n+4*i:le32] -> 128;
+        }
+    }
+    each i < n {
+        row = Formula.scratch+pitch*i;
+        lastTerm = { i == skip => mem[Formula.rows+4*i:le32]; mem[Formula.rows+4*i+4:le32]; };
+        each k in mem[Formula.rows+4*i:le32]..lastTerm {
+            t = eqSlot(k);
+            col [j=0] = { j == n or eqExp(t,j) != 0 => j; next j+1; };
+            v = mem[t:le32];
+            when col == n and !inverse { mem[row+last:le32] -> eqNegative(v); }
+            when col == n and inverse { mem[Formula.scratch+1536+4*i:le32] -> eqNegative(v); }
+            when col != n { mem[row+4*col:le32] -> v; }
+        }
+    }
+    eqEliminate(n,width,inverse,skip);
+}
+eqAffine(ctx,depth,base,n,count,loop:bool,complex:bool) = {
+    status = eqReduceAffine(n,count,false,n,false);
+    status == 0 => false;
+    when status == 81 or (!loop and status == 80) {
+        do emit(105,status);
+        do eqStatus();
+    }
+    type = eqAnswerType(complex);
+    do popScope(base);
+    branch = { !loop => 0; do emit(105,nFlag(status == 1)); simple(90); };
+    each i < n {
+        value = { status != 1 => 0; mem[Formula.scratch+4*(i*(n+1)+n):le32]; };
+        do eqPush(value);
+        when complex { do eqPush(0); }
+        do eqBind(i,type);
+    }
+    do eqClear();
+    when loop {
+        do loopEnter();
+        do suite(ctx,depth+1,1);
+        do loopLeave();
+        do patch(branch);
+        when isWasm() { do simple(69); }
+        do popScope(base);
+    }
+    true;
+}
+// With a fixed coefficient matrix, reduce [A | I] once. Inline the
+// inverse only for exact, moderate power-of-two weights. A guard on
+// the right-hand sides preserves the scaled solver for extreme data.
+eqInverseWeight(c) = {
+    c == 0 => true;
+    a = eqReadPart(c,0); b = eqReadPart(c,1);
+    m = nLength(a); n = nLength(b);
+    m > n+16 or n > m+16 => false;
+    m >= n => nEqual(a,nLeft(b,m-n));
+    nEqual(nLeft(a,n-m),b);
+}
+eqApplyRow(n,i) = {
+    start = Formula.scratch+4*(2*n*i+n);
+    unit := 0;
+    same := true;
+    each j < n {
+        c = mem[start+4*j:le32];
+        when c != 0 {
+            pos = { eqSign(c) != 0 => eqNegative(c); c; };
+            when unit == 0 { unit -> pos; }
+            when !nEqual(eqNumber(pos),eqNumber(unit)) { same -> false; }
+        }
+    }
+    terms := 0;
+    each j < n {
+        w = mem[start+4*j:le32];
+        v = mem[Formula.scratch+1536+4*j:le32];
+        when w != 0 and v != 0 {
+            value = { eqSign(w) == 0 => v; eqNegative(v); };
+            negative = { eqStatic(value) => eqSign(value) != 0; value >= 256; };
+            subtract = terms != 0 and negative;
+            pushed = { subtract => eqNegative(value); value; };
+            do eqPush(pushed);
+            when !same {
+                mag = { eqSign(w) != 0 => eqNegative(w); w; };
+                when mag != 128 {
+                    do eqPush(mag); do emit(149,256+42);
+                }
+            }
+            when terms != 0 {
+                op = { subtract => 45; 43; };
+                do emit(149,256+op);
+            }
+            terms -> terms+1;
+        }
+    }
+    when terms == 0 { do eqPush(0); }
+    when terms != 0 and same and unit != 128 {
+        do eqPush(unit); do emit(149,256+42);
+    }
+    0;
+}
+eqMapped(base,n,count) = {
+    n < 2 or n > 6 or live()+2*n >= 126 => false;
+    eqReduceAffine(n,count,true,n,false) != 1 => false;
+    variables := 0;
+    each i < n {
+        each j < n {
+            !eqInverseWeight(mem[Formula.scratch+4*(2*n*i+n+j):le32]) => false;
+        }
+        c = mem[Formula.scratch+1536+4*i:le32];
+        when c != 0 and eqStatic(c) {
+            e = eqNumber(c).b&0x7ff00000;
+            e < 0x10000000 or e >= 0x70000000 => false;
+        }
+        when !eqStatic(c) { variables -> variables+1; }
+    }
+    variables == 0 => false;
+    guardCount := 0;
+    each i < n {
+        c = mem[Formula.scratch+1536+4*i:le32];
+        when !eqStatic(c) {
+            do emit(103,(c&127)+1);
+            do emit(105,0x7ff00000); do simple(38);
+            do emit(105,0x10000000); do simple(45);
+            do emit(105,0x60000000); do simple(60);
+            when guardCount != 0 { do simple(38); }
+            guardCount -> guardCount+1;
+        }
+    }
+    branch = simple(90);
+    first = localCount()+1;
+    each i < n {
+        do eqApplyRow(n,i);
+        do eqSpill();
+    }
+    jump = simple(74);
+    do patch(branch);
+    size = eqInitRuntime(n,count);
+    do emit(105,n); do emit(105,size); do emit(105,2);
+    do eqCall(Formula.run,3); do eqStatus();
+    do simple(100);
+    each i < n {
+        do emit(105,2*i);
+        do eqCall(Formula.get,1);
+        do emit(115,first+2*i+1);
+        do emit(115,first+2*i);
+    }
+    do eqCall(Formula.pop,0);
+    do patch(jump);
+    when isWasm() { do simple(69); }
+    do popScope(base);
+    each i < n {
+        do emit(103,first+2*i);
+        do emit(103,first+2*i+1);
+        do eqBind(i,nmType(576));
+    }
+    do eqClear();
+    true;
+}
+// Distinct exact rational roots can round to the same f64. The
+// runtime cannot represent both. Use the same range error as eqFixedRoots.
+eqRoundedLine(i,c) = {
+    !eqRational(c) => false;
+    v = eqNumber(c);
+    h = (v.a^v.b)*%0x9e37_79b9;
+    recordAt = Formula.lines+12*i;
+    search [k=h>>19] = {
+        slotAt = Formula.buckets+4*k;
+        other = mem[slotAt:le32];
+        other < Formula.lines or other >= recordAt or (other-Formula.lines)%12 != 0
+            or mem[other:le32] != slotAt => {
+            mem[slotAt:le32] -> recordAt;
+            mem[recordAt:le32] -> slotAt;
+            false;
+        }
+        a = mem[other+8:le32];
+        a == c => { mem[recordAt:le32] -> 0; false; }
+        nEqual(eqNumber(a),v) => {
+            mem[recordAt:le32] -> 0;
+            !nEqual(eqReadPart(a,0),eqReadPart(c,0)) or !nEqual(eqReadPart(a,1),eqReadPart(c,1));
+        }
+        next (k+1)&8191;
+    };
+    search;
+}
+// A short list of constant tuples fits in the local frame. Keep the
+// full tuple, including imaginary parts, alive across calls and suites.
+eqLocalLines(ctx,depth,base,n,count,loop:bool,complex:bool) = {
+    do popScope(base);
+    index = { loop => frameSlot(0); 0; };
+    when loop { do emit(105,0); do emit(115,index); }
+    first = localCount()+1;
+    type = eqAnswerType(complex);
+    width = { complex => 4; 2; };
+    step = width*n;
+    each i < n {
+        addr = Formula.scratch+2048+i*8;
+        do eqPush(mem[addr:le32]);
+        when complex { do eqPush(mem[addr+4:le32]); }
+        do eqBind(i,type);
+    }
+    !loop => eqClear();
+    each i in n..count*n {
+        addr = Formula.scratch+2048+i*8;
+        each j < width { do frameSlot(0); }
+        do eqPush(mem[addr:le32]);
+        when complex { do eqPush(mem[addr+4:le32]); }
+        do storeWords(first+i*width,type);
+    }
+    do eqClear();
+    do loopEnter();
+    head = here();
+    when isWasm() { do simple(76); }
+    do emit(103,index); do emit(105,count); do simple(60);
+    end = { isWasm() => simple(87); simple(90); };
+    do suite(ctx,depth+2,1);
+    each i in step..step*count {
+        do emit(103,first+i); do emit(115,first+i-step);
+    }
+    do emit(65,index+256);
+    do emit(74,head); do patch(end);
+    do loopLeave();
+    popScope(base);
+}
+// Substitute the null line of n-1 independent affine rows into the
+// remaining quadratic. Overflow of a rational intermediate leaves the
+// original sparse rows untouched for the general system solver.
+eqAddRatio(a,b) = { b == 255 => 255; eqReduced(a,'-',eqNegative(b)); }
+record FormulaCurve(a,b,c);
+eqCurveForm(n,row) = {
+    a := 0; b := 0; c := 0;
+    each i in mem[Formula.rows+4*row:le32]..mem[Formula.rows+4*row+4:le32] {
+        t = eqSlot(i);
+        qa := 0; qb := 0; qc := mem[t:le32];
+        each j < n {
+            addr = Formula.scratch+1024+j*8;
+            m = mem[addr:le32];
+            d = mem[addr+4:le32];
+            each k < eqExp(t,j) {
+                vqa = eqReduced(qb,'*',m); qa -> vqa;
+                vqb = eqAddRatio(eqReduced(qc,'*',m),eqReduced(qb,'*',d)); qb -> vqb;
+                vqc = eqReduced(qc,'*',d); qc -> vqc;
+            }
+        }
+        va = eqAddRatio(a,qa); a -> va;
+        vb = eqAddRatio(b,qb); b -> vb;
+        vc = eqAddRatio(c,qc); c -> vc;
+    }
+    FormulaCurve(a,b,c);
+}
+// Solve directly for each varying coordinate. Evaluating m*t+d after
+// rounding t can lose the entire low component in a translated system.
+eqCurveTable(n,row,complex:bool) = {
+    form = eqCurveForm(n,row);
+    a = form.a; b = form.b; c = form.c;
+    a == 255 or b == 255 or c == 255 => 255;
+    a == 0 and b == 0 => { c == 0 => 81; 0; };
+    root = { a == 0 => eqReduced(eqNegative(c),'/',b); 0; };
+    root == 255 => 255;
+    size := 1;
+    distinct := false;
+    each i < n {
+        addr = Formula.scratch+1024+i*8;
+        m = mem[addr:le32]; d = mem[addr+4:le32];
+        p = Formula.scratch+2048+i*8;
+        q = p+n*8;
+        when a == 0 or m == 0 {
+            x = eqAddRatio(eqReduced(m,'*',root),d);
+            x == 255 => 255;
+            mem[p:le32] -> x;
+            mem[q:le32] -> x;
+        }
+        when a != 0 and m != 0 {
+            ad = eqReduced(a,'*',d);
+            v = eqReduced(eqReduced(b,'*',m),'-',ad);
+            bb = eqReduced(v,'-',ad);
+            cc = eqReduced(eqReduced(eqReduced(c,'*',m),'*',m),'-',eqReduced(v,'*',d));
+            bb == 255 or cc == 255 => 255;
+            pair = eqRationalRoots(a,bb,cc,true,complex);
+            pair.kind == 2 and !complex => 0;
+            reverse = eqSign(m) != 0;
+            mem[p:le32] -> pair.first;
+            when pair.kind != 0 { size -> 2; }
+            when pair.kind == 1 {
+                when !nEqual(eqNumber(pair.first),eqNumber(pair.second)) { distinct -> true; }
+                larger = bb != 0 and eqSign(bb) != eqSign(a);
+                when larger == reverse { mem[q:le32] -> pair.second; }
+                when larger != reverse {
+                    mem[p:le32] -> pair.second;
+                    mem[q:le32] -> pair.first;
+                }
+            }
+            when pair.kind == 2 {
+                distinct -> true;
+                imag = { reverse => eqNegative(pair.second); pair.second; };
+                mem[p+4:le32] -> imag;
+                mem[q:le32] -> pair.first;
+                mem[q+4:le32] -> eqNegative(imag);
+            }
+        }
+    }
+    size == 2 and !distinct => 75;
+    size;
+}
+eqCurve(ctx,depth,base,n,loop:bool,complex:bool) = {
+    n > 12 or live()+4*n*(1+nFlag(complex))+1 >= 127 => false;
+    mem[Formula.base+4:le32]+256*1024 > Formula.buckets => false;
+    curve := n; power := 0;
+    each i < n {
+        each j in mem[Formula.rows+4*i:le32]..mem[Formula.rows+4*i+4:le32] {
+            t = eqSlot(j);
+            degree = mem[t+248:le32];
+            degree > 8 or !eqRational(mem[t:le32]) => false;
+            when degree >= 2 {
+                when degree > power { power -> degree; }
+                curve != n and curve != i => false;
+                curve -> i;
+            }
+        }
+    }
+    curve == n or loop and live()+2*power*n*(1+nFlag(complex))+1 >= 127 => false;
+    col = eqReduceAffine(n,0,false,curve,false);
+    col == 0 => false;
+    free = col-1;
+    end = Formula.scratch+2048+n*8*power;
+    when end > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> end; }
+    each i < 2*n*power { mem[Formula.scratch+2048+4*i:le32] -> 0; }
+    each i < n {
+        addr = Formula.scratch+1024+i*8;
+        row = Formula.scratch+4*(n+1)*(i-nFlag(i>free));
+        m = {
+            i == free => 128;
+            i > free => 0;
+            eqNegative(mem[row+4*free:le32]);
+        };
+        d = { i == free => 0; mem[row+4*n:le32]; };
+        mem[addr:le32] -> m; mem[addr+4:le32] -> d;
+    }
+    status = {
+        power == 2 => eqCurveTable(n,curve,complex);
+        eqIsoTable(n,curve,power,nFlag(complex));
+    };
+    status == 255 => false;
+    when status == 81 or status == 75 or (!loop and status != 1) {
+        code = { !loop and status == 0 => 80; loop and status == 75 => 75; 81; };
+        do emit(105,code);
+        do eqStatus();
+    }
+    visits = { status <= 8 => status; 0; };
+    do eqLocalLines(ctx,depth,base,n,visits,loop,complex);
+    true;
+}
+eqLines(ctx,depth,base,n,loop:bool,complex:bool) = {
+    rounded := false;
+    fixed := true;
+    each i < n {
+        v = mem[Formula.lines+12*i+8:le32];
+        when !eqRational(v) { fixed -> false; }
+        when eqRoundedLine(i,v) { rounded -> true; }
+    }
+    count := 0;
+    each i < n {
+        p = Formula.lines+12*i;
+        at = mem[p:le32];
+        when at >= Formula.buckets and at < Formula.lines { mem[at:le32] -> 0; }
+        when at != 0 {
+            mem[Formula.lines+12*count+8:le32] -> mem[p+8:le32];
+            count -> count+1;
+        }
+    }
+    when rounded {
+        code = { loop => 75; 81; };
+        do emit(105,code); do eqStatus();
+    }
+    fixed and !loop => {
+        when count != 1 { do emit(105,81); do eqStatus(); }
+        do popScope(base);
+        do eqPush(mem[Formula.lines+8:le32]);
+        when complex { do eqPush(0); }
+        do eqBind(0,eqAnswerType(complex));
+        eqClear();
+    }
+    fixed and loop and count <= 8 and live()+2*count*(1+nFlag(complex)) < 127 => {
+        end = Formula.scratch+2048+8*count;
+        when end > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> end; }
+        each i < count {
+            mem[Formula.scratch+2048+i*8:le32] -> mem[Formula.lines+12*i+8:le32];
+            mem[Formula.scratch+2052+i*8:le32] -> 0;
+        }
+        eqLocalLines(ctx,depth,base,1,count,true,complex);
+    }
+    each i < count {
+        do emit(105,i); do eqPush(mem[Formula.lines+12*i+8:le32]); do eqCall(Formula.set,3);
+    }
+    do popScope(base);
+    do emit(105,count); do emit(105,nFlag(complex)+2*nFlag(!loop)+4*nFlag(fixed));
+    do eqCall(Formula.factors,2);
+    do eqStatus();
+    loop => eqLoop(ctx,depth,base,1,complex);
+    do simple(100);
+    do eqResults(1,0,complex);
+    do eqCall(Formula.pop,0);
+    0;
+}
+// Interchanging x and y and negating both preserves the two
+// invariants. Deduplicate exact coincidences before rounding.
+eqOrbit(x,u,y,v,n) = {
+    p = Formula.scratch+2048;
+    mem[p:le32] -> x; mem[p+4:le32] -> u;
+    mem[p+8:le32] -> y; mem[p+12:le32] -> v;
+    n;
+}
+eqAxes(x,y,s,p,mixed:bool,count) = {
+    opposite = eqSign(s) != eqSign(p);
+    when mixed {
+        re = { eqSign(s) != 0 => y; x; };
+        im = { eqSign(s) != 0 => x; y; };
+        eqSign(p) != 0 => eqOrbit(re,im,eqNegative(re),im,4);
+        true => eqOrbit(re,im,re,eqNegative(im),4);
+    }
+    count == 4 and nEqual(eqNumber(x),eqNumber(y)) => 75;
+    other = { opposite => eqNegative(y); y; };
+    eqSign(s) != 0 => eqOrbit(0,x,0,other,count);
+    eqOrbit(x,0,other,0,count);
+}
+// Strictly between F-G and F+G iff (candidate^2-F^2-G^2)^2 < 4F^2G^2.
+// No approximate comparison is needed for the carry or borrow.
+eqBetween(candidate,sum,product,t) = {
+    b = t+640;
+    do eqBigMul(t,candidate,candidate);
+    smaller = eqBigLess(t,sum);
+    when smaller {
+        do eqBigShift(b,sum,0,0);
+        do eqBigUpdate(b,t,true,0);
+        do eqBigShift(t,b,0,0);
+    }
+    when !smaller { do eqBigUpdate(t,sum,true,0); }
+    do eqBigMul(b,t,t);
+    eqBigLess(b,product);
+}
+// Write F^2=(|s|+2|p|)D^2 and G^2=||s|-2|p||D^2 for the
+// common denominator D. The axis coordinates are (F +/- G)/(2D)
+// or F/(2D), G/(2D) for a conjugate pair. Generate 56+ bits for
+// the smaller one. Inexact sums and differences are irrational.
+eqWideAxes(s,p,loop:bool,complex:bool) = {
+    d = eqReserve(11*640);
+    a = d+640; b = d+1280; l = d+1920; r = d+2560;
+    f = d+3200; g = d+3840; t = d+4480; w = d+5120;
+    u = d+5760; v = d+6400;
+    do eqBigPart(t,s,1); do eqBigPart(w,p,1);
+    do eqBigMul(d,t,w);
+    do eqBigPart(u,s,0); do eqBigMul(a,u,w);
+    do eqBigPart(u,p,0); do eqBigMul(b,u,t);
+    do eqBigShift(b,b,1,0);
+    mixed = eqBigLess(a,b);
+    !complex and (mixed or eqSign(s) != 0) => 0;
+    !loop => 81;
+    do eqBigShift(t,a,0,0); do eqBigUpdate(t,b,false,0);
+    do eqBigMul(l,t,d);
+    when mixed { do eqBigUpdate(b,a,true,0); do eqBigMul(r,b,d); }
+    when !mixed { do eqBigUpdate(a,b,true,0); do eqBigMul(r,a,d); }
+    lf = (eqBigBits(l)+1)>>1; lg = (eqBigBits(r)+1)>>1;
+    low = { lg == 0 => lf; lg; };
+    precision = 57+eqBigBits(d);
+    bits := { precision > low => precision-low; 0; };
+    // F-G = 2bD/(F+G) >= bD/2^lf. Even the largest temporary
+    // uses < 2304 bits (lf <= 257, bits <= 315).
+    lb = eqBigBits(b);
+    when !mixed and p != 0 and 59+lf > bits+lb { bits -> 59+lf-lb; }
+    // eqBigRatio already includes the factor two in the denominator.
+    sf = eqBigSqrt(f,l,bits,t,w);
+    when lg == 0 {
+        x = eqBigRatio(f,d,bits,0,sf,t);
+        true => eqAxes(x,x,s,p,false,2);
+    }
+    sg = eqBigSqrt(g,r,bits,t,w);
+    mixed => eqAxes(eqBigRatio(f,d,bits,0,sf,t),eqBigRatio(g,d,bits,0,sg,t),s,p,true,4);
+    do eqBigShift(u,f,0,0); do eqBigUpdate(u,g,false,0);
+    do eqBigShift(v,f,0,0); do eqBigUpdate(v,g,true,0);
+    sticky = sf|sg;
+    when sticky != 0 {
+        do eqBigShift(f,l,bits*2,0); do eqBigShift(g,r,bits*2,0);
+        do eqBigMul(b,f,g); do eqBigShift(b,b,2,0);
+        do eqBigShift(a,f,0,0); do eqBigUpdate(a,g,false,0);
+        mem[l:le32] -> 0;
+        do eqBigUpdate(u,l,false,1);
+        when !eqBetween(u,a,b,t) { do eqBigUpdate(u,l,true,1); }
+        when eqBetween(v,a,b,t) { do eqBigUpdate(v,l,true,1); }
+    }
+    x = eqBigRatio(u,d,bits,0,sticky,t);
+    y = { p == 0 => 0; eqBigRatio(v,d,bits,0,sticky,t); };
+    eqAxes(x,y,s,p,false,4);
+}
+eqAbsCode(a) = { eqSign(a) != 0 => eqNegative(a); a; }
+eqFixedAxes(s,p,loop:bool,complex:bool) = {
+    s == 0 and p == 0 => eqOrbit(0,0,0,0,1);
+    a = eqAbsCode(s);
+    b = eqAddRatio(eqAbsCode(p),eqAbsCode(p));
+    large = eqAddRatio(a,b); small = eqReduced(a,'-',b);
+    large == 255 or small == 255 => eqWideAxes(s,p,loop,complex);
+    mixed = eqSign(small) != 0;
+    !complex and (mixed or eqSign(s) != 0) => 0;
+    !loop => 81;
+    u = eqRadical(large); v = eqRadical(eqAbsCode(small));
+    u == 255 or v == 255 => eqWideAxes(s,p,loop,complex);
+    x = { mixed => u; eqAddRatio(u,v); };
+    y = { mixed => v; eqReduced(u,'-',v); };
+    half = eqInteger(1,2,0);
+    first = eqReduced(x,'*',half); second = eqReduced(y,'*',half);
+    first == 255 or second == 255 => eqWideAxes(s,p,loop,complex);
+    count = { small == 0 => 2; 4; };
+    eqAxes(first,second,s,p,mixed,count);
+}
+eqCross(a,b,c,d) = eqReduced(eqReduced(a,'*',b),'-',eqReduced(c,'*',d));
+// Reduce two symmetric quadratics a(x^2+y^2)+bxy+c=0 to a
+// two-by-two linear system in the invariants. Unit rows also admit
+// runtime values without introducing a rounded elimination step.
+eqInvariants() = {
+    addr = Formula.scratch;
+    each i < 8 { mem[addr+4*i:le32] -> 0; }
+    each i < 2 {
+        r = addr+16*i;
+        each j in mem[Formula.rows+4*i:le32]..mem[Formula.rows+4*i+4:le32] {
+            t = eqSlot(j);
+            x = eqExp(t,0); y = eqExp(t,1);
+            x+y == 1 or x+y > 2 => false;
+            at = { x == 2 => 0; y == 2 => 12; x == 1 => 4; 8; };
+            mem[r+at:le32] -> mem[t:le32];
+        }
+        first = mem[r:le32]; last = mem[r+12:le32];
+        !eqRational(first) or !eqRational(last) or !eqRational(mem[r+4:le32]) => false;
+        eqReduced(first,'-',last) != 0 => false;
+    }
+    i = { mem[addr:le32] != 0 => addr; addr+16; };
+    j = addr+16-(i-addr);
+    a = mem[i:le32]; b = mem[i+4:le32]; c = mem[i+8:le32];
+    d = mem[j:le32]; e = mem[j+4:le32]; f = mem[j+8:le32];
+    when b == 0 and d == 0 and eqUnit(a) != 0 and eqUnit(e) != 0 {
+        s = { a == 128 => eqNegative(c); c; };
+        p = { e == 128 => eqNegative(f); f; };
+        mem[addr:le32] -> s; mem[addr+4:le32] -> p;
+        true => true;
+    }
+    !eqRational(c) or !eqRational(f) => false;
+    det = eqCross(a,e,b,d);
+    det == 0 or det == 255 => false;
+    sum = eqReduced(eqCross(b,f,c,e),'/',det);
+    product = eqReduced(eqCross(c,d,a,f),'/',det);
+    sum == 255 or product == 255 => false;
+    mem[addr:le32] -> sum; mem[addr+4:le32] -> product;
+    true;
+}
+// One retained tuple suffices, even for a recursive or nested loop.
+// (x,y), (y,x), (-x,-y), (-y,-x). For two answers just negate.
+eqOrbitLoop(ctx,depth,complex:bool) = {
+    base = live();
+    limit = frameSlot(0);
+    first = localCount()+1;
+    type = eqAnswerType(complex);
+    width = { complex => 4; 2; };
+    do bindWords(eqName(0),type,0,first);
+    do bindWords(eqName(1),type,0,first+width);
+    each i < width*2+1 { do emit(115,limit+width*2-i); }
+    index = frameSlot(0);
+    do emit(105,0); do emit(115,index);
+    do eqClear();
+    do loopEnter();
+    head = here();
+    when isWasm() { do simple(76); }
+    do emit(103,index); do emit(103,limit); do simple(60);
+    end = { isWasm() => simple(87); simple(90); };
+    do suite(ctx,depth+2,1);
+    do emit(103,limit); do emit(105,4); do simple(1);
+    swap = simple(90);
+    each i < width {
+        do emit(103,first+i); do emit(103,first+width+i);
+        do emit(115,first+i); do emit(115,first+width+i);
+    }
+    do patch(swap);
+    when isWasm() { do simple(69); }
+    do emit(103,limit); do emit(105,2); do simple(1);
+    do emit(103,index); do emit(105,1); do simple(38); do simple(124);
+    change = simple(90);
+    each i < width {
+        at = first+2*i;
+        do eqPush(0); do emit(103,at); do emit(103,at+1); do emit(149,301);
+        do emit(115,at+1); do emit(115,at);
+    }
+    do patch(change);
+    when isWasm() { do simple(69); }
+    do emit(65,index+256);
+    do emit(74,head); do patch(end);
+    do loopLeave();
+    popScope(base);
+}
+// The fast branch uses the same two square roots and one division
+// as Polynomial._coordinates. All results are normal by construction.
+eqDynamicAxes(s,p,mode) = {
+    when (mode&1) != 0 {
+        do eqPush(s); do eqPush(p); do emit(105,mode);
+        do eqCall(Formula.symmetric,5);
+        true => eqStatus();
+    }
+    first = localCount()+1;
+    each i < 5 { do frameSlot(0); }
+    branch = {
+        mode != 0 => 0;
+        do eqPush(p); do emit(105,0x7fffffff); do simple(38);
+        do eqPush(p); do emit(105,0x7fffffff); do simple(38);
+        do emit(149,299);
+        do emit(115,first+4); do emit(115,first+3);
+        do eqModerate(s,false); do eqModerate(p,false); do simple(38);
+        do eqPush(s); do eqPush(first+3); do emit(149,318); do simple(38);
+        simple(90);
+    };
+    jump = {
+        mode != 0 => 0;
+        half = eqInteger(1,2,0);
+        do emit(105,4); do emit(115,first);
+        each i < 2 {
+            do eqPush(s); do eqPush(first+3); do emit(149,299+i*2);
+            do emit(149,266); do eqPush(half); do emit(149,298);
+        }
+        do emit(149,299);
+        do emit(115,first+2); do emit(115,first+1);
+        do eqPush(p); do eqPush(first+1); do emit(149,303);
+        do emit(115,first+4); do emit(115,first+3);
+        simple(74);
+    };
+    when mode == 0 { do patch(branch); }
+    do eqPush(s); do eqPush(p); do emit(105,mode);
+    do eqCall(Formula.symmetric,5); do eqStatus();
+    each i < 2 {
+        do simple(100); do simple(100);
+        do emit(115,first+4-i*2); do emit(115,first+3-i*2);
+    }
+    do emit(115,first);
+    when mode == 0 {
+        do patch(jump);
+        when isWasm() { do simple(69); }
+    }
+    each i < 5 { do emit(103,first+i); }
+    0;
+}
+eqSymmetric(ctx,depth,base,loop:bool,complex:bool) = {
+    mem[Formula.base+4:le32]+65536 > Formula.buckets or live()+10 >= 127 => false;
+    end = Formula.scratch+2048+16;
+    when end > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> end; }
+    !eqInvariants() => false;
+    s = mem[Formula.scratch:le32]; p = mem[Formula.scratch+4:le32];
+    fixed = eqRational(s) and eqRational(p);
+    when fixed {
+        each i < 4 { mem[Formula.scratch+2048+4*i:le32] -> 0; }
+        count = eqFixedAxes(s,p,loop,complex);
+        when count > 4 or (!loop and count == 0) {
+            status = { count == 0 => 80; count; };
+            do emit(105,status); do eqStatus();
+        }
+        do emit(105,count);
+        each i < 2 {
+            addr = Formula.scratch+2048+i*8;
+            do eqPush(mem[addr:le32]);
+            when complex { do eqPush(mem[addr+4:le32]); }
+        }
+    }
+    when !fixed {
+        mem[Formula.symmetric:le32] == 0 => false;
+        do eqDynamicAxes(s,p,nFlag(complex)+2*nFlag(!loop));
+    }
+    do popScope(base);
+    loop => { do eqOrbitLoop(ctx,depth,complex); true; }
+    do eqBind(1,eqAnswerType(complex));
+    do eqBind(0,eqAnswerType(complex));
+    do simple(100);
+    do eqClear();
+    true;
+}
+// A constant system can be linear in independent polynomials Pj(xj).
+// Normalize each nonzero column block by its leading coefficient.
+// Every subsequent row must reproduce every coefficient, including
+// missing powers. A mixed monomial or an uncertain ratio cancels the
+// entire specialization without modifying the original term list.
+//
+// Scratch 0..623 holds [A | b]. Each variable has a count, a degree
+// and eight coordinate pairs at 2048, a polynomial at 2912 and a
+// row fragment at 3344. The isolation workspace starts at 4096.
+eqSplitMatrix(n) = {
+    limit = Formula.scratch+3776;
+    when limit > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> limit; }
+    each i < n*(n+1) { mem[Formula.scratch+4*i:le32] -> 0; }
+    each i < 18*n { mem[Formula.scratch+2048+4*i:le32] -> 0; }
+    nonlinear := false;
+    each i < n {
+        row = Formula.scratch+4*i*(n+1);
+        each j < 9*n { mem[Formula.scratch+3344+4*j:le32] -> 0; }
+        each k in mem[Formula.rows+4*i:le32]..mem[Formula.rows+4*i+4:le32] {
+            term = eqSlot(k);
+            c = mem[term:le32];
+            d = mem[term+248:le32];
+            !eqRational(c) or d > 8 => 0;
+            when d == 0 { mem[row+4*n:le32] -> eqNegative(c); }
+            when d != 0 and c != 0 {
+                col [j=0] = { j == n or eqExp(term,j) != 0 => j; next j+1; };
+                col == n or eqExp(term,col) != d => 0;
+                frag = Formula.scratch+3344+36*col;
+                when mem[frag:le32] < d { mem[frag:le32] -> d; }
+                mem[frag+4*d:le32] -> c;
+            }
+        }
+        each j < n {
+            at = Formula.scratch+2048+72*j;
+            frag = Formula.scratch+3344+36*j;
+            d = mem[frag:le32];
+            when d != 0 {
+                when d > 1 { nonlinear -> true; }
+                prior = mem[at+4:le32];
+                prior != 0 and prior != d => 0;
+                scale = mem[frag+4*d:le32];
+                mem[row+4*j:le32] -> scale;
+                poly = Formula.scratch+2912+36*j;
+                each k in 1..d+1 {
+                    v = { k == d => 128; eqReduced(mem[frag+4*k:le32],'/',scale); };
+                    v == 255 => 0;
+                    when prior != 0 {
+                        old = mem[poly+4*k:le32];
+                        old != v and (v == 0 or old == 0 or eqSign(v) != eqSign(old)
+                            or !nEqual(eqReadPart(v,0),eqReadPart(old,0))
+                            or !nEqual(eqReadPart(v,1),eqReadPart(old,1))) => 0;
+                    }
+                    mem[poly+4*k:le32] -> v;
+                }
+                mem[at+4:le32] -> d;
+            }
+        }
+    }
+    !nonlinear => 0;
+    eqEliminate(n,n+1,false,n);
+}
+eqSplitRoots(i,n,complex:bool) = {
+    at = Formula.scratch+2048+72*i;
+    poly = Formula.scratch+2912+36*i;
+    d = mem[at+4:le32];
+    v = mem[Formula.scratch+4*(i*(n+1)+n):le32];
+    d == 1 => { mem[at+8:le32] -> v; 1; }
+    mem[Formula.base+4:le32]+65536 > Formula.buckets => 255;
+    c = eqNegative(v);
+    d == 2 => {
+        pair = eqRationalRoots(128,mem[poly+4:le32],c,true,complex);
+        pair.kind == 2 and !complex => 0;
+        mem[at+8:le32] -> pair.first;
+        pair.kind == 0 => 1;
+        pair.kind == 1 => {
+            nEqual(eqNumber(pair.first),eqNumber(pair.second)) => 75;
+            mem[at+16:le32] -> pair.second;
+            2;
+        }
+        mem[at+12:le32] -> pair.second;
+        mem[at+16:le32] -> pair.first;
+        mem[at+20:le32] -> eqNegative(pair.second);
+        2;
+    }
+    mem[poly:le32] -> c;
+    mem[Formula.scratch+1444:le32] -> nFlag(complex);
+    raw = eqIsoFinish(poly,d,nFlag(complex));
+    size = {
+        raw != 255 => raw;
+        reduced = eqIsoDistinct(poly,d);
+        reduced == 255 => 255;
+        eqIsoFinish(poly,reduced,nFlag(complex));
+    };
+    size == 255 => 255;
+    real = size&15;
+    each j < real {
+        value = mem[Formula.scratch+1408+4*j:le32];
+        j != 0 and nEqual(eqNumber(value),eqNumber(mem[at+8*j:le32])) => 75;
+        mem[at+8+8*j:le32] -> value;
+    }
+    size < 16 => real;
+    dest = at+8+8*real;
+    a = mem[Formula.scratch+1448:le32];
+    b = mem[Formula.scratch+1452:le32];
+    mem[dest:le32] -> a;
+    mem[dest+4:le32] -> b;
+    mem[dest+8:le32] -> a;
+    mem[dest+12:le32] -> eqNegative(b);
+    real+2;
+}
+// Enumerate the product in mixed radix. Materialize only the tuple
+// visible to the body. Two six-coordinate counters cover 8^12
+// combinations without multiplying the counts into a machine word.
+eqSplitEmit(ctx,depth,base,n,inner,outer,loop:bool,complex:bool) = {
+    do popScope(base);
+    type = eqAnswerType(complex);
+    index = { loop => frameSlot(0); 0; };
+    split = outer > 1;
+    page = { loop and split => frameSlot(0); 0; };
+    digit = { loop => frameSlot(0); 0; };
+    when loop {
+        do emit(105,0); do emit(115,index);
+        when split { do emit(105,0); do emit(115,page); }
+        do loopEnter();
+    }
+    head = here();
+    end = {
+        !loop => 0;
+        when isWasm() { do simple(76); }
+        when split { do emit(103,page); do emit(105,outer); }
+        when !split { do emit(103,index); do emit(105,inner); }
+        do simple(60);
+        isWasm() => simple(87);
+        simple(90);
+    };
+    radix := 1;
+    each i < n {
+        at = Formula.scratch+2048+72*i;
+        first = localCount()+1;
+        do eqPush(mem[at+8:le32]);
+        when complex { do eqPush(mem[at+12:le32]); }
+        do eqBind(i,type);
+        count = mem[at:le32];
+        when i == 6 { radix -> 1; }
+        total = { i < 6 => inner; outer; };
+        when loop and total > 1 and count > 1 {
+            ptr = { i < 6 => index; page; };
+            do emit(103,ptr);
+            when radix > 1 { do emit(105,radix); do simple(47); }
+            when radix*count < total { do emit(105,count); do simple(37); }
+            do emit(115,digit);
+            each j in 1..count {
+                do emit(103,digit);
+                when count != 2 { do emit(105,j); do simple(1); }
+                skip = simple(90);
+                do eqPush(mem[at+8+8*j:le32]);
+                when complex { do eqPush(mem[at+12+8*j:le32]); }
+                do storeWords(first,type);
+                do patch(skip);
+                when isWasm() { do simple(69); }
+            }
+            radix -> radix*count;
+        }
+    }
+    do eqClear();
+    !loop => 0;
+    do suite(ctx,depth+2,1);
+    do emit(65,index+256);
+    when split {
+        do emit(103,index); do emit(105,inner); do simple(1);
+        more = simple(90);
+        do emit(105,0); do emit(115,index);
+        do emit(65,page+256);
+        do patch(more);
+        when isWasm() { do simple(69); }
+    }
+    do emit(74,head); do patch(end);
+    do loopLeave();
+    popScope(base);
+}
+eqSplitSystem(ctx,depth,base,n,loop:bool,complex:bool) = {
+    n > 12 or live()+2*n*(1+nFlag(complex))+3 >= 127
+        or mem[Formula.base+4:le32]+256*1024 > Formula.buckets => false;
+    eqSplitMatrix(n) != 1 => false;
+    inner := 1; outer := 1; collision := false;
+    each i < n {
+        size = eqSplitRoots(i,n,complex);
+        size > 8 and size != 75 => false;
+        when size == 75 { collision -> true; }
+        when size != 75 {
+            mem[Formula.scratch+2048+72*i:le32] -> size;
+            when i < 6 { inner -> inner*size; }
+            when i >= 6 { outer -> outer*size; }
+        }
+    }
+    empty = inner == 0 or outer == 0;
+    when empty { inner -> 0; outer -> 1; }
+    when !empty and collision or !loop and (inner != 1 or outer != 1) {
+        code = { empty => 80; loop => 75; 81; };
+        do emit(105,code); do eqStatus();
+    }
+    do eqSplitEmit(ctx,depth,base,n,inner,outer,loop,complex);
+    true;
+}
+// Solve in the two coordinates u=x^m, v=y^n. Independent coordinates
+// and their sum and difference need neither a Jacobian nor a path table.
+// A real power has up to two roots. The second, when present, differs
+// only by its sign, so retain one root and a count per coordinate.
+eqPowerCoordinate(v,degree,check:bool) = {
+    start = live();
+    when check and (degree&(degree-1)) == 0 { do eqCheckNumber(v,false); }
+    when degree == 1 { do emit(105,1); do eqPush(v); }
+    when degree != 1 {
+        when (degree&(degree-1)) == 0 { do eqSquareValues(v,degree); }
+        when (degree&(degree-1)) != 0 { do eqRealPower(128,eqNegative(v),degree,1); }
+        do simple(100); do simple(100);
+        do popScope(start);
+    }
+    first = eqSpill();
+    count = frameSlot(0);
+    do emit(115,count);
+    first;
+}
+eqPowerLoop(ctx,depth,base) = {
+    limit = frameSlot(0);
+    count = frameSlot(0);
+    first = localCount()+1;
+    do bindWords(eqName(0),nmType(576),0,first);
+    do bindWords(eqName(1),nmType(576),0,first+2);
+    each i < 6 { do emit(115,limit+5-i); }
+    index = frameSlot(0);
+    do emit(105,0); do emit(115,index);
+    do eqClear();
+    do loopEnter();
+    head = here();
+    when isWasm() { do simple(76); }
+    do emit(103,index); do emit(103,limit); do simple(60);
+    end = { isWasm() => simple(87); simple(90); };
+    do suite(ctx,depth+2,1);
+    // With two x roots alternate the sign on each visit. Change
+    // y after the pair, or on every visit when x has just one root.
+    do emit(103,first+1); do emit(103,count); do emit(105,1); do simple(6);
+    do emit(105,31); do simple(5); do simple(94); do emit(115,first+1);
+    do emit(103,first+3); do emit(103,count); do emit(103,index); do simple(124);
+    do emit(105,31); do simple(5); do simple(94); do emit(115,first+3);
+    do emit(65,index+256);
+    do emit(74,head); do patch(end);
+    do loopLeave();
+    popScope(base);
+}
+eqPowerSystem(ctx,depth,base,loop:bool) = {
+    mem[Formula.nth:le32] == 0 or live() > 95
+        or mem[Formula.base+4:le32]+16384 > Formula.buckets => false;
+    dx := 0; dy := 0; seen := 0; u := 0; v := 0; s := 0; d := 0;
+    each i < 2 {
+        left := 0; right := 0; c := 0;
+        each j in mem[Formula.rows+4*i:le32]..mem[Formula.rows+4*i+4:le32] {
+            term = eqSlot(j); value = mem[term:le32];
+            unit = eqUnit(value);
+            x = eqExp(term,0); y = eqExp(term,1);
+            x > 4096 or y > 4096 or x != 0 and y != 0 => false;
+            when x == 0 and y == 0 { c -> value; }
+            when x != 0 {
+                dx != 0 and dx != x or left != 0 or unit == 0 => false;
+                dx -> x; left -> unit;
+            }
+            when y != 0 {
+                dy != 0 and dy != y or right != 0 or unit == 0 => false;
+                dy -> y; right -> unit;
+            }
+        }
+        left == 0 and right == 0 => false;
+        sign = { left == 0 => right; left; };
+        rhs = { sign == 1 => eqNegative(c); c; };
+        column = { right == 0 => 1; left == 0 => 2; left == right => 4; 8; };
+        (seen&column) != 0 => false;
+        when column == 1 { u -> rhs; }
+        when column == 2 { v -> rhs; }
+        when column == 4 { s -> rhs; }
+        when column == 8 { d -> rhs; }
+        seen -> seen|column;
+    }
+    dx == 0 or dy == 0 or dx == 1 and dy == 1 => false;
+    when seen != 3 and seen != 12 {
+        // One known coordinate and a sum or difference. Always
+        // subtract once, without rounding a pair of half sums.
+        a = { seen == 9 => u; seen == 10 => d; s; };
+        b = { seen == 9 => d; seen == 10 => eqNegative(v); seen == 5 => u; v; };
+        coord := 0;
+        when eqStatic(a) and eqStatic(b) {
+            !eqRational(a) or !eqRational(b) => false;
+            r = eqReduced(a,'-',b); coord -> r;
+            coord == 255 => false;
+        }
+        when !eqStatic(a) or !eqStatic(b) {
+            do eqCheckNumber(a,false); do eqCheckNumber(b,false);
+            r = eqCalculate(a,'-',b); coord -> r;
+            do eqCheckCode(coord,false,75);
+        }
+        when (seen&1) != 0 { v -> coord; }
+        when (seen&2) != 0 { u -> coord; }
+    }
+    when seen == 12 {
+        u -> s; v -> d;
+        when eqRational(u) and eqRational(v) {
+            two = eqInteger(2,1,0);
+            a = eqReduced(eqReduced(u,'-',eqNegative(v)),'/',two);
+            b = eqReduced(eqReduced(u,'-',v),'/',two);
+            a == 255 or b == 255 => false;
+            u -> a; v -> b;
+        }
+        when !eqRational(u) or !eqRational(v) {
+            start = live();
+            do eqInlinePair(u,v,false,false);
+            do popScope(start);
+            b = eqSpill(); a = eqSpill(); do simple(100);
+            u -> a; v -> b;
+        }
+    }
+    first = eqPowerCoordinate(u,dx,seen == 3);
+    second = eqPowerCoordinate(v,dy,seen == 3);
+    do emit(103,first+2); do emit(103,second+2); do simple(42);
+    when loop { do emit(103,first+2); }
+    when !loop {
+        total = frameSlot(0); do emit(115,total);
+        do emit(103,total); do emit(105,1); do simple(2);
+        do emit(105,80); do simple(42);
+        do emit(103,total); do emit(105,1); do simple(62);
+        do simple(43); do eqStatus();
+    }
+    do eqPush(first); do eqPush(second);
+    do popScope(base);
+    loop => { do eqPowerLoop(ctx,depth,base); true; }
+    do eqBind(1,nmType(576)); do eqBind(0,nmType(576));
+    do eqClear();
+    true;
+}
+// A fixed linear transformation of pure powers: A (x_j^d_j) = b.
+// Row reduction uses the exact rational coefficients of A. Keep one
+// common denominator per row of the inverse so the runtime never rounds
+// each reciprocal separately. Require a positive 30-bit denominator and
+// signed multipliers of at most 30 magnitude bits. The ordinary solver
+// still handles other matrices within its usual degree and space bounds.
+eqPowerWeights(n,i) = {
+    start = Formula.scratch+4*(2*n*i+n);
+    scale := 1;
+    each j < n {
+        c = mem[start+4*j:le32];
+        when c != 0 {
+            d = eqReadPart(c,1);
+            nLength(d) > 30 => false;
+            common [a=scale,b=d.a] = { b == 0 => a; next b,a%b; };
+            multiple = d.a/common;
+            scale > 0x3fff_ffff/multiple => false;
+            scale -> scale*multiple;
+        }
+    }
+    each j < n {
+        c = mem[start+4*j:le32];
+        when c != 0 {
+            num = eqReadPart(c,0);
+            factor = scale/eqReadPart(c,1).a;
+            nLength(num) > 30 or num.a > 0x3fff_ffff/factor => false;
+            mem[start+4*j:le32] -> eqInteger(num.a*factor,1,eqSign(c));
+        }
+    }
+    mem[Formula.scratch+1664+4*i:le32] -> eqInteger(scale,1,0);
+    true;
+}
+// 0 is not a full-rank map, 1 has fully constant coordinates, 2
+// has at least one runtime coefficient on the right-hand side.
+eqPowerColumns(n,count) = {
+    end = Formula.scratch+1712;
+    when end > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> end; }
+    each j < n { mem[Formula.scratch+1600+4*j:le32] -> 0; }
+    nonlinear := false; dynamic := false;
+    each i < count {
+        term = eqSlot(i);
+        degree = mem[term+248:le32];
+        degree > 4096 => 0;
+        when degree > 1 { nonlinear -> true; }
+        when degree != 0 {
+            col [j=0] = { j == n or eqExp(term,j) != 0 => j; next j+1; };
+            col == n or eqExp(term,col) != degree => 0;
+            p = Formula.scratch+1600+4*col;
+            mem[p:le32] != 0 and mem[p:le32] != degree => 0;
+            mem[p:le32] -> degree;
+        }
+        when degree == 0 and !eqRational(mem[term:le32]) { dynamic -> true; }
+    }
+    !nonlinear or eqReduceAffine(n,count,dynamic,n,true) != 1 => 0;
+    !dynamic => 1;
+    each i < n { !eqPowerWeights(n,i) => 0; }
+    2;
+}
+eqPowerRow(n,i,mode) = {
+    mode == 1 => mem[Formula.scratch+4*(i*(n+1)+n):le32];
+    do eqApplyRow(n,i);
+    numerator = eqSpill();
+    do eqCheckCode(numerator,false,75);
+    divider = mem[Formula.scratch+1664+4*i:le32];
+    divider == 128 => numerator;
+    do eqPush(numerator); do eqPush(divider); do emit(149,256+47);
+    v = eqSpill();
+    // Do not collapse two distinct signs to a single zero root.
+    do eqPush(numerator); do eqPush(0); do emit(149,256+2);
+    do eqPush(v); do eqPush(0); do emit(149,256+1);
+    do simple(38); do emit(105,75); do simple(42); do eqStatus();
+    v;
+}
+// The mask for a pair is the number of earlier sign combinations
+// minus one. A singleton gets all one bits and never changes sign.
+// Advancing the counter toggles exactly the coordinates that carry.
+eqPowerVisit(ctx,depth,base,n,first,limit) = {
+    index = frameSlot(0);
+    do emit(105,0); do emit(115,index);
+    do loopEnter();
+    head = here();
+    when isWasm() { do simple(76); }
+    do emit(103,index); do emit(103,limit); do simple(60);
+    end = { isWasm() => simple(87); simple(90); };
+    do suite(ctx,depth+2,1);
+    do emit(65,index+256);
+    each i < n {
+        high = first+3*i+1;
+        do emit(103,high); do emit(103,index); do emit(103,high+1);
+        do simple(38); do emit(105,0); do simple(1);
+        do emit(105,31); do simple(5); do simple(94); do emit(115,high);
+    }
+    do emit(74,head); do patch(end);
+    do loopLeave();
+    popScope(base);
+}
+eqPowerMap(ctx,depth,base,n,count,loop:bool) = {
+    n > 12 or mem[Formula.nth:le32] == 0 or live()+3*n+12 >= 127
+        or mem[Formula.base+4:le32]+320*1024 > Formula.buckets => false;
+    mode = eqPowerColumns(n,count);
+    mode == 0 => false;
+    when mode == 2 {
+        each i < n { do eqCheckNumber(mem[Formula.scratch+1536+4*i:le32],false); }
+    }
+    total = frameSlot(0);
+    do emit(105,1); do emit(115,total);
+    each i < n {
+        scope = live();
+        v = eqPowerRow(n,i,mode);
+        value = eqPowerCoordinate(v,mem[Formula.scratch+1600+4*i:le32],false);
+        when loop {
+            do emit(103,value+2); do emit(105,1); do simple(6);
+            do emit(103,total); do simple(42); do emit(105,1); do simple(45);
+        }
+        do emit(103,total); do emit(103,value+2); do simple(42); do emit(115,total);
+        do eqPush(value);
+        do popScope(scope);
+        do eqSpill();
+        when loop { do emit(115,frameSlot(0)); }
+    }
+    when !loop {
+        do emit(103,total); do emit(105,1); do simple(2);
+        do emit(105,80); do simple(42);
+        do emit(103,total); do emit(105,1); do simple(62);
+        do simple(43); do eqStatus();
+    }
+    // Slide coordinates over the temporary input slots only after the
+    // whole map is evaluated. The suite can use all remaining locals.
+    do popScope(base);
+    limit = { loop => frameSlot(0); 0; };
+    when loop and limit != total { do emit(103,total); do emit(115,limit); }
+    first = localCount()+1;
+    width = 2+nFlag(loop);
+    each i < n {
+        dst = first+i*width;
+        src = total+1+i*width;
+        do bindWords(eqName(i),nmType(576),0,dst);
+        when loop { do frameSlot(0); }
+        when src != dst {
+            each j < width { do emit(103,src+j); do emit(115,dst+j); }
+        }
+    }
+    do eqClear();
+    when loop { do eqPowerVisit(ctx,depth,base,n,first,limit); }
+    true;
+}
+eqStatement(ctx,depth,iterate) = {
+    pureRegion() => failObjectEffect();
+    base = live();
+    do eqStart();
+    loop = iterate != 0;
+    complex = {
+        token() < 65536 or kind(token()) != 0 => false;
+        p = mem[token():le32];
+        mem[p:le32] == le"comp" and (mem[p+4:le32]&0xffffff) == le"lex" and !isWord(mem[p+7]);
+    };
+    when complex { do advance(); }
+    group = token() == '{';
+    when group { do advance(); }
+    when !group and mem[Formula.factors:le32] != 0 { mem[Formula.base+20:le32] -> 1; }
+    count = eqRows(group,loop);
+    lines = mem[Formula.base+20:le32];
+    lines >= 3 => eqLines(ctx,depth,base,lines,loop,complex);
+    n = eqWidth();
+    (n > 1 or loop or complex) and eqAffine(ctx,depth,base,n,count,loop,complex) => 0;
+    n == 1 and eqSmall(ctx,depth,base,count,loop,complex) => 0;
+    !complex and n == 2 and eqPairRows(ctx,depth,base,loop) => 0;
+    n == 2 and eqSymmetric(ctx,depth,base,loop,complex) => 0;
+    (n > 1 or count <= 9) and eqCurve(ctx,depth,base,n,loop,complex) => 0;
+    n > 1 and eqSplitSystem(ctx,depth,base,n,loop,complex) => 0;
+    !complex and n == 2 and eqPowerSystem(ctx,depth,base,loop) => 0;
+    !complex and n > 1 and eqPowerMap(ctx,depth,base,n,count,loop) => 0;
+    n == 1 and !complex and eqNth(ctx,depth,base,count,loop) => 0;
+    n == 1 and !complex and eqProgression(ctx,depth,base,count,loop) => 0;
+    !loop and !complex and eqMapped(base,n,count) => 0;
+    size = eqInitRuntime(n,count);
+    do popScope(base);
+    when n > 1 { do emit(105,n); }
+    do emit(105,size);
+    do emit(105,nFlag(complex)+2*nFlag(!loop));
+    when n == 1 { do eqCall(Formula.one,2); }
+    when n > 1 { do eqCall(Formula.run,3); }
+    do eqStatus();
+    loop => eqLoop(ctx,depth,base,n,complex);
+    do simple(100);
+    do eqResults(n,0,complex);
+    do eqCall(Formula.pop,0);
+    0;
+}
+
+// The two contextual words remain ordinary function and loop names
+// outside this syntax. In particular, leave a forward solve(...) alone.
+eqPrefix(id,iteration) = {
+    id < 65536 or kind(id) != 0 => 0;
+    p = mem[id:le32];
+    when iteration == 0 {
+        mem[p:le32] != le"solv" or mem[p+4] != 'e' or isWord(mem[p+5]) => 0;
+    }
+    when iteration != 0 {
+        mem[p:le32] != le"comp" or (mem[p+4:le32]&0xffffff) != le"lex" or isWord(mem[p+7]) => 0;
+    }
+    c = mem[gap(cursor(),false)];
+    c == '{' or c == '?' or isDigit(c) or c == '-' or c == '+' or c == '.' => 1;
+    (iteration == 0 and c == '(' or iteration != 0 and isLetter(c)) and eqLookahead() != 0 => 1;
+    iteration == 0 and isLetter(c) or iteration != 0 and c == '(' => 1;
+    0;
+}
+// Only scan after a plausible left operand. Requiring both the marker
+// and a single equality leaves comparisons, calls and ranges untouched.
+eqLookahead() [p=cursor(),seen=0] = {
+    ch = mem[p];
+    ch == 0 or ch == ';' or ch == '{' or ch == '}' or ch == '"' or ch == '\'' => 0;
+    ch == '/' and mem[p+1] == '/' => next gap(p,false),seen;
+    ch == '?' and isLetter(mem[p+1]) => {
+        seen == 1 => 1;
+        next p+1,2;
+    }
+    ch == '=' => {
+        mem[p+1] == '=' or mem[p+1] == '>' or mem[p-1] == '!' or mem[p-1] == '<' or mem[p-1] == '>' => 0;
+        seen == 2 => 1;
+        next p+1,1;
+    }
+    next p+1,seen;
+}
+eqOperand(t) = {
+    t == '.' or t == 'D' or t == 'N' or t == 'W' or t == 'F' or t == '+' or t == '-' or t == '(' => eqLookahead();
+    t < 65536 => 0;
+    k = kind(t);
+    k == 1 or k == 3 or k == 4 or k == 5 or k == 16 or k == 21 or k == 22 or k >= 65536
+        or k == 0 and (word3(t,le"f32") or word3(t,le"f64")) => eqLookahead();
+    0;
+}

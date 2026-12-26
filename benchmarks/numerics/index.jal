@@ -1,0 +1,64 @@
+// 512 MiB, two words per 64 integers. The whole range fits in one
+// checked [u32] borrow. Input generation and checksums are separate.
+use Std.Primes as P;
+buffer directory[134217728]:u32;
+buffer points[4194304]:u32;
+buffer answers[4194304]:u32;
+buffer request[9];
+
+keys(seed,n) noalloc = {
+    each i<n {
+        x=(i+%seed)*%0x9e3779b9;
+        y=(x^(x>>16))*%0x85ebca6b;
+        points[i]->y^(y>>13);
+    }
+    points[n-1];
+}
+scalar(seed,n)? noalloc = {
+    sum:=seed;
+    each i<n {
+        value=P.countIndexed(directory,points[i])?;
+        sum->sum+%value;
+    }
+    sum;
+}
+hinted(seed,n)? noalloc = {
+    sum:=seed;
+    each i<n {
+        when i+%224<n {
+            k=points[i+%224];
+            when k>=2 {do directory[((k-%1)>>6)<<1];}
+        }
+        value=P.countIndexed(directory,points[i])?;
+        sum->sum+%value;
+    }
+    sum;
+}
+main noalloc [ready=false]={
+    !ready=>{write 1;next true;}
+    len=read into request[0..9];
+    len==0=>0;
+    len!=9=>65;
+    op=request[0];seed=request[1:le32];n=request[5:le32];
+    n==0 or n>points.size=>65;
+    result={
+        op==1=>{
+            do P.buildIndex(edit directory,0xffffffff)?;
+            P.countIndexed(directory,0xffffffff)?;
+        }
+        op==2=>keys(seed,n);
+        op==3=>P.countManyIndexed(edit answers[0..n],directory,points[0..n])?;
+        op==4=>scalar(seed,n)?;
+        op==5=>{
+            v:=seed;each i<n {v->(v*%31)+%answers[i];}v;
+        }
+        op==6=>{
+            v:=seed;each i<directory.size {v->(v*%31)+%directory[i];}v;
+        }
+        op==7=>P.countIndexed(directory,seed)?;
+        op==8=>hinted(seed,n)?;
+        op==9=>P.countMany(edit answers[0..n],points[0..n])?;
+        0;
+    };
+    print result;next true;
+}

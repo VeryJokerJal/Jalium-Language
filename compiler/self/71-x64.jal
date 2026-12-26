@@ -281,7 +281,8 @@ xPinScale(at, width, inEax:bool) = {
 }
 xPinAccess(at, op, key, address, inEax:bool) = {
     region = key & 32767;
-    when key < 32768 and opcode(at - 5) != 121 and opcode(at) != 123 {
+    when key < 32768 and opcode(at - 5) != 121 and opcode(at) != 123
+        and !(isRelease() and armStreamBoundRead(at,op,key)) {
         do xSmallImm(0x3d, accessLimit(region, op));
         do xBoundsTrap();
     }
@@ -468,6 +469,12 @@ xOperand(at, op, arg, local:bool) = {
         0;
     }
     op == 47 or op == 37 => {
+        !local and isRelease() and arg != 0 and (arg & (arg-1)) == 0 => {
+            op == 37 => xSmallImm(0x25,arg-1);
+            arg == 1 => 0;
+            do word16(0xe8c1);
+            byte8(armBitIndex(arg));
+        }
         when local { do xLocal(0x8b, 1, arg); }
         when !local { do byte8(0xb9); do word32(arg); }
         xDivide(op, local or arg == 0);

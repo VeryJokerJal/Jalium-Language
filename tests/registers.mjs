@@ -456,6 +456,62 @@ const limits = [
   [sum+"main=sum(1,2,3,4,5,27);",42,[13,0,0,0],[14,0,0,1]]
 ]
 
+// Keep non-adjacent late locals hot across a nested call. Every cold
+// value also survives to the end, including offsets beyond LDUR's range.
+function rankedLocals(width) {
+  const fields=Array.from({length:width},(_,i)=>"v"+i)
+  const mid=width>>1
+  const declarations=fields.map((name,i)=>name+":=seed+%"+(i*74565)+";").join("")
+  const fold=fields.map(name=>"h->h*%31+%"+name+";").join("")
+  const src=`record Pair(left,right);
+    inner(seed,m)={
+      ${declarations}
+      h:=seed;
+      each j<m {
+        v${mid}->v${mid}*%33+%j;
+        v${width-1}->v${width-1}^v${mid};
+        h->h+%v${width-1};
+      }
+      ${fold}
+      Pair(h,v${mid});
+    }
+    main={
+      n=read;seed=read*%0x01010101;
+      ${declarations}
+      h:=seed;
+      each i<n {
+        p=inner(h,i&7);
+        v${mid}->v${mid}+%p.left;
+        v${width-1}->v${width-1}^p.right;
+        h->v${mid}+%v${width-1};
+      }
+      ${fold}
+      print h;
+      print v${mid};
+      print v${width-1};
+      0;
+    }`
+  const words=seed=>fields.map((_,i)=>u(seed+i*74565))
+  const sum=(h,values)=>values.reduce((s,v)=>u(Math.imul(s,31)+v),h)
+  const cases=[[0,0],[1,255],[7,129],[16,51],[37,253]].map(([n,byte])=>{
+    let h=byte*0x01010101
+    const a=words(h)
+    for(let i=0;i<n;i++){
+      const b=words(h)
+      for(let j=0;j<(i&7);j++){
+        b[mid]=u(Math.imul(b[mid],33)+j)
+        b[width-1]=u(b[width-1]^b[mid])
+        h=u(h+b[width-1])
+      }
+      a[mid]=u(a[mid]+sum(h,b))
+      a[width-1]=u(a[width-1]^b[mid])
+      h=u(a[mid]+a[width-1])
+    }
+    return [[n,byte],[sum(h,a),a[mid],a[width-1]]]
+  })
+  return [src,cases]
+}
+
 export function verifyRegisters({all, compile, seedCompile, execute}) {
   fullWidthSlots()
   shiftFlags()
@@ -466,6 +522,7 @@ export function verifyRegisters({all, compile, seedCompile, execute}) {
   verifyLinearSums({all,compile,seedCompile,execute})
   let runs=0, values=0
   const programs = [binaryGuards(),nestedRegisters(),shiftedOperands(),arithmetic(),constantPrefixes(),committedFields(),updates(),packedRegisters(),mixedResults(),...returnedFields(),loops(),rotations(),recursive(),twoBranches(),boundaries()]
+  programs.push(...[9,39,93].map(rankedLocals))
   for(const release of [false,true]) for(const target of all) {
     const app = source => {
       const raw = Buffer.from(compile(source,target,{release}))
@@ -595,7 +652,18 @@ main={x=read;q[0]->R(1,2,3,4);q[1]->R(17,8,13,42);run(x);}`
     assert(p.regMoves<=moves,label+" MOV "+p.regMoves)
     assert.equal(run().steps,steps,label)
   }
-  console.log("ok ",runs,"calling convention runs,",values,"complete u32 comparisons,",limits.length*2,"register and stack profiles")
+  // Unconditional promotion in declaration order costs 13,708 stack
+  // bytes here, or 15,848 on Windows with its two saved locals.
+  const [ranked]=rankedLocals(9)
+  const armTargets=all.filter(t=>t.endsWith("-arm64"))
+  for(const target of armTargets) {
+    const image=Buffer.from(compile(ranked,target,{release:true}))
+    const {status,profile}=machine(target,image)(Buffer.of(37,253),{profile:true})
+    assert.equal(status,0)
+    const bytes=profile.stackLoad+profile.stackStore
+    assert(bytes<=(target==="windows-arm64"?14000:8200),target+" ranked locals "+bytes)
+  }
+  console.log("ok ",runs,"calling convention runs,",values,"complete u32 comparisons,",limits.length*2+armTargets.length,"register and stack profiles")
 }
 
 // Compare a factored release with a separate, iterative oracle. The

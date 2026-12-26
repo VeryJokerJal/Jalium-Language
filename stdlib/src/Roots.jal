@@ -1,0 +1,303 @@
+module Roots {
+    // Runtime of the ?name equation syntax. Only coefficient values and
+    // exponents cross this boundary. Parsing, collection of like terms and
+    // power expansion all happen in the compiler.
+    use Polynomial;
+    use RealIO;
+
+    record _Zed(reLow,reHigh,imLow,imHigh);
+    buffer _coef[4097]:f64;
+    buffer _ends[4096]:f64;
+    buffer _imaginary[4096]:f64;
+    // The loop body can call another function, including itself. Only
+    // retained answers nest. Solvers always reuse the same work buffers.
+    buffer _stack[65536]:f64;
+    // The last 8192 words form an index for equal polynomial roots.
+    buffer _frames[259+8192]:u32;
+
+    _err(status) noalloc = {
+        status == 81 => { print "equation has no unique answer. Use each to visit distinct roots"; 0; }
+        status == 80 => { print "no isolated solution found in the requested domain"; 0; }
+        status == 75 => { print "equation limit exceeded or result out of range"; 0; }
+        print "invalid equation, zero divisor or nonfinite coefficient";
+        0;
+    }
+    // Two real answers fit in five frame words. They never touch the
+    // retained-result stack, even for a recursive equation loop.
+    record _Duo(count,xLow,xHigh,yLow,yHigh);
+    _pair(count,x:f64,y:f64) pure = _Duo(count,bits(x),bits(x,1),bits(y),bits(y,1));
+    _lin(a:f64,b:f64)? noalloc = {
+        !f64.isFinite(a) or !f64.isFinite(b) => fail 65;
+        a == 0.0 => { b == 0.0 => fail 81; fail 80; }
+        x = (0.0-b)/a;
+        !f64.isFinite(x) or x == 0.0 and b != 0.0 => fail 75;
+        x;
+    }
+    // For the orthogonal change of coordinates x+y and x-y, divide
+    // after the addition except when the unscaled sum would overflow.
+    _mid(a:f64,b:f64) pure = {
+        sum = a+b;
+        f64.isFinite(sum) => sum*0.5;
+        a*0.5+b*0.5;
+    }
+    _mix(sum:f64,difference:f64)? noalloc = {
+        !f64.isFinite(sum) or !f64.isFinite(difference) => fail 65;
+        x = _mid(sum,difference);
+        y = _mid(sum,0.0-difference);
+        x == 0.0 and sum != 0.0-difference or y == 0.0 and sum != difference => fail 75;
+        _pair(1,x,y);
+    }
+    // Intersect x + y = sum with x*x + y*y = total. The difference
+    // variant uses the same coordinates after reflecting the y axis.
+    // Near a tangent or a zero coordinate the rounded square can lose
+    // the sign of either subtraction. Recover its exact trailing part
+    // before testing the discriminant and forming the smaller root.
+    _cir(sum:f64,total:f64,unique)? noalloc = {
+        !f64.isFinite(sum) or !f64.isFinite(total) => fail 65;
+        when total <= 0.0 {
+            total == 0.0 and sum == 0.0 => _pair(1,0.0,0.0);
+            unique != 0 => fail 80;
+            true => _Duo(0,0,0,0,0);
+        }
+        // Move even the least subnormal far enough from underflow
+        // for the split square. Both scale factors are powers of two.
+        small = total < f64.fromBits(0x1ff0000000000000);
+        large = total > f64.fromBits(0x5ff0000000000000);
+        k = { small => f64.fromBits(0x5ff0000000000000); large => f64.fromBits(0x1ff0000000000000); 1.0; };
+        back = { large => f64.fromBits(0x5ff0000000000000); small => f64.fromBits(0x1ff0000000000000); 1.0; };
+        s = sum*k;
+        t = total*k*k;
+        square = s*s;
+        when square > t+t {
+            unique != 0 => fail 80;
+            true => _Duo(0,0,0,0,0);
+        }
+        tail = Polynomial._tail(s,s,square);
+        d = (t+t-square)-tail;
+        when d < 0.0 {
+            unique != 0 => fail 80;
+            true => _Duo(0,0,0,0,0);
+        }
+        d == 0.0 => _pair(1,sum*0.5,sum*0.5);
+        unique != 0 => fail 81;
+        root = f64.sqrt(d);
+        q = { s < 0.0 => s-root; s+root; };
+        x = q*0.5*back;
+        y = (((square-t)+tail)/q)*back;
+        x == y => fail 75;
+        _pair(2,x,y);
+    }
+    _sqr(value:f64)? noalloc = {
+        !f64.isFinite(value) => fail 65;
+        value < 0.0 => _Duo(0,0,0,0,0);
+        value == 0.0 => _Duo(1,0,0,0,0);
+        x = f64.sqrt(value);
+        _pair(2,0.0-x,x);
+    }
+    // Real roots of a*x^n+c = 0 for n >= 3. Even when c/a would
+    // underflow or overflow, its nth root is representable.
+    _nth(a:f64,c:f64,n,unique)? noalloc = {
+        !f64.isFinite(a) or !f64.isFinite(c) => fail 65;
+        a == 0.0 => {
+            c == 0.0 => fail 81;
+            unique != 0 => fail 80;
+            _Duo(0,0,0,0,0);
+        }
+        c == 0.0 => _Duo(1,0,0,0,0);
+        negative = (a < 0.0) == (c < 0.0);
+        even = (n&1) == 0;
+        even and negative => {
+            unique != 0 => fail 80;
+            _Duo(0,0,0,0,0);
+        }
+        even and unique != 0 => fail 81;
+        x = Polynomial._magnitude(c,a,n);
+        even => _pair(2,x,0.0-x);
+        negative => _pair(1,0.0-x,0.0);
+        _pair(1,x,0.0);
+    }
+    _two(a:f64,b:f64,c:f64,unique)? noalloc = {
+        when a == 0.0 {
+            b == 0.0 and c != 0.0 and unique == 0 and f64.isFinite(c) => _Duo(0,0,0,0,0);
+            x = _lin(b,c)?;
+            true => _pair(1,x,0.0);
+        }
+        // Only take the simple branch for well separated roots. Preserve
+        // the scaled and compensated solver for cancellation and extremes.
+        ea = bits(a,1)&0x7ff00000;
+        ec = bits(c,1)&0x7ff00000;
+        when ea-%0x2c000000 < 0x28000000 and ec-%0x2c000000 < 0x28000000
+                and (bits(b,1)&0x7ff00000) < 0x54000000 {
+            h = b*0.5;
+            p = a*c;
+            d = h*h-p;
+            when d > 0.5*p {
+                unique != 0 => fail 81;
+                s = f64.sqrt(d);
+                q = { h < 0.0 => s-h; 0.0-h-s; };
+                true => _pair(2,q/a,c/q);
+            }
+            d < 0.0-0.5*p => { unique != 0 => fail 80; _Duo(0,0,0,0,0); }
+        }
+        _coef[2] -> a; _coef[1] -> b; _coef[0] -> c;
+        do Polynomial.roots(edit _ends,edit _imaginary,_coef[0..3])?;
+        _imaginary[0] != 0.0 => { unique != 0 => fail 80; _Duo(0,0,0,0,0); }
+        x = _ends[0]; y = _ends[1];
+        x == y => _pair(1,x,x);
+        unique != 0 => fail 81;
+        _pair(2,x,y);
+    }
+
+    _beg(size) noalloc = { each i < size { _coef[i] -> 0.0; } 0; }
+    _set(i,value:f64) noalloc = { _coef[i] -> value; 0; }
+    _pop() noalloc = { _frames[0] -> _frames[0]-1; 0; }
+    _get(i) noalloc = _stack[_frames[_frames[0]]+i];
+    _hash(x:f64) noalloc = {
+        x == 0.0 => 0;
+        t = bits(x,0)^bits(x,1);
+        (t^(t>>16))*%0x9e3779b9;
+    }
+    _newRoot(base,count,mask,x:f64,y:f64) noalloc = {
+        mask == 0 => count == 0 or x != _stack[base] or y != _stack[base+1];
+        h = (_hash(x) +% _hash(y)*%31)>>8;
+        probe [i=h&mask] = {
+            tag = _frames[259+i];
+            tag == 0 => { _frames[259+i] -> count+1; true; }
+            j = base+2*(tag-1);
+            x == _stack[j] and y == _stack[j+1] => false;
+            next (i+1)&mask;
+        };
+        probe;
+    }
+    _one(base,size,complex:bool)? noalloc = {
+        valid := false;
+        each i < size { when _coef[i] != 0.0 { valid -> true; } }
+        !valid => fail 81;
+        total = Polynomial.roots(edit _ends[0..4096],edit _imaginary,_coef[0..size])?;
+        mask = { total <= 2 => 0; (1 << (33-u32.clz(total-1)))-1; };
+        when mask != 0 { each k < mask+1 { _frames[259+k] -> 0; } }
+        kept := 0;
+        each i < total {
+            x = _ends[i]; y = _imaginary[i];
+            when (complex or y == 0.0) and _newRoot(base,kept,mask,x,y) {
+                j = base+2*kept;
+                j+2 > _stack.size => fail 75;
+                _stack[j] -> x; _stack[j+1] -> y;
+                kept -> kept+1;
+            }
+        }
+        kept;
+    }
+    _done(n,mode,depth,base,count)? noalloc = {
+        when mode >= 2 {
+            count == 0 => fail 80;
+            count != 1 => fail 81;
+        }
+        _frames[depth+2] -> base+count*n*2;
+        _frames[0] -> depth+1;
+        count;
+    }
+    // A factored polynomial can supply the roots directly. Deduplicate
+    // *values*, including equal runtime factors and either sign of zero.
+    _fac(size,mode)? noalloc = {
+        depth = _frames[0];
+        depth >= 256 => fail 75;
+        base = _frames[depth+1];
+        when (mode&4) != 0 {
+            base+2*size > _stack.size => fail 75;
+            each i < size {
+                _stack[base+2*i] -> _coef[i];
+                _stack[base+2*i+1] -> 0.0;
+            }
+            true => _done(1,mode&3,depth,base,size)?;
+        }
+        mask = (1 << (33-u32.clz(size-1)))-1;
+        each k < mask+1 { _frames[259+k] -> 0; }
+        count := 0;
+        each i < size {
+            x = _coef[i];
+            !f64.isFinite(x) => fail 65;
+            when _newRoot(base,count,mask,x,0.0) {
+                j = base+2*count;
+                j+2 > _stack.size => fail 75;
+                _stack[j] -> x;
+                _stack[j+1] -> 0.0;
+                count -> count+1;
+            }
+        }
+        _done(1,mode,depth,base,count)?;
+    }
+    // The other solutions follow by swapping and negating. The
+    // caller can retain one tuple in its own frame even in recursion.
+    record _Orbit(count,x0,x1,u0,u1,y0,y1,v0,v1);
+    _sym(s:f64,p:f64,mode)? noalloc = {
+        n = Polynomial._coordinates(edit _coef[0..4],s,p,(mode&1) != 0)?;
+        when mode >= 2 {
+            n == 0 => fail 80;
+            n != 1 => fail 81;
+        }
+        n == 0 => _Orbit(0,0,0,0,0,0,0,0,0);
+        x = _coef[0]; u = _coef[1]; y = _coef[2]; v = _coef[3];
+        _Orbit(n,bits(x),bits(x,1),bits(u),bits(u,1),bits(y),bits(y,1),bits(v),bits(v,1));
+    }
+    // Real branches of x^j*(a*x^(2m)+b*x^m+c). Only the presence
+    // of x^j matters for the origin. All other coordinates are nonzero.
+    _tri(a:f64,b:f64,c:f64,m,mode)? noalloc = {
+        !f64.isFinite(a) or !f64.isFinite(b) or !f64.isFinite(c) => fail 65;
+        a == 0.0 and b == 0.0 and c == 0.0 => fail 81;
+        zero = { (mode&1) != 0 or c == 0.0 => 1; 0; };
+        even = (m&1) == 0 or b == 0.0;
+        levels = {
+            a != 0.0 and b != 0.0 and c != 0.0 =>
+                Polynomial._levels(edit _ends,edit _imaginary,a,b,c,m,true)?;
+            a == 0.0 and b != 0.0 and c != 0.0 => {
+                _ends[0] -> Polynomial._radius(0.0-c,b,m,3072,even)?;
+                1;
+            }
+            a != 0.0 and c == 0.0 and b != 0.0 => {
+                _ends[0] -> Polynomial._radius(0.0-b,a,m,3072,even)?;
+                1;
+            }
+            a != 0.0 and b == 0.0 and c != 0.0 => {
+                _ends[0] -> Polynomial._radius(0.0-c,a,2*m,3072,even)?;
+                1;
+            }
+            0;
+        };
+        // Two radii, optional reflections, then the origin. Only
+        // the caller's own frame keeps these values across an iteration.
+        x := 0.0; y := 0.0; n := 0;
+        each i < levels {
+            r = _ends[i];
+            when !even or r > 0.0 {
+                n != 0 and r == x => fail 75;
+                when n == 0 { x -> r; }
+                when n != 0 { y -> r; }
+                n -> n+1;
+            }
+        }
+        when even {
+            when (m&1) != 0 { y -> 0.0-x; }
+            n -> n*2;
+        }
+        total = n+zero;
+        mode >= 2 and total == 0 => fail 80;
+        mode >= 2 and total != 1 => fail 81;
+        _pair(total,x,y);
+    }
+    _uni(size,mode)? noalloc = {
+        depth = _frames[0];
+        depth >= 256 => fail 75;
+        base = _frames[depth+1];
+        count = _one(base,size,(mode&1) != 0)?;
+        _done(1,mode,depth,base,count)?;
+    }
+    _save(n,mode,points:[f64])? noalloc = {
+        depth = _frames[0];
+        depth >= 256 => fail 75;
+        base = _frames[depth+1];
+        base+points.size > _stack.size => fail 75;
+        each i,value in points { _stack[base+i] -> value; }
+        _done(n,mode,depth,base,points.size/(2*n))?;
+    }
+}

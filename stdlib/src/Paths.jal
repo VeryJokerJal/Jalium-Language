@@ -1,0 +1,882 @@
+module Paths {
+    use Polynomial;
+    use Equations;
+
+    // Direct reductions and total-degree continuation share eight private
+    // buffers. Disjoint spans below are in elements, not byte offsets.
+    // A single invocation owns these spans until its results are copied.
+    buffer _cols[275079]:u32;
+    _pathRows = 274755; // 66 elements
+    _pathDegrees = 274821; // 64 elements
+    _pathVariable = 274885; // 64 elements
+    _subUsed = 274949; // 66 elements
+    _subPower = 275015; // 64 elements
+    buffer _data[9353]:f64;
+    _pathNormalized = 4227; // 4096 elements
+    _pathUnit = 8323; // 257 elements
+    _pathOld = 8580; // 130 elements
+    _subTerm = 8710; // 257 elements
+    _subScale = 8967; // 129 elements
+    _subPoly = 9096; // 257 elements
+    buffer _matrix[4095]:f64;
+    buffer _real[576]:f64;
+    _pathRe = 256; // 320 elements
+    buffer _imag[576]:f64;
+    _pathIm = 256; // 320 elements
+    buffer _now[130]:f64;
+    buffer _trial[130]:f64;
+    buffer _work[17810]:f64;
+
+    // Eliminate a variable or reduce to a univariate polynomial. The
+    // input has already passed the structure, coefficient and degree checks.
+    // x[j] = _data[_subScale+j] * t^(_cols[_subPower+j]-257). Tag 0 is unbound.
+    // Degrees are at most 256, so 65536 biases any term exponent.
+    _degree(n,t,powers:[u32]) noalloc = {
+        d := 65536;
+        each j < n {
+            e = powers[t*n+j];
+            when e != 0 and _cols[_subPower+j] != 0 {
+                d -> d+_cols[_subPower+j]*e-257*e;
+            }
+        }
+        d;
+    }
+
+    _factor(n,t,c:[f64],powers:[u32])? noalloc = {
+        a := c[t];
+        each j < n {
+            when _cols[_subPower+j] != 0 {
+                each k < powers[t*n+j] { a -> a*_data[_subScale+j]; }
+            }
+        }
+        !f64.isFinite(a) or a == 0.0 => fail 75;
+        a;
+    }
+
+    // Find exactly one unbound variable occurring once in one term.
+    // Return 1 for a substitution or 2 when it excludes t = 0.
+    _bind(n,i,t,c:[f64],powers:[u32],nonzero:bool)? noalloc = {
+        c[t] == 0.0 or c[t+1] == 0.0 => 0;
+        pos := n; a := t; b := t+1;
+        each j < n {
+            when _cols[_subPower+j] == 0 {
+                p = powers[t*n+j]; q = powers[(t+1)*n+j];
+                when p != 0 or q != 0 {
+                    pos != n or p+q != 1 => 0;
+                    pos -> j;
+                    when q == 1 { a -> t+1; b -> t; }
+                }
+            }
+        }
+        pos == n => 0;
+        den = _degree(n,a,powers);
+        num = _degree(n,b,powers);
+        // Never cancel a common power of t if zero might solve
+        // both monomials. It could hide an entire branch.
+        !nonzero and den != 65536 and num != 65536 => 0;
+        den > num+256 or num > den+256 => 0;
+        factor = (0.0-_factor(n,b,c,powers)?)/_factor(n,a,c,powers)?;
+        !f64.isFinite(factor) or factor == 0.0 => fail 75;
+        _cols[_subUsed+i] -> 1;
+        _data[_subScale+pos] -> factor;
+        _cols[_subPower+pos] -> num+257-den;
+        den != 65536 => 2;
+        1;
+    }
+
+    _plan(n,free,rows:[u32],c:[f64],powers:[u32])? noalloc = {
+        each j < n { _cols[_subPower+j] -> 0; _cols[_subUsed+j] -> 0; }
+        _cols[_subPower+free] -> 258; _data[_subScale+free] -> 1.0;
+        status [left=n-1,nonzero=false] = {
+            left == 0 => { nonzero => 2; 1; }
+            todo := left; required := nonzero;
+            each i < n {
+                when todo != 0 and _cols[_subUsed+i] == 0 and rows[i+1]-rows[i] == 2 {
+                    step = _bind(n,i,rows[i],c,powers,required)?;
+                    when step != 0 {
+                        todo -> todo-1;
+                        when step == 2 { required -> true; }
+                    }
+                }
+            }
+            todo == left => 0;
+            next todo,required;
+        };
+        status;
+    }
+
+    _reduce(n,start,end,c:[f64],powers:[u32],nonzero:bool,bound)? noalloc = {
+        lo := 65536; hi := 0;
+        when nonzero { lo -> 131072; }
+        each t in start..end {
+            when c[t] != 0.0 {
+                d = _degree(n,t,powers);
+                when d < lo { lo -> d; }
+                when d > hi { hi -> d; }
+            }
+        }
+        hi <= lo or hi-lo > bound => 0;
+        each i < hi-lo+1 { _data[_subPoly+i] -> 0.0; }
+        each t in start..end {
+            when c[t] != 0.0 {
+                d = _degree(n,t,powers)-lo;
+                sum = _data[_subPoly+d]+_factor(n,t,c,powers)?;
+                !f64.isFinite(sum) => fail 75;
+                _data[_subPoly+d] -> sum;
+            }
+        }
+        _data[_subPoly+hi-lo] == 0.0 or (nonzero and _data[_subPoly+0] == 0.0) => 0;
+        Polynomial.roots(edit _real,edit _imag,_data[_subPoly.._subPoly+hi-lo+1])?;
+    }
+
+    _chain(rows:[u32],c:[f64],powers:[u32],bound)? noalloc = {
+        n = rows.size-1;
+        candidates := 0;
+        each i < n { when rows[i+1]-rows[i] == 2 { candidates -> candidates+1; } }
+        candidates < n-1 => 0;
+        each j < n {
+            status = _plan(n,j,rows,c,powers)?;
+            when status != 0 {
+                each i < n {
+                    _cols[_subUsed+i] == 0 => _reduce(n,rows[i],rows[i+1],c,powers,status == 2,bound)?;
+                }
+            }
+        }
+        0;
+    }
+
+    // n-1 independent affine equations describe a line. Full pivoting
+    // lets the last column after elimination be the free coordinate t.
+    _line(rows:[u32],c:[f64],powers:[u32],n,curve)? noalloc = {
+        stride = n+1;
+        each j < n { _cols[_subUsed+j] -> j; }
+        each j < (n-1)*stride { _matrix[j] -> 0.0; }
+        each i < n-1 {
+            r = { i < curve => i; i+1; };
+            row = i*stride;
+            each t in rows[r]..rows[r+1] {
+                when c[t] != 0.0 {
+                    col := n;
+                    each j < n { when powers[t*n+j] != 0 { col -> j; } }
+                    sum = _matrix[row+col]+c[t];
+                    !f64.isFinite(sum) => fail 75;
+                    _matrix[row+col] -> sum;
+                }
+            }
+        }
+        each k < n-1 {
+            best := 0.0; at := k; col := k;
+            each i in k..n-1 {
+                each j in k..n {
+                    v = f64.abs(_matrix[i*stride+_cols[_subUsed+j]]);
+                    when v > best { best -> v; at -> i; col -> j; }
+                }
+            }
+            best == 0.0 => fail 81;
+            lead = k*stride;
+            when at != k {
+                each j < stride {
+                    tmp = _matrix[lead+j];
+                    _matrix[lead+j] -> _matrix[at*stride+j];
+                    _matrix[at*stride+j] -> tmp;
+                }
+            }
+            first = _cols[_subUsed+col];
+            _cols[_subUsed+col] -> _cols[_subUsed+k];
+            _cols[_subUsed+k] -> first;
+            each i in k+1..n-1 {
+                row = i*stride;
+                when _matrix[row+first] != 0.0 {
+                    ratio = _matrix[row+first]/_matrix[lead+first];
+                    ratio == 0.0 => fail 75;
+                    each j in k+1..stride {
+                        q = { j == n => n; _cols[_subUsed+j]; };
+                        v = _matrix[row+q]-ratio*_matrix[lead+q];
+                        !f64.isFinite(v) => fail 75;
+                        _matrix[row+q] -> v;
+                    }
+                }
+            }
+        }
+        free = _cols[_subUsed+n-1];
+        _data[_subScale+free] -> 0.0;
+        _data[_subScale+64+free] -> 1.0;
+        // In two dimensions keep a common denominator. Rounding the
+        // slope and intercept separately can turn a tangent point into
+        // two distinct roots. Normalize only by exact powers of two.
+        _data[_subScale+128] -> 1.0;
+        n == 2 => {
+            pivot = _cols[_subUsed+0];
+            scaled [a=_matrix[pivot],b=_matrix[free],v=_matrix[2]] = {
+                f64.abs(a) >= 2.0 => next a*0.5,b*0.5,v*0.5;
+                f64.abs(a) < 1.0 => next a*2.0,b*2.0,v*2.0;
+                !f64.isFinite(v) or b == 0.0 and _matrix[free] != 0.0
+                    or v == 0.0 and _matrix[2] != 0.0 => fail 75;
+                _data[_subScale+pivot] -> 0.0-v;
+                _data[_subScale+64+pivot] -> 0.0-b;
+                _data[_subScale+64+free] -> a;
+                _data[_subScale+128] -> a;
+                0;
+            };
+            scaled;
+        }
+        each h < n-1 {
+            i = n-2-h; row = i*stride; col = _cols[_subUsed+i];
+            a := _matrix[row+n]; b := 0.0;
+            each j in i+1..n {
+                q = _cols[_subUsed+j];
+                a -> a+_matrix[row+q]*_data[_subScale+q];
+                b -> b+_matrix[row+q]*_data[_subScale+64+q];
+            }
+            den = 0.0-_matrix[row+col];
+            x = a/den; y = b/den;
+            !f64.isFinite(x) or !f64.isFinite(y) => fail 75;
+            (a != 0.0 and x == 0.0) or (b != 0.0 and y == 0.0) => fail 75;
+            _data[_subScale+col] -> x; _data[_subScale+64+col] -> y;
+        }
+        0;
+    }
+
+    // Form F(a+b*t) directly in coefficient order. Each linear
+    // factor is multiplied in descending order to reuse one buffer.
+    _compose(n,start,end,c:[f64],powers:[u32],degree)? noalloc = {
+        den = _data[_subScale+128];
+        each k < degree+1 { _data[_subPoly+k] -> 0.0; }
+        each t in start..end {
+            when c[t] != 0.0 {
+                _data[_subTerm+0] -> c[t];
+                d := 0;
+                each j < n {
+                    a = _data[_subScale+j]; b = _data[_subScale+64+j];
+                    each q < powers[t*n+j] {
+                        _data[_subTerm+d+1] -> _data[_subTerm+d]*b;
+                        each h < d {
+                            k = d-h;
+                            _data[_subTerm+k] -> _data[_subTerm+k]*a+_data[_subTerm+k-1]*b;
+                        }
+                        _data[_subTerm+0] -> _data[_subTerm+0]*a;
+                        d -> d+1;
+                    }
+                }
+                // Clear the denominator uniformly for all terms,
+                // including constants and terms below the total degree.
+                when den != 1.0 {
+                    each h in d..degree {
+                        each k < d+1 { _data[_subTerm+k] -> _data[_subTerm+k]*den; }
+                    }
+                }
+                each k < d+1 {
+                    v = _data[_subPoly+k]+_data[_subTerm+k];
+                    !f64.isFinite(v) => fail 75;
+                    _data[_subPoly+k] -> v;
+                }
+            }
+        }
+        Polynomial.roots(edit _real,edit _imag,_data[_subPoly.._subPoly+degree+1])?;
+    }
+
+    // x^p y^q = 0 is a union of coordinate axes. Solve on each
+    // eligible axis independently and merge their common origin later.
+    _axes(rows:[u32],c:[f64],powers:[u32])? noalloc = {
+        each i < 2 {
+            rows[i+1] == rows[i]+1 => {
+                other = 1-i;
+                d = _cols[_pathDegrees+other];
+                used := 0;
+                _cols[_subUsed+65] -> 0;
+                each fixed < 2 {
+                    when powers[2*rows[i]+fixed] != 0 {
+                        each k < d+1 { _data[_subPoly+k] -> 0.0; }
+                        each t in rows[other]..rows[other+1] {
+                            when c[t] != 0.0 and powers[t*2+fixed] == 0 {
+                                e = powers[t*2+1-fixed];
+                                _data[_subPoly+e] -> _data[_subPoly+e]+c[t];
+                            }
+                        }
+                        found = Polynomial.roots(edit _real[used..256],edit _imag[used..256],_data[_subPoly.._subPoly+d+1])?;
+                        used -> used+found;
+                    }
+                    when fixed == 0 { _cols[_subUsed+65] -> used; }
+                }
+                _cols[_subUsed+64] -> 2;
+                used;
+            }
+        }
+        0;
+    }
+
+    // Project the intersections of two conics onto either axis.
+    // In the eliminated variable the rows are A*y^2 + B*y + C
+    // and D*y^2 + E*y + F, where B,E are linear and C,F quadratic.
+    // Their resultant is (AF-DC)^2 - (AE-DB)(BF-EC).
+    _project(base,swap:bool)? noalloc = {
+        j = { swap => 3; 1; };
+        k = { swap => 5; 2; };
+        a = _matrix[7-k]; d = _matrix[13-k];
+        b0 = _matrix[4-j]; b1 = _matrix[4];
+        e0 = _matrix[10-j]; e1 = _matrix[10];
+        c0 = _matrix[0]; c1 = _matrix[j]; c2 = _matrix[k];
+        f0 = _matrix[6]; f1 = _matrix[6+j]; f2 = _matrix[6+k];
+        u0 = a*e0-d*b0; u1 = a*e1-d*b1;
+        v0 = a*f0-d*c0; v1 = a*f1-d*c1; v2 = a*f2-d*c2;
+        w0 = b0*f0-e0*c0;
+        w1 = b0*f1+b1*f0-e0*c1-e1*c0;
+        w2 = b0*f2+b1*f1-e0*c2-e1*c1;
+        w3 = b1*f2-e1*c2;
+        size = {
+            // Both equations are at most linear in this variable.
+            a == 0.0 and d == 0.0 => {
+                _data[_subPoly+0] -> w0; _data[_subPoly+1] -> w1;
+                _data[_subPoly+2] -> w2; _data[_subPoly+3] -> w3;
+                4;
+            }
+            // Avoid solving the square of the eliminant. The other
+            // projection will supply the missing coordinate choices.
+            u0 == 0.0 and u1 == 0.0 => {
+                _data[_subPoly+0] -> v0; _data[_subPoly+1] -> v1; _data[_subPoly+2] -> v2;
+                3;
+            }
+            _data[_subPoly+0] -> v0*v0-u0*w0;
+            _data[_subPoly+1] -> 2.0*v0*v1-u0*w1-u1*w0;
+            _data[_subPoly+2] -> v1*v1+2.0*v0*v2-u0*w2-u1*w1;
+            _data[_subPoly+3] -> 2.0*v1*v2-u0*w3-u1*w2;
+            _data[_subPoly+4] -> v2*v2-u1*w3;
+            // A quartic projection can be a scaled perfect square.
+            // Compare the two exact coefficient identities before
+            // reducing it. An approximate GCD can merge nearby roots.
+            s = _data[_subPoly+4]; r = _data[_subPoly+3]; q = _data[_subPoly+2];
+            p = _data[_subPoly+1]; o = _data[_subPoly+0];
+            h = 4.0*s*q-r*r;
+            z = 8.0*s*s;
+            safe = f64.abs(s) >= 1e-30 and f64.abs(s) <= 1e30 and (f64.abs(h) >= 1e-90 or (h == 0.0 and o == 0.0));
+            safe and f64.isFinite(h*h) and h*r == z*p and h*h == z*(8.0*s*o) => {
+                _data[_subPoly+0] -> h; _data[_subPoly+1] -> 4.0*s*r; _data[_subPoly+2] -> z;
+                3;
+            }
+            5;
+        };
+        total = Polynomial.roots(edit _real[base..base+4],edit _imag[base..base+4],_data[_subPoly.._subPoly+size])?;
+        count := 0;
+        each i < total {
+            x = _real[base+i]; y = _imag[base+i]; distinct := true;
+            each h < count {
+                when _real[base+h] == x and _imag[base+h] == y { distinct -> false; }
+            }
+            when distinct {
+                _real[base+count] -> x; _imag[base+count] -> y;
+                count -> count+1;
+            }
+        }
+        count;
+    }
+
+    _match(x:f64,u:f64,y:f64,v:f64) noalloc = {
+        z = 1e-9*(1.0+x*x+u*u+y*y+v*v);
+        !f64.isFinite(z) => false;
+        each i < 2 {
+            k = i*6;
+            a = _matrix[k+1]; b = _matrix[k+2]; h = _matrix[k+3];
+            s = _matrix[k+4]; t = _matrix[k+5];
+            real = _matrix[k]+a*x+b*(x*x-u*u)+h*y+s*(x*y-u*v)+t*(y*y-v*v);
+            imag = a*u+b*(2.0*x*u)+h*v+s*(x*v+u*y)+t*(2.0*y*v);
+            limit = z*_matrix[12+i];
+            !f64.isFinite(real) or !f64.isFinite(imag) or f64.abs(real) > limit or f64.abs(imag) > limit => false;
+        }
+        true;
+    }
+
+    // Matching both projections avoids division by a vanishing linear
+    // coefficient at a tangent or when an axis cuts two branches.
+    // Reject incomplete pairings. Paths rechecks every surviving pair.
+    _conics(rows:[u32],c:[f64],powers:[u32])? noalloc = {
+        each j < 14 { _matrix[j] -> 0.0; }
+        each i < 2 {
+            each t in rows[i]..rows[i+1] {
+                when c[t] != 0.0 {
+                    a = powers[2*t]; b = powers[2*t+1];
+                    col = { b == 2 => 5; b == 1 => 3+a; a; };
+                    _matrix[i*6+col] -> _matrix[i*6+col]+c[t];
+                }
+            }
+            each j < 6 {
+                v = f64.abs(_matrix[6*i+j]);
+                v != 0.0 and (v < 1e-32 or v > 1e32) => 0;
+                when v > _matrix[12+i] { _matrix[12+i] -> v; }
+            }
+        }
+        m = _project(16,false)?;
+        n = _project(20,true)?;
+        m == 0 or n == 0 => 0;
+        used := 0; mask := 0;
+        each i < m {
+            x = _real[16+i]; u = _imag[16+i];
+            before = used;
+            each j < n {
+                y = _real[20+j]; v = _imag[20+j];
+                when _match(x,u,y,v) {
+                    used == 4 => 0;
+                    _real[2*used] -> x; _imag[2*used] -> u;
+                    _real[2*used+1] -> y; _imag[2*used+1] -> v;
+                    mask -> mask|(1<<j);
+                    used -> used+1;
+                }
+            }
+            used == before => 0;
+        }
+        mask != (1<<n)-1 => 0;
+        _cols[_subUsed+64] -> 3;
+        used;
+    }
+
+    _prepare(rows:[u32],c:[f64],powers:[u32],n,bound)? noalloc = {
+        _cols[_subUsed+64] -> 0;
+        direct = _chain(rows,c,powers,bound) catch e=>0;
+        direct != 0 => direct;
+        n == 2 and (rows[1] == 1 or rows[2] == rows[1]+1) => {
+            _axes(rows,c,powers)?;
+        }
+        n == 2 and _cols[_pathDegrees+0] == 2 and _cols[_pathDegrees+1] == 2 => _conics(rows,c,powers)?;
+        curve := n;
+        each i < n {
+            when _cols[_pathDegrees+i] > 1 {
+                curve != n => 0;
+                curve -> i;
+            }
+        }
+        curve == n => 0;
+        do _line(rows,c,powers,n,curve)?;
+        _cols[_subUsed+64] -> 1;
+        _compose(n,rows[curve],rows[curve+1],c,powers,_cols[_pathDegrees+curve])?;
+    }
+
+    _point(edit x:[f64],k)? noalloc = {
+        _cols[_subUsed+64] == 3 => {
+            each j < 2 {
+                x[2*j] -> _real[2*k+j]; x[2*j+1] -> _imag[2*k+j];
+            }
+            0;
+        }
+        _cols[_subUsed+64] == 2 => {
+            at = { k < _cols[_subUsed+65] => 2; 0; };
+            each j < 4 { x[j] -> 0.0; }
+            x[at] -> _real[k]; x[at+1] -> _imag[k];
+            0;
+        }
+        _cols[_subUsed+64] == 1 => {
+            each j < x.size/2 {
+                x[2*j] -> (_data[_subScale+j]+_data[_subScale+64+j]*_real[k])/_data[_subScale+128];
+                x[2*j+1] -> (_data[_subScale+64+j]*_imag[k])/_data[_subScale+128];
+            }
+            0;
+        }
+        each j < x.size/2 {
+            r := _real[k]; s := _imag[k]; code = _cols[_subPower+j];
+            exponent = { code < 257 => 257-code; code-257; };
+            when code < 257 {
+                d = r*r+s*s;
+                d == 0.0 or !f64.isFinite(d) => fail 75;
+                r -> r/d; s -> (0.0-s)/d;
+            }
+            u := _data[_subScale+j]; v := 0.0;
+            each m < exponent {
+                a = u*r-v*s;
+                v -> u*s+v*r; u -> a;
+            }
+            !f64.isFinite(u) or !f64.isFinite(v) => fail 75;
+            x[2*j] -> u; x[2*j+1] -> v;
+        }
+        0;
+    }
+
+    // Compute the total-degree bound before selecting a method.
+    // Record unique variables and leading scales during this walk.
+    // Continuation for the cases not covered by elimination.
+    _degrees(rows:[u32],c:[f64],powers:[u32],n)? noalloc = {
+        bound := 1;
+        each i < n {
+            d := 0; scale := 0.0; column := n;
+            each t in rows[i]..rows[i+1] {
+                value = c[t];
+                !f64.isFinite(value) => fail 65;
+                when value != 0.0 {
+                    when f64.abs(value) > scale { scale -> f64.abs(value); }
+                    total := 0;
+                    each j < n {
+                        e = powers[t*n+j];
+                        e > 256-total => fail 75;
+                        total -> total+e;
+                        when e != 0 {
+                            _cols[t] -> j;
+                            when column != n and column != j { column -> n+1; }
+                            when column == n { column -> j; }
+                        }
+                    }
+                    when total == 0 { _cols[t] -> n; }
+                    when total > d { d -> total; }
+                }
+            }
+            d == 0 => fail 65;
+            bound > 256/d => fail 75;
+            bound -> bound*d;
+            _cols[_pathVariable+i] -> column;
+            _cols[_pathDegrees+i] -> d;
+            each t in rows[i]..rows[i+1] {
+                y = c[t]/scale;
+                c[t] != 0.0 and y == 0.0 => fail 75;
+                _data[_pathNormalized+t] -> y;
+            }
+        }
+        bound;
+    }
+
+    // An affine system has at most one isolated solution. Reuse the
+    // real elimination kernel instead of lifting it to twice as many
+    // columns, deforming, and re-solving a perturbed endpoint. Retain
+    // the generic path when the pivots or residual are inconclusive.
+    _affine(n,rows:[u32])? noalloc = {
+        stride = n+1;
+        dest = n*stride;
+        each i < dest { _work[i] -> 0.0; }
+        each i < n {
+            row = i*stride;
+            each t in rows[i]..rows[i+1] {
+                v = _data[_pathNormalized+t];
+                when v != 0.0 {
+                    col = _cols[t];
+                    x = { col == n => 0.0-v; v; };
+                    _work[row+col] -> _work[row+col]+x;
+                }
+            }
+        }
+        do Equations._linear(edit _work[0..dest+n],0,n,n,dest)?;
+        each i < n {
+            f64.abs(_work[i*(stride+1)]) < 1e-13 => fail 81;
+            total := 0.0;
+            each t in rows[i]..rows[i+1] {
+                v = _data[_pathNormalized+t];
+                when v != 0.0 {
+                    col = _cols[t];
+                    term = { col == n => v; v*_work[dest+col]; };
+                    total -> total+term;
+                }
+            }
+            !f64.isFinite(total) or f64.abs(total) > 1e-12 => fail 80;
+            _now[2*i] -> _work[dest+i];
+            _now[2*i+1] -> 0.0;
+        }
+        1;
+    }
+
+    // For a permutation of independent univariate equations, solve
+    // each polynomial once and take the product of its root list.
+    _separate(n) noalloc = {
+        each i < n {
+            v = _cols[_pathVariable+i];
+            v >= n => false;
+            each j < i { _cols[_pathVariable+j] == v => false; }
+        }
+        true;
+    }
+
+    // The start equations are z[i]^d[i] = 1. Add one complex coordinate
+    // g with a real quadratic constraint to keep the coefficients real.
+    // Take g = 3/8 + 7i/8 (or -3/8 + 7i/8 on retry). Solve
+    //     t F[i](z) + (1-t) g (z[i]^d[i] - 1) = 0.
+    // Each F[i] is divided by the largest absolute coefficient of its row.
+    _build(rows:[u32],c:[f64],powers:[u32],n,separate:bool)? noalloc = {
+        width = n+1;
+        end = c.size+2*n;
+        when !separate { each j < (end+3)*width { _cols[j] -> 0; } }
+        count := 1;
+        base := 0;
+        each i < n {
+            a = rows[i]; b = rows[i+1];
+            d = _cols[_pathDegrees+i];
+            when !separate {
+                _cols[_pathRows+i] -> a+2*i;
+                each t in a..b {
+                    when c[t] != 0.0 {
+                        each j < n { _cols[(t+2*i)*width+j] -> powers[t*n+j]; }
+                    }
+                }
+                k = b+2*i;
+                _cols[k*width+i] -> d;
+                _cols[k*width+n] -> 1;
+                _cols[(k+1)*width+n] -> 1;
+            }
+            // sum(d) <= product(d)+n-1. The arrays fit the per-row
+            // roots without materializing the Cartesian product.
+            each j < d+1 { _data[_pathUnit+j] -> 0.0; }
+            when separate {
+                each t in a..b {
+                    when c[t] != 0.0 {
+                        power = powers[t*n+_cols[_pathVariable+i]];
+                        _data[_pathUnit+power] -> _data[_pathUnit+power]+c[t];
+                        !f64.isFinite(_data[_pathUnit+power]) => fail 75;
+                    }
+                }
+            }
+            when !separate {
+                _cols[_pathVariable+i] -> i;
+                _data[_pathUnit+0] -> -1.0; _data[_pathUnit+d] -> 1.0;
+            }
+            actual = Polynomial.roots(edit _real[_pathRe+base.._pathRe+base+d],edit _imag[_pathIm+base.._pathIm+base+d],_data[_pathUnit.._pathUnit+d+1])?;
+            actual == 0 => fail 65;
+            _cols[_pathDegrees+i] -> actual;
+            count -> count*actual;
+            base -> base+actual;
+        }
+        separate => count;
+        _cols[_pathRows+n] -> end;
+        _cols[_pathRows+n+1] -> end+3;
+        _data[end] -> 1.0;
+        _data[end+1] -> -0.75;
+        _data[end+2] -> 0.90625;
+        _cols[end*width+n] -> 2;
+        _cols[(end+1)*width+n] -> 1;
+        count;
+    }
+
+    _start(n,id,retry:bool) noalloc = {
+        index := id; base := 0;
+        each i < n {
+            d = _cols[_pathDegrees+i];
+            k = base+index%d;
+            at = 2*_cols[_pathVariable+i];
+            _now[at] -> _real[_pathRe+k];
+            _now[at+1] -> _imag[_pathIm+k];
+            index -> index/d; base -> base+d;
+        }
+        gamma = { retry => -0.375; 0.375; };
+        _now[2*n] -> gamma;
+        _now[2*n+1] -> 0.875;
+        each j < 2*n+2 { _data[_pathOld+j] -> _now[j]; }
+        0;
+    }
+
+    _correct(n,s:f64,ratio:f64)? noalloc = {
+        // Cluster steps at both ends without subtracting t from 1.
+        a = s*s; b = (1.0-s)*(1.0-s);
+        t = a/(a+b); u = b/(a+b);
+        each i < n {
+            key = _cols[_pathRows+i+1]-2;
+            each j in _cols[_pathRows+i]..key {
+                value = _data[_pathNormalized+j-2*i]*t;
+                value == 0.0 and _data[_pathNormalized+j-2*i] != 0.0 => fail 75;
+                _data[j] -> value;
+            }
+            _data[key] -> u;
+            _data[key+1] -> 0.0-u;
+        }
+        width = 2*n+2;
+        each j < width {
+            _trial[j] -> _now[j]+ratio*(_now[j]-_data[_pathOld+j]);
+            !f64.isFinite(_trial[j]) => fail 75;
+        }
+        end = _cols[_pathRows+n+1];
+        Equations.solveComplex(edit _trial[0..width],edit _work,_cols[_pathRows.._pathRows+n+2],
+                               _data[0..end],_cols[0..end*(n+1)],1e-8,12)?;
+    }
+
+    // A secant predicts the next point. Reject a large correction even
+    // after convergence: Newton may have landed on a different branch.
+    // The path parameter is a multiple of 2^-30. Start at 1/16 and
+    // allow at most 2048 accepted or rejected steps on each path.
+    _track(n) noalloc [pos=0,delta=67108864,previous=67108864,attempt=0] = {
+        pos == 1073741824 => true;
+        delta == 0 or attempt >= 2048 => false;
+        h = { delta > 1073741824-pos => 1073741824-pos; delta; };
+        ratio = f64.cast(h)/f64.cast(previous);
+        steps = _correct(n,f64.cast(pos+h)/1073741824.0,ratio) catch code=>code;
+        steps > 12 => next pos,h>>1,previous,attempt+1;
+        worst := 0.0;
+        each j < 2*n+2 {
+            guess = _now[j]+ratio*(_now[j]-_data[_pathOld+j]);
+            err = f64.abs(_trial[j]-guess)/(1.0+f64.abs(_now[j]));
+            when err > worst { worst -> err; }
+        }
+        worst > 0.07 => next pos,h>>1,previous,attempt+1;
+        each j < 2*n+2 {
+            _data[_pathOld+j] -> _now[j]; _now[j] -> _trial[j];
+        }
+        worst < 0.008 and steps <= 4 and h < 134217728 => next pos+h,2*h,h,attempt+1;
+        next pos+h,h,h,attempt+1;
+    }
+
+    _seen(roots:[f64],count,width) noalloc = {
+        each i < count {
+            match := true;
+            each j < width {
+                x = roots[i*width+j];
+                when f64.abs(x-_now[j]) > 1e-8*(1.0+f64.abs(x)) { match -> false; }
+            }
+            match => true;
+        }
+        false;
+    }
+
+    // Try power-of-two variable scaling when cancellation at large
+    // coordinates limits the absolute residual in the original units.
+    // scale[j] >= 1 and |x[j]/scale[j]| < 2 for each component.
+    _scaled(n,rows:[u32],c:[f64],powers:[u32])? noalloc = {
+        each j < n {
+            a = f64.abs(_now[2*j]); b = f64.abs(_now[2*j+1]);
+            mag = { a > b => a; b; };
+            factor [s=1.0] = { s > mag*0.5 => s; next 2.0*s; };
+            _data[_pathOld+j] -> factor;
+            _trial[2*j] -> _now[2*j]/factor;
+            _trial[2*j+1] -> _now[2*j+1]/factor;
+        }
+        each t < c.size {
+            v := c[t];
+            when v != 0.0 {
+                each j < n {
+                    each k < powers[t*n+j] { v -> v*_data[_pathOld+j]; }
+                }
+            }
+            !f64.isFinite(v) => fail 75;
+            _data[t] -> v;
+        }
+        do Equations.solveComplex(edit _trial[0..2*n],edit _work,rows,_data[0..c.size],powers,1e-14,32)?;
+        each j < n {
+            _now[2*j] -> _trial[2*j]*_data[_pathOld+j];
+            _now[2*j+1] -> _trial[2*j+1]*_data[_pathOld+j];
+        }
+        do Equations.solveComplex(edit _now[0..2*n],edit _work,rows,c,powers,1e-10,0)?;
+        0;
+    }
+
+    // Re-check against the original input, without the lifted coordinate.
+    // For tracked endpoints test recovery from a small perturbation. This
+    // filters some non-isolated endpoints. It is not a rank certificate.
+    _accept(n,rows:[u32],c:[f64],powers:[u32],reduced:bool)? noalloc = {
+        width = 2*n;
+        limit = { reduced => 0; 16; };
+        steps = Equations.solveComplex(edit _now[0..width],edit _work,rows,c,powers,
+                                       1e-12,limit) catch code=>code;
+        when steps == 80 { do _scaled(n,rows,c,powers)?; }
+        steps > limit and steps != 80 => fail steps;
+        reduced => 0;
+        each j < width {
+            x = _now[j];
+            _trial[j] -> x+(0.00007+f64.cast(j)*0.000001)*(1.0+f64.abs(x));
+        }
+        do Equations.solveComplex(edit _trial[0..width],edit _work,rows,c,powers,1e-10,5)?;
+        each j < width {
+            x = _now[j];
+            f64.abs(x-_trial[j]) > 1e-8*(1.0+f64.abs(x)) => fail 80;
+        }
+        0;
+    }
+
+    // Count the candidates returned by the reduction, keeping repeated
+    // roots from substitutions but only distinct pairs from conics.
+    // On any failed check, start again using the full system.
+    _eliminate(edit roots:[f64],edit report:[u32],n,rows:[u32],c:[f64],powers:[u32],bound)? noalloc = {
+        width = 2*n;
+        total = _prepare(rows,c,powers,n,bound)?;
+        count := 0;
+        each k < total {
+            do _point(edit _now[0..width],k)?;
+            do _accept(n,rows,c,powers,true)?;
+            when !_seen(roots,count,width) {
+                each j < width { roots[count*width+j] -> _now[j]; }
+                count -> count+1;
+            }
+        }
+        report[0] -> total; report[1] -> 0;
+        count;
+    }
+
+    // Recognize unit-scaled rows in either order. Keep repeated terms
+    // in the general solver so that recognition never changes their sum.
+    _symmetric(edit roots:[f64],rows:[u32],c:[f64],powers:[u32])? noalloc = {
+        c.size > 5 => 0;
+        total := 0.0; product := 0.0; mask := 0;
+        each i < 2 {
+            x := 0.0; y := 0.0; p := 0.0; v := 0.0;
+            each j in rows[i]..rows[i+1] {
+                a = powers[2*j]; b = powers[2*j+1];
+                when c[j] != 0.0 {
+                    when a+b == 0 { v != 0.0 => 0; v -> c[j]; }
+                    a+b == 1 => 0;
+                    when a == 2 { x != 0.0 => 0; x -> c[j]; }
+                    when b == 2 { y != 0.0 => 0; y -> c[j]; }
+                    when a == 1 and b == 1 { p != 0.0 => 0; p -> c[j]; }
+                }
+            }
+            x != y => 0;
+            when p != 0.0 {
+                x != 0.0 or f64.abs(p) != 1.0 => 0;
+                product -> 0.0-p*v;
+                mask -> mask|1;
+            }
+            when p == 0.0 {
+                f64.abs(x) != 1.0 => 0;
+                total -> 0.0-x*v;
+                mask -> mask|2;
+            }
+        }
+        mask != 3 => 0;
+        Polynomial._symmetric(edit roots,total,product,true)?;
+    }
+
+    // Return distinct endpoints. The report records all attempted
+    // starts (including retries) and the number of rejected attempts.
+    // Missing or singular roots and positive-dimensional solution sets
+    // cannot be classified reliably by this numerical search.
+    solve(edit roots:[f64],edit report:[u32],rows:[u32],c:[f64],powers:[u32])? noalloc = {
+        rows.size < 2 => fail 65;
+        n = rows.size-1;
+        n > 64 or c.size > 4096 => fail 75;
+        rows[0] != 0 or rows[n] != c.size or powers.size != n*c.size => fail 65;
+        each i < n { rows[i] >= rows[i+1] or rows[i+1] > c.size => fail 65; }
+        bound = _degrees(rows,c,powers,n)?;
+        width = 2*n;
+        roots.size < bound*width or report.size < 2 => fail 75;
+        when n == 2 and bound == 4 and _cols[_pathDegrees] == 2 {
+            pairs = _symmetric(edit roots,rows,c,powers)?;
+            // All four sign choices are candidates, even when several
+            // coincide. Report their multiplicity before deduplication.
+            when pairs != 0 { report[0] -> 4; report[1] -> 0; true => pairs; }
+        }
+        separate = _separate(n);
+        when !separate and bound == 1 {
+            ready = _affine(n,rows) catch code=>0;
+            when ready != 0 {
+                each i < width { roots[i] -> _now[i]; }
+                report[0] -> 1; report[1] -> 0;
+                true => 1;
+            }
+        }
+        when !separate and bound > 1 {
+            direct = _eliminate(edit roots,edit report,n,rows,c,powers,bound) catch code=>0;
+            direct != 0 => direct;
+        }
+        paths = _build(rows,c,powers,n,separate)?;
+        count := 0; rejected := 0; attempts := 0;
+        // If the degree bound was not reached, change the complex
+        // multiplier and try a second family of paths.
+        passes = { separate or paths == 1 => 1; 2; };
+        each pass < passes {
+            when pass == 1 { _data[_cols[_pathRows+n]+1] -> 0.75; }
+            each k < paths {
+                when count < paths {
+                    attempts -> attempts+1;
+                    do _start(n,k,pass == 1);
+                    status = {
+                        !separate and paths > 1 and !_track(n) => 80;
+                        _accept(n,rows,c,powers,separate) catch e=>e;
+                    };
+                    when status != 0 { rejected -> rejected+1; }
+                    when status == 0 and !_seen(roots,count,width) {
+                        each j < width { roots[count*width+j] -> _now[j]; }
+                        count -> count+1;
+                    }
+                }
+            }
+        }
+        report[0] -> attempts; report[1] -> rejected;
+        count;
+    }
+}

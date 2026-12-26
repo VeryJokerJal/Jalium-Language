@@ -1,0 +1,148 @@
+// A run of fixed-width bitmap updates may be indexed by an array
+// of odd divisors. Accept the actual arithmetic on each element,
+// without assuming the table is sorted, prime or even nonzero.
+armStreamBitWrite(p,slotNo,key) = scanOp(p,0,103,slotNo)
+    and scanOp(p,1,105,5) and scanOp(p,2,6,0) and scanOp(p,3,103,slotNo)
+    and scanOp(p,4,105,5) and scanOp(p,5,6,0) and scanOp(p,6,111,key)
+    and scanOp(p,7,105,1) and scanOp(p,8,103,slotNo) and scanOp(p,9,105,31)
+    and scanOp(p,10,38,0) and scanOp(p,11,5,0) and scanOp(p,12,124,0)
+    and scanOp(p,13,112,key);
+armStreamBitRow(p,x,key) = {
+    p+80 >= here() or !armStreamBitWrite(p,x,key) => 0;
+    a = p+70; step = x-2;
+    !scanOp(a,0,103,x) => a;
+    a+90 >= here() or !scanOp(a,1,103,step) or !scanOp(a,2,43,0)
+        or !scanOp(a,3,115,x+1) or !armStreamBitWrite(a+20,x+1,key) => 0;
+    b = a+90;
+    !scanOp(b,0,103,x) => b;
+    b+230 >= here() or !scanOp(b,1,103,step) or !scanOp(b,2,105,1) or !scanOp(b,3,5,0)
+        or !scanOp(b,4,43,0) or !scanOp(b,5,115,x+2) or !armStreamBitWrite(b+30,x+2,key)
+        or !scanOp(b,20,103,step) or !scanOp(b,21,105,3) or !scanOp(b,22,42,0)
+        or !scanOp(b,23,103,130) or !scanOp(b,24,60,0) or !scanOp(b,25,90,b+230)
+        or !scanOp(b,26,103,x) or !scanOp(b,27,103,step) or !scanOp(b,28,105,3)
+        or !scanOp(b,29,42,0) or !scanOp(b,30,43,0) or !scanOp(b,31,115,x+3)
+        or !armStreamBitWrite(b+160,x+3,key) => 0;
+    b+230;
+}
+// Optional transition to a narrower row. It returns directly, using
+// only the unmodified arguments and the current iteration number.
+armStreamBitTransition(p,index) = {
+    !scanOp(p,0,103,index+1) => p;
+    shift = scanOp(p,1,105,1) and scanOp(p,2,5,0);
+    q = { shift => p+10; p; };
+    !scanOp(q,1,103,130) or !scanOp(q,2,4,0) or opcode(q+15) != 90 => 0;
+    end = operand(q+15);
+    end < q+30 or end > q+60 or end+160 >= here() or opcode(end-5) != 82 or opcode(end-10) != 99 => 0;
+    each i < (end-q-30)/5 {
+        a = q+20+i*5;
+        opcode(a) != 103 or operand(a) != index and operand(a) <= 128 => 0;
+    }
+    end;
+}
+armStreamBitRows(at,index) = {
+    !isArm() or cAbiMode() or index == 0 or index > 121 or at+250 >= here()
+        or !scanOp(at,2,1,0) or !scanOp(at,3,90,at+30) or opcode(at+20) != 105
+        or opcode(at+25) != 82 or !scanOp(at,6,103,index) or opcode(at+35) != 111
+        or !armStreamFixed(at+35,4) or automatic(operand(at+35))
+        or operand(at+5) > bufferSize(operand(at+35)) => 0;
+    step = index+1;
+    !scanOp(at,8,115,step) or !scanOp(at,9,103,step) or !scanOp(at,10,103,step)
+        or !scanOp(at,11,42,0) or opcode(at+60) != 103 or operand(at+60) <= 128
+        or !scanOp(at,13,62,0) or !scanOp(at,14,90,at+85)
+        or opcode(at+75) != 105 or opcode(at+80) != 82 => 0;
+    q = armStreamBitTransition(at+85,index);
+    q == 0 or q+160 >= here() or opcode(q) != 103 or operand(q) <= 128
+        or !scanOp(q,1,105,1) or !scanOp(q,2,45,0) or !scanOp(q,3,103,step)
+        or !scanOp(q,4,47,0) or !scanOp(q,5,105,1) or !scanOp(q,6,43,0)
+        or !scanOp(q,7,105,1) or !scanOp(q,8,124,0) or !scanOp(q,9,115,index+2)
+        or !scanOp(q,10,103,index+2) or !scanOp(q,11,103,step)
+        or !scanOp(q,12,42,0) or !scanOp(q,13,103,operand(q)) or !scanOp(q,14,45,0)
+        or !scanOp(q,15,105,1) or !scanOp(q,16,6,0) or !scanOp(q,17,115,index+3) => 0;
+    key = operand(q+120);
+    !armStreamFixed(q+120,4) or automatic(key) or bufferSize(key) < 8192 => 0;
+    end = armStreamBitRow(q+90,index+3,key);
+    end == 0 or end+10 > here() or !scanOp(end,0,65,256+index) or !scanOp(end,1,74,at) => 0;
+    multiple = end > q+160;
+    four = end > q+250;
+    multiple and mem[8484:le32] != 0 or !multiple and q != at+85 => 0;
+
+    // W3 indexes the table. On every exit resume at the ordinary
+    // loop test. Only W3 is loop-carried. The following divisor is
+    // always reloaded, even if the bitmap aliases the table.
+    do armLocal(103,index,3);
+    do armLocal(103,operand(q),4);
+    do armLocal(103,operand(at+60),5);
+    narrower = q != at+85;
+    when narrower or four { do armLocal(103,130,6); }
+    do armAddress(7,bufferBase(operand(at+35)));
+    do armAddress(8,bufferBase(key));
+    do armLiteral(9,operand(at+5));
+    do armLiteral(10,1);
+    do word32(0x6b09_007f);
+    outside = position(); do word32(0);
+    zero = position(); do word32(0);
+    // With first >= 1 and p in 1..65536, the next odd multiple
+    // differs from first by at most 2p-1. Wrapping multiplication
+    // and subtraction still give that distance at the upper edge.
+    // Even the fourth bit is strictly below 4p <= 8192*32.
+    begin = position();
+    do word32(0xb863_78e0);  // ldr w0,[x7,x3,lsl #2]
+    do word32(0x5100_0401);  // sub w1,w0,#1
+    do word32(0x7140_403f);  // cmp w1,#16,lsl #12
+    do word32(0x1b00_7c02);  // mul w2,w0,w0
+    do word32(0x7a45_3042);  // ccmp w2,w5,#2,lo
+    rowStop = position(); do word32(0);
+    changeWidth := 0;
+    when narrower {
+        when opcode(at+90) == 105 {
+            do word32(0x531f_7801);  // lsl w1,w0,#1
+            do word32(0x6b06_003f);  // cmp w1,w6
+        }
+        when opcode(at+90) != 105 {
+            do word32(0x6b06_001f);  // cmp w0,w6
+        }
+        hereNow = position(); changeWidth -> hereNow; do word32(0);
+    }
+    do word32(0x5100_0481);  // sub w1,w4,#1
+    do word32(0x1ac0_0821);  // udiv w1,w1,w0
+    do word32(0x1100_0421);  // add w1,w1,#1
+    do word32(0x3200_0021);  // orr w1,w1,#1
+    do word32(0x1b00_7c21);  // mul w1,w1,w0
+    do word32(0x4b04_0021);  // sub w1,w1,w4
+    do word32(0x5301_7c21);  // lsr w1,w1,#1
+    when !multiple {
+        do word32(0x5305_7c22);  // lsr w2,w1,#5
+        do word32(0x1ac1_2140);  // lsl w0,w10,w1
+        do word32(0xb862_7906);  // ldr w6,[x8,x2,lsl #2]
+        do word32(0x2a00_00c6);  // orr w6,w6,w0
+        do word32(0xb822_7906);  // str w6,[x8,x2,lsl #2]
+    }
+    when multiple {
+        each k < 4 {
+            when k < 2 or four {
+                when k == 3 {
+                    do word32(0x0b00_0402);  // add w2,w0,w0,lsl #1
+                    do word32(0x6b06_005f);  // cmp w2,w6
+                    do word32(0x5400_00e2);  // b.hs next row
+                }
+                when k != 0 {
+                    do word32(0x0b00_0021);  // add w1,w1,w0
+                }
+                do word32(0x5305_7c22);  // lsr w2,w1,#5
+                do word32(0x1ac1_214b);  // lsl w11,w10,w1
+                do word32(0xb862_790c);  // ldr w12,[x8,x2,lsl #2]
+                do word32(0x2a0b_018c);  // orr w12,w12,w11
+                do word32(0xb822_790c);  // str w12,[x8,x2,lsl #2]
+            }
+        }
+    }
+    do word32(0x1100_0463);  // add w3,w3,#1
+    do word32(0x6b09_007f);  // cmp w3,w9
+    do armStreamRecurGuard(3,begin);
+    do image32(outside,0x5400_0002+(position()-outside)*8);
+    do image32(zero,0x3400_0004+(position()-zero)*8);
+    do image32(rowStop,0x5400_0008+(position()-rowStop)*8);
+    when narrower { do image32(changeWidth,0x5400_0002+(position()-changeWidth)*8); }
+    do armLocal(115,index,3);
+    setLabel(at,position());
+}

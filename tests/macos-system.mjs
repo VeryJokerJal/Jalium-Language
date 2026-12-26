@@ -65,6 +65,23 @@ export async function verifySystem({build,compile,directCompile,execute,run,sour
       runs++
     }
   }
+  if(process.platform==="darwin") {
+    const body=build(source("copy"),target,{release:true}).toString().slice(head.length)
+    const copy=(script,bytes)=>{
+      const data=Buffer.from(bytes)
+      const child=run("/usr/bin/osascript",data,0,["-l","JavaScript","-e",script])
+      assert.deepEqual(child.stdout,data)
+      runs++
+    }
+    // Include both ends of a full block and binary tails without newlines.
+    copy(body,Buffer.concat([Buffer.alloc(131073,255),Buffer.alloc(40000,10),Buffer.from([0,128,255])]))
+    const mixed=Buffer.from(Array.from({length:17023},(_,i)=>i*137))
+    copy("Uint8Array.fromBase64=undefined\n"+body,mixed)
+    // Force repeated short transfers even on a local blocking pipe.
+    const short=body.replace("read(0,src,8192)","read(0,src,73)").replace("out:block.bytes,used)","out:block.bytes,Math.min(19,used))")
+    assert(short.includes("read(0,src,73)")&&short.includes("Math.min(19,used)"))
+    copy(short,mixed)
+  }
   // Across multiple Base64 output windows, including both partial tails.
   const tails=new Set()
   for(let i=0;i<3;i++) {

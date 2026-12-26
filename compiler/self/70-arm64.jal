@@ -231,6 +231,10 @@ armMask(value) = {
     rotate * 65536 + (64 - width * 2 + count - 1) * 1024;
 }
 armLogic(pair, kindCode, value) = {
+    kindCode == 2 and value == 0xffff_ffff => {
+        do word32(0x2a20_03e0+(pair>>5)*65536+(pair&31));
+        true;
+    }
     bits = armMask(value);
     bits == 0xffff_ffff => false;
     do word32(0x12000000 + kindCode * 0x20000000 + bits + pair);
@@ -328,7 +332,8 @@ armPinResult(at) = {
     do armLocal(115,operand(at + 15),0);
     true;
 }
-armPinned(i) = i -% 1 < mem[8707] and mem[8705] != i;
+armPlaced(i) = { i == 0 or i > mem[Layout.armPlaces] => i; mem[Layout.armPlaces+i]; }
+armPinned(i) = armPlaced(i) -% 1 < mem[8707] and mem[8705] != i;
 // A whole-record binding can target its final registers directly.
 // Loads and stores share the scratch registers, never the persistent
 // W11..W16 locals. Entry registers can skip one physical register.
@@ -575,7 +580,7 @@ armInstruction(op, arg) = {
             reg = 11 + registerSlot(arg & 255);
             word32(0x11000000 + ((arg >> 8) & 4095) * 1024 + (arg >> 20) * 0x40000000 + reg * 33);
         }
-        (arg & 255) -% 1 < mem[8707] and mem[8705] != (arg & 255) => {
+        armPinned(arg & 255) => {
             reg = armEntryReg(arg & 255);
             word32(0x11000000 + ((arg >> 8) & 4095) * 1024 + (arg >> 20) * 0x40000000 + reg * 33);
         }
@@ -604,6 +609,7 @@ armInstruction(op, arg) = {
         entryBody() or arg >= 393216 or slots < 4 or mem[8700:le32] != 4 or tcpUsed() != 0 => 0;
         n = { isWindows() => 2; slots < 7 => slots; 7; };
         mem[8707] -> n;
+        do armPinLocals(slots);
         armSavedLocals(0);
     }
     op == 82 and arg >= 256 => armReturnWords(arg);
@@ -978,6 +984,16 @@ armDivWords(op,left,right,dst) = {
     word32(0x1b00_8000 + right * 65536 + left * 1024 + dst);
 }
 armDivConst(op,value,reg) = {
+    isRelease() and (value & (value-1)) == 0 => {
+        do combine(1);
+        value == 1 => {
+            when op == 37 { do armLiteral(reg,0); }
+            true;
+        }
+        when op == 47 { do word32(0x5300_7c00+armBitIndex(value)*65536+reg*33); }
+        when op == 37 { do word32(0x1200_0000+armMask(value-1)+reg*33); }
+        true;
+    }
     do armLiteral(2,value);
     do armDivWords(op,reg,2,reg);
     do combine(1);
@@ -1087,6 +1103,54 @@ armPinBound(at) = {
     prior == 47 and n != 0 => 0xffff_ffff / n;
     0xffff_ffff;
 }
+// Native fixed-buffer reads can use a mask, shift or remainder as a
+// proof of the upper bound. Follow one short, straight-line temporary.
+// Unknown effects and joins end the proof, including a join at the use.
+armStreamOrigin(end) = {
+    end < mem[8472:le32]+10 or following(end-5) == 0 => 0;
+    opcode(end-5) != 103 => end;
+    slotNo = operand(end-5);
+    slotNo == 0 or slotNo > 128 => 0;
+    each j in 2..15 {
+        end < mem[8472:le32]+5*(j+1) => 0;
+        p = end-5*j;
+        following(p) == 0 => 0;
+        op = opcode(p);
+        op == 115 and operand(p) == slotNo => p;
+        op != 115 and op != 103 and op != 105 and op != 108 and op != 111
+            and op != 43 and op != 45 and op != 42 and op != 5 and op != 6
+            and op != 38 and op != 94 and op != 124 => 0;
+    }
+    0;
+}
+armStreamBoundRead(at,op,key) = {
+    op != 108 and op != 111 or key >= bufferCount() or isList(key) or automatic(key)
+        or opcode(at) != op or operand(at) != key => false;
+    p = armStreamOrigin(at);
+    p == 0 => false;
+    limit = accessLimit(key,op);
+    // For both wrapping and checked addition the mathematical upper
+    // bound must fit below the limit before eliding the array check.
+    sum = opcode(p-5);
+    sum == 43 or sum == 141 or sum == 144 => {
+        p < mem[8472:le32]+20 or following(p-5) == 0 or following(p-10) == 0 => false;
+        opcode(p-10) == 105 => {
+            d = operand(p-10);
+            q = armStreamOrigin(p-10);
+            q != 0 and d < limit and armPinBound(q) < limit-d;
+        }
+        // A literal on the left of a masked subscript.
+        p < mem[8472:le32]+30 or opcode(p-10) != 38 or opcode(p-15) != 105 => false;
+        field = opcode(p-20) == 6;
+        first = { field => 7; 5; };
+        p < mem[8472:le32]+5*(first+1) or opcode(p-first*5) != 105
+            or opcode(p-first*5+5) != 103 or field and opcode(p-25) != 105 => false;
+        each i in 3..first+1 { following(p-5*i) == 0 => false; }
+        base = operand(p-5*first);
+        base < limit and operand(p-15) < limit-base;
+    }
+    armPinBound(p) < limit;
+}
 // A checked left shift overflows iff one of the discarded high
 // bits is set. TST can encode the whole mask as one immediate. Check
 // before updating an aliased destination, including on a catch edge.
@@ -1129,7 +1193,30 @@ armPinScale(at,op,value,reg) = {
     }
     false;
 }
+// Extract or insert a contiguous bit field in one UBFM. Each right
+// operand is a literal and neither operator nor the second literal
+// may be a branch target. Both shifts follow the language's low five bits.
+armPinField(at,op,bits) = {
+    op != 5 and op != 6 and op != 38 or following(at+5) != 105 => false;
+    last = following(at+10);
+    last != 6 and last != 38 => false;
+    a = operand(at); b = operand(at+10);
+    op == 5 and last == 6 => {
+        left = a & 31;
+        right = b & 31;
+        do word32(0x5300_0000+(((right-%left)&31)<<16)+((31-left)<<10)+bits);
+        true;
+    }
+    (op != 6 or last != 38) and (op != 38 or last != 6) => false;
+    shift = { op == 6 => a & 31; b & 31; };
+    mask = { op == 6 => b & (0xffff_ffff >> shift); a >> shift; };
+    mask == 0 or (mask & (mask+%1)) != 0 => false;
+    high = { mask == 0xffff_ffff => 31; (shift + armBitIndex(mask+%1))-1; };
+    do word32(0x5300_0000+(shift<<16)+(high<<10)+bits);
+    true;
+}
 armImmediate(at, op, value, reg) = {
+    isRelease() and armPinField(at,op,reg*33) => { do combine(3); true; }
     isRelease() and op >= 141 and op <= 146 and armPinScale(at,op,value,reg) => true;
     (op == 37 or op == 47) and value != 0 => armDivConst(op,value,reg);
     op >= 141 and op <= 146 => armCheckedImmediate(op, value, reg);
@@ -1419,8 +1506,10 @@ armCall(at, frame) = {
     when n == 0 { do armSpill(); }
     when n != 0 { do armPackArgs(n); }
     frame == mem[8640:le32] => combine(1);
-    delta = ((destination(frame) -% position()) >> 2) & 0x03ff_ffff;
-    do word32(0x94000000 + delta);
+    when armStreamOwnerAccess(at,frame) == 0 {
+        delta = ((destination(frame) -% position()) >> 2) & 0x03ff_ffff;
+        do word32(0x94000000 + delta);
+    }
     extra = operand(frame) >> 16;
     extra > 5 => 0;
     extra == 1 and isRelease() and selectStatus(at, 1) != 0 => 0;
@@ -1526,14 +1615,88 @@ armSavedLocals(direction) = {
     n == 6 => 0;
     word32(0xb81e_43bb + direction);
 }
+// Rank scalar words by static use, giving a loop twice the weight of
+// straight-line code and nested loops four times the weight. Backedges
+// only affect ranking. No instruction or lifetime changes. Word zero,
+// incoming arguments and the in-place receiver ABI retain their layout.
+armPinLocals(slots) = {
+    n = mem[8707];
+    slots <= n or slots > 128 or !isRelease() => 0;
+    first = mem[8472:le32]+5;
+    end [p=first] = {
+        p >= here() or opcode(p) == 70 => p;
+        next p+5;
+    };
+    each i < slots+1 {
+        mem[Layout.armScores+i] -> 0;
+        mem[Layout.armPlaces+i] -> 0;
+    }
+    paired := false;
+    outer := end;
+    inner := end;
+    each i < (end-first)/5 {
+        at = end-5-i*5;
+        op = opcode(at);
+        when op == 149 and operand(at) >= 256 { paired -> true; }
+        when op == 74 and operand(at) < at {
+            head = operand(at);
+            when at >= outer { inner -> head; }
+            when head < outer { outer -> head; }
+        }
+        when op == 103 or op == 115 or op == 65 {
+            k = operand(at)&255;
+            when k != 0 and k <= slots {
+                score = { at >= inner => 4; at >= outer => 2; 1; };
+                prior = mem[Layout.armScores+k];
+                when prior < 252 { mem[Layout.armScores+k] -> prior+score; }
+            }
+        }
+    }
+    outer == end and !paired => 0;
+    when paired and outer == end {
+        each i in 1..slots+1 { mem[Layout.armScores+i] -> 0; }
+    }
+    // A stable permutation assigns the first n physical slots to the
+    // busiest words. In frames with double arithmetic, number the
+    // remaining stack locations in reverse so the low word of a
+    // consecutive pair has the lower memory address. Leave the
+    // incoming argument and callee-save layouts unchanged.
+    each phys in 1..n+1 {
+        pick := 0;
+        each k in 1..slots+1 {
+            when mem[Layout.armPlaces+k] == 0
+                 and (pick == 0 or mem[Layout.armScores+k] > mem[Layout.armScores+pick]) {
+                pick -> k;
+            }
+        }
+        mem[Layout.armPlaces+pick] -> phys;
+    }
+    nextSlot := n+1;
+    each k in 1..slots+1 {
+        when mem[Layout.armPlaces+k] == 0 {
+            loc = { paired => slots+n+1-nextSlot; nextSlot; };
+            mem[Layout.armPlaces+k] -> loc;
+            nextSlot -> nextSlot+1;
+        }
+    }
+    mem[Layout.armPlaces] -> slots;
+    0;
+}
 armEntryLocals(shape) = {
+    mem[Layout.armPlaces] -> 0;
     !entryBody() or shape >= 256 or mem[8700:le32] != 4 or tcpUsed() != 0 => 0;
     limit = { isWindows() => 2; 7; };
     n = { shape < limit => shape; limit; };
     mem[8707] -> n;
+    do armPinLocals(shape);
     n;
 }
-armEntryReg(i) = { isWindows() => 25 + i; i >= 6 => 20 + i; 19 + i; }
+armEntryReg(slotNo) = {
+    i = armPlaced(slotNo);
+    isWindows() => 25 + i;
+    i >= 6 => 20 + i;
+    19 + i;
+}
 // Keep simple uses of a promoted entry slot in its physical register.
 // The match must consume a full operation without crossing a label.
 // A loop guard may pass its index to JIR 121 in W3. Leave it intact.
@@ -1679,6 +1842,10 @@ armPinLoad(at, slotNo, depth) = {
     src = armEntryReg(slotNo);
     use = following(at);
     depth == 0 and use == 105 and armPinMaybeByte(at,src) => 1;
+    depth < 6 and use == 105 and armPinField(at+5,following(at+5),src*32+3+depth) => {
+        do combine(4);
+        3;
+    }
     // A complete three-local expression can use all its original
     // registers, even if the assignment aliases one of its inputs.
     when depth == 0 and use == 103 {
@@ -1854,15 +2021,16 @@ armLocal(op, slotNo, reg) = {
         op == 103 => word32(0x2a0003e0 + phys * 65536 + reg);
         word32(0x2a0003e0 + reg * 65536 + phys);
     }
-    slotNo != 0 and slotNo <= mem[8707] => {
+    place = armPlaced(slotNo);
+    place != 0 and place <= mem[8707] => {
         r = armEntryReg(slotNo);
         op == 103 => armKeep(r * 32 + reg);
         armKeep(reg * 32 + r);
     }
     direction = { op == 103 => 0x0040_0000; 0; };
     offset = {
-        slotNo <= 128 and entryBody() => 0 -% (slotNo -% mem[8707]) * mem[8700:le32];
-        slotNo <= 128 => 0 -% slotNo * mem[8700:le32];
+        slotNo <= 128 and entryBody() => 0 -% (place -% mem[8707]) * mem[8700:le32];
+        slotNo <= 128 => 0 -% place * mem[8700:le32];
         mem[8704] != 0 => 16 + (slotNo - 129) * 4;
         (slotNo - 128) * 16;
     };
@@ -2301,7 +2469,7 @@ armPinDead(head,slotNo) [p=head,left=256,top=0,seen=0] = {
     // bounds are explicit loads, just like full reads and writes.
     op == 0 or simpleOperator(op) or op >= 141 and op <= 147 or op == 105 or op == 97 or op == 72
         or op == 99 or op == 108 or op == 111 or op == 118 or op == 112 or op == 73 or op == 79
-        or op == 67 or op == 152
+        or op == 67 or op == 152 or op == 149
         or op == 113 or op == 114 or op == 119 or op == 100 or op == 126 or op == 129
         or op == 115 or op == 83 or op == 86 or op == 68 or op == 75 or op == 89 or op == 80 =>
             next p+5,left-1,top,seen;
@@ -2340,6 +2508,13 @@ armPinFinal(at) = {
 // across an uninterrupted read/read/operation/store sequence. A named
 // binding may outlive the update on either arm of a later branch.
 armPinFeed(at,index) = {
+    // Leave the owner load visible to the expression planner.
+    mem[OwnerCode.arena:le32] < 32 and at+165 < here() and following(at) == 103
+        and operand(at+5) == index and opcode(at+20) == 99
+        and operand(at+20) == mem[OwnerCode.put:le32] and directory() == 0 and !cAbiMode() => {
+        do armLocal(115,index,3);
+        true;
+    }
     armPinFinal(at) != at => {
         do armLocal(115,operand(at+10),3);
         do combine(2);
@@ -2470,12 +2645,65 @@ armPinChoice(at,depth) = {
 }
 
 
+// Fuse wrapping x*k + y, y +/- x*k, and a pending addend with x*k.
+// Around a power of two use a shifted operand, avoiding a dependency
+// through the multiplier. W2 is temporary even if x or y is the target.
+armStreamScaleAdd(x,k,y,sub:bool,dst) = {
+    code = { sub => 0x4b00_0000; 0x0b00_0000; };
+    power = k != 0 and (k & (k-1)) == 0;
+    power => word32(code+x*65536+armBitIndex(k)*1024+y*32+dst);
+    below = k != 0xffff_ffff and (k & (k+1)) == 0;
+    above = k >= 2 and ((k-1)&(k-2)) == 0;
+    k != 0 and (below or above) => {
+        bit = { below => k+1; k-1; };
+        firstOp = { below => code ^ 0x4000_0000; code; };
+        do word32(firstOp+x*65536+y*32+2);
+        word32(code+x*65536+armBitIndex(bit)*1024+64+dst);
+    }
+    minus = { sub => 0x8000; 0; };
+    do armLiteral(2,k);
+    word32(0x1b02_0000+minus+y*1024+x*32+dst);
+}
+armStreamAddend(at,index,depth) = {
+    use = following(at);
+    use != 105 and use != 103 => 0;
+    later = following(at+5);
+    last = following(at+10);
+    op = following(at+15);
+    onStack = depth != 0 and use == 105 and later == 42 and (last == 43 or last == 45);
+    lhs = use == 105 and later == 42 and last == 103 and op == 43;
+    rhs = use == 103 and later == 105 and last == 42 and (op == 43 or op == 45);
+    !onStack and !lhs and !rhs => 0;
+    x = { rhs => operand(at+5); index; };
+    k = { rhs => operand(at+10); operand(at+5); };
+    y = { rhs => index; lhs => operand(at+15); 0; };
+    size = { onStack => 3; 4; };
+    newDepth = { onStack => depth; depth+1; };
+    end = at+5*size;
+    store = newDepth == 1 and following(end) == 115;
+    slotNo = { store => operand(end+5); 0; };
+    regOut = store and (mem[8484:le32] != 0 or armPinned(slotNo));
+    dst = { regOut => armPinSource(slotNo,0); store => 0; newDepth+2; };
+    baseReg = armPinSource(x,0);
+    accReg = { onStack => depth+2; armPinSource(y,1); };
+    do armStreamScaleAdd(baseReg,k,accReg,op == 45 and rhs or onStack and last == 45,dst);
+    store => {
+        when !regOut { do armLocal(115,slotNo,dst); }
+        do combine(size+1);
+        1;
+    }
+    do combine(size);
+    newDepth+1;
+}
 // Leaf parameters and locals occupy W11..W17. Feed them directly to
 // nested expressions, even when a previous result waits in W3..W8.
 // Return the new depth plus one. A zero result leaves the IR alone.
 armPinLeafExpr(at,index,depth) = {
     frame = mem[8484:le32];
-    frame == 0 or frame >= 9 or mem[8705] != 0 => 0;
+    frame >= 9 or mem[8705] != 0 => 0;
+    hit = armStreamAddend(at,index,depth);
+    hit != 0 => hit;
+    frame == 0 => 0;
     src = 11 + registerSlot(index);
     use = following(at);
     top = depth+2;
@@ -2502,6 +2730,7 @@ armPinLeafExpr(at,index,depth) = {
     }
     when use == 105 {
         op = following(at+5);
+        armPinField(at+5,op,src*32+top+1) => { do combine(4); depth+2; }
         regOperation(op) and op != 42 and armPinCompute(op,src*32+top+1,operand(at+5),false) => {
             do combine(2);
             depth+2;
@@ -2524,7 +2753,7 @@ armLower(at, op, arg) = {
     op == 150 => { do armPinResidue(arg); mem[296:le32] -> 1; 0; }
     op == 151 => { depthOut = wideIntArm(arg); mem[296:le32] -> depthOut; 0; }
     op == 149 => {
-        depthOut = fpArm(arg);
+        depthOut = fpArm(at,arg);
         mem[296:le32] -> depthOut;
         0;
     }
@@ -2581,6 +2810,10 @@ armLower(at, op, arg) = {
         armForward(at);
     }
     newReg = 3 + depth;
+    when isRelease() and (op == 103 or op == 105 or op == 115) {
+        viewDepth = armStreamSubscript(at,op,depth);
+        viewDepth != 0 => { mem[296:le32] -> viewDepth-1; 0; }
+    }
     when op == 86 and depth == 0 and isRelease() and !inRegisterFrame() {
         arg >= 65536 and arg < 65568 and isList(arg - 65536) and armPinAppend(at,arg) => 0;
         (arg -% 65536 < 32 or arg -% 131072 < 32) and armPinGrowth(at,arg) => 0;
@@ -2628,13 +2861,13 @@ armLower(at, op, arg) = {
         op == 103 and use == 115 and operand(at + 5) == arg => combine(1);
         when use == 115 and mem[8707] != 0 {
             dest = operand(at + 5);
-            dest != 0 and dest <= mem[8707] => {
+            armPlaced(dest) -% 1 < mem[8707] => {
                 do combine(1);
                 phys = armEntryReg(dest);
                 op == 105 => armLiteral(phys, arg);
                 armLocal(103, arg, phys);
             }
-            op == 103 and arg != 0 and arg <= mem[8707] => {
+            op == 103 and armPlaced(arg) -% 1 < mem[8707] => {
                 do combine(1);
                 armLocal(115, dest, armEntryReg(arg));
             }
@@ -2686,6 +2919,13 @@ armLower(at, op, arg) = {
         armIO(113);
     }
     when depth != 0 {
+        // A branch consumes the condition itself. Spill only the
+        // operands that must survive the edge and test the top in place.
+        op == 90 and depth > 1 and isRelease() => {
+            mem[296:le32] -> depth-1;
+            do armSpill();
+            armBranch(at,arg,0x3400_0002+depth);
+        }
         op == 115 => {
             depth == 1 and isRelease() and armPinFeed(at,arg) => {
                 mem[296:le32] -> 0;
@@ -2707,7 +2947,14 @@ armLower(at, op, arg) = {
             mem[296:le32] -> depth - 1;
             armTrap(71, 0x35000000 + newReg - 1, 0x34000000 + newReg - 1);
         }
-        op == 108 or op == 111 => armMemory(op, newReg - 1, arg, opcode(at - 5) == 121);
+        op == 108 or op == 111 => {
+            isRelease() and armStreamDiscard(at,op,arg,newReg-1) != 0 => {
+                mem[296:le32] -> depth-1;
+                0;
+            }
+            armMemory(op, newReg - 1, arg, opcode(at - 5) == 121
+                or isRelease() and armStreamBoundRead(at,op,arg));
+        }
         when depth > 1 {
             op == 118 or op == 112 => armMemory(op, newReg - 2, arg, false);
             op == 47 or op == 37 => armQuotient(op, newReg - 2);
@@ -2957,7 +3204,7 @@ armDeadReceiver(at, first, width) [p = at] = {
 // Darwin arm64 uses UDOT with a ones vector. Two post-index LD1s
 // read exactly 128 bytes per group. Eight independent u32 vectors
 // accumulate without a halfword counter or an inner widening pass.
-armSumDot() = {
+armSumDot(count:bool) = {
     do word32(0x53077cc7); do word32(0x120018c6);
     // Divide the complete 128-byte groups into two adjacent halves.
     // The two cursors each consume exactly 64 bytes per iteration.
@@ -2967,6 +3214,7 @@ armSumDot() = {
     batch = position();
     each j < 2 {
         do word32(0x4cdf2100 + j * 68);
+        when count { each k < 4 { do word32(0x4e205800 + (j * 4 + k) * 33); } }
         each k < 4 { do word32(0x6e999410 + (j * 4 + k) * 33); }
     }
     do word32(0x710004e7);
@@ -2975,6 +3223,18 @@ armSumDot() = {
     each j < 4 { do word32(0x4eb48610 + j * 65569); }
     do word32(0x4eb28610); do word32(0x4eb38631);
     word32(0x4eb18618);
+}
+
+// At least 16 bytes remain in W6. Keep the final partial vector
+// untouched for the original scalar loop. V24 holds the four sums.
+armSumRest(dot:bool,count:bool) = {
+    rest = position();
+    do word32(0x3cc10500);
+    when count { do word32(0x4e205800); }
+    when dot { do word32(0x6e999418); }
+    when !dot { do word32(0x6e202800); do word32(0x6e606818); }
+    do word32(0x510040c6); do word32(0x710040df);
+    word32(0x54000002 + (((rest -% position()) >> 2) & 0x7ffff) * 32);
 }
 
 // V16..V23 each receive at most 128 pairs of bytes before widening.
@@ -3026,7 +3286,7 @@ armSumVectors(size, dot:bool) = {
         do word32(0x340000c7); do word32(0x4b0700c6);
         do word32(0x38401509); do word32(0x8b090063);
         do word32(0x710004e7); do word32(0x54ffffa1);
-        when dot { do armSumDot(); }
+        when dot { do armSumDot(false); }
         when !dot { do armSumPairs(); }
         do word32(0x710040df);
         when dot { do word32(0x540000c3); }
@@ -3035,12 +3295,7 @@ armSumVectors(size, dot:bool) = {
     }
     // Sum any remaining complete 16-byte vectors, then narrow the
     // iteration count to the final partial vector.
-    rest = position();
-    do word32(0x3cc10500);
-    when dot { do word32(0x6e999418); }
-    when !dot { do word32(0x6e202800); do word32(0x6e606818); }
-    do word32(0x510040c6); do word32(0x710040df);
-    do word32(0x54000002 + (((rest -% position()) >> 2) & 0x7ffff) * 32);
+    do armSumRest(dot,false);
     do word32(0x6eb03b10);
     do word32(0x9e660209); do word32(0x8b090063);
     when size > 64*Layout.MiB {
@@ -3271,6 +3526,7 @@ armPinShiftCount(frame) [i=0,slotNo=129] = {
     next i+1,operand(pos + 25);
 }
 armPinShiftCall(at,index) = {
+    do armStreamOwnerTail(at);
     following(at) != 99 or following(at + 5) != 115 => false;
     frame = operand(at + 5);
     count = armPinShiftCount(frame);
@@ -3344,6 +3600,12 @@ armPinChecked(at,index) = {
     op < 141 or op > 143 => false;
     end = following(at+10);
     end != 115 and end != 82 or end == 82 and operand(at+15) >= 256 => false;
+    // Leave a scaled slice index intact for a combined record read.
+    op == 143 and tag == 105 and end == 115 and at+180 < here()
+        and scanOp(at,4,103,operand(at+15)) and opcode(at+25) == 103
+        and operand(at+25) > 128 and opcode(at+35) == 45
+        and opcode(at+55) == 72
+        and (scanOp(at,19,103,index) or scanOp(at,24,103,index)) => false;
     value = operand(at+5);
     when tag == 105 {
         op == 143 and (value < 2 or (value & (value-1)) != 0) => false;

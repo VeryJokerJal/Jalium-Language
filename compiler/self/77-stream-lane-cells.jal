@@ -1,0 +1,171 @@
+// State shared by the four-lane tracer and scalar replacement. The
+// descriptor table is temporary. No live memory spans a compilation.
+module Lane {
+    index = Flow.work+64;
+    accumulator = index+4;
+    invalidLane = index+8;
+    nan = index+12;
+    fields = index+16;
+    count = index+20;
+    limit = index+24;
+    stores = index+28;
+    last = index+32;
+    ordered = index+36;
+    terms = Flow.outside+384;
+    // The 32 bytes at outside+256 keep the entry frame's folded calls.
+    inputs = Flow.outside+288;
+    empty = 0xffff_ffff;
+    bias = 0x4000_0000;
+    min = 0x2000_0000;
+    max = 0x6000_0000;
+    // 1 literal, 2 invariant, 3 cursor, 4 literal double. Other nodes
+    // have one or two inputs. 256+op is f64 and 512+op is word math.
+    low = 5;
+    high = 6;
+    join = 7;
+    absolute = 8;
+    negative = 9;
+    wordLoad = 10;
+    doubleLoad = 11;
+    from = 768;
+}
+// Scalar replacement of fixed f64 cells during loop tracing. A cell is
+// either invariant or written before its first read on the chosen path.
+// Never move a read through a loop-carried dependence, a cursor on the
+// same buffer, an automatic array or an unresolved parameter address.
+// Each descriptor stores its owner, byte address, double node and mode.
+module LaneCells {
+    first = Flow.outside;
+    stopAt = Flow.outside+256;
+    start = Flow.work+104;
+    end = Flow.work+108;
+    frame = Flow.work+112;
+    dirty = Flow.work+116;
+    // Borrow the final 32 nodes only for a trace that enters a helper.
+    slots = Flow.work+15360;
+}
+armStreamCellOwner(address) = {
+    each key < bufferCount() {
+        when stride(key) == 8 and !isList(key) and !automatic(key) {
+            delta = address-%bufferBase(key);
+            (delta&7) == 0 and delta>>3 < bufferSize(key) => key;
+        }
+    }
+    32;
+}
+// An earlier literal store is only a candidate. The entry code compares
+// both words with memory even if there were other stores or a branch.
+armStreamCellSeed(key,i) [p=mem[LaneCells.start:le32],n=0] = {
+    n == 64 or p < 30 or opcode(p-5) == 70 => 0;
+    scanOp(p-30,0,105,i) and opcode(p-25) == 105 and scanOp(p-20,0,112,key)
+        and scanOp(p-15,0,105,i) and opcode(p-10) == 105 and scanOp(p-5,0,112,key+256) =>
+        armStreamLaneLiteral(operand(p-25),operand(p-10));
+    scanOp(p-20,0,105,i) and opcode(p-15) == 105 and opcode(p-10) == 105
+        and scanOp(p-5,0,68,key) => armStreamLaneLiteral(operand(p-15),operand(p-10));
+    next p-5,n+1;
+}
+armStreamCellValue(key,address,replacement) = {
+    end = mem[LaneCells.end:le32];
+    findCell [p=LaneCells.first] = {
+        p == end or mem[p+4:le32] == address => p;
+        next p+16;
+    };
+    cell = findCell;
+    when cell == end {
+        cell >= LaneCells.stopAt => 0;
+        mem[LaneCells.end:le32] -> end+16;
+        mem[cell:le32] -> key;
+        mem[cell+4:le32] -> address;
+        mem[cell+12:le32] -> 0;
+        when replacement == 0 {
+            literal = armStreamCellSeed(key,(address-bufferBase(key))>>3);
+            value = {
+                literal != 0 => literal;
+                lo = flowNode(2,256+address,0,0,Lane.empty);
+                hi = flowNode(2,260+address,0,0,Lane.empty);
+                armStreamLaneCombine(lo,hi);
+            };
+            mem[cell+8:le32] -> value;
+            action = { literal != 0 => 2; 1; };
+            mem[cell+12:le32] -> action;
+            true => value;
+        }
+    }
+    replacement == 0 => mem[cell+8:le32];
+    mem[cell+12:le32] != 0 => 0;
+    mem[LaneCells.dirty:le32] -> 1;
+    mem[cell+8:le32] -> replacement;
+    replacement;
+}
+armStreamCellAccess(op,arg,top) = {
+    writeCell = op == 68;
+    width = { writeCell => 12; 4; };
+    top < Flow.stack+width => 0;
+    atCell = top-width;
+    positionNode = armStreamLaneWord(mem[atCell:le32]);
+    positionNode == 0 or mem[positionNode:le32] != 1 => 0;
+    pos = mem[positionNode+12:le32];
+    fromView = op == 111 or writeCell and arg == 544;
+    key = { fromView => armStreamCellOwner(pos); arg; };
+    key >= bufferCount() or stride(key) != 8 or automatic(key) or isList(key)
+        or !fromView and pos >= bufferSize(key) => 0;
+    address = { fromView => pos; bufferBase(key)+pos*8; };
+    value = {
+        writeCell => armStreamLaneCombine(mem[atCell+4:le32],mem[atCell+8:le32]);
+        0;
+    };
+    writeCell and value == 0 => 0;
+    current = armStreamCellValue(key,address,value);
+    current == 0 => 0;
+    writeCell => atCell;
+    op == 111 => { mem[atCell:le32] -> current+1+(arg>>8); top; }
+    mem[atCell:le32] -> current+1; mem[atCell+4:le32] -> current+2;
+    top+4;
+}
+armStreamCellSafe() = {
+    end = mem[LaneCells.end:le32];
+    end == LaneCells.first => true;
+    each i < mem[Lane.count:le32] {
+        key = mem[Lane.inputs+i*16:le32];
+        each j < (end-LaneCells.first)/16 {
+            mem[LaneCells.first+j*16:le32] == key => false;
+        }
+    }
+    // Replay only a wrapping reduction without other visible stores.
+    mem[LaneCells.dirty:le32] == 0 or mem[Lane.stores:le32] == 0
+        and mem[Lane.accumulator:le32] != 0 and mem[Lane.ordered:le32] == 0;
+}
+armStreamCellGuards(finish:bool) = {
+    each i < (mem[LaneCells.end:le32]-LaneCells.first)/16 {
+        cell = LaneCells.first+16*i;
+        guardAt = mem[cell+12:le32];
+        when !finish and guardAt == 2 {
+            value = mem[cell+8:le32];
+            do armAddress(6,mem[cell+4:le32]);
+            do word32(0x2940_04c0);
+            do armLiteral(2,mem[value+4:le32]);
+            do word32(0x4a02_0000);
+            do armLiteral(2,mem[value+8:le32]);
+            do word32(0x4a02_0021);
+            do word32(0x2a01_0006);
+            mem[cell+12:le32] -> position();
+            do word32(0);
+        }
+        when finish and guardAt > 1 { do image32(guardAt,0x3500_0006+(position()-guardAt)*8); }
+    }
+    0;
+}
+// Keep a private frame for one inlined call. Parameters are in reverse
+// stack order. Never borrow caller temporaries for uninitialized slots.
+armStreamCellCall(frame,top) = {
+    frame+5 >= here() or opcode(frame) != 70 or mem[Flow.cursor:le32] > LaneCells.slots => 0;
+    shape = operand(frame);
+    argc = (shape>>8)&255;
+    locals = shape&255;
+    shape >= 0x60000 or argc > 127 or locals > 127 or top < Flow.stack+4*argc => 0;
+    mem[Flow.ceiling:le32] -> LaneCells.slots;
+    each i < locals { mem[LaneCells.slots+4+4*i:le32] -> 0; }
+    each i < argc { mem[LaneCells.slots+516+4*i:le32] -> mem[top-4-4*i:le32]; }
+    mem[LaneCells.frame:le32] -> frame;
+    top-4*argc;
+}

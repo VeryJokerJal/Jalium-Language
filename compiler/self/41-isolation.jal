@@ -1,0 +1,543 @@
+// Exact real roots of small constant polynomials. On the open interval
+// (l,r), keep the coefficients of
+//
+//     Q(z) = (1+z)^d P((l+r*z)/(1+z)).
+//
+// Positive z covers this interval exactly once. Zero sign variations
+// exclude roots. One proves a single simple root. More variations are
+// only an upper bound and always require subdivision. A zero at a split
+// belongs to neither child, so it is emitted once, even at a tangency.
+//
+// Each signed coefficient has a sign word at p-4, then the usual
+// base-65536 length and magnitude at p. Child transforms only shift
+// and add integers. Capacity failures leave the original terms intact.
+//
+// Scratch offsets within the equation work area
+// 1024    slopes and intercepts, 1280 and 1344 coefficient arrays
+// 1408    real roots, 1440 multiplicities and pair data
+// 1472    exact division workspace, 1632 rational candidates
+// 2048    output tuples, 4096 limb temporaries, 8192 work stack
+eqIsoCopy(a,b) = {
+    n = mem[b:le32];
+    each i < n+2 { mem[a-4+4*i:le32] -> mem[b-4+4*i:le32]; }
+    0;
+}
+eqIsoAdd(a,b) = {
+    m = mem[a:le32]; n = mem[b:le32];
+    n == 0 => 0;
+    m == 0 => eqIsoCopy(a,b);
+    mem[a-4:le32] == mem[b-4:le32] => eqBigUpdate(a,b,false,0);
+    !eqBigLess(a,b) => eqBigUpdate(a,b,true,0);
+    // |b| > |a|. Form b-a in place and keep the sign of b.
+    borrow := 0;
+    each j < n {
+        i = 4+4*j;
+        right = { j < m => mem[a+i:le32]; 0; };
+        v = 65536+mem[b+i:le32]-right-borrow;
+        mem[a+i:le32] -> v&65535;
+        borrow -> 1-(v>>16);
+    }
+    mem[a-4:le32] -> mem[b-4:le32];
+    eqBigTrim(a,n);
+}
+// The low byte counts variations. The high byte is the first
+// nonzero sign after excluding a possible root at the lower end.
+eqIsoSigns(q,d) = {
+    changes := 0; prior := 0; first := 0;
+    each j < d+1 {
+        p = q+1024*j;
+        when mem[p:le32] != 0 {
+            sign = 1+mem[p-4:le32];
+            when prior != 0 and sign != prior { changes -> changes+1; }
+            when prior == 0 { first -> sign; }
+            prior -> sign;
+        }
+    }
+    changes+(first<<8);
+}
+// Upper child = Q(1+2z). Lower child uses the same Taylor shift
+// on the reversed polynomial. The initial pass only changes from
+// power basis to the interval (0,2^bound), without the factors of 2.
+eqIsoShift(q,d,right:bool,scale:bool) = {
+    each j in 1..d+1 {
+        each k < j {
+            i = j-k;
+            a = { right => q+1024*(d-i); q+1024*i; };
+            b = { right => a+1024; a-1024; };
+            do eqIsoAdd(a,b);
+        }
+    }
+    when scale {
+        each j in 1..d+1 {
+            a = { right => q+1024*j; q+1024*(d-j); };
+            do eqBigShift(a,a,j,0);
+        }
+    }
+    0;
+}
+eqIsoMid(q,d) = {
+    t = Formula.scratch+4100;
+    mem[t:le32] -> 0;
+    each i < d+1 { do eqIsoAdd(t,q+i*1024); }
+    mem[t:le32] == 0 => 0;
+    mem[t-4:le32]+1;
+}
+// Divide polynomials over Q, using the high cells of the dividend to hold
+// the quotient. The low m cells are the exact remainder.
+eqIsoDivide(a,n,b,m) = {
+    lead = mem[b+4*m:le32];
+    each i < n-m+1 {
+        h = a+4*(n-i);
+        q = eqReduced(mem[h:le32],'/',lead);
+        q == 255 => false;
+        mem[h:le32] -> q;
+        when q != 0 {
+            each j < m {
+                at = h-4*(m-j);
+                term = eqReduced(q,'*',mem[b+4*j:le32]);
+                value = eqReduced(mem[at:le32],'-',term);
+                value == 255 => false;
+                mem[at:le32] -> value;
+            }
+        }
+    }
+    true;
+}
+// Look for a simple fraction in the open cell. The upper
+// convergents p/q of v / 2^shift have a positive Euclidean
+// remainder r = p*2^shift - q*v. They lie inside precisely when
+// r < q. This is only a candidate. Always prove it by division.
+eqIsoCandidate(v:NumQuad,e,sign) = {
+    e >= 4096 or e <= 3968 => 255;
+    shift = 4096-e;
+    den = nLeft(nSmall(1),shift);
+    frac = nValue(nDivide(v,den,true));
+    find [x=den,y=frac,prior=nSmall(0),last=nSmall(1),upper=true] = {
+        nZero(y) => 255;
+        prod = eqMul(nValue(nDivide(x,y,false)),last);
+        prod.status != 0 => 255;
+        q = nAdd(nValue(prod),prior);
+        nLess(q,last) or nLength(q) > 50 => 255;
+        r = nValue(nDivide(x,y,true));
+        upper and nLess(r,q) and !nZero(r) => {
+            mag = eqMul(v,q);
+            mag.status != 0 => 255;
+            total = nAdd(nValue(mag),r);
+            nLess(total,r) => 255;
+            eqFraction(nRight(total,shift),q,sign);
+        }
+        next y,r,last,q,!upper;
+    };
+    find;
+}
+eqIsoRepeated(poly,d,count,v:NumQuad,e,sign) = {
+    root = eqIsoCandidate(v,e,sign);
+    root == 255 => false;
+    a = Formula.scratch+1472; b = a+64;
+    each i < d+1 { mem[a+4*i:le32] -> mem[poly+4*i:le32]; }
+    mem[b:le32] -> eqNegative(root);
+    mem[b+4:le32] -> 128;
+    each i < count {
+        at = a+4*i;
+        !eqIsoDivide(at,d-i,b,1) or mem[at:le32] != 0 => false;
+    }
+    true;
+}
+// Save an exactly representable dyadic or a point strictly inside a
+// final half-ulp cell. Compare the floating encodings in numeric order.
+eqIsoSave(n,v:NumQuad,e,sign,exact:bool) = {
+    value = nValue(nPack(nNormalize(v,e+60,sign),576));
+    p = Formula.scratch+1408;
+    witness = Formula.scratch+1632;
+    at [i=n] = {
+        i == 0 => 0;
+        other = mem[p+4*i-4:le32];
+        u = eqNumber(other);
+        before = {
+            u.b>>31 != value.b>>31 => u.b < value.b;
+            sign == 0 => nLess(value,u);
+            nLess(u,value);
+        };
+        !before => i;
+        mem[p+4*i:le32] -> other;
+        when mem[Formula.scratch+1444:le32] != 0 {
+            mem[witness+4*i:le32] -> mem[witness+4*i-4:le32];
+        }
+        next i-1;
+    };
+    mem[p+4*at:le32] -> eqConstant(value);
+    when mem[Formula.scratch+1444:le32] != 0 {
+        w = {
+            !exact => eqIsoCandidate(nRight(v,1),e+1,sign);
+            e <= 3968 or e+nLength(v) > 4224 => 255;
+            e >= 4096 => eqFraction(nLeft(v,e-4096),nSmall(1),sign);
+            eqFraction(v,nLeft(nSmall(1),4096-e),sign);
+        };
+        mem[witness+4*at:le32] -> w;
+    }
+    n+1;
+}
+// In a cell [v,v+1] * 2^(e-4096), a nonzero v with 54 bits
+// puts all interior points on one side of a rounding midpoint.
+// A root on any boundary was rounded at the split, ties to even.
+// The work stack retains a sibling only when both halves need work.
+eqIsoWalk(poly,head,d,initial,sign,used) [q=head,e=initial,v=nSmall(0),n=used,marks=eqIsoSigns(head,d),fuel=2048] = {
+    pitch = 32+1024*(d+1);
+    count = marks&255;
+    count == 0 => {
+        q == head => n;
+        back = q-pitch;
+        old = NumQuad(mem[back-28:le32],mem[back-24:le32],mem[back-20:le32],mem[back-16:le32]);
+        next back,mem[back-12:le32],old,n,mem[back-8:le32],fuel;
+    }
+    bits0 = nLength(v);
+    fuel == 0 or n >= d or bits0 >= 104 or e < 3700 => 255;
+    // At most d additions and d shift bits lie on a path through a
+    // subdivision. Leave two additional digits before every pass.
+    each i < d+1 { mem[q+1024*i:le32] > 252 => 255; }
+    lower = nLeft(v,1);
+    middle = nAdd(lower,nSmall(1));
+    count == 1 => {
+        bits0 >= 54 => {
+            more = eqIsoSave(n,middle,e-1,sign,false);
+            next q,e,v,more,0,fuel-1;
+        }
+        mid = eqIsoMid(q,d);
+        mid == 0 => {
+            more = eqIsoSave(n,middle,e-1,sign,true);
+            next q,e,v,more,0,fuel-1;
+        }
+        upper = mid == marks>>8;
+        do eqIsoShift(q,d,upper,true);
+        upper => next q,e-1,middle,n,marks,fuel-1;
+        next q,e-1,lower,n,marks,fuel-1;
+    }
+    // A proved multiplicity matching the variation bound accounts
+    // for every root in this interval. No tolerance is involved.
+    repeated = Formula.scratch+1440;
+    bits0 == 54 and eqIsoRepeated(poly,d,count,v,e,sign) => {
+        mem[repeated:le32] -> mem[repeated:le32]+count-1;
+        more = eqIsoSave(n,middle,e-1,sign,false);
+        next q,e,v,more,0,fuel-1;
+    }
+    q >= head+d*pitch => 255;
+    right = q+pitch;
+    end = right+1024*(d+1);
+    when end > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> end; }
+    each i < d+1 { do eqIsoCopy(right+i*1024,q+i*1024); }
+    do eqIsoShift(q,d,false,true);
+    do eqIsoShift(right,d,true,true);
+    // A root at the midpoint has exactly as many factors there
+    // as Q(1+2z) has successive low zero coefficients.
+    when mem[right:le32] == 0 {
+        first [j=1] = { j == d or mem[right+1024*j:le32] != 0 => j; next j+1; };
+        mem[repeated:le32] -> mem[repeated:le32]+first-1;
+    }
+    total = { mem[right:le32] == 0 => eqIsoSave(n,middle,e-1,sign,true); n; };
+    low = eqIsoSigns(q,d);
+    high = eqIsoSigns(right,d);
+    (high&255) == 0 => next q,e-1,lower,total,low,fuel-1;
+    (low&255) == 0 => {
+        each i < d+1 { do eqIsoCopy(q+i*1024,right+i*1024); }
+        next q,e-1,middle,total,high,fuel-1;
+    }
+    do eqSaveWide(q-28,lower);
+    mem[q-12:le32] -> e-1;
+    mem[q-8:le32] -> low;
+    next right,e-1,middle,total,high,fuel-1;
+}
+// Clear denominators without first rounding the coefficients. Each
+// numerator and denominator has at most 128 bits, so even their full
+// product uses at most 72 digits. A common power-of-two bound B with
+// |a_i/a_d| < (B/2)^(d-i) puts every root strictly inside (-B,B).
+eqIsoInit(poly,d,q,sign) = {
+    a = Formula.scratch+4100;
+    b = a+1024;
+    t = b+1024;
+    each i < d+1 {
+        c = mem[poly+4*i:le32];
+        out = q+1024*i;
+        mem[out-4:le32] -> eqSign(c)^((i&1)&sign);
+        do eqBigPart(out,c,0);
+        when c != 0 {
+            each j < d+1 {
+                other = mem[poly+4*j:le32];
+                when i != j and other != 0 {
+                    do eqBigPart(b,other,1);
+                    when mem[b:le32] != 1 or mem[b+4:le32] != 1 {
+                        do eqBigMul(a,out,b);
+                        do eqBigShift(out,a,0,0);
+                    }
+                }
+            }
+        }
+    }
+    lead = eqBigBits(q+1024*d);
+    bound := 1;
+    each i < d {
+        len = eqBigBits(q+1024*i);
+        when len != 0 and len+1 >= lead {
+            k = 1+(len+d-i-lead)/(d-i);
+            when k > bound { bound -> k; }
+        }
+    }
+    each i in 1..d+1 {
+        bucketAt = q+1024*i;
+        do eqBigShift(t,bucketAt,i*bound,0);
+        do eqBigShift(bucketAt,t,0,0);
+    }
+    do eqIsoShift(q,d,false,false);
+    4096+bound;
+}
+eqIsoRoots(poly,d) = {
+    head = Formula.scratch+8196;
+    end = head+1024*(d+1);
+    when end > mem[Formula.base+16:le32] { mem[Formula.base+16:le32] -> end; }
+    mem[Formula.scratch+1408:le32] -> 0;
+    mem[Formula.scratch+1632:le32] -> 0;
+    zeros = nFlag(mem[poly:le32] == 0);
+    low [j=0] = { j == d or mem[poly+4*j:le32] != 0 => j; next j+1; };
+    mem[Formula.scratch+1440:le32] -> low-zeros;
+    a = eqIsoInit(poly,d,head,0);
+    positives = eqIsoWalk(poly,head,d,a,0,zeros);
+    positives == 255 => 255;
+    b = eqIsoInit(poly,d,head,1);
+    eqIsoWalk(poly,head,d,b,1,positives);
+}
+
+eqIsoDegree(p,d) = {
+    d == 0 or mem[p+4*d:le32] != 0 => d;
+    next p,d-1;
+}
+// If P and its derivative have a common factor, P/gcd(P,P') has
+// the same distinct roots and no repeated roots. Overflow is a reason
+// to keep the original numerical path, never to drop a remainder.
+eqIsoDistinct(poly,d) = {
+    a = Formula.scratch+1472; b = a+64;
+    each i < d+1 {
+        c = mem[poly+4*i:le32];
+        mem[a+4*i:le32] -> c;
+        when i != 0 {
+            v = eqReduced(c,'*',eqInteger(i,1,0));
+            v == 255 => 255;
+            mem[b+4*i-4:le32] -> v;
+        }
+    }
+    reduce [x=a,y=b,n=d,m=d-1] = {
+        m == 0 => 255;
+        !eqIsoDivide(x,n,y,m) => 255;
+        degree = eqIsoDegree(x,m-1);
+        degree == 0 and mem[x:le32] == 0 => {
+            !eqIsoDivide(poly,d,y,m) => 255;
+            each j < m { mem[poly+4*j:le32] != 0 => 255; }
+            each j < d-m+1 { mem[poly+4*j:le32] -> mem[poly+4*(j+m):le32]; }
+            d-m;
+        }
+        next y,x,m,degree;
+    };
+    reduce;
+}
+// Multiply the polynomial in place by m*x+b in descending order.
+eqIsoLinear(poly,d,m,b) = {
+    high = eqReduced(mem[poly+4*d:le32],'*',m);
+    high == 255 => false;
+    mem[poly+4*d+4:le32] -> high;
+    each i < d {
+        at = poly+4*(d-i);
+        a = eqReduced(mem[at-4:le32],'*',m);
+        c = eqReduced(mem[at:le32],'*',b);
+        value = eqAddRatio(a,c);
+        value == 255 => false;
+        mem[at:le32] -> value;
+    }
+    low = eqReduced(mem[poly:le32],'*',b);
+    low == 255 => false;
+    mem[poly:le32] -> low;
+    true;
+}
+// Horner composition P(slope*t+offset). Combine cancellations as
+// early as possible. For example x(x-A)(x-A-1) at x=t+A needs only
+// O(A^2) numerators here, even when A^3 is out of range.
+eqIsoCompose(dst,poly,d,slope,offset) = {
+    mem[dst:le32] -> mem[poly+4*d:le32];
+    each i < d {
+        !eqIsoLinear(dst,i,slope,offset) => false;
+        value = eqAddRatio(mem[dst:le32],mem[poly+4*(d-i-1):le32]);
+        value == 255 => false;
+        mem[dst:le32] -> value;
+    }
+    true;
+}
+// After elimination every variable is an affine function of one free
+// coordinate. Substitute these forms exactly into the nonlinear row.
+eqIsoExpand(poly,n,row,d) = {
+    temp = Formula.scratch+1344;
+    each i < d+1 { mem[poly+4*i:le32] -> 0; }
+    first = mem[Formula.rows+4*row:le32];
+    last = mem[Formula.rows+4*row+4:le32];
+    single := n;
+    each i in first..last {
+        t = eqSlot(i);
+        each j < n {
+            when eqExp(t,j) != 0 {
+                when single != n and single != j { single -> n+1; }
+                when single == n { single -> j; }
+            }
+        }
+    }
+    single < n => {
+        at = Formula.scratch+1024+8*single;
+        m = mem[at:le32]; b = mem[at+4:le32];
+        each i < d+1 { mem[temp+4*i:le32] -> 0; }
+        each i in first..last {
+            t = eqSlot(i);
+            mem[temp+4*mem[t+248:le32]:le32] -> mem[t:le32];
+        }
+        m == 128 and b == 0 => {
+            each i < d+1 { mem[poly+4*i:le32] -> mem[temp+4*i:le32]; }
+            true;
+        }
+        eqIsoCompose(poly,temp,d,m,b);
+    }
+    each i in first..last {
+        t = eqSlot(i);
+        c = mem[t:le32];
+        when c != 0 {
+            mem[Formula.base+4:le32]+8192 > Formula.buckets => false;
+            mem[temp:le32] -> c;
+            degree := 0;
+            each j < n {
+                at = Formula.scratch+1024+8*j;
+                each k < eqExp(t,j) {
+                    !eqIsoLinear(temp,degree,mem[at:le32],mem[at+4:le32]) => false;
+                    degree -> degree+1;
+                }
+            }
+            each j < degree+1 {
+                value = eqAddRatio(mem[poly+4*j:le32],mem[temp+4*j:le32]);
+                value == 255 => false;
+                mem[poly+4*j:le32] -> value;
+            }
+        }
+    }
+    true;
+}
+// Work in the destination coordinate. Rounding the free variable
+// before applying a nearly cancelling offset would lose solutions.
+eqIsoRebase(dst,poly,d,m,b) = {
+    m == 128 and b == 0 => {
+        each i < d+1 { mem[dst+4*i:le32] -> mem[poly+4*i:le32]; }
+        true;
+    }
+    slope = eqReduced(128,'/',m);
+    offset = eqReduced(eqNegative(b),'/',m);
+    slope == 255 or offset == 255 => false;
+    eqIsoCompose(dst,poly,d,slope,offset);
+}
+// The real axes are now isolated. If exactly two non-real roots
+// remain, try to remove every real factor by *exact* division. A
+// proposed rational from a cell must divide with zero remainder.
+// The final quadratic supplies the conjugate pair in this coordinate.
+eqIsoPair(poly,d,n) = {
+    a = Formula.scratch+1472;
+    b = a+64;
+    work = b+48;
+    each j < d+1 { mem[a+4*j:le32] -> mem[poly+4*j:le32]; }
+    m := d;
+    each i < n {
+        w = mem[Formula.scratch+1632+4*i:le32];
+        w == 255 => false;
+        mem[b:le32] -> eqNegative(w);
+        mem[b+4:le32] -> 128;
+        before = m;
+        remain [k=m] = {
+            k == 2 => k;
+            each j < k+1 { mem[work+4*j:le32] -> mem[a+4*j:le32]; }
+            !eqIsoDivide(work,k,b,1) or mem[work:le32] != 0 => k;
+            each j < k { mem[a+4*j:le32] -> mem[work+4*j+4:le32]; }
+            next k-1;
+        };
+        remain == before => false;
+        m -> remain;
+    }
+    m != 2 => false;
+    pair = eqRationalRoots(mem[a+8:le32],mem[a+4:le32],mem[a:le32],true,true);
+    pair.kind != 2 or pair.second == 0 => false;
+    mem[Formula.scratch+1448:le32] -> pair.first;
+    mem[Formula.scratch+1452:le32] -> pair.second;
+    true;
+}
+// Low nibble = distinct reals. Bit 4 = one conjugate pair.
+eqIsoFinish(poly,d,complex) = {
+    count = eqIsoRoots(poly,d);
+    count == 255 => 255;
+    total = count+mem[Formula.scratch+1440:le32];
+    complex == 0 or total == d => count;
+    total+2 == d and eqIsoPair(poly,d,count) => count+16;
+    255;
+}
+// Return the number of distinct solutions, 75 for indistinguishable
+// tuples, 81 for an identity, or 255 to retain the general solver.
+eqIsoTable(n,row,degree,complex) = {
+    poly = Formula.scratch+1280;
+    temp = Formula.scratch+1344;
+    out = Formula.scratch+2048;
+    !eqIsoExpand(poly,n,row,degree) => 255;
+    d = eqIsoDegree(poly,degree);
+    d == 0 => { mem[poly:le32] == 0 => 81; 0; };
+    first = mem[Formula.rows+4*row:le32];
+    last = mem[Formula.rows+4*row+4:le32];
+    binomial = n == 1 and last == first+2 and mem[poly:le32] != 0;
+    mem[Formula.scratch+1444:le32] -> complex;
+    size := 255;
+    each i < n {
+        p = Formula.scratch+1024+8*i;
+        m = mem[p:le32]; b = mem[p+4:le32];
+        when m == 0 {
+            each j < d { mem[out+8*(n*j+i):le32] -> b; }
+        }
+        when m != 0 {
+            // Rebase, two passes of subdivision, the Euclidean
+            // sequence and up to eight trial divisions share this space.
+            mem[Formula.base+4:le32]+65536 > Formula.buckets => 255;
+            !eqIsoRebase(temp,poly,d,m,b) => 255;
+            count = eqIsoFinish(temp,d,complex);
+            roots = {
+                count != 255 => count;
+                reduced = eqIsoDistinct(temp,d);
+                reduced == 255 => 255;
+                eqIsoFinish(temp,reduced,complex);
+            };
+            roots == 255 or size != 255 and size != roots => 255;
+            roots == 0 => 0;
+            size -> roots;
+            // Sort on the free variable. Negative slopes reverse order.
+            reverse = eqSign(m) != 0 or binomial and roots == 2;
+            real = roots&15;
+            each j < real {
+                k = { reverse => real-j-1; j; };
+                mem[out+8*(n*j+i):le32] -> mem[Formula.scratch+1408+4*k:le32];
+            }
+            when roots >= 16 {
+                dest = out+8*(n*real+i);
+                x = mem[Formula.scratch+1448:le32];
+                y = mem[Formula.scratch+1452:le32];
+                imag = { reverse => eqNegative(y); y; };
+                mem[dest:le32] -> x;
+                mem[dest+4:le32] -> imag;
+                mem[dest+8*n:le32] -> x;
+                mem[dest+8*n+4:le32] -> eqNegative(imag);
+            }
+        }
+    }
+    size == 255 => 255;
+    each i in 1..(size&15) {
+        distinct := false;
+        each j < n {
+            at = out+8*(n*i+j);
+            when !nEqual(eqNumber(mem[at:le32]),eqNumber(mem[at-8*n:le32])) { distinct -> true; }
+        }
+        !distinct => 75;
+    }
+    (size&15)+2*(size>>4);
+}

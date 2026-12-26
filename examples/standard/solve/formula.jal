@@ -1,0 +1,693 @@
+// Arithmetic expressions -> sparse polynomial rows for Paths and Polynomial.
+// The parser owns one bounded scratch area. Reuse it between problems.
+use Std.Convert as Literal;
+use Std.Memory;
+use Std.Math as Exact;
+
+// Two global buffers are available beside the CLI and numerical solvers.
+// The first 3*4097+258 slots hold the expression stack, accumulator
+// and scratch key. The remaining slots preserve the final terms and
+// one denominator per equation until the system is classified.
+// The word arena stores exponents, parser state and one length per slot.
+buffer termText[(4*4097+258+128)*1536];
+buffer arena[(3*4097+258)*65 + 4097+128 + 2*64 + 2*8192 + 3 + 2*256]:u32;
+
+// Declare the CLI buffers here too, before the first function. This
+// also lets the seed compiler read these two files as a single stream.
+// First 1152 bytes hold one decimal field, the rest hold a complete formula.
+buffer text[1152+65536];
+buffer coeff[4097]:f64;
+buffer offsets[129]:u32;
+buffer inputPowers[262144]:u32;
+buffer starts[32768]:f64;
+buffer answers[32768]:f64;
+buffer work[33920]:f64;
+buffer summary[2]:u32;
+
+module Formula {
+    // Two operands, room for the pending operators, then the accumulator.
+    _scratch = 2*4097+257;
+    _limit = _scratch+4097;
+    _terms = _limit+1;
+    _bases = _terms+4097;
+    _begin = (_limit+1)*64;
+    _finish = _begin+64;
+    _slots = _finish+64;
+    _stamp = _slots+8192;
+    _epoch = _stamp+8192;
+    _cursor = _epoch+1;
+    _remaining = _cursor+1;
+    _depth = 256;
+    _ops = _remaining+1;
+    _left = _ops+_depth;
+
+    record Problem(variables,rows,contradiction:bool,linear:bool,rank);
+    _digit(c) noalloc = c >= '0' and c <= '9';
+    _letter(c) noalloc = c == '_' or c >= 'A' and c <= 'Z' or c >= 'a' and c <= 'z';
+    _end(src:[u8],start)? noalloc [i=start] = {
+        i == src.size or !_letter(src[i]) and !_digit(src[i]) => {
+            i == start or _digit(src[start]) => fail 65;
+            i;
+        }
+        next i+1;
+    }
+    _lookup(src:[u8],start,end,n) noalloc = {
+        each j < n {
+            src[start..end] == src[arena[_begin+j]..arena[_finish+j]] => j;
+        }
+        n;
+    }
+    // Establish a fixed column stride even if a variable first occurs
+    // on the right of the last equation.
+    _names(src:[u8])? noalloc [i=0,n=0] = {
+        i == src.size => { n == 0 => fail 65; n; }
+        src[i] != '?' => next i+1,n;
+        end = _end(src,i+1)?;
+        _lookup(src,i+1,end,n) != n => next end,n;
+        n == 64 => fail 75;
+        arena[_begin+n] -> i+1; arena[_finish+n] -> end;
+        next end,n+1;
+    }
+    writeName(src:[u8],j) noalloc = {
+        write from src[arena[_begin+j]..arena[_finish+j]];
+        0;
+    }
+
+    _peek(src:[u8]) noalloc [p=arena[_cursor]] = {
+        p == src.size => { arena[_cursor] -> p; 256; }
+        ch = src[p];
+        ch == 9 or ch == ' ' => next p+1;
+        arena[_cursor] -> p;
+        ch;
+    }
+    _digits(src:[u8],start) noalloc [p=start] = {
+        p == src.size or !_digit(src[p]) => p;
+        next p+1;
+    }
+    // Each operand starts with one nonzero common denominator. Only the
+    // following slots are monomials. Empty numerators represent zero.
+    // The language borrows Decimal parameters and cannot put managed
+    // handles into a global scalar buffer. Keep their canonical spelling
+    // between reductions, so every operator releases its temporaries.
+    _width = 1536;
+    _length = _left+_depth;
+    _get(i)? = {
+        p = i*_width;
+        Literal.parseDecimal(termText[p..p+arena[_length+i]])?;
+    }
+    _set(i,x:Decimal)? noalloc = {
+        p = i*_width;
+        n = Literal.formatDecimalInto(edit termText[p..p+_width],x)?;
+        arena[_length+i] -> n;
+        0;
+    }
+    _unit(i) noalloc = {
+        termText[i*_width] -> '1';
+        arena[_length+i] -> 1;
+        0;
+    }
+    _zero(i) noalloc = arena[_length+i] == 1 and termText[i*_width] == '0';
+    _one(i) noalloc = arena[_length+i] == 1 and termText[i*_width] == '1';
+    _move(to,from) noalloc = {
+        count = arena[_length+from];
+        p = from*_width;
+        copy termText[p..p+count] into termText[to*_width];
+        arena[_length+to] -> count;
+        0;
+    }
+    _mul(to,a,b)? = {
+        _zero(a) => _move(to,a);
+        _zero(b) => _move(to,b);
+        _one(a) => _move(to,b);
+        _one(b) => _move(to,a);
+        size = arena[_length+a]*arena[_length+b];
+        size > arena[_remaining] => fail 75;
+        arena[_remaining] -> arena[_remaining]-size;
+        x = _get(a)?;
+        y = _get(b)?;
+        z = x*y;
+        _set(to,z)?;
+    }
+    _negate(t)? = {
+        x = _get(t)?;
+        z = -x;
+        _set(t,z)?;
+    }
+    _add(to,a,b)? = {
+        x = _get(a)?;
+        y = _get(b)?;
+        z = x+y;
+        _set(to,z)?;
+    }
+    // Every numerator in an equation has the same denominator. Drop
+    // it and move the decimal point for the whole row together when
+    // the resulting integers all fit exactly in a binary64. Rounding
+    // each coefficient separately can split an exact multiple root.
+    _integerScale(first,last) noalloc = {
+        places := 0;
+        whole := 0;
+        each t in first..last {
+            p = t*_width;
+            start = { termText[p] == '-' => p+1; p; };
+            end = p+arena[_length+t];
+            dot [i=start] = { i == end or termText[i] == '.' => i; next i+1; };
+            when dot-start > whole { whole -> dot-start; }
+            when dot < end and end-dot-1 > places { places -> end-dot-1; }
+        }
+        places+whole > 15 => _width;
+        places;
+    }
+    _integerValue(t,places) noalloc = {
+        p = t*_width;
+        negative = termText[p] == '-';
+        start = { negative => p+1; p; };
+        end = p+arena[_length+t];
+        x := 0.0;
+        pad := places;
+        each j in start..end {
+            c = termText[j];
+            when c == '.' { pad -> places-(end-j-1); }
+            when c != '.' { x -> x*10.0+f64.cast(c-'0'); }
+        }
+        each i < pad { x -> x*10.0; }
+        negative => 0.0-x;
+        x;
+    }
+    _float(i,d,scale)? = {
+        scale != _width => _integerValue(i,scale);
+        c = _get(i)?;
+        x = {
+            _one(d) => Literal.decimalToF64(c)?;
+            divisor = _get(d)?;
+            ratio = Exact.divide(c,divisor,40)?;
+            Literal.decimalToF64(ratio)?;
+        };
+        x == 0.0 or !f64.isFinite(x) => fail 75;
+        x;
+    }
+    _number(src:[u8],slot)? = {
+        start = arena[_cursor];
+        p := _digits(src,start);
+        when p < src.size and src[p] == '.' { after = _digits(src,p+1); p -> after; }
+        when p < src.size and (src[p] == 'E' or src[p] == 'e') {
+            p -> p+1;
+            when p < src.size and (src[p] == '-' or src[p] == '+') { p -> p+1; }
+            after = _digits(src,p);
+            // An exponent longer than this bound cannot normalize a
+            // nonzero input token into a single slot.
+            exp := 0;
+            each i in p..after {
+                exp -> exp*10+src[i]-'0';
+                exp > _width+1152 => fail 75;
+            }
+            p -> after;
+        }
+        p-start > 1152 => fail 75;
+        x = Literal.parseDecimal(src[start..p])?;
+        do _set(slot,x)?;
+        arena[_cursor] -> p;
+        0;
+    }
+    _atom(n,t,j)? noalloc = {
+        t+1 >= _scratch => fail 75;
+        do _unit(t);
+        do _unit(t+1);
+        each k < n { arena[(t+1)*n+k] -> 0; }
+        when j < n { arena[(t+1)*n+j] -> 1; }
+        t+2;
+    }
+    _constant(n,t) noalloc = {
+        each j < n { arena[t*n+j] != 0 => false; }
+        true;
+    }
+    _copy(n,to,from) noalloc = {
+        do _move(to,from);
+        each k < n { arena[to*n+k] -> arena[from*n+k]; }
+        0;
+    }
+
+    // Hash only locates candidates. Compare every exponent before adding.
+    // Bound work on expanding products and on chains of hash collisions.
+    // b supplies the other monomial or just the other denominator.
+    _insert(n,used,a,b,product:bool,negate:bool)? = {
+        h := 0;
+        each j < n {
+            e := arena[a*n+j];
+            when product { e -> e+arena[b*n+j]; }
+            e > 4096 => fail 75;
+            arena[_limit*n+j] -> e;
+            h -> h*%16777619 +% e;
+        }
+        when b != _limit { do _mul(_limit,a,b)?; }
+        when b == _limit { do _move(_limit,a); }
+        when negate { do _negate(_limit)?; }
+        found [bucket=(h^(h>>16))&8191] = {
+            arena[_remaining] < n => fail 75;
+            arena[_remaining] -> arena[_remaining]-n;
+            arena[_stamp+bucket] != arena[_epoch] => {
+                used == _limit => fail 75;
+                arena[_stamp+bucket] -> arena[_epoch];
+                arena[_slots+bucket] -> used;
+                do _copy(n,used,_limit);
+                used+1;
+            }
+            t = arena[_slots+bucket];
+            same := true;
+            each j < n {
+                when arena[t*n+j] != arena[_limit*n+j] { same -> false; }
+            }
+            !same => next (bucket+1)&8191;
+            do _add(t,t,_limit)?;
+            used;
+        };
+        found;
+    }
+    _same(a,b) noalloc = {
+        x = a*_width;
+        y = b*_width;
+        termText[x..x+arena[_length+a]] == termText[y..y+arena[_length+b]];
+    }
+    // Operands can be identical for a square. Accumulate all numerator
+    // products before writing the destination. Constant division swaps
+    // the right numerator and denominator. No recurring decimal is
+    // rounded until all terms in the equation have been collected.
+    _combine(n,op,a,b,c,d)? = {
+        op == '/' => {
+            d != c+2 or !_constant(n,c+1) => fail 65;
+            b == a+1 => b;
+            when !_one(c) {
+                each i in a+1..b { do _mul(i,i,c)?; }
+            }
+            do _mul(a,a,c+1)?;
+            b;
+        }
+        op != '*' and d == c+1 => b;
+        op == '*' and (b == a+1 or d == c+1) => { do _unit(a); a+1; }
+        when arena[_epoch] == 0xffffffff {
+            each k < 8192 { arena[_stamp+k] -> 0; }
+            arena[_epoch] -> 0;
+        }
+        arena[_epoch] -> arena[_epoch]+1;
+        used := _scratch;
+        matched = op != '*' and _same(a,c);
+        when op == '*' {
+            each i in a+1..b {
+                each j in c+1..d {
+                    k = _insert(n,used,i,j,true,false)?;
+                    used -> k;
+                }
+            }
+        }
+        when op != '*' {
+            leftScale = { matched => _limit; c; };
+            rightScale = { matched => _limit; a; };
+            each i in a+1..b {
+                k = _insert(n,used,i,leftScale,false,false)?;
+                used -> k;
+            }
+            each j in c+1..d {
+                k = _insert(n,used,j,rightScale,false,op == '-')?;
+                used -> k;
+            }
+        }
+        when !matched { do _mul(a,a,c)?; }
+        dest := a+1;
+        each i in _scratch..used {
+            when !_zero(i) {
+                dest == _scratch => fail 75;
+                do _copy(n,dest,i);
+                dest -> dest+1;
+            }
+        }
+        when dest == a+1 { do _unit(a); }
+        dest;
+    }
+
+    _power(n,a,b,k)? = {
+        k > 4096 => fail 75;
+        k == 0 => _atom(n,a,n)?;
+        k == 1 or b == a+1 => b;
+        // Keep the base intact below a temporary for binary powering.
+        high [bit=1] = { bit > k/2 => bit; next bit*2; };
+        end = _atom(n,b,n)?;
+        stopAt [bit=high,limit=end] = {
+            bit == 0 => limit;
+            square = _combine(n,'*',b,limit,b,limit)?;
+            (k&bit) == 0 => next bit/2,square;
+            next bit/2,_combine(n,'*',b,square,a,b)?;
+        };
+        each i in b..stopAt { do _copy(n,a+i-b,i); }
+        a+stopAt-b;
+    }
+    _sign(src:[u8]) noalloc [minus=false] = {
+        c = _peek(src);
+        c != '+' and c != '-' => minus;
+        arena[_cursor] -> arena[_cursor]+1;
+        next minus != (c == '-');
+    }
+    // Apply a leading sign after the power. -?x^2 and (-?x)^2 differ.
+    _postfix(src:[u8],n,start,atom,negative:bool)? = {
+        top = {
+            _peek(src) != '^' => atom;
+            arena[_cursor] -> arena[_cursor]+1;
+            !_digit(_peek(src)) => fail 65;
+            begin = arena[_cursor];
+            end = _digits(src,begin);
+            k = Literal.parseU32(src[begin..end])?;
+            arena[_cursor] -> end;
+            _power(n,start,atom,k)?;
+        };
+        when negative {
+            each i in start+1..top { do _negate(i)?; }
+        }
+        top;
+    }
+    _level(op) noalloc = {
+        op == '+' or op == '-' => 1;
+        op == '*' or op == '/' => 2;
+        0;
+    }
+    // Binary operators remember where the left operand begins.
+    // Parenthesis markers remember the sign of the enclosed expression.
+    // A fixed stack also bounds malformed input independently of host stack size.
+    _expression(src:[u8],n,start)? [lo=start,hi=start,sp=0,operand=true] = {
+        operand => {
+            negative = _sign(src);
+            ch = _peek(src);
+            pos = arena[_cursor];
+            ch == '(' => {
+                sp == _depth => fail 75;
+                arena[_cursor] -> pos+1;
+                marker = { negative => '!'; '('; };
+                arena[_ops+sp] -> marker;
+                next lo,hi,sp+1,true;
+            }
+            atom = {
+                ch == '?' => {
+                    end = _end(src,pos+1)?;
+                    j = _lookup(src,pos+1,end,n);
+                    arena[_cursor] -> end;
+                    _atom(n,lo,j)?;
+                }
+                _digit(ch) or ch == '.' => {
+                    after = _atom(n,lo,n)?;
+                    do _number(src,lo+1)?;
+                    _zero(lo+1) => lo+1;
+                    after;
+                }
+                fail 65;
+            };
+            next lo,_postfix(src,n,lo,atom,negative)?,sp,false;
+        }
+        c = _peek(src);
+        implicit = c == '?' or c == '(';
+        op = { implicit => '*'; c; };
+        level = _level(op);
+        prior = { sp == 0 => 0; arena[_ops+sp-1]; };
+        _level(prior) != 0 and _level(prior) >= level => {
+            left = arena[_left+sp-1];
+            next left,_combine(n,prior,left,lo,lo,hi)?,sp-1,false;
+        }
+        level != 0 => {
+            sp == _depth => fail 75;
+            when !implicit { arena[_cursor] -> arena[_cursor]+1; }
+            arena[_ops+sp] -> op;
+            arena[_left+sp] -> lo;
+            next hi,hi,sp+1,true;
+        }
+        c == ')' and sp != 0 => {
+            arena[_cursor] -> arena[_cursor]+1;
+            next lo,_postfix(src,n,lo,hi,prior == '!')?,sp-1,false;
+        }
+        sp != 0 => fail 65;
+        hi;
+    }
+
+    // The parser has finished before elimination. Reuse the operand
+    // slots for at most 128 rows of 64 coefficients and one constant.
+    // arena[0..128] maps logical rows to physical offsets, and
+    // arena[128..192] records pivot rows plus one, or zero for a free
+    // variable. No matrix element holds a managed reference.
+    _prior = _scratch;
+    _temp = _prior+1;
+    _other = _temp+1;
+    _answer = _other+1;
+    _clear(i) noalloc = {
+        termText[i*_width] -> '0';
+        arena[_length+i] -> 1;
+        0;
+    }
+    _column(n,t,powers:[u32]) noalloc = {
+        pos := n;
+        each j < n {
+            e = powers[t*n+j];
+            when e != 0 {
+                e != 1 or pos != n => n+1;
+                pos -> j;
+            }
+        }
+        pos;
+    }
+    // Fraction-free Gauss-Jordan step. Each quotient is a minor of
+    // the original matrix of finite decimals. The previous pivot
+    // divides exactly, even with row swaps and skipped columns.
+    _update(dst,pivot,factor,src)? = {
+        unchanged = _zero(factor) or _zero(src);
+        unchanged and (_zero(dst) or _same(pivot,_prior)) => 0;
+        do _mul(_temp,pivot,dst)?;
+        when !unchanged {
+            do _mul(_other,factor,src)?;
+            do _negate(_other)?;
+            do _add(_temp,_temp,_other)?;
+        }
+        _one(_prior) or _zero(_temp) => _move(dst,_temp);
+        cost = arena[_length+_temp]*arena[_length+_prior];
+        cost > arena[_remaining] => fail 75;
+        arena[_remaining] -> arena[_remaining]-cost;
+        a = _get(_temp)?;
+        d = _get(_prior)?;
+        value = Exact.divideExact(a,d)?;
+        _set(dst,value)?;
+    }
+    _reduceAtPivot(n,m,rank,col)? = {
+        pivot = arena[rank]+col;
+        each i < m {
+            when i != rank {
+                rowBase = arena[i];
+                factor = rowBase+col;
+                each j < n+1 {
+                    when j != col { do _update(rowBase+j,pivot,factor,arena[rank]+j)?; }
+                }
+                do _clear(factor);
+            }
+        }
+        do _move(_prior,pivot);
+        arena[128+col] -> rank+1;
+        0;
+    }
+    _saveAnswer(slot,x:Decimal)? = {
+        // Match the supported range of the numerical solvers. The
+        // converted value is never used to compute or format the answer.
+        check = Literal.decimalToF64(x)?;
+        do _set(slot,x)?;
+        !f64.isFinite(check) or check == 0.0 and !_zero(slot) => fail 75;
+        0;
+    }
+    _terminating(slot,b:Decimal,a:Decimal)? = {
+        q = Exact.divideExact(b,a)?;
+        _saveAnswer(slot,q)?;
+    }
+    _linear(slot,lead,value)? = {
+        _zero(value) => _clear(slot);
+        a = _get(lead)?;
+        constant = _get(value)?;
+        b = -constant;
+        status = _terminating(slot,b,a) catch code => code;
+        status == 0 => 0;
+        status != 76 => fail status;
+        // Non-terminating quotient. Round only the final division.
+        q = Exact.divide(b,a,15)?;
+        _saveAnswer(slot,q)?;
+    }
+    _linearSystem(n,m,rows:[u32],powers:[u32])? = {
+        each j < n { arena[128+j] -> 0; }
+        each i < m {
+            rowBase = i*(n+1);
+            arena[i] -> rowBase;
+            each j < n+1 { do _clear(rowBase+j); }
+            each t in rows[i]..rows[i+1] {
+                col = _column(n,t,powers);
+                do _move(rowBase+col,_terms+t);
+            }
+        }
+        do _unit(_prior);
+        rank := 0;
+        each col < n {
+            pick [i=rank] = {
+                i == m or !_zero(arena[i]+col) => i;
+                next i+1;
+            };
+            when pick < m {
+                tmp = arena[pick];
+                arena[pick] -> arena[rank];
+                arena[rank] -> tmp;
+                do _reduceAtPivot(n,m,rank,col)?;
+                rank -> rank+1;
+            }
+        }
+        each i in rank..m {
+            !_zero(arena[i]+n) => Problem(n,m,true,true,rank);
+        }
+        // Compute fixed coordinates before writing any output, even
+        // if other variables remain free. A missing answer length
+        // selects the symbolic expression for a dependent coordinate.
+        each j < n {
+            pivotRow = arena[128+j];
+            when pivotRow != 0 {
+                rowBase = arena[pivotRow-1];
+                fixed := true;
+                each col < n {
+                    when col != j and !_zero(rowBase+col) { fixed -> false; }
+                }
+                arena[_length+_answer+j] -> 0;
+                when fixed { do _linear(_answer+j,rowBase+j,rowBase+n)?; }
+            }
+        }
+        Problem(n,m,false,true,rank);
+    }
+    _writeValue(slot)? noalloc = {
+        p = slot*_width;
+        end = p+arena[_length+slot];
+        start = { termText[p] == '-' => p+1; p; };
+        // Preserve exact integer digits. Use scientific notation for
+        // small magnitudes as in the numerical formatter.
+        start+8 >= end or termText[start] != '0' => {
+            write from termText[p..end];
+            0;
+        }
+        first [i=start+2] = { termText[i] != '0' => i; next i+1; };
+        first <= start+7 => { write from termText[p..end]; 0; }
+        when start != p { write '-'; }
+        write termText[first];
+        when first+1 < end { write '.'; write from termText[first+1..end]; }
+        write "e-";
+        size = Literal.formatInto(edit termText[0..8],first-start-1)?;
+        write from termText[0..size];
+        0;
+    }
+
+    _negative(t) noalloc = termText[t*_width] == '-';
+    _magnitude(t,variable:bool) noalloc = {
+        p = t*_width;
+        start = { _negative(t) => p+1; p; };
+        end = p+arena[_length+t];
+        variable and end == start+1 and termText[start] == '1' => 0;
+        write from termText[start..end];
+        0;
+    }
+    // Keep free coordinates symbolic. One common denominator avoids
+    // rounding the coefficients of an entire family of solutions.
+    _affine(src:[u8],n,j) noalloc = {
+        rowBase = arena[arena[128+j]-1];
+        d = rowBase+j;
+        neg = _negative(d);
+        divide = !_one(d) and !(neg and arena[_length+d] == 2 and termText[d*_width+1] == '1');
+        when divide { write '('; }
+        started := false;
+        each k < n+1 {
+            col = { k == 0 => n; k-1; };
+            t = rowBase+col;
+            when col != j and !_zero(t) {
+                negative = neg == _negative(t);
+                when started and negative { write " - "; }
+                when started and !negative { write " + "; }
+                when !started and negative { write '-'; }
+                do _magnitude(t,col != n);
+                when col != n {
+                    write '?';
+                    do writeName(src,col);
+                }
+                started -> true;
+            }
+        }
+        when !started { write '0'; }
+        when divide { write ")/"; do _magnitude(d,false); }
+        0;
+    }
+    writeLinear(src:[u8],n,rank)? noalloc = {
+        emitted := 0;
+        each j < n {
+            when arena[128+j] != 0 {
+                when emitted != 0 { write ", "; }
+                do writeName(src,j);
+                write " = ";
+                fixed = arena[_length+_answer+j] != 0;
+                when fixed { do _writeValue(_answer+j)?; }
+                when !fixed { do _affine(src,n,j); }
+                emitted -> emitted+1;
+            }
+        }
+        write 10;
+        when rank < n {
+            write "free ";
+            emitted -> 0;
+            each j < n {
+                when arena[128+j] == 0 {
+                    when emitted != 0 { write ", "; }
+                    write '?';
+                    do writeName(src,j);
+                    emitted -> emitted+1;
+                }
+            }
+            write 10;
+        }
+        0;
+    }
+
+    _break(c) noalloc = c == 10 or c == 13 or c == ';';
+    parse(src:[u8],edit rows:[u32],edit values:[f64],edit powers:[u32])? = {
+        n = _names(src)?;
+        rows.size == 0 => fail 75;
+        arena[_cursor] -> 0;
+        arena[_remaining] -> 67108864;
+        rows[0] -> 0;
+        result [m=0,used=0,empty=false,linear=true] = {
+            ch = _peek(src);
+            ch == 256 => Problem(n,m,empty,linear,0);
+            _break(ch) => { arena[_cursor] -> arena[_cursor]+1; next m,used,empty,linear; }
+            left = _expression(src,n,0)?;
+            _peek(src) != '=' => fail 65;
+            arena[_cursor] -> arena[_cursor]+1;
+            right = _expression(src,n,left)?;
+            end = _peek(src);
+            end != 256 and !_break(end) => fail 65;
+            count = _combine(n,'-',0,left,left,right)?-1;
+            // Ignore an identity. A nonzero constant makes the whole
+            // system inconsistent, but still validate the remaining input.
+            count == 0 => next m,used,empty,linear;
+            count == 1 and _constant(n,1) => next m,used,true,linear;
+            m >= 128 or m+1 >= rows.size or used+count > 4097 or n > 1 and used+count > 4096
+                or used+count > values.size or (used+count)*n > powers.size => fail 75;
+            do _move(_bases+m,0);
+            simple := linear;
+            each i < count {
+                t = used+i;
+                do _move(_terms+t,i+1);
+                each j < n { powers[t*n+j] -> arena[(i+1)*n+j]; }
+                when simple and _column(n,t,powers) > n { simple -> false; }
+            }
+            rows[m+1] -> used+count;
+            next m+1,used+count,empty,simple;
+        };
+        result.contradiction or result.rows == 0 => result;
+        result.linear => _linearSystem(n,result.rows,rows,powers)?;
+        result.rows != n => fail 65;
+        each i < n {
+            scale = _integerScale(_terms+rows[i],_terms+rows[i+1]);
+            each t in rows[i]..rows[i+1] {
+                values[t] -> _float(_terms+t,_bases+i,scale)?;
+            }
+        }
+        result;
+    }
+}

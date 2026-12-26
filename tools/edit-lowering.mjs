@@ -48,8 +48,8 @@ for(let pc=10;pc<code.length;pc+=5) {
 // These helpers share word arithmetic, but the seed uses a different
 // scratch layout and clobbers named J0 registers. The seed shares frame
 // storage between non-overlapping helpers in the newer planners.
-const memoryPass=/^(?:memory(?:Reference|Word|Owner|Expression|Loop|Uses|Start|Closed|Move|Fuse)|fuseMemoryLoops|histogram(?:Edge|Plan|Area|UpdatePlan)|(?:arm|x)Histogram\w*|armStream\w*)$/
-const existing=/^accessLimit$|^fixedEndRange$|^joinRecordReads$|^walk(Sum|Accumulate|Loop|Series|Plan)$|^residue(Prefix|Operand|Count|Guard|Series)$|^armDiv(Words|Test|Const)$|^scan(DigitWindow|Op|End|Nine|Pairs|Final|Parse|Width|Widths|Bias|Format|Leaf|CountVectors|Count|Loop|PairSlots|RangeVectors|Ranges|Equal|Return|Fold|Clear)$|^pairAdd|^roleArm|^roleRegister$|^roleWord$|^treeSum|^fp[A-Z]|^wideInt[A-Z]|^finite[A-Z]|^armSplatByte$|^adjacent[A-Z]|^(eachOutput|eachOutputSimple|selectStatus|fixedArgs|armProductArg|armProductSum|checkedLeaf|extentClosed|extentLimit|inputHead|seriesTriangle|polynomialSeries|fixedSeries|checkedSeries|affineLoop|affineSeries|affineFixed|affineArm|affineX|affineInputs)$|^(chain|armChain|flow|armFlow|xFlow|armPin|xPin|armSum)|^(foldedCall|fullyFolded|editPrimitive|editPrimitiveEnd|armDeadReceiver|following|armOpBits|integerOverflow|armLawPlan|armLawReg|regOperation|inlineOperator|checkedOperator|wordOperator|simpleOperator|nativeGuard|developmentGuards|fix|nativeUpdate|nativeModify|comparison|armLogic)$/
+const memoryPass=/^(?:bitRange\w*|memory(?:Align|Reference|Word|Owner|Expression|Loop|Uses|Start|Closed|Move|Fuse|Init\w*|View\w*)|fuseMemoryLoops|histogram(?:Edge|Plan|Area|UpdatePlan)|(?:arm|x)Histogram\w*|armStream\w*|armPinLocals)$/
+const existing=/^accessLimit$|^fixedEndRange$|^joinRecordReads$|^walk(Sum|Accumulate|Loop|Series|Plan)$|^residue(Prefix|Operand|Count|Guard|Series)$|^armDiv(Words|Test|Const)$|^scan(DigitWindow|Op|End|Nine|Pairs|Final|Parse|Width|Widths|Bias|Format|Leaf|CountVectors|Count|Loop|PairSlots|RangeVectors|Ranges|Equal|Return|Fold|Clear)$|^pairAdd|^roleArm|^roleRegister$|^roleWord$|^treeSum|^fp[A-Z]|^wideInt[A-Z]|^finite[A-Z]|^armSplatByte$|^adjacent[A-Z]|^(eachOutput|eachOutputSimple|selectStatus|fixedArgs|armProductArg|armProductSum|checkedLeaf|extentClosed|extentLimit|inputHead|seriesTriangle|polynomialSeries|fixedSeries|checkedSeries|affineLoop|affineSeries|affineFixed|affineArm|affineX|affineInputs)$|^(chain|armChain|flow|armFlow|xFlow|armPin|xPin|armSum)|^(foldedCall|fullyFolded|editPrimitive|editPrimitiveEnd|armDeadReceiver|following|armOpBits|integerOverflow|armLawPlan|armLawReg|regOperation|inlineOperator|checkedOperator|wordOperator|simpleOperator|nativeGuard|developmentGuards|fix|nativeUpdate|nativeModify|comparison|armLogic|armPinField)$/
 const selected=name=>existing.test(name)||memoryPass.test(name)
 const adapters={
   // J0 has a smaller instruction arena, no directory or C ABI mode,
@@ -60,10 +60,10 @@ const adapters={
   // The front end uses relative JIR offsets. Both emitters return the
   // instruction address preceding the append. R is the J0 instruction cursor.
   isDarwin:"'416@109= '416@100=| '416@115=|",bufferCount:"'496@",automatic:"&automatic",
-  frameEnd:"'X &frame_end 'x",
+  frameEnd:"'X &frame_end 'x",isRelease:"'492@0=0=",
   windowHandler:"'468",
   armSpill:"&arm_spill '0",destination:"'A &destination",
-  armPackArgs:"'Y &arm_pack_args '0",uleb:"&uleb '0",sleb:"&sleb '0",
+  armPackArgs:"'Y &arm_pack_args '0",armDepth:"'460@",uleb:"&uleb '0",sleb:"&sleb '0",
   emit:"'\\ &emit 'r5-",simple:"&simple 'r5-",seriesSeek:"'R0",remember:"&view_temp '0",
   // Only the native planner is translated to J0. The Wasm path is
   // used while proving scalar substitutions in the self-hosted compiler.
@@ -75,7 +75,7 @@ const adapters={
   read32:"'@",armBranch:"'ZA, 'z &arm_branch '0",armFalse:"&arm_false",
   registerSlot:"&register_slot",xParam:"&x_param",xTimes:"&x_times '0",xSmallImm:"&x_small_imm '0",
   armFailureReturn:"&arm_failure_return '0",xFailureReturn:"'\\A &x_failure_return '0",
-  armReturn:"'A &arm_return '0",armEntryReg:"&arm_entry_reg",armStepBits:"'8604: &arm_step_bits '0",
+  armReturn:"'A &arm_return '0",armEntryReg:"&arm_entry_reg",armPlaced:"&arm_placed",armStepBits:"'8604: &arm_step_bits '0",
   armShiftBits:"'AZ '8604: &arm_shift_bits '0",
   entry:"'4194305@",here:"'r",labelBase:"'65536",position:"'p",seek:"'?P",
   byte8:"&byte8 '0",word16:"&word16 '0",word32:"&word32 '0",image32:"'\\:0",combine:"&combine '0",
@@ -272,13 +272,23 @@ for(const [name,{pc,count,slots,body}] of helpers){
       guard(body[j-1][2],"'1\\[,")
       open.push(goal-5)
       otherwise.set(goal-5,"'0][")
+    }else if(op===90&&otherwise.has(goal-5)&&open.at(-1)===goal-5&&
+             !ends.has(goal-5)&&goal>=at+10&&goal<=at+5*160){
+      // More tests may enter the same else arm. Nest each test inside
+      // the first, with its own 1 on the false path. Close them after
+      // the true arm's zero, before the single shared else test.
+      // Never jump through an earlier closing bracket at goal-5.
+      guards.set(at,"'1\\[,")
+      otherwise.set(goal-5,otherwise.get(goal-5).replace("][","]]["))
     }else if(op===90&&body[j-1]?.[1]===90&&body[j-1][2]>goal&&fits(goal-5)){
       // The next predicate falls through to this edge's destination.
       // If this predicate is false, retain a 1 so the next test also
       // falls through. Otherwise replace it with the computed operand.
       // End the skip *before* that test so its own skip can be nested.
       guard(goal-5,"'1\\[,")
-    }else if(op===90&&fits(goal))guard(goal,"'[")
+    // An unconditional forward branch can use the same bounded
+    // scan. Supply the false value explicitly to leave the stack intact.
+    }else if(fits(goal))guard(goal,op===90?"'[":"'0[")
     // An unstructured jump to a one-digit answer followed by RET
     // need not reserve another JAS label. Use this helper's own
     // epilogue so pinned locals are restored on the taken edge.

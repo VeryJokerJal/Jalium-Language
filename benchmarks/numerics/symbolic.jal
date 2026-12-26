@@ -1,0 +1,121 @@
+// The equations themselves are the input language. The seed and number
+// of repetitions arrive only after the application has started.
+buffer request[9];
+// @array buffer data[1048624]:u32;
+// @array fill() = {
+// @array     state:=0x9e3779b9;
+// @array     each i<data.size {
+// @array         state->state^(state<<13);
+// @array         state->state^(state>>17);
+// @array         state->state^(state<<5);
+// @array         data[i]->state;
+// @array     }
+// @array     0;
+// @array }
+
+affine(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        v = f64.cast(j&65535)/131072.0;
+        ?x + 4 = v;
+        // @coordinates print bits(x); print bits(x,1);
+        hash -> hash+%(bits(x)^bits(x,1));
+    }
+    hash;
+}
+square(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        v = 0.125+f64.cast(j&65535)/131072.0;
+        each ?x^2 = v {
+            // @coordinates print bits(x); print bits(x,1);
+            hash -> hash+%(bits(x)^bits(x,1));
+        }
+    }
+    hash;
+}
+quadratic(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        r = 0.125+f64.cast(j&65535)/131072.0;
+        b = -3.0-r; c = 3.0*r;
+        each ?x^2+b*?x+c = 0 {
+            // @coordinates print bits(x); print bits(x,1);
+            hash -> hash+%(bits(x)^bits(x,1));
+        }
+    }
+    hash;
+}
+lines(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        p = 1.0+f64.cast(j&65535)/131072.0;
+        d = f64.cast((j*%251)&65535)/131072.0;
+        solve { ?x+?y = p; ?x-?y = d; }
+        // @coordinates print bits(x); print bits(x,1); print bits(y); print bits(y,1);
+        hash -> hash+%(bits(x)^bits(x,1))+%(bits(y)^bits(y,1));
+    }
+    hash;
+}
+sumProduct(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        r = 0.125+f64.cast(j&65535)/131072.0;
+        s = 3.0+r; p = 3.0*r;
+        each { ?x+?y=s; ?x?y=p; } {
+            // @coordinates print bits(x); print bits(x,1); print bits(y); print bits(y,1);
+            hash -> hash+%(bits(x)^bits(x,1))+%(bits(y)^bits(y,1));
+        }
+    }
+    hash;
+}
+triangle(seed,n)? noalloc = {
+    hash := seed;
+    each i<n {
+        raw = (seed+%i)*%2654435769;
+        j = raw^(raw>>16);
+        a = 0.25+f64.cast(j&65535)/131072.0;
+        b = 0.25+f64.cast((j*%251)&65535)/131072.0;
+        c = 0.25+f64.cast((j*%73)&65535)/131072.0;
+        solve {
+            ?x+?y = a;
+            ?y+?z = b;
+            ?z+?x = c;
+        }
+        // @coordinates print bits(x); print bits(x,1); print bits(y); print bits(y,1); print bits(z); print bits(z,1);
+        hash -> hash+%(bits(x)^bits(x,1))+%(bits(y)^bits(y,1))+%(bits(z)^bits(z,1));
+    }
+    hash;
+}
+main [ready=false] = {
+    !ready => {
+        // @array do fill();
+        write 1; next true;
+    }
+    size = read into request[0..9];
+    size == 0 => 0;
+    size != 9 => 65;
+    op = request[0]; seed = request[1:le32]; n = request[5:le32];
+    op < 1 or op > 6 or n == 0 => 65;
+    // @array n>data.size => 65;
+    answer = {
+        op == 1 => affine(seed,n)?;
+        op == 2 => square(seed,n)?;
+        op == 3 => quadratic(seed,n)?;
+        op == 4 => lines(seed,n)?;
+        op == 5 => sumProduct(seed,n)?;
+        triangle(seed,n)?;
+    };
+    print answer;
+    next true;
+}

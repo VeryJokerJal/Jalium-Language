@@ -1,0 +1,107 @@
+// Sum ranks indexed by ((numerator / divisors[i]) -% 1) >> 1.
+// The bitmap may be inverted and the prefix counts can live either in
+// a second owner or in a disjoint region of the same fixed array.
+// Keep one scalar iteration to commit all visible loop temporaries.
+armStreamRankBase(p,index,sum) = armStreamScalar(p,index) and (opcode(p) == 105
+    or operand(p) != sum and (operand(p) < index-1 or operand(p) > 128));
+armStreamRankBits(at,index,first,last) = {
+    sum = operand(last);
+    index < 3 or index > 124 or sum == 0 or sum >= index-1 or last-first < 155 or last-first > 185
+        or !armStreamRankBase(first,index,sum) or !scanOp(first,1,103,index)
+        or opcode(first+10) != 111 or !memoryOwner(first+10) or !scanOp(first,3,47,0)
+        or !scanOp(first,4,105,1) or !scanOp(first,5,45,0) or !scanOp(first,6,105,1)
+        or !scanOp(first,7,6,0) or !scanOp(first,8,115,index+1) => false;
+    row = first+45;
+    base = !scanOp(row,0,103,index+1);
+    base and (!armStreamRankBase(row,index,sum) or !scanOp(row,4,43,0)) => false;
+    bit = { base => row+5; row; };
+    c = { base => row+25; row+15; };
+    !scanOp(bit,0,103,index+1) or !scanOp(bit,1,105,5) or !scanOp(bit,2,6,0)
+        or !scanOp(c,0,115,index+2) or !scanOp(c,1,103,index+2)
+        or opcode(c+10) != 111 or !memoryOwner(c+10)
+        or !scanOp(c,3,105,0xffff_ffff) => false;
+    invert = scanOp(c,4,94,0);
+    mask = { invert => c+25; c+15; };
+    !scanOp(mask,0,105,0xffff_ffff) or !scanOp(mask,1,103,index+1)
+        or !scanOp(mask,2,105,0xffff_ffff) or !scanOp(mask,3,94,0)
+        or !scanOp(mask,4,105,31) or !scanOp(mask,5,38,0) or !scanOp(mask,6,6,0)
+        or !scanOp(mask,7,38,0) or !scanOp(mask,8,115,index+3)
+        or !scanOp(mask,9,103,sum) or !scanOp(mask,10,103,index+2)
+        or opcode(last-25) != 111 or !memoryOwner(last-25)
+        or !scanOp(last-20,0,43,0) or !scanOp(last-15,0,103,index+3)
+        or !scanOp(last-10,0,149,13) or !scanOp(last-5,0,43,0) => false;
+    offset = {
+        last == mask+80 => 0;
+        last == mask+90 and opcode(mask+55) == 105 and scanOp(mask,12,43,0) => operand(mask+55);
+        0xffff_ffff;
+    };
+    words = operand(c+10);
+    counts = operand(last-25);
+    offset >= bufferSize(counts) => false;
+    maxRank = bufferSize(counts)-offset;
+    cap = { bufferSize(words) < maxRank => bufferSize(words); maxRank; };
+    // cap << 6 fits in a word. This excludes zero quotients, including
+    // ARM's result for division by zero, from every successful group.
+    cap == 0 or cap >= 67108864 => false;
+    each j in 1..(last+15-at)/5 { mem[labelBase()+4+at+j*5] == 1 => false; }
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do word32(0x7100_14bf);
+    short = position(); do word32(0);
+    denomKey = operand(first+10);
+    do armCompareLimit(4,bufferSize(denomKey));
+    outside = position(); do word32(0);
+    do armStreamPointer(7,denomKey);
+    do armAddress(8,bufferBase(words));
+    do armAddress(9,bufferBase(counts)+offset*4);
+    when base { do armStreamValue(row,1); }
+    do armLiteral(10,cap);
+    badBase := 0;
+    when base {
+        do word32(0x6b0a_003f);
+        jump = position(); badBase -> jump; do word32(0);
+        do word32(0x4b01_014a);
+        do word32(0x8b01_0908); do word32(0x8b01_0929);
+    }
+    do word32(0x531a_654a); do word32(0x1e27_0143);
+    do armStreamValue(first,6);
+    do armLocal(103,sum,0); do word32(0x1e27_0002);
+    do word32(0x5100_04a5);
+    batch = position();
+    do word32(0x2940_04e0); do word32(0x2941_0ce2);
+    do word32(0x1e26_006a);
+    each j < 4 { do word32(0x1ac0_08c0+j*65537); }
+    each j < 4 { do word32(0x5100_0400+j*33); }
+    do word32(0x6b0a_001f);
+    each j in 1..4 { do word32(0x7a4a_3002+j*32); }
+    bad = position(); do word32(0);
+    each j < 4 {
+        do word32(0x5306_7c04+j*32);
+        do word32(0xb864_590a);
+        do word32(0x2a60_07e0+j*65537);
+        when invert { do word32(0x2a2a_03ea); }
+        // A left shift by ~bit discards exactly the bits above bit&31.
+        do word32(0x1ac0_214a+j*65536);
+        do word32(0xb864_5920+j);
+        do word32(0x4e04_1d40+j*524288);
+    }
+    do word32(0x0b01_0000); do word32(0x0b03_0042); do word32(0x0b02_0000);
+    do word32(0x1e27_0001); do word32(0x4e20_5800);
+    do word32(0x6e20_2800); do word32(0x4ea1_8442); do word32(0x6e60_6802);
+    do word32(0x9100_40e7);
+    do armStreamNext(batch,4);
+    // An invalid group has not touched the accumulator. Replay all
+    // four items in scalar order, preserving the original first trap.
+    do image32(bad,0x5400_0002+(position()-bad)*8);
+    do word32(0x4eb1_b842); do word32(0x1e26_0040);
+    do armLocal(115,sum,0);
+    do armLocal(103,index-1,4); do word32(0x4b05_0083); do word32(0x5100_0463);
+    do armLocal(115,index,3);
+    when base { do image32(badBase,0x5400_0002+(position()-badBase)*8); }
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do setLabel(at,position());
+    true;
+}

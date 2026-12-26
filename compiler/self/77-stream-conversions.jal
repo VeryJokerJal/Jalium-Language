@@ -1,0 +1,80 @@
+// A single cast of the same logical index between two fixed arrays.
+// Checked casts have an extra status word consumed by the trap (72).
+armStreamConvertShape(first,last,index) = {
+    !scanOp(first,1,103,index) or opcode(first+15) != 149 => false;
+    tag = operand(first+15);
+    op = tag & 255;
+    width = { tag >= 256 => 8; 4; };
+    src = opcode(first+10);
+    dst = opcode(last);
+    tag > 272 or operand(first+10) == operand(last) => false;
+    last == first+20 => dst == 68 and (op == 8 and src == 111 or op == 9 and src == 75)
+        and armStreamFixed(first+10,4) and armStreamFixed(last,width);
+    src == 75 and scanOp(first,4,72,0) and (op == 15 and dst == 112 or op == 16 and dst == 68)
+        and armStreamFixed(first+10,width) and armStreamFixed(last,4);
+}
+// Exclusive bounds for truncation toward zero. Below INT32_MIN the
+// next smaller float is already invalid. Doubles can still be valid
+// between -2147483649 and INT32_MIN, as can unsigned inputs in (-1,0).
+armStreamConvertBounds(wide:bool,signed:bool) = {
+    !wide => {
+        low = { signed => 0xcf00_0001; 0xbf80_0000; };
+        high = { signed => 0x4f00_0000; 0x4f80_0000; };
+        do armLiteral(6,low); do word32(0x4e04_0cd4);
+        do armLiteral(6,high); word32(0x4e04_0cd5);
+    }
+    lo = { signed => 0x0020_0000; 0; };
+    hi = { signed => 0xc1e0_0000; 0xbff0_0000; };
+    top = { signed => 0x41e0_0000; 0x41f0_0000; };
+    do armLiteral(6,lo); do word32(0x1e27_00d4);
+    do armLiteral(6,hi); do word32(0x4e0c_1cd4); do word32(0x4e08_0694);
+    do word32(0x1e27_03f5);
+    do armLiteral(6,top); do word32(0x4e0c_1cd5); word32(0x4e08_06b5);
+}
+armStreamConvertBatch(first,last,step) = {
+    op = operand(first+15) & 255;
+    wide = step == 8;
+    toWord = op >= 15;
+    signed = op == 9 or op == 16;
+    sign = { signed => 0; 0x2000_0000; };
+    precision = { wide => 0x0040_0000; 0; };
+    readShift = { wide and toWord => 3; 2; };
+    writeShift = { wide and !toWord => 3; 2; };
+    do armAddress(7,bufferBase(operand(first+10)));
+    do word32(0x8b03_00e7+readShift*1024);
+    do armAddress(10,bufferBase(operand(last)));
+    do word32(0x8b03_014a+writeShift*1024);
+    when toWord { do armStreamConvertBounds(wide,signed); }
+    batch = position();
+    when wide and !toWord {
+        do word32(0x4cdf_a0e0);
+        each i < 2 {
+            do word32(0x0f20_a404+sign+i*34);
+            do word32(0x4f20_a405+sign+i*34);
+        }
+    }
+    when !wide or toWord { do armStreamLoad(7,0,false); }
+    !toWord => {
+        source = { wide => 128; 0; };
+        each j < 4 { do word32(0x4e21_d810+sign+precision+source+j*33); }
+        do word32(0x4c9f_2150);
+        armStreamNext(batch,step);
+    }
+    // FMIN/FMAX propagate NaNs. Reduce all four registers before
+    // writing anything. On failure replay this group in source order.
+    do word32(0x4ea1_f404+precision); do word32(0x4ea3_f445+precision);
+    do word32(0x4e21_f406+precision); do word32(0x4e23_f447+precision);
+    do word32(0x4ea5_f484+precision); do word32(0x4e27_f4c6+precision);
+    do word32(0x6eb4_e484+precision); do word32(0x6ea6_e6a6+precision);
+    do word32(0x4e26_1c84); do word32(0x6eb1_a884);
+    do word32(0x1e26_0081);
+    failAt = position(); do word32(0);
+    each k < 4 { do word32(0x4ea1_b810+sign+precision+k*33); }
+    when wide {
+        do word32(0x4e91_1a10); do word32(0x4e93_1a51);
+        do word32(0x4c9f_a150);
+    }
+    when !wide { do word32(0x4c9f_2150); }
+    do armStreamNext(batch,step);
+    image32(failAt,0x3400_0001+(position()-failAt)*8);
+}

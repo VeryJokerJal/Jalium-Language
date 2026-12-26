@@ -1272,16 +1272,27 @@ armPinWinWrite(index,bound,at,exit) = {
     0;
 }
 armPinWindow(at,cur) = {
-    mem[8484:le32] >= 9 or mem[8705] != 0 or mem[8700:le32] != 4 or at + 50 >= here() or opcode(at+5) != 103
-        or !scanOp(at,2,60,0) or opcode(at+15) != 90 => false;
+    mem[8484:le32] >= 9 or mem[8705] != 0 or mem[8700:le32] != 4 or at + 50 >= here()
+        or opcode(at+15) != 90 => false;
+    opcode(at+5) == 105 => { do armStreamBitRows(at,cur); false; }
+    opcode(at+5) != 103 => false;
+    !scanOp(at,2,60,0) => { do armStreamBitmap(at,cur); false; }
     arm = isArm();
     !arm and mem[8484:le32] != 0 => false;
     end = operand(at+5);
     exit = operand(at+15) & 0x7fff_ffff;
+    arm and (armStreamLookup(at,cur,exit) or armStreamPages(at,cur,exit)) => false;
+    // Give short, contiguous floating maps the eight-wide path below.
+    arm and armStreamOwnerWindow(at,cur,exit) != 0 => false;
+    arm and exit > at+760 and armStreamLanes(at,cur,exit) => false;
     end == cur or cur == 0 or cur > 128 or end == 0 or end > 134
         or exit < at+50 or exit > here() or exit > at+760
         or !scanOp(exit-10,0,65,256+cur) or opcode(exit-5) != 74
         or (operand(exit-5) & 0x7fff_ffff) != at => false;
+    arm and armStreamRecurrence(at,cur,exit) => false;
+    arm and armStreamHorner(at,cur,exit) => false;
+    armStreamSpecial(at,cur,exit,arm) => false;
+    arm and armStreamLanes(at,cur,exit) => false;
     // Either cache a full straight-line body or the prefix that
     // branches directly to the induction update on a false guard.
     // The unconsumed suffix still owns its labels and original back edge.

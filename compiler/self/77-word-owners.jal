@@ -1,0 +1,636 @@
+// Fast path for the verified Memory accessors. The register ABI
+// already puts the owner, index, and (for put) the word in W11..W13.
+// Leave failure, status and cleanup handling with the original callee.
+armStreamOwnerAccess(at,frame) = {
+    !isRelease() or !isArm() or cAbiMode() or directory() != 0
+        or mem[OwnerCode.arena:le32] >= 32 or frame < 10 or mem[labelBase()+4+frame] < 2 => 0;
+    store = frame == mem[OwnerCode.put:le32];
+    !store and frame != mem[OwnerCode.get:le32] => 0;
+    key = { store => 13; 12; };
+    index = key-1;
+    do armAddress(0,bufferBase(mem[OwnerCode.arena:le32]));
+    do word32(0x7140_041f+key*32);
+    header = position(); do word32(0);
+    do word32(0x8b00_0805+key*65536);
+    do word32(0xb940_0ca6);
+    do word32(0xb940_04a7);
+    do word32(0x6b06_001f+index*32);
+    invalid = position(); do word32(0);
+    do word32(0x0b00_00e7+index*65536);
+    do word32(0x1100_08e7);
+    do word32(0x7141_00ff);
+    beyond = position(); do word32(0);
+    more := 0;
+    when store {
+        do word32(0xb940_0808);
+        do word32(0x7101_011f);
+        site = position(); do word32(0);
+        more -> site;
+        do word32(0x7100_21bf);
+        do word32(0x7a40_0904);
+        do word32(0x5400_00c0);
+        do word32(0x5100_0508);
+        do word32(0xb900_0808);
+        do word32(0x9143_fc09);
+        do word32(0x913c_0129);
+        do word32(0xb828_792c);
+        do word32(0xb827_780b);
+        do word32(0x2a0b_03e3);
+    }
+    when !store { do word32(0xb867_7803); }
+    do word32(0x5280_0004);
+    do word32(0x1400_0002);
+    do image32(header,0x5400_0008+(position()-header)*8);
+    do image32(invalid,0x5400_0002+(position()-invalid)*8);
+    do image32(beyond,0x5400_0002+(position()-beyond)*8);
+    when store { do image32(more,0x5400_0008+(position()-more)*8); }
+    delta = ((destination(frame) -% position()) >> 2) & 0x03ff_ffff;
+    do word32(0x9400_0000+delta);
+    1;
+}
+
+// A counted loop over one Owned value can keep the descriptor, pointer
+// and write log outside the body. Stage only the straight-line success
+// path. Validate the owner, divisor and all index bounds before entering
+// it, so neither a partial update nor a failed cleanup can be hidden.
+module OwnerRun {
+    key = 24680;
+    modulusEntry = key+4;
+    residue = key+8;
+    linear = key+12;
+    touch = key+16;
+    writtenIndex = touch+1;
+    writtenValue = touch+2;
+    blocked = Flow.outside;
+}
+armStreamOwnerSlot(reg) = {
+    each i < mem[Window.count] {
+        p = Window.entries+12*i;
+        mem[p+1] == reg and mem[p] == 0 => p;
+    }
+    0;
+}
+armStreamOwnerStore(dst,index) = {
+    dst == index or dst == index-1 or dst == 0 or dst > 127 => false;
+    slotAt = armPinWinSlot(0,dst);
+    slotAt == 0 or slotAt == mem[OwnerRun.modulusEntry:le32] or slotAt == mem[OwnerRun.key:le32] => false;
+    when slotAt == mem[OwnerRun.residue:le32] { mem[OwnerRun.residue:le32] -> 0; }
+    // A later assignment to either operand invalidates forwarding.
+    reg = mem[slotAt+1];
+    when reg == mem[OwnerRun.writtenIndex] or reg == mem[OwnerRun.writtenValue] {
+        mem[OwnerRun.writtenValue] -> 0;
+    }
+    mem[OwnerRun.blocked+dst] -> 0;
+    armPinWinStore(dst);
+}
+// A checked remainder has two spills and a zero-divisor exit. The
+// divisor must be loop invariant. Keep the resulting range proof only
+// until this local is overwritten.
+armStreamOwnerRemainder(p,end,index) = {
+    p+45 >= end or opcode(p+5) != 115 => 0;
+    y = operand(p); x = operand(p+5);
+    x <= index or y <= index or x == y or x > 127 or y > 127
+        or !scanOp(p,2,103,y) or !scanOp(p,3,105,0) or !scanOp(p,4,1,0)
+        or opcode(p+25) != 90 => 0;
+    dest = operand(p+25)&0x7fff_ffff;
+    dest <= p+25 or dest+20 > end or !scanOp(dest,0,103,x) or !scanOp(dest,1,103,y)
+        or !scanOp(dest,2,37,0) or opcode(dest+15) != 115 => 0;
+    a = armPinWinGet(0); b = armPinWinGet(1);
+    modulusEntry = armStreamOwnerSlot(b);
+    prior = mem[OwnerRun.modulusEntry:le32];
+    modulusEntry == 0 or mem[modulusEntry+2] != 0 or prior != 0 and prior != modulusEntry => 0;
+    mem[OwnerRun.modulusEntry:le32] -> modulusEntry;
+    mem[OwnerRun.blocked+x] -> 1;
+    mem[OwnerRun.blocked+y] -> 1;
+    do fpPut(0x1ac0_0802+a*32+b*65536);
+    do fpPut(0x1b00_8040+a*1024+b*65536);
+    do armPinWinStack(0,0,0xffff_ffff);
+    dst = operand(dest+15);
+    dst <= index or !armStreamOwnerStore(dst,index) => 0;
+    result = armPinWinSlot(0,dst);
+    mem[OwnerRun.residue:le32] -> result;
+    dest+20;
+}
+armStreamOwnerCall(p,end,index,top) = {
+    frame = operand(p);
+    put = frame == mem[OwnerCode.put:le32];
+    !(put and top == 3 or !put and top == 2 and frame == mem[OwnerCode.get:le32])
+        or p+20 >= end or opcode(p+5) != 115 or !scanOp(p,2,103,operand(p+5)) or opcode(p+15) != 90 => 0;
+    goal = operand(p+15)&0x7fff_ffff;
+    status = operand(p+5);
+    status <= index or status > 127 or goal <= p+15 or goal >= end
+        or opcode(goal) != 115 and opcode(goal) != 100 => 0;
+    key = armStreamOwnerSlot(armPinWinGet(0));
+    prior = mem[OwnerRun.key:le32];
+    key == 0 or mem[key+2] != 0 or prior != 0 and key != prior => 0;
+    mem[OwnerRun.key:le32] -> key;
+    at = armPinWinGet(1);
+    source = armStreamOwnerSlot(at);
+    source == 0 or source != Window.entries and source != mem[OwnerRun.residue:le32] => 0;
+    when source == Window.entries { mem[OwnerRun.linear] -> 1; }
+    mem[OwnerRun.blocked+status] -> 1;
+    when put {
+        mem[OwnerRun.touch] != 0 => 0;
+        mem[OwnerRun.touch] -> 1;
+        value = armPinWinGet(2);
+        // Only stable slots and literals can outlive this operation.
+        // Registers W0..W4 are reused by the next expression. The
+        // checked window has one owner and at most one put per trip.
+        when value >= 5 {
+            mem[OwnerRun.writtenIndex] -> at;
+            mem[OwnerRun.writtenValue] -> value;
+        }
+        do fpPut(0xb81f_c620+at);
+        do fpPut(0xb820_79e0+at*65536+value);
+        do armPinWinStack(0,value,0xffff_ffff);
+    }
+    when !put {
+        word = mem[OwnerRun.writtenValue];
+        known = word != 0 and at == mem[OwnerRun.writtenIndex];
+        when known { do armPinWinStack(0,word,0xffff_ffff); }
+        when !known {
+            do fpPut(0xb860_79e0+at*65536);
+            do armPinWinStack(0,0,0xffff_ffff);
+        }
+    }
+    opcode(goal) == 115 and !armStreamOwnerStore(operand(goal),index) => 0;
+    goal+5;
+}
+// The front end can pack two wrapping integer operations in one word.
+armStreamOwnerStep(at,step) = {
+    step == 0 => true;
+    k = step >> 13;
+    op = { k == 0 => 43; k == 1 => 45; k == 2 => 42; k == 3 => 38;
+        k == 4 => 124; k == 5 => 94; k == 6 => 5; 6; };
+    n = step&8191;
+    armPinWinImm(at,op,n) => true;
+    at >= 4 => false;
+    lit = armPinWinSlot(2,n);
+    lit == 0 => false;
+    do armPinWinStack(at+1,mem[lit+1],n);
+    do armPinWinMath(at,op);
+    true;
+}
+// Reads of per-iteration temporaries must be dominated by a store,
+// including implicit operands of packed updates and arithmetic pairs.
+armStreamOwnerLocal(arg,index) = {
+    arg == 0 or arg > 255 => 0;
+    item = armPinWinSlot(0,arg);
+    item == 0 or arg > index and arg <= 128 and (mem[item+2] == 0 or mem[OwnerRun.blocked+arg] != 0) => 0;
+    when mem[item+2] == 0 { mem[item+3] -> 1; }
+    item;
+}
+armStreamOwnerPlan(begin,end,index) [p=begin,top=0] = {
+    p == end => top == 0 and mem[OwnerRun.key:le32] != 0 and mem[Window.nextReg] <= 14;
+    p > end or mem[DoubleFrame.code:le32] > DoubleFrame.first+2048 => false;
+    raw = opcode(p); arg = operand(p);
+    raw == 80 or raw == 97 => {
+        top == 0 or raw == 80 and top != 1 or !armStreamOwnerStep(top-1,arg&65535)
+            or !armStreamOwnerStep(top-1,arg>>16) => false;
+        next p+5,top;
+    }
+    raw == 65 => {
+        dst = arg&255;
+        top != 0 or arg >= 0x20_0000 => false;
+        update = armStreamOwnerLocal(dst,index);
+        update == 0 => false;
+        do armPinWinStack(0,mem[update+1],0xffff_ffff);
+        kindOp = { arg >= 0x10_0000 => 45; 43; };
+        !armPinWinImm(0,kindOp,(arg>>8)&4095) or !armStreamOwnerStore(dst,index) => false;
+        next p+5,0;
+    }
+    raw == 130 => {
+        top == 0 or armStreamOwnerLocal(arg&255,index) == 0
+            or (arg&32768) != 0 and armStreamOwnerLocal((arg>>16)&255,index) == 0
+            or !armPinWinPair(top,raw,arg) => false;
+        next p+5,top;
+    }
+    raw == 71 and top != 0 or raw == 83 and top != 1 => false;
+    op = { raw == 71 => 103; raw == 83 => 115; raw; };
+    when op == 105 and top != 0 and p+5 < end and regOperation(opcode(p+5)) {
+        armPinWinImm(top-1,opcode(p+5),arg) => next p+10,top;
+    }
+    op == 103 or op == 105 => {
+        top >= 5 => false;
+        item = { op == 103 => armStreamOwnerLocal(arg,index); armPinWinSlot(2,arg); };
+        item == 0 => false;
+        do armPinWinStack(top,mem[item+1],0xffff_ffff);
+        next p+5,top+1;
+    }
+    op == 115 and top == 2 => {
+        after = armStreamOwnerRemainder(p,end,index);
+        after == 0 => false;
+        next after,0;
+    }
+    op == 115 and top == 1 => {
+        !armStreamOwnerStore(arg,index) => false;
+        next p+5,0;
+    }
+    op == 99 => {
+        after = armStreamOwnerCall(p,end,index,top);
+        after == 0 => false;
+        next after,0;
+    }
+    top < 2 or !regOperation(op) or arg != 0 => false;
+    // W0 is consumed here. A wrapping multiply followed by a register
+    // add can use the integer multiply-add without changing overflow.
+    when op == 43 and top == 2 and mem[Window.stack:le32] == 0 {
+        last = mem[DoubleFrame.code:le32]-4;
+        rhs = mem[Window.stack+8:le32];
+        last >= DoubleFrame.first and rhs > 0 and rhs < 32
+            and (mem[last:le32]&0xffe0_fc1f) == 0x1b00_7c00 => {
+            mem[last:le32] -> (mem[last:le32]&0xffff_83ff)+rhs*1024;
+            next p+5,1;
+        }
+    }
+    do armPinWinMath(top-2,op);
+    next p+5,top-1;
+}
+// W14..W17 stay private to this guarded window. Record the exact
+// prefix of writes that fits in the log, including duplicate offsets.
+// Emit a second body without logging for all remaining iterations.
+armStreamOwnerBody(index,limit,recordLog:bool) = {
+    batch = position();
+    each j < (mem[DoubleFrame.code:le32]-DoubleFrame.first)/4 {
+        inst = mem[DoubleFrame.first+j*4:le32];
+        when recordLog or (inst&0xffff_ffe0) != 0xb81f_c620 { do word32(inst); }
+    }
+    do word32(0x1100_0400+index*33);
+    do word32(0x6b00_001f+limit*65536+index*32);
+    word32(0x5500_0003-(position()-batch)*8);
+}
+armStreamOwnerRun(at) = {
+    count = mem[Window.count];
+    each i < count {
+        p = Window.entries+12*i;
+        mode = mem[p]; reg = mem[p+1]; v = mem[p+4:le32];
+        when mode == 0 and mem[p+3] != 0 and !armPinned(v) { do armLocal(103,v,reg); }
+        when mode == 2 and reg != 31 { do armLiteral(reg,v); }
+    }
+    index = mem[Window.entries+1]; limit = mem[Window.entries+13];
+    key = mem[mem[OwnerRun.key:le32]+1];
+    modulusEntry = mem[OwnerRun.modulusEntry:le32];
+    do word32(0x6b00_001f+limit*65536+index*32);
+    empty = position(); do word32(0);
+    do armAddress(14,bufferBase(mem[OwnerCode.arena:le32]));
+    do armCompareLimit(key,4100);
+    invalid = position(); do word32(0);
+    do word32(0x8b00_09cf+key*65536);
+    do word32(0xb940_0df1);
+    do word32(0xb940_05f0);
+    // Reject a forged descriptor inside the allocator's own metadata.
+    do armCompareLimit(16,5304);
+    reserved = position(); do word32(0);
+    do armLiteral(0,262142);
+    do word32(0x6b10_0000);
+    outside = position(); do word32(0);
+    do word32(0x6b11_0000);
+    over = position(); do word32(0);
+    linear = mem[OwnerRun.linear] != 0;
+    when linear { do word32(0x6b11_001f+limit*32); }
+    range = position();
+    when linear { do word32(0); }
+    zero = position();
+    when modulusEntry != 0 {
+        do word32(0);
+        do word32(0x6b11_001f+mem[modulusEntry+1]*32);
+        do word32(0);
+    }
+    do word32(0x8b10_09cf);
+    do word32(0x9100_21ef);
+    touch = mem[OwnerRun.touch] != 0;
+    tooMany := 0; finish := 0; overlap := 0;
+    when touch {
+        do armCompareLimit(key,8);
+        other = position(); do word32(0);
+        do word32(0xb940_09d0);
+        disabled = position(); do word32(0);
+        do word32(0x7101_001f);
+        guardGap = position(); do word32(0);
+        overlap -> guardGap;
+        do word32(0x7101_021f);
+        site = position(); do word32(0);
+        tooMany -> site;
+        do word32(0x9143_fdd1); do word32(0x913b_f231);
+        do word32(0x8b10_0a31);
+        do word32(0x4b00_0000+limit*32+index*65536);
+        do word32(0x6b00_0201);
+        do word32(0x1a90_2000);
+        do word32(0x1a9f_8021);
+        do word32(0xb900_09c1);
+        do word32(0x2a00_03f0+limit*65536);
+        do word32(0x0b00_0000+index*32+limit);
+        do armStreamOwnerBody(index,limit,true);
+        do word32(0x2a10_03e0+limit);
+        do word32(0x6b00_001f+limit*65536+index*32);
+        skip = position(); do word32(0);
+        finish -> skip;
+        do image32(other,0x5400_0001+(position()-other)*8);
+        do image32(disabled,0x3400_0010+(position()-disabled)*8);
+    }
+    do armStreamOwnerBody(index,limit,false);
+    when touch { do image32(finish,0x5400_0002+(position()-finish)*8); }
+    do armPinWinSave(count);
+    do image32(empty,0x5400_0002+(position()-empty)*8);
+    do image32(invalid,0x5400_0008+(position()-invalid)*8);
+    do image32(outside,0x5400_0003+(position()-outside)*8);
+    do image32(reserved,0x5400_0003+(position()-reserved)*8);
+    do image32(over,0x5400_0003+(position()-over)*8);
+    when linear { do image32(range,0x5400_0008+(position()-range)*8); }
+    when modulusEntry != 0 {
+        do image32(zero,0x3400_0000+mem[modulusEntry+1]+(position()-zero)*8);
+        do image32(zero+8,0x5400_0008+(position()-zero-8)*8);
+    }
+    when touch {
+        do image32(tooMany,0x5400_0008+(position()-tooMany)*8);
+        do image32(overlap,0x5400_0003+(position()-overlap)*8);
+    }
+    setLabel(at,position());
+}
+armStreamOwnerWindow(at,index,exit) = {
+    !isRelease() or mem[OwnerCode.arena:le32] >= 32 or index < 3 or index > 126 or cAbiMode() or directory() != 0
+        or mem[8484:le32] != 0 or exit < at+65 or exit > at+1600 or exit > here()
+        or !scanOp(at,1,103,index-1) or !scanOp(exit-10,0,65,index+256)
+        or !scanOp(exit-5,0,74,at) => 0;
+    // Prefer the existing vector fill for a contiguous setter.
+    opcode(exit-15) == 100 and armStreamCheckedPut(at,index,at+20,exit-15) => 1;
+    access [p=at+20] = {
+        p >= exit-15 => 0;
+        opcode(p) == 99 and (operand(p) == mem[OwnerCode.get:le32] or operand(p) == mem[OwnerCode.put:le32]) => 1;
+        next p+5;
+    };
+    access == 0 => 0;
+    mem[Window.count] -> 0;
+    mem[Window.role] -> 0;
+    mem[Window.nextReg] -> 5;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    each i < 5 { mem[OwnerRun.key+4*i:le32] -> 0; }
+    each i < 33 { mem[OwnerRun.blocked+4*i:le32] -> 0; }
+    a = armPinWinSlot(0,index);
+    b = armPinWinSlot(0,index-1);
+    mem[a+2] -> 1; mem[a+3] -> 1; mem[b+3] -> 1;
+    !armStreamOwnerPlan(at+20,exit-10,index) => 0;
+    do armStreamOwnerRun(at);
+    1;
+}
+// A final expression that reads several words of the same owner may
+// share its descriptor and evaluate on registers. Delay one optional
+// store until all checks succeed. Forward this word on index equality.
+// Any guard failure re-enters the original instructions with unchanged
+// locals, payload, log and stack. Preserve the final cleanup, including its cold path.
+// A nested suspension has no recovery point once the descent has
+// started. Accept a constant index only when every frame covers it.
+armStreamOwnerConstant(reg) = {
+    each i < mem[Window.count] {
+        q = Window.entries+12*i;
+        mem[q] == 2 and mem[q+1] == reg => mem[q+4:le32];
+    }
+    0xffff_ffff;
+}
+armStreamOwnerTailSub(p,top,minimum) = {
+    x = operand(p+5); y = operand(p);
+    x < 1 or x > 128 or y < 1 or y > 128 or x == y or opcode(p+5) != 115
+        or !scanOp(p,2,103,x) or !scanOp(p,3,103,y) or !scanOp(p,4,60,0) or opcode(p+25) != 90 => 0;
+    dest = operand(p+25)&0x7fff_ffff;
+    dest <= p+25 or dest+15 >= here() or !scanOp(dest,0,103,x) or !scanOp(dest,1,103,y)
+        or !scanOp(dest,2,45,0) => 0;
+    mem[OwnerRun.blocked+x] -> 1;
+    mem[OwnerRun.blocked+y] -> 1;
+    a = armPinWinGet(top-2); b = armPinWinGet(top-1);
+    when minimum != 0 {
+        delta = armStreamOwnerConstant(b);
+        a != 13 or delta == 0 or delta > minimum => 0;
+        do fpPut(0x4b00_0000+a*32+b*65536+top-2);
+        // This is length minus 1..minimum, hence a valid index.
+        do armPinWinStack(top-2,top-2,0xffff_fffe);
+        true => dest+15;
+    }
+    do fpPut(0x6b00_0000+a*32+b*65536+top-2);
+    do fpPut(0x5400_0003);
+    do armPinWinStack(top-2,top-2,0xffff_ffff);
+    dest+15;
+}
+armStreamOwnerTailPlan(begin,fresh:bool,minimum) [p=begin,top=0,calls=0] = {
+    p+20 >= here() or p > begin+800 or mem[Window.nextReg] > 13 => 0;
+    op = opcode(p); arg = operand(p);
+    op == 103 or op == 105 => {
+        top >= 5 or op == 103 and (arg == 0 or arg > 255
+            or arg <= 128 and mem[OwnerRun.blocked+arg] != 0) => 0;
+        mode = { op == 103 => 0; 2; };
+        item = armPinWinSlot(mode,arg);
+        item == 0 => 0;
+        do armPinWinStack(top,mem[item+1],0xffff_ffff);
+        next p+5,top+1,calls;
+    }
+    fresh and op == 100 and arg == 0 and top != 0 => next p+5,top-1,calls;
+    op == 115 and top >= 2 and p+30 < here() => {
+        after = armStreamOwnerTailSub(p,top,minimum);
+        after == 0 => 0;
+        next after,top-1,calls;
+    }
+    op == 97 and top != 0 and minimum == 0 => {
+        !armStreamOwnerStep(top-1,arg&65535) or !armStreamOwnerStep(top-1,arg>>16) => 0;
+        next p+5,top,calls;
+    }
+    top >= 2 and regOperation(op) and arg == 0 => {
+        do armPinWinMath(top-2,op);
+        next p+5,top-1,calls;
+    }
+    op != 99 or top < 2 or arg < 10 or arg >= here() => 0;
+    writeWord = arg == mem[OwnerCode.put:le32];
+    writeWord and minimum != 0 => 0;
+    slots = { writeWord => 3; arg == mem[OwnerCode.get:le32] => 2; 1; };
+    slots > top => 0;
+    owner = armStreamOwnerSlot(armPinWinGet(top-slots));
+    known = mem[OwnerRun.key:le32];
+    owner == 0 or known != 0 and owner != known => 0;
+    !writeWord and arg != mem[OwnerCode.get:le32] => {
+        calls == 0 or calls < 2 and minimum == 0 or top != 2 or opcode(arg) != 70 or operand(arg)>>8 != 1
+            or mem[labelBase()+4+arg] != 2 or !scanOp(p,1,100,0) or !scanOp(p,2,105,0)
+            or opcode(p+15) != 82 or operand(p+15)>>8 != 1 => 0;
+        result = armPinWinGet(0);
+        outReg = { minimum == 0 => 3; 11; };
+        do fpPut(0x2a00_03e0+outReg+result*65536);
+        p;
+    }
+    mem[OwnerRun.key:le32] -> owner;
+    status = operand(p+5);
+    opcode(p+5) != 115 or status == 0 or status > 128
+        or !scanOp(p,2,103,status) or opcode(p+15) != 90 => 0;
+    after = operand(p+15)&0x7fff_ffff;
+    after <= p+15 or after >= here() => 0;
+    mem[OwnerRun.blocked+status] -> 1;
+    slotOut = top-slots;
+    at = armPinWinGet(slotOut+1);
+    when minimum != 0 {
+        mem[Window.stack+8*(slotOut+1)+4:le32] != 0xffff_fffe
+            and armStreamOwnerConstant(at) >= minimum => 0;
+    }
+    when minimum == 0 {
+        do fpPut(0x6b0d_001f+at*32);
+        do fpPut(0x5400_0002);
+    }
+    writeWord => {
+        mem[OwnerRun.touch] != 0 => 0;
+        mem[OwnerRun.touch] -> 1;
+        value = armPinWinGet(slotOut+2);
+        do fpPut(0x2a00_03f0+at*65536);
+        do fpPut(0x2a00_03f1+value*65536);
+        do armPinWinStack(slotOut,17,0xffff_ffff);
+        next after,slotOut+1,calls+1;
+    }
+    when !fresh { do fpPut(0xb860_79e0+at*65536+slotOut); }
+    when fresh { do fpPut(0x2a1f_03e0+slotOut); }
+    when mem[OwnerRun.touch] != 0 {
+        do fpPut(0x6b10_001f+at*32);
+        do fpPut(0x1a80_0220+slotOut*65537);
+    }
+    do armPinWinStack(slotOut,slotOut,0xffff_ffff);
+    next after,slotOut+1,calls+1;
+}
+// Inline only the verified, straight-line success arm of a one-word
+// cleanup. The ordinary call handles shared, nested and fragmented owners.
+armStreamOwnerDrop(p) = {
+    a = mem[OwnerCode.arena:le32];
+    p+120 < here() and scanOp(p,1,103,129) and scanOp(p,2,105,8) and scanOp(p,3,1,0)
+        and opcode(p+20) == 90 and scanOp(p,5,105,5) and scanOp(p,6,111,a)
+        and scanOp(p,7,105,1) and scanOp(p,8,1,0) and opcode(p+45) == 90
+        and scanOp(p,10,105,8) and scanOp(p,11,111,a)
+        and scanOp(p,12,105,1) and scanOp(p,13,1,0) and opcode(p+70) == 90
+        and scanOp(p,15,105,8) and scanOp(p,16,105,0) and scanOp(p,17,112,a)
+        and scanOp(p,18,105,1) and scanOp(p,19,105,0) and scanOp(p,20,111,a)
+        and scanOp(p,21,112,a) and scanOp(p,22,105,0) and scanOp(p,23,82,1);
+}
+armStreamOwnerTail(at) = {
+    mem[OwnerCode.arena:le32] >= 32 or at+160 >= here() or directory() != 0 or cAbiMode()
+        or mem[8484:le32] != 0 or mem[8705] != 0 or mem[8700:le32] != 4 or entryBody()
+        or operand(mem[8472:le32])>>16 != 1 => 0;
+    opcode(at+5) != 103 and opcode(at+5) != 105 => 0;
+    // Reject the ordinary arithmetic case without initializing scratch.
+    available [i=2] = {
+        i > 8 => false;
+        pos = at+5*i;
+        opcode(pos) == 99 => operand(pos) == mem[OwnerCode.get:le32] or operand(pos) == mem[OwnerCode.put:le32];
+        next i+1;
+    };
+    !available => 0;
+    mem[Window.count] -> 0;
+    mem[Window.role] -> 0;
+    mem[Window.nextReg] -> 5;
+    mem[OwnerRun.key:le32] -> 0;
+    mem[OwnerRun.touch] -> 0;
+    mem[DoubleFrame.code:le32] -> DoubleFrame.first;
+    each i < 33 { mem[OwnerRun.blocked+4*i:le32] -> 0; }
+    cleanup = armStreamOwnerTailPlan(at,false,0);
+    cleanup == 0 => 0;
+    key = mem[mem[OwnerRun.key:le32]+1];
+    storeWord = mem[OwnerRun.touch] != 0;
+    each i < mem[Window.count] {
+        q = Window.entries+12*i;
+        mode = mem[q]; reg = mem[q+1]; v = mem[q+4:le32];
+        when mode == 0 and !armPinned(v) { do armLocal(103,v,reg); }
+        when mode == 2 and reg != 31 { do armLiteral(reg,v); }
+    }
+    do armAddress(14,bufferBase(mem[OwnerCode.arena:le32]));
+    do armCompareLimit(key,4096);
+    invalid = position(); do word32(0);
+    do word32(0x8b00_09cf+key*65536);
+    do word32(0xb940_0ded);
+    do word32(0xb940_05ef);
+    // No payload can alias allocator metadata or the write log.
+    do armCompareLimit(15,5304);
+    reserved = position(); do word32(0);
+    do armLiteral(0,262078);
+    do word32(0x6b0f_0000);
+    outside = position(); do word32(0);
+    do word32(0x6b0d_001f);
+    length = position(); do word32(0);
+    do word32(0x8b0f_09cf);
+    do word32(0x9100_21ef);
+    first = position();
+    count = (mem[DoubleFrame.code:le32]-DoubleFrame.first)/4;
+    each i < count { do word32(mem[DoubleFrame.first+4*i:le32]); }
+    do word32(0x2a00_03eb+key*65536);
+    overflow := 0;
+    when storeWord {
+        do word32(0xb940_09c0);
+        do word32(0x7101_001f);
+        site = position(); do word32(0);
+        overflow -> site;
+        do armCompareLimit(key,8);
+        do word32(0x7a40_0804);
+        do word32(0x5400_00c0);
+        do word32(0x5100_0400);
+        do word32(0xb900_09c0);
+        do word32(0x9143_fdc1);
+        do word32(0x913c_0021);
+        do word32(0xb820_7830);
+        do word32(0xb830_79f1);
+    }
+    drop = operand(cleanup);
+    fast = operand(drop) == 259 and armStreamOwnerReleaseIR(drop) == mem[OwnerCode.arena:le32];
+    when fast {
+        // One cold call covers shared, middle and stale descriptors.
+        do word32(0xb940_15c1);  // ldr w1,[x14,#20]
+        do word32(0x7100_217f);  // cmp w11,#8
+        do word32(0x5400_0121);  // b.ne Lother
+        do word32(0xb940_21c2);  // ldr w2,[x14,#32]
+        do word32(0x7100_043f);  // cmp w1,#1
+        do word32(0x7a41_0840);  // ccmp w2,#1,#0,eq
+        do word32(0x5400_02e1);  // b.ne Lslow
+        do word32(0xb940_01c0);  // ldr w0,[x14]
+        do word32(0xb900_21df);  // str wzr,[x14,#32]
+        do word32(0xb900_05c0);  // str w0,[x14,#4]
+        do word32(0x1400_0016);  // b Ldone
+        // Lother
+        do word32(0x5400_0243);  // b.lo Lslow
+        do word32(0x8b0b_09c4);  // add x4,x14,x11,lsl #2
+        do word32(0xb940_0082);  // ldr w2,[x4]
+        do word32(0x2940_1dc6);  // ldp w6,w7,[x14]
+        do word32(0xb940_19c8);  // ldr w8,[x14,#24]
+        do word32(0xcb0e_01e9);  // sub x9,x15,x14
+        do word32(0x5302_7d29);  // lsr w9,w9,#2
+        do word32(0x0b0d_012a);  // add w10,w9,w13
+        do word32(0x1100_04e7);  // add w7,w7,#1
+        do word32(0x7100_045f);  // cmp w2,#1
+        do word32(0x7a41_0140);  // ccmp w10,w1,#0,eq
+        do word32(0x7a47_00c4);  // ccmp w6,w7,#4,eq
+        do word32(0x5400_00c0);  // b.eq Lslow
+        do word32(0x5100_0929);  // sub w9,w9,#2
+        do word32(0x2900_209f);  // stp wzr,w8,[x4]
+        do word32(0x2902_adc9);  // stp w9,w11,[x14,#20]
+        do word32(0xb900_05c7);  // str w7,[x14,#4]
+        do word32(0x1400_0004);  // b Ldone
+        // Lslow is the ordinary call below. Ldone skips its three instructions.
+    }
+    when !fast and armStreamOwnerDrop(drop) {
+        do word32(0xb940_15c1); do word32(0xb940_21c2);
+        do word32(0x7100_217f);
+        do word32(0x7a41_0820); do word32(0x7a41_0840);
+        do word32(0x5400_00a1);
+        do word32(0xb940_01c0);
+        do word32(0xb900_21df); do word32(0xb900_05c0);
+        do word32(0x1400_0004);
+    }
+    do word32(0xf81f_0fe3);
+    delta = ((destination(operand(cleanup)) -% position()) >> 2) & 0x03ff_ffff;
+    do word32(0x9400_0000+delta);
+    do word32(0xf841_07e3);
+    do word32(0x5280_0004);
+    do armReturn(operand(cleanup+15)&255);
+    do image32(reserved,0x5400_0003+(position()-reserved)*8);
+    do image32(invalid,0x5400_0008+(position()-invalid)*8);
+    do image32(outside,0x5400_0003+(position()-outside)*8);
+    do image32(length,0x5400_0003+(position()-length)*8);
+    when storeWord { do image32(overflow,0x5400_0008+(position()-overflow)*8); }
+    armStreamOwnerEdges(first,count);
+}
+armStreamOwnerEdges(first,count) = {
+    each i < count {
+        inst = mem[DoubleFrame.first+4*i:le32];
+        when inst == 0x5400_0002 or inst == 0x5400_0003 {
+            do image32(first+4*i,inst+(position()-first-4*i)*8);
+        }
+    }
+    0;
+}

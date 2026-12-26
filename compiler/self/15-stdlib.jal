@@ -1,7 +1,7 @@
 // S <decimal byte count> LF <Std package> <ordinary request>. Keep the
-// package below the application window in the declaration arena. Keep
-// spellings intact until allocation diagnostics have finished.
-stdBase = 458752;
+// immutable package above the application and image windows. Only
+// the import plan and requested declarations use the rule arena.
+stdBase = Layout.addressSpace;
 stdSize() = mem[8552:le32];
 stdBad() = { do location(); print "damaged Std package; reinstall Std.jalpkg"; stop 65; }
 stdMissing() = { do location(); print "missing Std package; install Std.jalpkg"; stop 65; }
@@ -11,10 +11,10 @@ standardLength() = {
     count [size = 0, digits = 0] = {
         c = read;
         c == 10 and digits != 0 => size;
-        digits == 6 or !isDigit(c) => stdBad();
+        digits == 7 or !isDigit(c) => stdBad();
         next size * 10 + c - '0', digits + 1;
     };
-    count > 262144 => stdBad();
+    count > Layout.stdBytes => stdBad();
     count;
 }
 standardBody(count) = {
@@ -55,7 +55,7 @@ stdOrder = 999424; // Per-session order of loaded bodies, see sessionStdLoad.
 // This header precedes the ordinary declaration arena. Keep one bit
 // per interned spelling, so an open group at the end of the last unit
 // can see earlier references without a third pass over the sources.
-stdPlan() = (stdBase + stdSize() + 15) & 0xfffffff8;
+stdPlan() = 458752;
 stdWord(raw) = stdPlan()+16+((raw-65536)>>9)*4;
 stdBit(raw) = 1 << (((raw-65536)>>4) & 31);
 stdSeen(raw) = (mem[stdWord(raw):le32] & stdBit(raw)) != 0;
@@ -95,7 +95,7 @@ stdStopTable() = {
     stops = stdStops;
     each c in 32..128 {
         flag = {
-            c == 127 or c == '/' or c == '"' or c == '\'' or c == '{' or c == '}' => 1;
+            c == 127 or c == '?' or c == '/' or c == '"' or c == '\'' or c == '{' or c == '}' => 1;
             c == '.' => 2;
             isDigit(c) => 3;
             // BigInt, Decimal, use and packed be/le literals.
@@ -319,9 +319,14 @@ stdBody(owner) = {
     mem[owner + 12:le32] -> flags(owner) | 1;
     mem[8560] -> 1;
     do declarations();
-    when owner == mem[23000:le32] {
-        mem[mem[23040:le32] + 4:le32] -> 0;
-    }
+    hidden [id=mem[23040:le32]] = {
+        id == 0 => 0;
+        link = flags(id);
+        mem[id+4:le32] -> 0;
+        mem[id+12:le32] -> 0;
+        next link;
+    };
+    mem[23040:le32] -> hidden;
     mem[8560] -> 0;
     mem[1272:le32] -> here();
     owner;
@@ -489,11 +494,16 @@ stdCollect() [depth = 0, previous = 0] = {
     t = token();
     t == 256 => 0;
     t == '"' => { do quoted(false); next depth, 0; }
+    // Remember the most recent real delimiter. Quotes, packed words
+    // and comments have already been consumed by the normal lexer.
+    // 23456 is Formula.brace in 15-symbols.
+    when t == '{' or t == '}' { mem[23456:le32] -> cursor(); }
     t == '{' => {
         mem[stdStops+127] != 0 => { do stdBodyAdvance(); next depth + 1, 0; }
         do advance(); next depth + 1, 0;
     }
     t == '}' and depth != 0 => { do advance(); next depth - 1, 0; }
+    when t == '?' and stdSize() != 0 { do openFormula(); }
     // Punctuation, small integers and fixed tokens cannot request an
     // import. Keep only a single dot for the following qualified name.
     t < 65536 and t != 'H' and t != 'W' => {

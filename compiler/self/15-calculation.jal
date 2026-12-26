@@ -203,6 +203,26 @@ nmDoubleWord(rhs,s,op) = {
     do emit(151,(s & 256) | op);
     true;
 }
+// Division by a normal signed power of two whose reciprocal is also
+// normal is exactly multiplication by that reciprocal. Retain the
+// operation even for +/-1, to preserve canonical NaNs and signed zero.
+nmBinary(rhs,dst,op) = {
+    wide = { dst == 576 => 256; 0; };
+    when op == 47 and nmLiteral(rhs,here(),dst) {
+        high = { wide != 0 => operand(rhs+5); operand(rhs); };
+        size = high&0x7fffffff;
+        fraction = { wide != 0 => 0xfffff; 0x7fffff; };
+        bound = { wide != 0 => 0x7fe00000; 0x7f000000; };
+        when size != 0 and size < bound and (size&fraction) == 0
+                and (wide == 0 or operand(rhs) == 0) {
+            do nmRewind(rhs);
+            when wide != 0 { do emit(105,0); }
+            do emit(105,(high&0x80000000)|(bound-size));
+            true => emit(149,wide+42);
+        }
+    }
+    emit(149,wide+op);
+}
 nmOperation(start,rhs,lt,rt,op,line,cast) = {
     x = nmShape(lt);
     y = nmShape(rt);
@@ -221,12 +241,19 @@ nmOperation(start,rhs,lt,rt,op,line,cast) = {
     }
     nmWord(start,rhs,x,y,op) => t;
     x == y and nmDoubleWord(rhs,x,op) => t;
+    // Return a separate status word so fallible callers can catch
+    // overflow, run defers and preserve all 32 bits of a valid result.
+    op == 0 and (x == 544 or x == 576) and (dst == 32 or dst == 288) => {
+        do emit(149,15+(dst>>8)+((x-544)<<3));
+        do nmStatus(localCount()+1);
+        t;
+    }
     // An ordinary binary float has no integer failure result. Preserve
     // the public low-word-first representation across the operation.
     when dst == 544 or dst == 576 {
         wide = { dst == 576 => 256; 0; };
         op != 0 and op != 14 and x == dst and y == dst => {
-            do emit(149,wide + op);
+            do nmBinary(rhs,dst,op);
             t;
         }
         op == 0 and (x == 32 or x == 288) => {

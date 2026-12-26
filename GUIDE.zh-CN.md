@@ -252,6 +252,7 @@ printf '\003\006\005' | ./jal run examples/reserve_batch.jal
 | [跨块恢复](examples/resync.jal) | 范围读取、校验和、截断和损坏数据的重同步 |
 | [库存预订工程](examples/orders/) | 多文件、记录、幂等重试、撤销和库存守恒 |
 | [二进制复制](examples/copy.jal) | 批量读写和短块 |
+| [符号方程](examples/standard/symbolic/main.jal) | 直接写 `?x +4=2; print x;` 得到 `-2`。也可以[从命令行输入方程](docs/numerics.md#直接输入方程) |
 | [关系求解](docs/relations.md) | 一条公式的四种计算方向 |
 
 ## 在这台 Mac 上运行

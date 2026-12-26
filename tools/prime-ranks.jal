@@ -1,0 +1,83 @@
+// Regenerate the private _ranks string in stdlib/src/Primes.jal.
+// Build a full odd sieve once. Neither count() nor the string is
+// consulted. This developer tool needs about 512 MiB of scratch.
+use Std.Primes;
+buffer index[134217728]:u32;
+buffer delta[64]:u32;
+
+digits(n,width) noalloc = {
+    when width > 1 { do digits(n/92,width-1); }
+    c = 35+n%92;
+    when c == '\\' { write '\\'; }
+    write c;
+    0;
+}
+// Remove a linear trend from the 63 exact differences. Search in
+// order of increasing magnitude. Every residual must fit 0..414 so
+// a triple fits in four printable digits (415^3 < 92^4).
+pack(first)? noalloc [attempt=0] = {
+    attempt == 32 => fail 75;
+    half = attempt>>1;
+    slope = { (attempt&1)==0 => half; ~half; };
+    low := 0xffffffff;
+    high := 0;
+    each j < 63 {
+        value = delta[j]+%j*%slope;
+        when value < low { low -> value; }
+        when value > high { high -> value; }
+    }
+    high-low >= 415 or low >= 24334 => next attempt+1;
+    do digits(first,5);
+    do digits(low*32+(slope+%16),3);
+    each j < 63 { delta[j] -> (delta[j]+%j*%slope)-low; }
+    each j < 21 {
+        k = j*3;
+        do digits((delta[k]*415+delta[k+1])*415+delta[k+2],4);
+    }
+    0;
+}
+// After 2 and 3 there are exactly 6540 primes below 65536.
+// Five even gaps fit 26 bits. Keep one extra bit for the fourth
+// lane. Verify each value as well as the final count.
+gaps()? noalloc = {
+    previous := 3;
+    rank := 2;
+    word := 0;
+    count := 0;
+    each j in 2..32768 {
+        n = (j<<1)+1;
+        current = Primes.countIndexed(index,n)?;
+        when current > rank {
+            gap = (n-previous)>>1;
+            limit = { count == 3 => 63; 31; };
+            gap == 0 or gap > limit => fail 75;
+            shift = { count == 4 => 21; 5*count; };
+            word -> word|(gap<<shift);
+            count -> count+1;
+            when count == 5 { do digits(word,4); count -> 0; word -> 0; }
+            previous -> n;
+            rank -> current;
+        }
+    }
+    count != 0 or rank != 6542 => fail 75;
+    0;
+}
+main = {
+    do Primes.buildIndex(edit index,0xffffffff)?;
+    write '"';
+    each group in 1..256 {
+        origin = (group<<24)|131072;
+        first = Primes.countIndexed(index,origin)?;
+        previous := first;
+        each j in 1..64 {
+            value = Primes.countIndexed(index,origin+(j<<18))?;
+            delta[j-1] -> value-previous;
+            previous -> value;
+        }
+        do pack(first)?;
+    }
+    do gaps()?;
+    write '"';
+    write 10;
+    0;
+}

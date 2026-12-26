@@ -7,6 +7,24 @@ import {machine} from "./isa/host.mjs"
 export function verifyDivision({all,directCompile,seedCompile}) {
   const numbers=[0,1,2,3,7,11,4095,0xffff,0x80000000,0xfffffff9,0xfffffffe,0xffffffff]
   let checked=0
+  for(const target of all.filter(t=>t!=="wasm32")){
+    const source=`buffer input[4]; main={
+      n=read into input[0..4];x=input[0:le32];
+      ${Array.from({length:32},(_,i)=>"print x/"+2**i+";print x%"+2**i+";").join("")}
+      0;}`
+    const opts={release:true}
+    const image=Buffer.from(directCompile(source,target,opts))
+    assert.deepEqual(image,Buffer.from(seedCompile(source,target,opts)),target)
+    const run=machine(target,image)
+    for(const x of numbers){
+      const data=Buffer.alloc(4);data.writeUInt32LE(x)
+      const result=run(data)
+      assert.equal(result.status,0)
+      const expect=Array.from({length:32},(_,i)=>[Math.floor(x/2**i),x%2**i]).flat()
+      assert.deepEqual(result.stdout.toString().trim().split("\n").map(Number),expect,target+" "+x)
+      checked+=64
+    }
+  }
   for(const op of ["%","/"])for(const [term,denom] of [
     ["3",()=>3],["65537",()=>65537],["4294967295",()=>0xffffffff],
     ["k",k=>k],["(k+7)",k=>k+7],["(k+%7)",k=>(k+7)>>>0],

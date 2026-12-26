@@ -26,6 +26,9 @@ module Flow {
     opaque = work + 44;
     visits = work + 48;
     x86 = work + 56;
+    // Last word before the nodes, clear of the live forward-call
+    // flag at work + 60 and the folded-call records at work + 3840.
+    ceiling = nodes - 4;
     outside = work + 3584;
 }
 
@@ -34,7 +37,7 @@ module Flow {
 // address is also its definition order. No memory dependencies are moved.
 flowNode(op, left, right, lo, hi) = {
     pos = mem[Flow.cursor:le32];
-    pos >= Flow.stopAt => 0;
+    pos >= mem[Flow.ceiling:le32] => 0;
     mem[pos:le32] -> op;
     mem[pos + 4:le32] -> left;
     mem[pos + 8:le32] -> right;
@@ -857,6 +860,7 @@ flowLoop(at, index, arm:bool) = {
     !flowClosed(at, back) => false;
     each i < 256 * 3 { mem[Flow.slots + i * 4:le32] -> 0; }
     mem[Flow.cursor:le32] -> Flow.nodes;
+    mem[Flow.ceiling:le32] -> Flow.stopAt;
     mem[Flow.head:le32] -> at;
     mem[Flow.back:le32] -> back;
     mem[Flow.index:le32] -> index;
@@ -953,6 +957,7 @@ flowWordOp(op, a, b) = {
 }
 flowWordTree(first, end, address) = {
     mem[Flow.cursor:le32] -> Flow.nodes;
+    mem[Flow.ceiling:le32] -> Flow.stopAt;
     mem[Flow.index:le32] -> address - 1;
     each i < 256 { mem[flowSlot(i) + 4:le32] -> 0; }
     data = flowNode(3, 0, 0, 0, 0);

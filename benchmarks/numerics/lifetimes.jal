@@ -1,0 +1,73 @@
+// Private temporaries in a range and over a resident input. The
+// caller can inspect allocation counts and arena words after each call.
+use Std.Memory as M;
+buffer data[67108864];
+buffer pool[65]:u32;
+buffer request[9];
+one(v,n)? = {
+    a=M.allocate(n)?;
+    do M.put(a,0,v)?;
+    M.get(a,0)?+%M.get(a,n-1)?;
+}
+start(v,n)? noalloc = {
+    do M.arenaStart(edit pool,n)?;
+    pool[1]->v;
+    pool[1]+%pool[n];
+}
+ownedRange(seed,n)? = {
+    sum:=seed;
+    each i<n {
+        v=one(i^seed,8+(i&31))?;
+        sum->sum+%v;
+    }
+    sum;
+}
+arenaRange(seed,n)? noalloc = {
+    sum:=seed;
+    each i<n {
+        v=start(i^seed,8+(i&31))?;
+        sum->sum+%v;
+    }
+    sum;
+}
+ownedData(seed,n)? = {
+    sum:=seed;
+    each i<n {
+        v=one(data[i<<2:le32]^seed,8+(i&31))?;
+        sum->sum+%v;
+    }
+    sum;
+}
+arenaData(seed,n)? noalloc = {
+    sum:=seed;
+    each i<n {
+        v=start(data[i<<2:le32]^seed,8+(i&31))?;
+        sum->sum+%v;
+    }
+    sum;
+}
+main [ready=false] = {
+    !ready => {
+        size=read into data[0..data.size];
+        size!=data.size=>65;
+        write 1;
+        next true;
+    }
+    got=read into request[0..9];
+    got==0=>0;
+    got!=9=>65;
+    op=request[0]; seed=request[1:le32]; n=request[5:le32];
+    op<1 or op>6 or n<32 or (op==3 or op==4) and n>data.size/4=>65;
+    answer={
+        op==1=>ownedRange(seed,n)?;
+        op==2=>arenaRange(seed,n)?;
+        op==3=>ownedData(seed,n)?;
+        op==4=>arenaData(seed,n)?;
+        op==5=>{M.allocations()!=M.releases()=>0xffffffff; M.allocations();}
+        s:=seed;
+        each i<pool.size {s->s*%31+%pool[i];}
+        s;
+    };
+    print answer;
+    next true;
+}

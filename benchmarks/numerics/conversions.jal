@@ -1,0 +1,83 @@
+// One million elements plus a partial vector. Generate inputs and scan
+// all output words in separate requests outside the timed operation.
+buffer u[1048595]:u32;
+buffer s[1048595]:i32;
+buffer a[1048595]:f32;
+buffer b[1048595]:f64;
+buffer fa[1048595]:f32;
+buffer fb[1048595]:f64;
+buffer packet[9];
+
+prepare(op,seed,n) noalloc = {
+    each j<n {
+        x=seed+%j*%0x9e3779b9;
+        when op==1 or op==3 {u[j]->x;}
+        when op==2 or op==4 {s[j]->i32.fromBits(x);}
+        when op==5 {a[j]->f32.cast(x&0xffffff)-f32.cast(0.75);}
+        when op==6 {a[j]->f32.cast(x&0xffffff)-f32.cast(8388608.0)+f32.cast(0.75);}
+        when op==7 {b[j]->f64.cast(x)-0.375;}
+        when op==8 {b[j]->f64.cast(i32.fromBits(x))-0.375;}
+        when op>=9 {
+            y=(x^(x>>15))*%0x85ebca6b;
+            when op==9 or op==11 {
+                a[j]->f32.cast(i32.fromBits(x))/f32.cast(2147483648.0);
+                fa[j]->f32.cast(i32.fromBits(y))/f32.cast(2147483648.0);
+            }
+            when op==10 or op==12 {
+                b[j]->f64.cast(i32.fromBits(x))/2147483648.0;
+                fb[j]->f64.cast(i32.fromBits(y))/2147483648.0;
+            }
+        }
+    }
+    seed;
+}
+convert(op,n) noalloc = {
+    op==1=>{each i<n {a[i]->f32.cast(u[i]);}bits(a[n-1]);}
+    op==2=>{each i<n {a[i]->f32.cast(s[i]);}bits(a[n-1]);}
+    op==3=>{each i<n {b[i]->f64.cast(u[i]);}bits(b[n-1],1);}
+    op==4=>{each i<n {b[i]->f64.cast(s[i]);}bits(b[n-1],1);}
+    op==5=>{each i<n {u[i]->u32.cast(a[i]);}u[n-1];}
+    op==6=>{each i<n {s[i]->i32.cast(a[i]);}bits(s[n-1]);}
+    op==7=>{each i<n {u[i]->u32.cast(b[i]);}u[n-1];}
+    op==8=>{each i<n {s[i]->i32.cast(b[i]);}bits(s[n-1]);}
+    op==9=>{
+        k=f32.fromBits(0x3f800001);
+        each i<n {a[i]->a[i]+k*fa[i];}
+        bits(a[n-1]);
+    }
+    op==10=>{
+        k=1.0000000000000002;
+        each i<n {b[i]->b[i]+k*fb[i];}
+        bits(b[n-1],1);
+    }
+    op==11=>{
+        total:=f32.cast(0.125);
+        each i<n {total->total+a[i]*fa[i];}
+        a[0]->total;
+        bits(total);
+    }
+    total:=0.125;
+    each i<n {total->total+b[i]*fb[i];}
+    b[0]->total;
+    bits(total,1);
+}
+digest(op,seed,n) noalloc = {
+    h:=seed;
+    op==11=>h*%31+%bits(a[0]);
+    op==12=>(h*%31+%bits(b[0]))*%31+%bits(b[0],1);
+    op<=2 or op==9=>{each i<n {h->h*%31+%bits(a[i]);}h;}
+    op<=4 or op==10=>{each i<n {h->h*%31+%bits(b[i]);h->h*%31+%bits(b[i],1);}h;}
+    op==5 or op==7=>{each i<n {h->h*%31+%u[i];}h;}
+    each i<n {h->h*%31+%bits(s[i]);}h;
+}
+main [ready=false]={
+    !ready=>{write 1;next true;}
+    size=read into packet[0..9];
+    size==0=>0;
+    size!=9=>65;
+    action=packet[0];op=action&15;seed=packet[1:le32];n=packet[5:le32];
+    op<1 or op>12 or n==0 or n>1048595 or action>=48=>65;
+    result={action>=32=>digest(op,seed,n);action>=16=>prepare(op,seed,n);convert(op,n);};
+    print result;
+    next true;
+}

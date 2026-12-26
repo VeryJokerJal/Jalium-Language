@@ -1,0 +1,186 @@
+// Fuse a wrapping reduction with read-only rank accessors over packed
+// [base, bits] pairs. Inspect the taken path of the leaf, never its
+// name. Keep the original code for status propagation and short tails.
+// A checked accessor has a header, an upper bound and a small-key arm.
+// Skip the failure arms only after proving that none can be taken.
+armStreamFoldHeader(frame) = {
+    p = frame+5;
+    p+165 >= here() or !scanOp(p,0,105,0) or opcode(p+5) != 111 or !memoryOwner(p+5)
+        or !scanOp(p,2,115,1) or !scanOp(p,3,103,1) or opcode(p+20) != 105
+        or !scanOp(p,5,38,0) or !scanOp(p,6,105,operand(p+20)) or !scanOp(p,7,2,0)
+        or !scanOp(p,8,90,p+60) or !scanOp(p,12,103,1) or opcode(p+65) != 105
+        or !scanOp(p,14,6,0) or opcode(p+75) != 105 => 0;
+    words = bufferSize(operand(p+5));
+    literal = scanOp(p,15,105,words>>1);
+    q = { literal => p+80; p+90; };
+    !literal and (!scanOp(p,15,105,words) or !scanOp(p,16,105,1) or !scanOp(p,17,6,0)) => 0;
+    !scanOp(q,0,60,0) or !scanOp(q,1,90,q+30) or !scanOp(q,2,103,129)
+        or !scanOp(q,3,103,1) or !scanOp(q,4,62,0) or !scanOp(q,5,90,q+45)
+        or !scanOp(q,9,103,129) or opcode(q+50) != 105 or !scanOp(q,11,60,0)
+        or !scanOp(q,12,90,q+80) => 0;
+    q+80;
+}
+// A redundant read ahead of the reduction is removable only if it
+// cannot fail. Check its key range separately from the loop limit.
+armStreamFoldHint(p,index,keys,dir,sum) = {
+    step = operand(p+5);
+    limit = operand(p+15);
+    shift = operand(p+90);
+    limit == 0 or limit > 255 or limit == sum or limit >= index and limit <= index+1
+        or shift < 1 or shift > 31 or bufferSize(dir)>>1 < 1<<(32-shift)
+        or !scanOp(p,0,103,index) or opcode(p+5) != 105 or !scanOp(p,2,43,0)
+        or opcode(p+15) != 103 or !scanOp(p,4,60,0) or !scanOp(p,5,90,p+120)
+        or !scanOp(p,6,103,index) or !scanOp(p,7,105,step) or !scanOp(p,8,43,0)
+        or !scanOp(p,9,111,keys) or !scanOp(p,10,115,index+1)
+        or !scanOp(p,11,103,index+1) or opcode(p+60) != 105
+        or !scanOp(p,13,4,0) or !scanOp(p,14,90,p+120)
+        or !scanOp(p,15,103,index+1) or opcode(p+80) != 105 or !scanOp(p,17,45,0)
+        or opcode(p+90) != 105 or !scanOp(p,19,6,0) or !scanOp(p,20,105,1)
+        or !scanOp(p,21,5,0) or !scanOp(p,22,111,dir) or !scanOp(p,23,100,0) => false;
+    true;
+}
+// W3 counts completed elements. Either exit can resume the scalar
+// code at that exact element. X9 holds the complete pair table, X10
+// the key stream. No final scalar iteration is ever elided.
+armStreamFoldCode(index,sum,keys,dir,op,shift,bias,lower,frame,hint) = {
+    pairs = bufferSize(dir)>>1;
+    full = pairs >= 1<<(32-shift);
+    group = 4;
+    ahead = 128;
+    test = 0x7100_00bf+(ahead+group)*1024;
+    do word32(0x1400_0002);
+    slow = position(); do word32(0);
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085); do armStreamRecurGuard(9,slow);
+    do word32(test); do armStreamRecurGuard(3,slow);
+    do armCompareLimit(4,bufferSize(keys)); do armStreamRecurGuard(8,slow);
+    when hint != 0 {
+        do armLocal(103,hint,0);
+        do armCompareLimit(0,bufferSize(keys)); do armStreamRecurGuard(8,slow);
+    }
+    do armAddress(9,bufferBase(dir));
+    when !full { do armLiteral(4,pairs); }
+    when frame != 0 {
+        do word32(0xb940_0126);
+        when full {
+            do word32(0x3100_04df); do armStreamRecurGuard(1,slow);
+        }
+        when !full {
+            do armLiteral(0,operand(frame+25));
+            do word32(0x0a00_00c1);
+            do word32(0x6b00_003f); do armStreamRecurGuard(1,slow);
+            do word32(0x5300_7cc1+shift*65536);
+            do word32(0x6b04_003f); do armStreamRecurGuard(2,slow);
+        }
+    }
+    when frame == 0 and !full { do armLiteral(6,(pairs<<shift)-1); }
+    do armLocal(103,sum,8);
+    do armStreamPointer(10,keys);
+    do word32(0x1280_0007);
+    fold = { op == 43 => 0x0b00_0108; op == 45 => 0x4b00_0108; 0x4a00_0108; };
+    do word32(0x1400_0002);
+    save = position(); do word32(0);
+    batch = position();
+    each j < group {
+        do word32(0xb940_0140+(ahead+j)*1024);
+        when bias != 0 { do word32(0x5100_0000+bias*1024); }
+        do word32(0x5300_7c00+shift*65536);
+        when !full {
+            do word32(0x6b04_001f);
+            do word32(0x5400_0042);
+        }
+        do word32(0xf8a0_5924);
+    }
+    each j < group {
+        do word32(0xb940_0140+j*1024);
+        when lower != 0 {
+            do word32(0x7100_001f+lower*1024);
+            do armStreamRecurGuard(3,save);
+        }
+        when !full {
+            do word32(0x6b06_001f);
+            do armStreamRecurGuard(8,save);
+        }
+        when bias != 0 { do word32(0x5100_0000+bias*1024); }
+        when shift != 5 { do word32(0x5300_7c00+(shift-5)*65536); }
+        do word32(0x5305_7c01);
+        do word32(0x8b01_0d21);
+        do word32(0x2940_0821);
+        do word32(0x2a20_03e0);
+        do word32(0x1ac0_24e0);
+        do word32(0x0a00_0042);
+        do word32(0x1e27_0040);
+        do word32(0x4e20_5800);
+        do word32(0x4e31_b800);
+        do word32(0x1e26_0000);
+        do word32(0x0b00_0020);
+        do word32(fold);
+        do word32(0x1100_0463);
+    }
+    do word32(0x5100_00a5+group*1024);
+    do word32(0x9100_014a+group*4096);
+    do word32(test); do armStreamRecurGuard(2,batch);
+    do image32(save,0x1400_0000+(position()-save)/4);
+    do armLocal(115,index,3);
+    do armLocal(115,sum,8);
+    image32(slow,0x1400_0000+(position()-slow)/4);
+}
+armStreamFoldRank(at,index,first,last) = {
+    index > 126 or last-first < 30 or last-first > 155 or cAbiMode() => false;
+    sum = operand(last);
+    op = operand(last-5)>>8;
+    sum == 0 or sum >= index-1 or op != 43 and op != 45 and op != 94
+        or !scanOp(last-5,0,130,op*256+index+1) or !scanOp(last-10,0,103,sum)
+        or !scanOp(last-15,0,115,index+1) => false;
+    checked = scanOp(last-20,0,126,0);
+    keysAt = { checked => last-35; last-30; };
+    hinted = keysAt == first+120;
+    !hinted and keysAt != first or !scanOp(keysAt,0,103,index)
+        or opcode(keysAt+5) != 111 or !memoryOwner(keysAt+5) or automatic(operand(keysAt+5)) or opcode(keysAt+10) != 99 => false;
+    keys = operand(keysAt+5);
+    frame = operand(keysAt+10);
+    kindNo = { checked => 257; 1; };
+    frame < 10 or frame >= here() or opcode(frame) != 70
+        or operand(frame)>>8 != kindNo => false;
+    p = { checked => armStreamFoldHeader(frame); frame+5; };
+    p == 0 or p+110 > here() or !scanOp(p,0,103,129) or opcode(p+5) != 105 => false;
+    // Pair index = ((key -% bias) >> shift) << 1. A mask keeps
+    // the low (bit + 1) bits, with bit = (key -% bias) >> (shift-5).
+    biased = scanOp(p,2,45,0);
+    bias = { biased => operand(p+5); 0; };
+    q = { biased => p+15; p+5; };
+    shift = operand(q);
+    slotNo = { checked => 2; 1; };
+    shift < 5 or shift > 30 or bias > 4095 or opcode(q) != 105
+        or !scanOp(q,1,6,0) or !scanOp(q,2,105,1) or !scanOp(q,3,5,0)
+        or !scanOp(q,4,115,slotNo) or !scanOp(q,5,103,slotNo) => false;
+    when checked {
+        !scanOp(frame,14,105,shift) or !scanOp(q,6,105,0)
+            or !scanOp(q,7,1,0) or opcode(q+40) != 90 => false;
+    }
+    pair = { checked => operand(q+40); q+25; };
+    pair < q+25 or pair+75 >= here() or !scanOp(pair,0,103,slotNo)
+        or opcode(pair+5) != 111 or !memoryOwner(pair+5) => false;
+    dir = operand(pair+5);
+    automatic(dir) or bufferSize(dir) < 2 or checked and dir != operand(frame+10)
+        or hinted and !armStreamFoldHint(first,index,keys,dir,sum)
+        or !scanOp(pair,2,103,slotNo) or !scanOp(pair,3,105,1) or !scanOp(pair,4,43,0)
+        or !scanOp(pair,5,111,dir) or !scanOp(pair,6,105,0xffff_ffff)
+        or !scanOp(pair,7,103,129) => false;
+    mask = { biased => pair+50; pair+40; };
+    cut = { shift == 5 => mask; mask+10; };
+    cut+45 > here() or checked and cut+50 > here() or biased and (!scanOp(pair,8,105,bias) or !scanOp(pair,9,45,0))
+        or shift != 5 and (!scanOp(mask,0,105,shift-5) or !scanOp(mask,1,6,0))
+        or !scanOp(cut,0,105,0xffff_ffff) or !scanOp(cut,1,94,0)
+        or !scanOp(cut,2,105,31) or !scanOp(cut,3,38,0) or !scanOp(cut,4,6,0)
+        or !scanOp(cut,5,38,0) or !scanOp(cut,6,149,13) or !scanOp(cut,7,43,0)
+        or checked and (!scanOp(cut,8,105,0) or !scanOp(cut,9,82,257))
+        or !checked and !scanOp(cut,8,82,1) => false;
+    minimum = { checked => bias+(1<<shift); bias; };
+    lower = { checked and operand(p-30)>minimum => operand(p-30); minimum; };
+    lower > 4095 => false;
+    head = { checked => frame; 0; };
+    ahead = { hinted => operand(first+15); 0; };
+    do armStreamFoldCode(index,sum,keys,dir,op,shift,bias,lower,head,ahead);
+    true;
+}

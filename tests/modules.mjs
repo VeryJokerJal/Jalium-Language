@@ -49,6 +49,9 @@ const imported = [
   "module Things{object A(x){v()=x;}object B(x,y){v()=x+y;}role R=A|B;}use Things.R as View;use Things.B;main=View(B(38,4)).v();"
 ]
 const valid = [
+  ["module A { scale=3.5; f(n:f64)=n*scale; } main={A.f(12.0)==42.0=>42; 1;}",42],
+  ["module A { limit=1.0/0.0; ok(n:f64)=n<limit; } main={A.ok(42.0)=>42;1;}",42],
+  ["module A{ n=1.5; test()=n; } module B{ n=2.5; test()=n; } main={A.test()+B.test()==4.0=>42;1;}",42],
   ...imported.map(source => [source,42]),
   ["module A { add(x) = x + 1; } main = A.add(41);",42],
   ["module A { f(x) = x + 1; start(n) = f(n); } module B {f(x)=x+2;} main=A.start(B.f(39));",42],

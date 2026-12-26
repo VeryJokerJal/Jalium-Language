@@ -1326,6 +1326,197 @@ residueSeries(source,head,wasm:bool) = {
     true;
 }
 
+// Fold unsigned sums over a counter or the counter combined with an
+// invariant. Limit and index are private slots, evaluated once in the
+// original order. The body must contain a single monotone wrap or
+// checked update. No loads from user storage, calls or side exits.
+// For x=i^k, clz(x) counts the matching high prefixes of i and k.
+// When the top h bits of n and k agree their prefix counts are
+// n mod 2^j for j=31..32-h. The remaining counts sum to 2^(32-h)-1
+// if k<n, otherwise zero. In the shared part bit p contributes its
+// value (31-p) times. Compute those weights with five fixed masks.
+bitRangeLeading(n,keyOp,key,temp) = {
+    mask = temp+1;
+    do emit(103,n); do emit(keyOp,key); do simple(94);
+    do emit(105,1); do simple(124); do emit(149,11); do emit(115,temp);
+    do emit(105,0xffff_ffff); do emit(103,temp); do simple(6); do emit(115,mask);
+    do emit(103,n); do emit(103,mask); do simple(38);
+    do emit(103,temp); do simple(42);
+    do emit(keyOp,key); do emit(103,n); do simple(60);
+    do emit(103,mask); do simple(42); do simple(43);
+    do emit(103,n); do emit(103,mask); do emit(105,0xffff_ffff);
+    do simple(94); do simple(38); do emit(115,temp);
+    each j < 5 {
+        m = { j == 0 => 0x5555_5555; j == 1 => 0x3333_3333;
+              j == 2 => 0x0f0f_0f0f; j == 3 => 0x00ff_00ff; 0x0000_ffff; };
+        do emit(103,temp); do emit(105,m); do simple(38);
+        when j != 0 { do emit(105,j); do simple(5); }
+        do simple(43);
+    }
+    0;
+}
+bitRangePrefix(n,which,keyOp,key,temp) = {
+    which == 11 and (keyOp != 105 or key != 0) => bitRangeLeading(n,keyOp,key,temp);
+    when which == 11 {
+        // sum clz(i) = n*e + (2^(32-e)-1), e=clz(n).
+        // clz(0)=32: mask the shift and cancel the spurious all ones.
+        do emit(103,n); do emit(103,n); do emit(149,11); do simple(42);
+        do emit(105,0xffff_ffff); do emit(103,n); do emit(149,11);
+        do emit(105,31); do simple(38); do simple(6); do simple(43);
+        do emit(103,n); do emit(105,0); do simple(1);
+        true => simple(43);
+    }
+    when keyOp == 105 and key == 0 {
+        // At n>0 use v2((n-1)!) = n-1-popcount(n-1), plus ctz(0).
+        do emit(103,n); do emit(105,31); do simple(43);
+        do emit(103,n); do emit(105,1); do simple(45); do emit(149,13); do simple(45);
+        do emit(103,n); do emit(105,0); do simple(1);
+        true => simple(43);
+    }
+    // ctz(i^k) counts equal low prefixes. For each width take the
+    // complete cycles, then one if k mod 2^w < n mod 2^w. These tests
+    // are exactly the outgoing borrows of k-n, including the last.
+    do emit(103,n); do emit(103,n); do emit(149,13); do simple(45);
+    do emit(keyOp,key); do emit(103,n); do simple(45);
+    do emit(keyOp,key); do simple(94); do emit(103,n); do simple(94);
+    do emit(149,13); do simple(43);
+    do emit(keyOp,key); do emit(103,n); do simple(60); simple(43);
+}
+bitRangeEnds(source,index,state,op,which,keyOp,key,wasm:bool) = {
+    limit = index-1;
+    skip := 0;
+    when source != 0 {
+        do emit(103,index); do emit(103,limit); do simple(60);
+        branch = simple(90); skip -> branch;
+    }
+    // The entire domain contributes exactly 2^32 - 1. A difference
+    // of ordered prefixes fits a u32, including before a checked add.
+    do emit(103,state);
+    temp = index+source;
+    when which == 11 and (keyOp != 105 or key != 0) { do remember(temp+1); }
+    do bitRangePrefix(limit,which,keyOp,key,temp);
+    when source != 0 {
+        do bitRangePrefix(index,which,keyOp,key,temp); do simple(45);
+    }
+    do simple(op); do emit(115,state);
+    when source != 0 {
+        do fix(skip,here());
+        when wasm { do simple(69); }
+    }
+    true;
+}
+bitRangeBlock(base,block,combine,which,keyOp,key,op) = {
+    // base..base+b is aligned. Every variable low bit is set b/2
+    // times. AND keeps only its mask, OR makes its mask constant.
+    times = { op >= 144 => 146; op >= 141 => 143; 42; };
+    add = { op >= 144 => 144; op >= 141 => 141; 43; };
+    do emit(103,base);
+    when combine != 0 { do emit(keyOp,key); do simple(combine); }
+    when combine == 94 {
+        do emit(105,0); do emit(103,block); do simple(45); do simple(38);
+    }
+    when which != 0 { do emit(149,13); }
+    do emit(103,block); do simple(times);
+    do emit(103,block); do emit(105,1); do simple(6);
+    when which != 0 and (combine == 0 or combine == 94) {
+        do emit(103,block); do emit(149,12);
+    }
+    when which == 0 or combine == 38 or combine == 124 {
+        do emit(103,block); do emit(105,1); do simple(45);
+        when combine == 38 or combine == 124 {
+            do emit(keyOp,key);
+            when combine == 124 { do emit(105,0xffff_ffff); do simple(94); }
+            do simple(38);
+        }
+        when which != 0 { do emit(149,13); }
+    }
+    do simple(times); simple(add);
+}
+bitRangeLoop(head,source,index,state,op,combine,which,keyOp,key,wasm:bool) = {
+    limit = index-1;
+    origin = { source == 0 => head-10; head; };
+    do seriesSeek(origin);
+    which == 12 or which == 11
+        => bitRangeEnds(source,index,state,op,which,keyOp,key,wasm);
+    block = index+source;
+    split = block+1;
+    skip := 0;
+    when source != 0 {
+        do remember(split);
+        do emit(103,index); do emit(103,limit); do simple(60);
+        branch = simple(90); skip -> branch;
+        // The highest differing bit sets the alignment. Round the
+        // lower endpoint up to that boundary, preserving an already
+        // aligned endpoint (including zero). Use -((-lo) & mask).
+        do emit(105,0); do emit(105,0); do emit(103,index); do simple(45);
+        do emit(105,0xffff_ffff); do emit(105,31);
+        do emit(103,limit); do emit(103,index); do simple(94);
+        do emit(149,11); do simple(94); do simple(5);
+        do simple(38); do simple(45); do emit(115,split);
+    }
+    each side < 1+source {
+        v = { side == 0 => limit; index; };
+        start = here();
+        when wasm { do simple(76); }
+        do emit(103,v);
+        when source != 0 { do emit(103,split); do simple(94); }
+        done = { wasm => simple(87); simple(90); };
+        // Descend from the upper endpoint, then ascend from the lower
+        // endpoint. Each step removes exactly one aligned subinterval.
+        do emit(103,v); do emit(105,0); do emit(103,v);
+        do simple(45); do simple(38); do emit(115,block);
+        when side == 0 {
+            do emit(103,v); do emit(103,block); do simple(45); do emit(115,v);
+        }
+        do emit(103,state);
+        do bitRangeBlock(v,block,combine,which,keyOp,key,op);
+        do simple(op); do emit(115,state);
+        when side != 0 {
+            do emit(103,v); do emit(103,block); do simple(43); do emit(115,v);
+        }
+        do emit(74,start); do fix(done,here());
+    }
+    when source != 0 {
+        do fix(skip,here());
+        when wasm { do simple(69); }
+    }
+    true;
+}
+bitRangeSeries(source,head,wasm:bool) = {
+    source > 1 or head < 15 or head+730 > mem[8408:le32] => false;
+    start = { wasm => head+5; head; };
+    body = start+20;
+    end = here()-10;
+    end != body+25 and end != body+30 and end != body+35 => false;
+    index = operand(start);
+    limit = operand(start+5);
+    index < 3 or index != limit+1 or index > 127 or source != 0 and index > 125 or opcode(end-5) != 115
+        or !scanOp(end,0,65,index+256) or !scanOp(end,1,74,head) => false;
+    state = operand(end-5);
+    op = opcode(end-10);
+    state == 0 or state >= limit or operand(end-10) != 0
+        or op != 43 and op != 45 and (op < 141 or op > 145 or op == 143) => false;
+    left = scanOp(body,0,103,state);
+    !left and (op == 45 or op == 142 or op == 145 or !scanOp(end-15,0,103,state)) => false;
+    pos = { left => body+5; body; };
+    last = { left => end-15; end-20; };
+    which = { end == body+30 => 0; operand(last); };
+    end != body+30 and (opcode(last) != 149 or which < 11 or which > 13) => false;
+    plain = end == body+25;
+    combine = { plain => 0; opcode(pos+10); };
+    !plain and (operand(pos+10) != 0 or combine != 94
+        and (which == 11 or which == 12 or combine != 38 and combine != 124)) => false;
+    lhs = scanOp(pos,0,103,index);
+    !lhs and (plain or !scanOp(pos,1,103,index)) => false;
+    other = { lhs => pos+5; pos; };
+    keyOp = { plain => 105; opcode(other); };
+    key = { plain => 0; operand(other); };
+    keyOp != 105 and (keyOp != 103 or key == 0 or key == state or key >= limit and key <= 128) => false;
+    source == 0 and (!scanOp(head-10,0,105,0) or !scanOp(head-5,0,115,index)) => false;
+    source == 0 and head >= 20 and opcode(head-20) == 105 and operand(head-20) < 32 => false;
+    bitRangeLoop(head,source,index,state,op,combine,which,keyOp,key,wasm);
+}
+
 reduceSeries(bound, head, test, index) = {
     body = test + 5;
     size = here() - 10 - body;
@@ -1492,6 +1683,9 @@ eachOutputSimple(bound) = {
 eachAction(ctx, depth) = {
     base = live();
     do advance();
+    token() == '?' or token() == '{' or token() == 'N' or token() == 'F'
+        or token() == '-' or token() == '(' or eqPrefix(token(),1) != 0
+        or mem[Formula.one:le32] != 0 and eqOperand(token()) != 0 => eqStatement(ctx,depth,1);
     name = takeName();
     second = { token() == ',' => { do advance(); takeName(); } 0; };
     bound = here();
@@ -1534,7 +1728,8 @@ eachAction(ctx, depth) = {
     do emit(74, head);
     do patch(end);
     when isRelease() {
-        counted = walkSeries(source,head,isWasm()) or residueSeries(source,head,isWasm());
+        counted = walkSeries(source,head,isWasm()) or residueSeries(source,head,isWasm())
+            or bitRangeSeries(source,head,isWasm());
         written = !counted and !isWasm() and eachOutput(bound, head, source);
         when written and eachOutputSimple(bound) { mem[164:le32] -> earlierSlots; }
         when source == 0 and !written and !counted { do reduceSeries(bound, head, end, index); }
@@ -1576,6 +1771,7 @@ outputLine(newline) = {
         type = outputValue();
         type == 5 => writeView();
         newline == 0 => { do requireInt(type); simple(119); }
+        eqPrint(type) => 0;
         isRelease() and !isWasm() and nmConstantLine(start,type)
             => { formatted -> true; 0; }
         type != 1 and !nmPrint(start,type,isWasm()) => { when !isWasm() { formatted -> true; } 0; }
@@ -1708,6 +1904,8 @@ statement(ctx, depth, scope) = {
     qHole() => qComplete(0);
     id = token();
     id == 'P' => outputLine(0);
+    id == '?' => eqStatement(ctx,depth,0);
+    mem[Formula.one:le32] != 0 and eqOperand(id) != 0 => eqStatement(ctx,depth,0);
     id < 65536 => lineValue(ctx, depth, rootExpression());
     at = gap(cursor(), false);
     c = mem[at];
@@ -1762,6 +1960,7 @@ statement(ctx, depth, scope) = {
         word4(id, le"copy") and c != '(' => { do copyLine(); 0; }
         word4(id, le"when") => whenAction(ctx, depth);
         word4(id, le"each") => eachAction(ctx, depth);
+        eqPrefix(id,0) != 0 => { do advance(); eqStatement(ctx,depth,0); }
         word2(id, le"do") => {
             do advance();
             type = expression();
@@ -2114,8 +2313,20 @@ defineBuffer() = {
     do advance();
     id = takeName();
     when mem[8560] != 0 {
-        mem[23000:le32] != 0 => stdBad();
-        mem[23000:le32] -> currentModule();
+        // A package's _scratch buffers have ordinary value semantics.
+        // Only the managed arena names the owner of Owned, Shared etc.
+        when mem[mem[id:le32]] != '_' {
+            mem[23000:le32] != 0 => stdBad();
+            mem[23000:le32] -> currentModule();
+        }
+        // Mark every package owning hidden storage. Its implementation
+        // helpers may assume invariants established by the public API.
+        owner = currentModule();
+        mem[owner+12:le32] -> flags(owner) | 8;
+        // Whole buffers have no view version. Link their spellings
+        // here until stdBody finishes parsing this module.
+        kind(id) != 0 => failDuplicate();
+        mem[id+12:le32] -> mem[23040:le32];
         mem[23040:le32] -> id;
         mem[1160] -> 1;
     }
@@ -2194,6 +2405,7 @@ parseSource() = {
     mem[23148:le32] -> 0;
     mem[23152:le32] -> 0;
     do ownershipReset();
+    do eqReset();
     do prepareStandard();
     do advance();
     do declarations();

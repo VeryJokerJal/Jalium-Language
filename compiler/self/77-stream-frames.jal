@@ -1,0 +1,71 @@
+// A leading arm whose returns and jumps use only registers can delay
+// the regular frame to a single, one-way transition. No prefix local
+// may be read there. Reject pending operands and all backedges from
+// the suffix, including jumps to the prologue itself.
+armStreamEarlyCut(frame,shape) = {
+    shape >= 131072 or entryBody() or cAbiMode() or mem[8700:le32] != 4
+        or mem[8484:le32] != 0 => 0;
+    args = (shape>>8)&255;
+    slots = shape&255;
+    args == 0 or args+slots > 6 => 0;
+    result = 1+(shape>>16);
+    cut [p=frame+5,depth=0,split=0,edge=0] = {
+        p >= here() or p > frame+1280 => 0;
+        op = opcode(p);
+        arg = operand(p);
+        depth != 0 and mem[labelBase()+p+4] == 1 => split;
+        op == 82 => {
+            depth != result or arg != (shape>>8) => split;
+            after = p+5;
+            best = { edge == after => after; split; };
+            next after,0,best,edge;
+        }
+        op == 74 or op == 90 => {
+            op == 74 and depth != 0 or op == 90 and depth != 1 => split;
+            targetAt = arg&0x7fff_ffff;
+            targetAt <= frame => 0;
+            high = { targetAt > edge => targetAt; edge; };
+            next p+5,0,split,high;
+        }
+        op == 103 or op == 105 or op == 89 and arg == 1 => next p+5,depth+1,split,edge;
+        depth != 0 and (op == 108 or op == 111 or op == 149 and arg >= 11 and arg <= 13) => next p+5,depth,split,edge;
+        op == 65 or op == 0 => next p+5,depth,split,edge;
+        (op == 115 or op == 100) and depth != 0 => next p+5,depth-1,split,edge;
+        (op == 118 or op == 112) and depth >= 2 => next p+5,depth-2,split,edge;
+        depth >= 2 and (op <= 6 or op == 38 or op == 42 or op == 43 or op == 45
+            or op == 60 or op == 62 or op == 94 or op == 124) => next p+5,depth-1,split,edge;
+        split;
+    };
+    cut == 0 or cut >= here() or mem[labelBase()+cut+4] != 1 => 0;
+    rest [p=cut] = {
+        p >= here() or opcode(p) == 70 => true;
+        // A tail self call may be emitted as a backedge to frame+5.
+        p > frame+2560 or scanOp(p,0,99,frame) or (opcode(p) == 74 or opcode(p) == 90)
+            and (operand(p)&0x7fff_ffff) <= cut => false;
+        next p+5;
+    };
+    !rest => 0;
+    each i < slots { !armPinDead(cut,i+1) => 0; }
+    cut;
+}
+armStreamEarly(frame,shape) = {
+    when shape == 65799 { do armStreamOwnerClaim(frame); }
+    do armStreamArenaWindow(frame,shape);
+    do armStreamOwnerNest(frame,shape);
+    do armStreamOwnerFresh(frame,shape);
+    at = armStreamEarlyCut(frame,shape);
+    at == 0 => false;
+    args = (shape>>8)&255;
+    // The shared epilogue slot is idle until the frame is materialized.
+    mem[8708:le32] -> at|0x8000_0000;
+    mem[8484:le32] -> args+1;
+    each i < args { do word32(0x2a00_03eb+i+(2+args-i)*65536); }
+    true;
+}
+armStreamLate(shape) = {
+    args = (shape>>8)&255;
+    each i < args { do word32(0x2a00_03e2+args-i+(11+i)*65536); }
+    mem[8708:le32] -> 0;
+    mem[8484:le32] -> 0;
+    0;
+}

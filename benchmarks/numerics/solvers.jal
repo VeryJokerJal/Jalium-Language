@@ -1,0 +1,241 @@
+// Runtime coefficients and fixed caller-owned storage, no allocation.
+use Std.Polynomial as P;
+use Std.Equations as E;
+buffer c[4097]:f64;
+buffer re[4096]:f64;
+buffer im[4096]:f64;
+buffer x[3]:f64;
+buffer w[32]:f64;
+buffer offsets[4]:u32;
+buffer powers[27]:u32;
+buffer request[9];
+buffer cycleX[16]:f64;
+buffer targetX[16]:f64;
+buffer work[368]:f64;
+buffer rows[17]:u32;
+buffer degrees[768]:u32;
+
+quadratics(seed,n)? noalloc = {
+    c[2]->1.0;
+    s:=seed;
+    each i<n {
+        r=0.125+f64.cast((seed+%i)&65535)/131072.0;
+        c[0]->3.0*r; c[1]-> -3.0-r;
+        d=P.roots(edit re,edit im,c[0..3])?;
+        d!=2 or re[0]!=3.0 or re[1]!=r or im[0]!=0.0 or im[1]!=0.0=>fail 90;
+        // @coordinates each j<2 {print bits(re[j]);print bits(re[j],1);print bits(im[j]);print bits(im[j],1);}
+        s->s+%bits(re[1],1);
+    }
+    s;
+}
+// All three coefficients vary independently. Their input bit ranges
+// are disjoint. Neither root is an input, and the leading term isn't
+// fixed. (b/2)^2 >= 4 while a*c < 15/16, so the pair is real.
+varying(seed,n)? noalloc = {
+    s:=seed;
+    each i<n {
+        raw=(seed+%i)*%2654435769;
+        k=raw^(raw>>16);
+        c[2]->1.0+f64.cast(k&1023)/2048.0;
+        c[1]-> -4.0-f64.cast((k>>10)&2047)/2048.0;
+        c[0]->0.125+f64.cast(k>>21)/4096.0;
+        d=P.roots(edit re,edit im,c[0..3])?;
+        d!=2 or im[0]!=0.0 or im[1]!=0.0=>fail 90;
+        // @coordinates each j<2 {print bits(re[j]);print bits(re[j],1);print bits(im[j]);print bits(im[j],1);}
+        s->s+%bits(re[0])+%bits(re[0],1)+%bits(re[1])+%bits(re[1],1);
+    }
+    s;
+}
+general(seed,n)? noalloc = {
+    c[1]->64.0;c[2]-> -64.0;c[3]->64.0;c[4]-> -13.0;
+    c[5]-> -4.0;c[6]->4.0;c[7]-> -4.0;c[8]->1.0;
+    s:=seed;
+    each i<n {
+        c[0]-> -48.0+f64.cast((seed+%i)&65535)/65536.0;
+        d=P.roots(edit re,edit im,c[0..9])?;
+        d!=8=>fail 90;
+        each j<8 {s->(s+%bits(re[j]))^bits(im[j],1);}
+    }
+    s;
+}
+unity(seed,n,degree)? noalloc = {
+    each k in 1..degree {c[k]->0.0;}
+    c[degree]->1.0;
+    s:=seed;
+    each i<n {
+        c[0]-> -1.0-f64.cast((seed+%i)&65535)/65536.0;
+        d=P.roots(edit re,edit im,c[0..degree+1])?;
+        d!=degree=>fail 90;
+        each j<d {s->(s+%bits(re[j]))^bits(im[j],1);}
+    }
+    s;
+}
+// Include every complex root and both coordinates in the checksum.
+// An odd and an even step exercise both expansion patterns.
+trinomial(seed,n,m)? noalloc = {
+    degree = 2*m;
+    each k in 1..degree {c[k]->0.0;}
+    c[degree]->1.0;
+    hash := seed;
+    each i<n {
+        u = (i+%seed)*%2654435769;
+        c[0] -> 1.5+f64.cast(u&255)/512.0;
+        c[m] -> -4.0-f64.cast((u>>8)&255)/512.0;
+        d = P.roots(edit re,edit im,c[0..degree+1])?;
+        d!=degree=>fail 90;
+        each j<d {
+            hash -> hash+%bits(re[j])+%bits(re[j],1)+%bits(im[j])+%bits(im[j],1);
+        }
+    }
+    hash;
+}
+systems(seed,n)? noalloc = {
+    each i<10 {powers[i]->0;}
+    offsets[1]->3; offsets[2]->5;
+    c[0]->1.0; powers[0]->2;
+    c[1]->1.0; powers[3]->2;
+    c[3]->1.0; powers[6]->1;
+    c[4]-> -1.0; powers[9]->1;
+    s:=seed;
+    each i<n {
+        target=2.0+f64.cast((seed+%i)&65535)/8192.0;
+        c[2]->0.0-target;
+        x[0]->2.0;x[1]->1.0;
+        steps=E.solve(edit x[0..2],edit w,offsets[0..3],c[0..5],powers[0..10],1e-12,32)?;
+        error=x[0]*x[0]+x[1]*x[1]-target;
+        x[0]<=0.0 or x[0]!=x[1] or error>1e-10 or error< -1e-10=>fail 91;
+        // @coordinates print steps;each j<2 {print bits(x[j]);print bits(x[j],1);}
+        s->s+%bits(x[0],1)+%steps;
+    }
+    s;
+}
+// x² + yz = r² + 6, y³ + xz = 8 + 3r, z² + xy = 9 + 2r.
+// Every row couples the three variables. The intended local root
+// (r,2,3) is known independently of the solver.
+coupled(seed,n)? noalloc = {
+    each i<powers.size {powers[i]->0;}
+    offsets[1]->3; offsets[2]->6; offsets[3]->9;
+    c[0]->1.0; powers[0]->2;
+    c[1]->1.0; powers[4]->1; powers[5]->1;
+    c[3]->1.0; powers[10]->3;
+    c[4]->1.0; powers[12]->1; powers[14]->1;
+    c[6]->1.0; powers[20]->2;
+    c[7]->1.0; powers[21]->1; powers[22]->1;
+    s:=seed;
+    each i<n {
+        r=1.0+f64.cast((seed+%i)&65535)/262144.0;
+        c[2]-> -6.0-r*r; c[5]-> -8.0-3.0*r; c[8]-> -9.0-2.0*r;
+        x[0]->0.9; x[1]->1.9; x[2]->2.9;
+        steps=E.solve(edit x,edit w,offsets,c[0..9],powers,1e-12,32)?;
+        x[0]<r-1e-9 or x[0]>r+1e-9 or x[1]<2.0-1e-9 or x[1]>2.0+1e-9
+            or x[2]<3.0-1e-9 or x[2]>3.0+1e-9=>fail 92;
+        // @coordinates print steps;each j<3 {print bits(x[j]);print bits(x[j],1);}
+        s->s+%bits(x[0])+%steps;
+    }
+    s;
+}
+// Dense inputs at multiple degrees, with all coefficients present.
+// Sum the roots as a separate Vieta check in addition to the digest.
+dense(seed,n,degree)? noalloc = {
+    c[degree]->1.0;
+    s:=seed;state:=seed;
+    each i<n {
+        each j<degree {
+            state->state*%1664525+%1013904223;
+            c[j]->f64.cast(state>>24)-127.5;
+        }
+        d=P.roots(edit re,edit im,c[0..degree+1])?;
+        d!=degree=>fail 93;
+        rx:=c[degree-1];ix:=0.0;
+        each j<d {
+            rx->rx+re[j];ix->ix+im[j];
+            s->(s+%bits(re[j]))^bits(im[j],1);
+        }
+        !(rx>= -1e-8 and rx<=1e-8 and ix>= -1e-8 and ix<=1e-8)=>fail 93;
+    }
+    s;
+}
+// Sixteen coupled equations x[j]^4 + x[(j+1) mod 16] = b[j].
+// Each right hand side is built from a different known positive root.
+cycle(seed,n)? noalloc = {
+    each j<16 {
+        t=3*j;rows[j]->t;
+        degrees[t*16+j]->4;
+        degrees[(t+1)*16+((j+1)&15)]->1;
+        c[t]->1.0;c[t+1]->1.0;
+    }
+    rows[16]->48;
+    s:=seed;
+    each i<n {
+        each j<16 {
+            targetX[j]->1.0+f64.cast((seed+%i+%j*%4591)&65535)/131072.0;
+            cycleX[j]->1.25;
+        }
+        each j<16 {
+            sq=targetX[j]*targetX[j];
+            c[3*j+2]->0.0-sq*sq-targetX[(j+1)&15];
+        }
+        steps=E.solve(edit cycleX,edit work,rows,c[0..48],degrees,1e-12,32)?;
+        each j<16 {
+            err=cycleX[j]-targetX[j];
+            !(err>= -1e-9 and err<=1e-9)=>fail 94;
+            s->s*%31+%bits(cycleX[j]);
+        }
+        // @coordinates print steps;each j<16 {print bits(cycleX[j]);print bits(cycleX[j],1);}
+        s->s+%steps;
+    }
+    s;
+}
+// z² - z/2 + (1/16 + r²) = 0 and zt = 1. Vary both parts of t
+// and the imaginary part of z. Start in the upper half-plane.
+complexPair(seed,n)? noalloc = {
+    each i<10 {powers[i]->0;}
+    offsets[1]->3; offsets[2]->5;
+    c[0]->1.0; powers[0]->2;
+    c[1]-> -0.5; powers[2]->1;
+    c[3]->1.0; powers[6]->1; powers[7]->1;
+    c[4]-> -1.0;
+    s:=seed;
+    each i<n {
+        r=0.5+f64.cast((seed+%i)&65535)/262144.0;
+        a=0.0625+r*r; c[2]->a;
+        cycleX[0]->0.32; cycleX[1]->0.61; cycleX[2]->0.6; cycleX[3]-> -1.4;
+        targetX[0]->0.25; targetX[1]->r; targetX[2]->0.25/a; targetX[3]->0.0-r/a;
+        steps=E.solveComplex(edit cycleX[0..4],edit work,offsets[0..3],c[0..5],powers[0..10],1e-12,32)?;
+        each j<4 {
+            err=cycleX[j]-targetX[j];
+            !(err>= -1e-9 and err<=1e-9)=>fail 95;
+            s->s*%31+%bits(cycleX[j]);
+        }
+        // @coordinates print steps;each j<4 {print bits(cycleX[j]);print bits(cycleX[j],1);}
+        s->s+%steps;
+    }
+    s;
+}
+main [ready=false]={
+    !ready=>{write 1;next true;}
+    m=read into request[0..9];
+    m==0=>0;
+    m!=9=>65;
+    op=request[0];seed=request[1:le32];n=request[5:le32];
+    op<1 or op>15 or n==0=>65;
+    value={
+        op==1=>quadratics(seed,n)?;
+        op==2=>general(seed,n)?;
+        op==3=>unity(seed,n,128)?;
+        op==4=>systems(seed,n)?;
+        op==5=>coupled(seed,n)?;
+        op==6=>dense(seed,n,128)?;
+        op==7=>cycle(seed,n)?;
+        op==8=>complexPair(seed,n)?;
+        op==9=>unity(seed,n,4096)?;
+        op==10=>dense(seed,n,512)?;
+        op==11=>dense(seed,n,1024)?;
+        op==12=>dense(seed,n,4096)?;
+        op==13=>varying(seed,n)?;
+        op==14=>trinomial(seed,n,2047)?;
+        trinomial(seed,n,2048)?;
+    };
+    print value;
+    next true;
+}

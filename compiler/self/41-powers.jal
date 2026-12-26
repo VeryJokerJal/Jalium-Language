@@ -1,0 +1,209 @@
+// Decompose v = 2^(n*q+r)*m, rounding the binary exponent so that
+// 3/4 <= m < 3/2 and |r| <= n/2. Division by the literal n is
+// one small integer product and a shift. If K
+// is the adjusted exponent, K < 8192 and K*n < 2^shift. Thus
+// floor(K*ceil(2^shift/n)/2^shift) is exactly floor(K/n).
+eqRealPowerWord() = {
+    x = frameSlot(0);
+    do emit(115,x);
+    x;
+}
+eqRealPowerSplit(mag,n) = {
+    bias = 1023*(n-1)+(n>>1);
+    shift = 13+nLength(nSmall(n));
+    multiplier = ((1<<shift)+n-1)/n;
+    do emit(103,mag+1); do emit(105,0x80000); do simple(43);
+    do emit(105,20); do simple(6);
+    exp = eqRealPowerWord();
+    // Beyond 2048 the entire binary64 exponent fits in the
+    // centered remainder. Otherwise find the quotient and remainder
+    // together. Emit three adjacent pairs for 2^q, z and m.
+    when n > 2048 {
+        do eqPush(128);
+        do eqSpill();
+        do emit(103,exp); do emit(105,1023); do simple(45);
+    }
+    when n <= 2048 {
+        do emit(103,exp); do emit(105,bias%n); do simple(43);
+        k = eqRealPowerWord();
+        do emit(103,k); do emit(105,multiplier); do simple(42);
+        do emit(105,shift); do simple(6);
+        q = eqRealPowerWord();
+        do emit(105,0);
+        do emit(103,q); do emit(105,bias/n); do simple(43);
+        do emit(105,20); do simple(5);
+        do eqSpill();
+        do emit(103,k); do emit(103,q); do emit(105,n); do simple(42);
+        do simple(45); do emit(105,n>>1); do simple(45);
+    }
+    do emit(149,265);
+    ln2 = eqConstant(NumQuad(0xfefa39ef,0x3fe62e42,0,0));
+    do eqPush(eqCalculate(ln2,'/',eqInteger(n,1,0)));
+    do emit(149,298);
+    do eqSpill();
+    do emit(103,mag);
+    do emit(103,mag+1); do emit(105,0x3ff00000); do simple(43);
+    do emit(103,exp); do emit(105,20); do simple(5); do simple(45);
+    m = eqSpill();
+    m-4;
+}
+// Coefficients ordered from highest degree to constant. Reproduce
+// each binary64 word by exact rational interpolation of the series
+// for (atanh(t)/t-1)/t^2 on 0 <= t^2 <= .04 and
+// (exp(x)-1-x)/x^2 on -.4 <= x <= .4. The rational nodes and
+// independent conversion check are in tests/symbolic-powers.py.
+eqRealPowerStep(s,lo,hi) = {
+    when s != 0 { do eqPush(s); do emit(149,298); }
+    do emit(105,lo); do emit(105,hi);
+    when s != 0 { do emit(149,299); }
+    0;
+}
+eqRealPowerLogRow(s) = {
+    do eqRealPowerStep(0,0x16b6216c,0x3fb169cb);
+    do eqRealPowerStep(s,0x77fad9f5,0x3fb0e8cc);
+    do eqRealPowerStep(s,0x1878c564,0x3fb3b29c);
+    do eqRealPowerStep(s,0xcf1b86ba,0x3fb745ca);
+    do eqRealPowerStep(s,0x2dbb17cc,0x3fbc71c7);
+    do eqRealPowerStep(s,0x923e2d5e,0x3fc24924);
+    do eqRealPowerStep(s,0x99999edb,0x3fc99999);
+    do eqRealPowerStep(s,0x55555555,0x3fd55555);
+    0;
+}
+eqRealPowerExpRow(s) = {
+    do eqRealPowerStep(0,0x2750a982,0x3e21f9f5);
+    do eqRealPowerStep(s,0x9d3bcd25,0x3e5af9b7);
+    do eqRealPowerStep(s,0x2939249d,0x3e927e4c);
+    do eqRealPowerStep(s,0x6c0de013,0x3ec71ddd);
+    do eqRealPowerStep(s,0x1b007459,0x3efa01a0);
+    do eqRealPowerStep(s,0x1bbfaf7c,0x3f2a01a0);
+    do eqRealPowerStep(s,0x16c14ef6,0x3f56c16c);
+    do eqRealPowerStep(s,0x1110de14,0x3f811111);
+    do eqRealPowerStep(s,0x55555557,0x3fa55555);
+    do eqRealPowerStep(s,0x5555555c,0x3fc55555);
+    do eqRealPowerStep(s,0x00000000,0x3fe00000);
+    0;
+}
+// Compute log(m)/n from atanh((m-1)/(m+1)). The argument has
+// magnitude at most 1/5. Retain the leading term separately.
+eqRealPowerLog(m,n) = {
+    do eqPush(m); do eqPush(128); do emit(149,301);
+    do eqPush(m); do eqPush(128); do emit(149,299); do emit(149,303);
+    t = eqSpill();
+    do eqPush(t); do eqPush(t); do emit(149,298);
+    s = eqSpill();
+    do eqPush(t); do eqPush(eqInteger(2,n,0)); do emit(149,298);
+    lead = eqSpill();
+    do eqPush(lead); do eqPush(lead); do eqPush(s);
+    do eqRealPowerLogRow(s);
+    do emit(149,298); do emit(149,298); do emit(149,299);
+    eqSpill();
+}
+// z=r*log(2)/n, a=log(m)/n and |a+z| < 0.4 for n >= 5. Compute
+// 2^q * (1 + (z + (a + (a+z)^2*H(a+z)))) with degree-ten H.
+// Only add z after the correction.
+eqRealPowerExp(unit,z,a) = {
+    do eqPush(z); do eqPush(a); do emit(149,299);
+    x = eqSpill();
+    do eqPush(unit); do eqPush(128); do eqPush(z); do eqPush(a);
+    do eqPush(x); do eqPush(x); do emit(149,298);
+    do eqRealPowerExpRow(x);
+    do emit(149,298); do emit(149,299); do emit(149,299);
+    do emit(149,299); do emit(149,298);
+    0;
+}
+// For a cube root choose q so x=v*2^(-3q) lies in [3/8,3).
+// For a cubic P, choose P(x) / (x^3 P(1/x)) = y at x=y^3
+// for y=10/7, 4/3 and 7/6. It also interpolates their reciprocals
+// and one. Scale the four integer coefficients by 1/16, round to
+// integers and apply a Halley step before exact binary rescaling.
+eqRealPowerCube(mag) = {
+    do emit(103,mag+1); do emit(105,0x180000); do simple(43);
+    do emit(105,20); do simple(6);
+    // floor(k/3) is (k*2731)>>13 for every k from 0 to 2048.
+    do emit(105,2731); do simple(42); do emit(105,13); do simple(6);
+    do emit(105,341); do simple(45);
+    do emit(105,20); do simple(5);
+    delta = eqRealPowerWord();
+    do emit(103,mag); do emit(103,mag+1);
+    do emit(103,delta); do emit(105,3); do simple(42); do simple(45);
+    x = eqSpill();
+    each j < 2 {
+        each i < 4 {
+            k = { j == 0 => 3-i; i; };
+            c = { k == 0 => 121272795; k == 1 => 2041804082; k == 2 => 2906682287; 445857725; };
+            when i != 0 { do eqPush(x); do emit(149,298); }
+            do eqPush(eqInteger(c,1,0));
+            when i != 0 { do emit(149,299); }
+        }
+    }
+    do emit(149,303);
+    u = eqSpill();
+    do eqPush(u); do eqPush(u); do emit(149,298);
+    do eqPush(u); do emit(149,298);
+    cube = eqSpill();
+    do eqPush(u); do eqPush(u);
+    do eqPush(x); do eqPush(cube); do emit(149,301); do emit(149,298);
+    do eqPush(x); do eqPush(cube); do eqPush(cube);
+    do emit(149,299); do emit(149,299); do emit(149,303); do emit(149,299);
+    do emit(103,delta); simple(43);
+}
+eqRealPowerRuntime(a,c,n,loop:bool) = {
+    do eqPush(a); do eqPush(c);
+    do emit(105,n); do emit(105,nFlag(!loop));
+    do eqCall(Formula.nth,6);
+    eqStatus();
+}
+eqRealPower(a,c,n,iteration) = {
+    loop = iteration != 0;
+    (a != 128 and a != 384) or eqStatic(c) or live() > 96
+        or mem[Formula.base+4:le32]+4096 > Formula.buckets
+        => eqRealPowerRuntime(a,c,n,loop);
+    v = { a == 128 => eqNegative(c); c; };
+    odd = (n&1) != 0;
+    first = localCount()+1;
+    each i < 5 { do frameSlot(0); }
+    // For an even power reject negative v on the fast edge. The
+    // ordinary path also handles zero, NaN and infinity.
+    do emit(103,(v&127)+1);
+    when odd { do emit(105,0x7fffffff); do simple(38); }
+    when !odd and v >= 256 { do emit(105,0x80000000); do simple(94); }
+    do emit(105,0x00100000); do simple(45);
+    do emit(105,0x7fe00000); do simple(60);
+    branch = simple(90);
+    do eqPush(v);
+    do emit(105,0x7fffffff); do simple(38);
+    mag = eqSpill();
+    when n == 3 { do eqRealPowerCube(mag); }
+    when n != 3 {
+        unit = eqRealPowerSplit(mag,n);
+        z = unit+2; m = unit+4;
+        part = eqRealPowerLog(m,n);
+        do eqRealPowerExp(unit,z,part);
+    }
+    when odd {
+        do emit(103,(v&127)+1);
+        do emit(105,0x80000000); do simple(38);
+        when v >= 256 { do emit(105,0x80000000); do simple(94); }
+        do simple(94);
+    }
+    do emit(115,first+2); do emit(115,first+1);
+    when odd {
+        do emit(105,1); do emit(115,first);
+        do emit(105,0); do emit(115,first+3);
+        do emit(105,0); do emit(115,first+4);
+    }
+    when !odd {
+        do emit(105,2); do emit(115,first);
+        do eqPush(first+1);
+        do emit(105,0x80000000); do simple(94);
+        do emit(115,first+4); do emit(115,first+3);
+    }
+    jump = simple(74);
+    do patch(branch);
+    do eqRealPowerRuntime(a,c,n,loop);
+    each i < 5 { do emit(115,first+4-i); }
+    do patch(jump);
+    when isWasm() { do simple(69); }
+    each i < 5 { do emit(103,first+i); }
+    0;
+}

@@ -1,0 +1,388 @@
+// Summarize a run of private, zero-initialized temporaries. Interpret
+// only a proven success path. No helper may observe a preceding value
+// except through a fresh payload. Reject unknown JIR or escaped owners.
+// Domain: 0..1023 constants, 2048+d for size+d, 4096 the owner,
+// 4097 the incoming value and 8192 unknown. The length lies in [lo,hi].
+armStreamTempMath(x,y,op,lo,hi) = {
+    x == 4096 or y == 4096 => 8192;
+    x == 4097 or y == 4097 => {
+        op == 43 or op == 144 or op == 94 or op == 124 => {
+            x == 0 or y == 0 => 4097;
+            8192;
+        }
+        (op == 45 or op == 145) and y == 0 => 4097;
+        8192;
+    }
+    xmin = { x < 1024 => x; x+lo-2048; };
+    ymax = { y < 1024 => y; y+hi-2048; };
+    op == 60 and xmin >= ymax => 0;
+    when op == 43 or op == 144 {
+        x >= 1024 and y >= 1024 => 8192;
+        x < 1024 and y < 1024 and x+y >= 1024 => 8192;
+        x+y > 3071 => 8192;
+        true => x+y;
+    }
+    when op == 45 or op == 145 {
+        xmin < ymax or y >= 1024 => 8192;
+        true => x-y;
+    }
+    8192;
+}
+// Return an index code, normalized to a zero-based word. If an
+// end-relative load could alias a fixed store, decline the entire plan.
+armStreamTempRead(x,at,lo,hi) = {
+    x == at => 4097;
+    x < 1024 and at < 1024 or x >= 1024 and at >= 1024 => 0;
+    extent = { x < 1024 => x+2048-at; at+2048-x; };
+    extent >= lo and extent <= hi => 8192;
+    0;
+}
+armStreamTempBounds(x,lo,bias) = x >= bias and x < lo+bias
+    or x >= 2048+bias-lo and x < 2048+bias;
+armStreamTempBody(frame,a,mode,lo,hi,length)
+    [p=frame+20,depth=1,written=8192,drop=false,reset=false] = {
+    p >= here() or p > frame+1000 or depth >= 16 => false;
+    op = opcode(p); arg = operand(p);
+    slots = DoubleFrame.first;
+    end = slots+64+depth*4;
+    op == 103 or op == 105 => {
+        v = {
+            op == 105 => { arg >= 1024 => 8192; arg; }
+            arg == length => 2048;
+            arg == 259-length => 4097;
+            arg > 0 and arg < 16 => mem[slots+4*arg:le32];
+            8192;
+        };
+        v == 8192 => false;
+        mem[end:le32] -> v;
+        next p+5,depth+1,written,drop,reset;
+    }
+    depth == 0 => false;
+    y = mem[end-4:le32];
+    op == 100 and arg == 0 => next p+5,depth-1,written,drop,reset;
+    op == 115 and arg > 0 and arg < 16 => {
+        mem[slots+4*arg:le32] -> y;
+        next p+5,depth-1,written,drop,reset;
+    }
+    op == 90 and y == 0 => {
+        targetAt = arg&0x7fff_ffff;
+        targetAt <= p or targetAt >= here() or targetAt > frame+1000 => false;
+        each i in 1..(targetAt-p)/5 { opcode(p+5*i) == 70 => false; }
+        next targetAt,depth-1,written,drop,reset;
+    }
+    op == 99 and mode == 1 and !drop => {
+        arg < 10 or arg >= here() => false;
+        y == 4096 and scanOp(arg,0,70,259) and armStreamOwnerReleaseIR(arg) == a => {
+            mem[end-4:le32] -> 0;
+            next p+5,depth,written,true,reset;
+        }
+        when arg == mem[OwnerCode.put:le32] {
+            depth < 3 or mem[end-12:le32] != 4096 or y != 4097 or written != 8192 => false;
+            index = mem[end-8:le32];
+            index >= lo => false;
+            mem[end-12:le32] -> 4097; mem[end-8:le32] -> 0;
+            true => next p+5,depth-1,index,false,reset;
+        }
+        arg != mem[OwnerCode.get:le32] or depth < 2 or mem[end-8:le32] != 4096
+            or written == 8192 or !armStreamTempBounds(y,lo,0) => false;
+        v = armStreamTempRead(y,written,lo,hi);
+        v == 8192 => false;
+        mem[end-8:le32] -> v; mem[end-4:le32] -> 0;
+        next p+5,depth,written,false,reset;
+    }
+    op == 111 and mode != 1 and arg == a => {
+        written == 8192 or !armStreamTempBounds(y,lo,1) => false;
+        v = armStreamTempRead(y,written,lo,hi);
+        v == 8192 => false;
+        mem[end-4:le32] -> v;
+        next p+5,depth,written,drop,reset;
+    }
+    depth < 2 => false;
+    x = mem[end-8:le32];
+    op == 112 and mode != 1 and arg == a => {
+        x == 0 and y == 0 => next p+5,depth-2,written,drop,true;
+        x == 0 or x > lo or y != 4097 or written != 8192 => false;
+        next p+5,depth-2,x,drop,reset;
+    }
+    op == 82 => arg == 258 and depth == 2 and x == 4097 and y == 0
+        and written != 8192 and (mode != 1 or drop) and (mode != 2 or reset);
+    arg != 0 => false;
+    v = armStreamTempMath(x,y,op,lo,hi);
+    v == 8192 => false;
+    mem[end-8:le32] -> v;
+    next p+5,depth-1,written,drop,reset;
+}
+// Reuse the full instruction proofs for the claim, release and arena
+// primitives. Modes 1, 2, 3 are owned, arenaTake+reset and arenaStart.
+armStreamTempCall(frame,lo,hi,length) = {
+    frame < 10 or frame+25 >= here() or opcode(frame) != 70
+        or operand(frame)>>8 != 258 or !scanOp(frame,1,103,length)
+        or opcode(frame+10) != 99 or !scanOp(frame,3,126,0) => 0;
+    claim = operand(frame+10);
+    claim < 10 or claim >= here() or opcode(claim) != 70 => 0;
+    shape = operand(claim);
+    a = { shape == 65799 => armStreamOwnerClaimIR(claim); armStreamArenaBuffer(claim,shape); };
+    a >= 32 => 0;
+    mode = { shape == 65799 => 1; shape == 65797 => 2; 3; };
+    mode == 1 and a != mem[OwnerCode.arena:le32] or mode != 1 and hi >= bufferSize(a) => 0;
+    each i < 16 { mem[DoubleFrame.first+4*i:le32] -> 8192; }
+    initial = { mode == 1 => 4096; 1; };
+    mem[DoubleFrame.first+64:le32] -> initial;
+    !armStreamTempBody(frame,a,mode,lo,hi,length) => 0;
+    a+32*mode;
+}
+// Sum i & k for i=1..m-1. For each set bit p of k, count the
+// complete 2p cycles and the partial high half. The masked shift
+// also works at p=2^31 and every final addition wraps in u32.
+armStreamMaskTotal() = {
+    do word32(0x2a06_03e0);  // mov w0,w6
+    do word32(0x2a1f_03e1);  // mov w1,wzr
+    do word32(0x5301_7c82);  // lsr w2,w4,#1
+    do word32(0x3400_01a0);  // cbz w0,Ldone
+    // Lbit
+    do word32(0x4b00_03e3);  // neg w3,w0
+    do word32(0x0a00_0063);  // and w3,w3,w0
+    do word32(0x5100_0469);  // sub w9,w3,#1
+    do word32(0x6a03_009f);  // tst w4,w3
+    do word32(0x0a09_008a);  // and w10,w4,w9
+    do word32(0x1a9f_114a);  // csel w10,w10,wzr,ne
+    do word32(0x0a29_0049);  // bic w9,w2,w9
+    do word32(0x0b09_014a);  // add w10,w10,w9
+    do word32(0x1b03_0541);  // madd w1,w10,w3,w1
+    do word32(0x7100_0409);  // subs w9,w0,#1
+    do word32(0x6a09_0000);  // ands w0,w0,w9
+    do word32(0x54ff_fea1);  // b.ne Lbit
+    // Ldone
+    0;
+}
+// The other payload source is an immutable, disjoint static buffer.
+// W7 is a count, not a byte offset. Preserve all low word carries.
+armStreamTempArray(a,op,param) = {
+    when op != 0 {
+        do armStreamValue(param,8);
+        do word32(0x4e04_0d10);  // dup v16.4s,w8
+    }
+    do armAddress(6,bufferBase(a)+4);
+    do word32(0x4f00_0400);  // movi v0.4s,#0
+    do word32(0x4f00_0401);  // movi v1.4s,#0
+    do word32(0x4f00_0402);  // movi v2.4s,#0
+    do word32(0x4f00_0403);  // movi v3.4s,#0
+    do word32(0x7100_40ff);  // cmp w7,#16
+    short = position(); do word32(0);
+    batch = position();
+    do word32(0xad40_14c4);  // ldp q4,q5,[x6]
+    do word32(0xad41_1cc6);  // ldp q6,q7,[x6,#32]
+    do word32(0x9101_00c6);  // add x6,x6,#64
+    when op != 0 {
+        each i in 4..8 {
+            inst = { op == 46 => 0x6ea0_8600+65537*i;
+                armPinRowMath(op)+0x10_0000+33*i; };
+            do word32(inst);
+        }
+    }
+    do word32(0x4ea4_8400);  // add v0.4s,v0.4s,v4.4s
+    do word32(0x4ea5_8421);  // add v1.4s,v1.4s,v5.4s
+    do word32(0x4ea6_8442);  // add v2.4s,v2.4s,v6.4s
+    do word32(0x4ea7_8463);  // add v3.4s,v3.4s,v7.4s
+    do word32(0x5100_40e7);  // sub w7,w7,#16
+    do word32(0x7100_40ff);  // cmp w7,#16
+    do word32(0x5400_0002+(((batch-%position())&0x1f_ffff)<<3));
+    do word32(0x4ea1_8400);  // add v0.4s,v0.4s,v1.4s
+    do word32(0x4ea3_8442);  // add v2.4s,v2.4s,v3.4s
+    do word32(0x4ea2_8400);  // add v0.4s,v0.4s,v2.4s
+    do word32(0x4eb1_b800);  // addv s0,v0.4s
+    do word32(0x1e26_0000);  // fmov w0,s0
+    do word32(0x0b00_00a5);  // add w5,w5,w0
+    empty = position(); do word32(0);
+    tail = position();
+    do image32(short,0x5400_0003+(tail-short)*8);
+    do word32(0xb840_44c0);  // ldr w0,[x6],#4
+    when op != 0 {
+        inst = { op == 46 => 0x4b00_0100; armOpBits(op)+0x80000; };
+        do word32(inst);
+    }
+    do word32(0x0b00_00a5);  // add w5,w5,w0
+    do word32(0x7100_04e7);  // subs w7,w7,#1
+    do word32(0x5400_0001+(((tail-%position())&0x1f_ffff)<<3));
+    do image32(empty,0x3400_0007+(position()-empty)*8);
+    0;
+}
+// W4=m (exclusive end), W5=accumulator, W6=invariant, W7=m-1.
+// Fold affine and bitwise terms over 1..m-1 in the ring of u32.
+armStreamTempSum(op,sourceAt,param) = {
+    op >= 256 => armStreamTempArray(operand(sourceAt),op-256,param);
+    when op != 103 { do armStreamValue(sourceAt,6); }
+    op == 105 => word32(0x1b06_14e5);  // madd w5,w7,w6,w5
+    // m*(m-1)/2 = (m>>1)*((m-1)|1), including the low carry.
+    do word32(0x3200_00e8);  // orr w8,w7,#1
+    do word32(0x5301_7c80);  // lsr w0,w4,#1
+    do word32(0x1b00_7d08);  // mul w8,w8,w0
+    op == 103 => word32(0x0b08_00a5);  // add w5,w5,w8
+    op == 42 => word32(0x1b06_1505);  // madd w5,w8,w6,w5
+    when op == 38 or op == 94 or op == 124 {
+        do armStreamMaskTotal();
+        op == 38 => word32(0x0b01_00a5);
+        when op == 94 { do word32(0x4b01_0508); }  // sub w8,w8,w1,lsl #1
+        when op == 124 { do word32(0x4b01_0108); }
+    }
+    when op == 46 { do word32(0x4b08_00a5); }
+    when op != 46 { do word32(0x0b08_00a5); }
+    op == 45 => word32(0x1b06_94e5);  // msub w5,w7,w6,w5
+    word32(0x1b06_14e5);
+}
+armStreamTempZero(a,mode,size) = {
+    bias = { mode == 1 => 5306; 1; };
+    do armAddress(9,bufferBase(a)+4*bias);
+    when size >= 4 {
+        do armLiteral(0,size>>2);
+        do word32(0x4f00_e400);  // movi v0.16b,#0
+        // Lzero
+        do word32(0x3c81_0520);  // str q0,[x9],#16
+        do word32(0x7100_0400);  // subs w0,w0,#1
+        do word32(0x54ff_ffc1);  // b.ne Lzero
+    }
+    each i < (size&3) { do word32(0xb900_013f+1024*i); }
+    0;
+}
+// Peel one ordinary iteration to establish the arena and observe its
+// first allocation. Leave the final call in the original loop. Its
+// clear overwrites every earlier fixed store, materializes the last
+// descriptor and preserves the exact value of all exit locals.
+armStreamTempEmit(index,output,mode,a,hi,mask,op,sourceAt,param) = {
+    do armLocal(103,index,3);
+    do word32(0x7100_047f);  // cmp w3,#1
+    notFirst = position(); do word32(0);
+    do armLocal(103,index-1,4);
+    // The skipped interval includes i=mask (constant requests use 0).
+    limit = { mask == 0 => 3; mask+2; };
+    do armCompareLimit(4,limit);
+    short = position(); do word32(0);
+    outside := 0;
+    when op >= 256 {
+        input = operand(sourceAt);
+        count = { stride(input) == 1 => bufferSize(input)>>2; bufferSize(input); };
+        do armCompareLimit(4,count);
+        checkAt = position(); do word32(0); outside -> checkAt;
+    }
+    do word32(0x5100_0484);  // sub w4,w4,#1
+    do word32(0x5100_0487);  // sub w7,w4,#1
+    busy := 0; full := 0;
+    when mode == 1 {
+        do armAddress(9,bufferBase(a));
+        do word32(0xb940_1520);  // ldr w0,[x9,#20]
+        do word32(0xb940_2121);  // ldr w1,[x9,#32]
+        do word32(0xb940_0d22);  // ldr w2,[x9,#12]
+        do word32(0xb940_2523);  // ldr w3,[x9,#36]
+        do word32(0x7100_041f);  // cmp w0,#1
+        do word32(0x7a40_0820);  // ccmp w1,#0,#0,eq
+        do word32(0x7a40_0840);  // ccmp w2,#0,#0,eq
+        do word32(0x5282_9700);  // mov w0,#5304
+        do word32(0x7a40_0060);  // ccmp w3,w0,#0,eq
+        guardAt = position(); do word32(0); busy -> guardAt;
+        // Include the last ordinary claim in the generation check.
+        do word32(0xb940_0120);  // ldr w0,[x9]
+        do word32(0x2b04_000a);  // adds w10,w0,w4
+        overflow = position(); do word32(0); full -> overflow;
+        do word32(0x5100_054a);  // sub w10,w10,#1
+        do word32(0x2900_292a);  // stp w10,w10,[x9]
+    }
+    when mode == 2 {
+        do armAddress(9,bufferBase(a));
+        do word32(0xb940_0120);
+        checkAt = position(); do word32(0); busy -> checkAt;
+    }
+    do armStreamTempZero(a,mode,hi);
+    do armLocal(103,output,5);
+    do armStreamTempSum(op,sourceAt,param);
+    do armLocal(115,output,5);
+    do armLocal(115,index,4);
+    do image32(notFirst,0x5400_0001+(position()-notFirst)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    when outside != 0 { do image32(outside,0x5400_0008+(position()-outside)*8); }
+    when mode == 1 {
+        do image32(busy,0x5400_0001+(position()-busy)*8);
+        do image32(full,0x5400_0002+(position()-full)*8);
+    }
+    when mode == 2 { do image32(busy,0x3500_0000+(position()-busy)*8); }
+    // Keep the back edge at the guard so it can see i=1 after peeling.
+    true;
+}
+armStreamTempLength(p,stop,index) = {
+    p+5 == stop and opcode(p) == 105 and operand(p) > 0 and operand(p) < 1024 => operand(p);
+    p+25 != stop or !scanOp(p,4,43,0) and !scanOp(p,4,144,0) => 0;
+    left = opcode(p) == 105 and opcode(p+5) == 103;
+    start = { left => p+5; p; };
+    base = { left => operand(p); operand(p+15); };
+    !scanOp(start,0,103,index) or opcode(start+5) != 105 or !scanOp(start,2,38,0)
+        or !left and opcode(p+15) != 105 => 0;
+    mask = operand(start+5);
+    base == 0 or base >= 1024 or mask >= 1024-base => 0;
+    base|(mask<<16);
+}
+armStreamTempScalar(p,index,output) = armStreamScalar(p,index) and
+    (opcode(p) == 105 or operand(p) != output and (operand(p) > 128 or operand(p) < index-1));
+armStreamTempOp(p,lhs:bool) = {
+    operand(p) != 0 => 0;
+    code = opcode(p);
+    code == 45 and !lhs => 46;
+    armPinRowMath(code) != 0 => code;
+    0;
+}
+armStreamTempLoop(at,index,first,last) = {
+    index < 3 or index > 126 or last < first+35 or last > first+95
+        or directory() != 0 or cAbiMode() or inRegisterFrame() => false;
+    output = operand(last);
+    output == 0 or output >= index-1 => false;
+    // Accept either a named call result or a result used directly.
+    named = opcode(last-5) == 130 and operand(last-5) == 43*256+index+1
+        and scanOp(last-10,0,103,output) and scanOp(last-15,0,115,index+1);
+    call = { named => last-25; last-15; };
+    begin = { named => first; first+5; };
+    call < begin+10 or opcode(call) != 99 or !scanOp(call,1,126,0)
+        or !named and (!scanOp(first,0,103,output) or !scanOp(last-5,0,43,0)) => false;
+    each i in 1..(last+15-at)/5 { mem[labelBase()+4+at+i*5] == 1 => false; }
+    // Try both argument orders and accept only a bounded length. Do
+    // not let an ambiguous value expression select the allocator.
+    each trial < 4 {
+        width = { (trial&1) == 0 => 25; 5; };
+        when begin+width < call {
+            reverse = trial >= 2;
+            start = { reverse => begin; call-width; };
+            extent = armStreamTempLength(start,start+width,index);
+            when extent != 0 {
+                lo = extent&65535; mask = extent>>16; hi = lo+mask;
+                length = { reverse => 130; 129; };
+                meta = armStreamTempCall(operand(call),lo,hi,length);
+                when meta != 0 {
+                    a = meta&31;
+                    left = { reverse => begin+width; begin; };
+                    stop = { reverse => call; start; };
+                    lhs = scanOp(left,0,103,index);
+                    readAt = { lhs => left; left+5; };
+                    site = armStreamCounterRead(readAt,index);
+                    when site != 0 and site < stop {
+                        input = operand(site);
+                        input == a or automatic(input) or bufferSize(input) == 0 => false;
+                        lhs and site+5 == stop => armStreamTempEmit(index,output,meta>>5,a,hi,mask,256,site,0);
+                        lhs and site+15 != stop or !lhs and site+10 != stop => false;
+                        param = { lhs => site+5; left; };
+                        !armStreamTempScalar(param,index,output) => false;
+                        math = armStreamTempOp(stop-5,lhs);
+                        math == 0 => false;
+                        true => armStreamTempEmit(index,output,meta>>5,a,hi,mask,256+math,site,param);
+                    }
+                    src = { lhs and stop == left+15 => left+5; left; };
+                    op = {
+                        stop == left+5 and lhs => 103;
+                        stop == left+5 => 105;
+                        stop != left+15 or !lhs and !scanOp(left,1,103,index) => 0;
+                        armStreamTempOp(left+10,lhs);
+                    };
+                    op == 0 or op != 103 and !armStreamTempScalar(src,index,output) => false;
+                    true => armStreamTempEmit(index,output,meta>>5,a,hi,mask,op,src,0);
+                }
+            }
+        }
+    }
+    false;
+}

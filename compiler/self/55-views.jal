@@ -1,0 +1,221 @@
+// Release-only scalar leaf specialization. A view has two words:
+// base, base + byte length. Prove that every direct caller supplies
+// the same whole fixed buffer. Reject other arguments and all joins
+// inside the argument sequence. A trailing scalar may be a load.
+memoryViewBase(at,n) = {
+    n == 2 => at-20;
+    op = opcode(at-5);
+    op == 108 or op == 111 => at-30;
+    at-25;
+}
+memoryViewClosed(p,last) = {
+    each i in 1..(last-p)/5+1 { mem[labelBase()+4+p+5*i] == 1 => false; }
+    true;
+}
+memoryViewInput(at,n) = {
+    at < 35 or n < 2 or n > 3 => 0;
+    p = memoryViewBase(at,n);
+    opcode(p) != 86 => 0;
+    key = operand(p);
+    key >= bufferCount() or automatic(key) or isList(key)
+        or stride(key) != 4 and stride(key) != 1 or !scanOp(p,1,86,key)
+        or !scanOp(p,2,105,bufferSize(key)*stride(key)) or !scanOp(p,3,43,0) => 0;
+    n == 3 and opcode(p+20) != 103 and opcode(p+20) != 105 => 0;
+    at == p+30 and !memoryOwner(p+25) => 0;
+    !memoryViewClosed(p,at) => 0;
+    key+1;
+}
+memoryViewLength(p,end,words:bool) = {
+    p+10 >= here() or !scanOp(p,0,103,end) or !scanOp(p,1,103,end+1)
+        or !scanOp(p,2,45,0) => false;
+    !words or p+20 < here() and scanOp(p,3,105,4) and scanOp(p,4,47,0);
+}
+// Match the entire checked subscript. Only a plain scalar can be
+// evaluated between the old bounds check and the actual store.
+memoryViewSubscript(p,end,words:bool) = {
+    temp = operand(p);
+    temp == 0 or temp > 128 or p+50 >= here() or !scanOp(p,1,103,temp)
+        or !memoryViewLength(p+10,end,words) => 0;
+    check = { words => p+35; p+25; };
+    sink = { words => p+70; p+50; };
+    sink >= here() or !scanOp(check,0,4,0) or !scanOp(check,1,72,0)
+        or !scanOp(check,2,103,temp) or !scanOp(sink-10,0,103,end+1)
+        or !scanOp(sink-5,0,43,0) => 0;
+    words and (!scanOp(check,3,105,4) or !scanOp(check,4,42,0)) => 0;
+    readOp = { words => 111; 108; };
+    store = { words => 112; 118; };
+    scanOp(sink,0,readOp,32) and memoryViewClosed(p,sink) => sink;
+    sink+5 >= here() or !scanOp(sink,1,store,32) or opcode(sink) != 105
+        and (opcode(sink) != 103 or operand(sink) == temp or operand(sink) >= end)
+        or !memoryViewClosed(p,sink+5) => 0;
+    sink+5;
+}
+// An immediate overwrite or return kills a temporary even if its
+// local slot is reused elsewhere. Stop at the first unknown edge.
+memoryViewUnused(head,temp) [p=head] = {
+    p >= here() or p-head > 60 => false;
+    op = opcode(p);
+    op == 82 or op == 115 and operand(p) == temp => true;
+    op == 74 or op == 90 or op == 70 or op == 65 and (operand(p)&255) == temp
+        or op == 103 and operand(p) == temp => false;
+    next p+5;
+}
+// Fold a known false length guard with a single immediate failure.
+memoryViewGuard(p,last,size) = {
+    last+30 >= here() or opcode(last+5) != 105 or !scanOp(last,3,90,last+35)
+        or !scanOp(last,4,89,1) or opcode(last+25) != 105 or opcode(last+30) != 82
+        or !memoryViewClosed(p,last+30) => false;
+    k = operand(last+5);
+    scanOp(last,2,1,0) and size != k or scanOp(last,2,60,0) and size >= k;
+}
+// Validate the complete leaf before changing its ABI. Retain stores
+// to subscript temporaries that have other reads. Reuse the compacting
+// linker's branch mapping for all removed instructions.
+memoryViewBody(frame,key,n,rewrite:bool,liveMask) = {
+    end = 127+n;
+    words = stride(key) == 4;
+    walk [p=frame+5,liveBits=0] = {
+        p >= here() or opcode(p) == 70 => liveBits;
+        op = opcode(p);
+        arg = operand(p);
+        op == 115 => {
+            arg > 128 => 0xffff_ffff;
+            sink = memoryViewSubscript(p,end,words);
+            sink == 0 => next p+5,liveBits;
+            writeOp = opcode(sink) == 112 or opcode(sink) == 118;
+            lastOp = { writeOp => sink-5; sink; };
+            when rewrite {
+                first = {
+                    arg < 31 and ((liveMask>>arg)&1) == 0 or memoryViewUnused(sink+5,arg) => p;
+                    p+10;
+                };
+                each j < (lastOp-first)/5 { mem[Layout.instructions+first+5*j] -> 0; }
+                do fix(sink,key);
+            }
+            writeOp and opcode(lastOp) == 103 and operand(lastOp) < 31
+                => next sink+5,liveBits|(1<<operand(lastOp));
+            next sink+5,liveBits;
+        }
+        op == 103 and arg >= end => {
+            last = { words => p+20; p+10; };
+            !memoryViewLength(p,end,words) or !memoryViewClosed(p,last) => 0xffff_ffff;
+            rewrite and memoryViewGuard(p,last,bufferSize(key)) => {
+                each j < (last+35-p)/5 { mem[Layout.instructions+p+5*j] -> 0; }
+                next last+35,liveBits;
+            }
+            when rewrite {
+                mem[Layout.instructions+p] -> 105;
+                do fix(p,bufferSize(key));
+                each j in 1..(last-p)/5+1 { mem[Layout.instructions+p+5*j] -> 0; }
+            }
+            next last+5,liveBits;
+        }
+        op == 103 or op == 65 => {
+            slotNo = arg&255;
+            op == 65 and slotNo > 128 => 0xffff_ffff;
+            slotNo < 31 => next p+5,liveBits|(1<<slotNo);
+            next p+5,liveBits;
+        }
+        op == 82 => {
+            (arg&255) != n => 0xffff_ffff;
+            when rewrite { do fix(p,arg-2); }
+            next p+5,liveBits;
+        }
+        op == 0 or op == 105 or op == 89 or op == 90 or op == 74 or op == 72
+            or op == 108 or op == 111 or op == 112 or op == 118 or op == 100
+            or op == 149 or op >= 141 and op <= 146
+            or op >= 1 and op <= 6 or op == 60 or op == 62 or op == 47 or op == 37
+            or memoryWord(op) => next p+5,liveBits;
+        0xffff_ffff;
+    };
+    walk;
+}
+// Recognize a discarded, infallible constant store after specialization.
+// Skip only instructions elided in this pass. Never cross a frame.
+memoryViewNext(at) [p=at+5] = {
+    p >= here() or p-at > 100 or opcode(p) != 0 => p;
+    next p+5;
+}
+memoryViewSetter(frame,key) = {
+    index = memoryViewNext(frame);
+    index >= here() or opcode(index) != 105 or operand(index) >= bufferSize(key) => 0;
+    value = memoryViewNext(index);
+    value >= here() or opcode(value) != 105 => 0;
+    store = memoryViewNext(value);
+    store+15 >= here() or !scanOp(store,0,112,key) and !scanOp(store,0,118,key)
+        or opcode(store+5) != 105 or !scanOp(store,2,105,0) or !scanOp(store,3,82,256) => 0;
+    store;
+}
+memoryViewRewrite(frame,head) = {
+    n = (operand(frame)>>8)&255;
+    key = operand(memoryViewBase(head,n));
+    liveMask = memoryViewBody(frame,key,n,false,0);
+    liveMask == 0xffff_ffff => 0;
+    do memoryViewBody(frame,key,n,true,liveMask);
+    do fix(frame,operand(frame)-512);
+    store = { n == 2 and (operand(frame)>>16) == 1 => memoryViewSetter(frame,key); 0; };
+    walk [at=head] = {
+        at == 0 => 0;
+        p = memoryViewBase(at,n);
+        each i < 4 { mem[Layout.instructions+p+5*i] -> 0; }
+        // Only a direct propagation followed by discard can be removed.
+        when store != 0 and at+10 < here() and scanOp(at,1,126,0) and scanOp(at,2,100,0)
+            and memoryViewClosed(at,at+10) {
+            mem[Layout.instructions+p] -> 105;
+            index = memoryViewNext(frame);
+            do fix(p,operand(index));
+            mem[Layout.instructions+p+5] -> 105;
+            do fix(p+5,operand(memoryViewNext(index)));
+            mem[Layout.instructions+p+10] -> opcode(store);
+            do fix(p+10,key);
+            each i < 3 { mem[Layout.instructions+at+i*5] -> 0; }
+        }
+        next label(at);
+    };
+    walk;
+}
+// The input and value are ordinary words. Keep the store and its
+// original bounds check, but forward the value to its immediate reload.
+memoryViewForward(at) = {
+    at+10 >= here() or opcode(at+10) != 111 or !memoryOwner(at)
+        or operand(at) != operand(at+10) or opcode(at-10) != 103 and opcode(at-10) != 105
+        or !scanOp(at,1,opcode(at-10),operand(at-10))
+        or opcode(at-5) != 103 and opcode(at-5) != 105 or !memoryViewClosed(at-10,at+10) => 0;
+    mem[Layout.instructions+at+5] -> opcode(at-5);
+    do fix(at+5,operand(at-5));
+    mem[Layout.instructions+at+10] -> 0;
+    0;
+}
+memoryViews() = {
+    cAbiMode() or bufferCount() == 0 => 0;
+    // nativeTargets has cleared frame labels and tagged every branch
+    // target. Link callers through unused call labels. 1 means mixed.
+    foundView := false;
+    each i in 2..here()/5 {
+        at = 5*i;
+        when opcode(at) == 112 { do memoryViewForward(at); }
+        when opcode(at) == 99 {
+            frame = operand(at);
+            head = label(frame);
+            when head != 1 and frame != entry() {
+                n = (operand(frame)>>8)&255;
+                key = memoryViewInput(at,n);
+                when key == 0 or head != 0 and operand(memoryViewBase(head,n))+1 != key {
+                    do setLabel(frame,1);
+                }
+                when label(frame) != 1 {
+                    do setLabel(at,head);
+                    do setLabel(frame,at);
+                    foundView -> true;
+                }
+            }
+        }
+    }
+    when foundView {
+        each i in 2..here()/5 {
+            p = i*5;
+            when opcode(p) == 70 and label(p) > 1 { do memoryViewRewrite(p,label(p)); }
+        }
+    }
+    0;
+}

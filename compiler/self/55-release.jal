@@ -1,8 +1,23 @@
+// The native emission passes consume compacted frame addresses.
+// The parser's addresses must stay usable for subsequent edit sessions.
+module OwnerCode {
+    put = 23464;
+    get = 23468;
+    arena = 23472;
+}
+memoryInitFrame(slotNo) = {
+    p = mem[slotNo:le32];
+    p < 10 or p >= here() or opcode(p) != 70 => 0;
+    label(p);
+}
+
 
 // A unique incoming branch stores its offset. For a pair, mark the
 // earlier offset with bit 31. Three or more become 1. The fall-through
 // edge is implicit. Walk backwards to pass destinations to the left.
 nativeGuard(at, bias) = {
+    when mem[23348:le32] != 0 and isRelease() and !cAbiMode() and directory() == 0
+        and bias == labelBase() { do memoryInitForward(at); }
     edge = mem[bias +% at:le32];
     jump = edge & 0x7fff_ffff;
     pair = edge != jump;
@@ -249,6 +264,34 @@ placeFunctions() = {
     pos;
 }
 
+// Place large native word arrays on 64-byte boundaries after pruning.
+// All references still name owners. The first byte of a view, the text
+// area and any private scratch will be resolved from the final bases.
+// Preserve packed list layouts, exported data and the address-space
+// class. At most 63 bytes per retained declaration could be needed.
+memoryAlign(used) = {
+    used < 65536 or mem[1140:le32] != 0 or cAbiMode() => used;
+    limit = { used <= Layout.addressSpace => Layout.addressSpace; Layout.dataLimit; };
+    used > limit-63*bufferCount() => used;
+    padding := 0;
+    each i < bufferCount() {
+        desc = 1280+16*i;
+        when mem[desc+12:le32] != 0 {
+            start = mem[desc:le32];
+            width = stride(i);
+            // For a verified owning arena align its first payload. Leave
+            // the descriptor layout and payload capacity unchanged.
+            when (width >= 4 or padding != 0) and bufferSize(i)*width >= 65536 {
+                bias = { i == mem[OwnerCode.arena:le32] => 5306*4; 0; };
+                padding -> padding + ((0-%(start+padding+bias))&63);
+            }
+            mem[desc:le32] -> start+padding;
+        }
+    }
+    when padding != 0 { mem[1148:le32] -> used+padding; }
+    used+padding;
+}
+
 compactBuffers() = {
     total := 0;
     each i < bufferCount() {
@@ -275,7 +318,8 @@ compactBuffers() = {
         }
     }
     mem[1144:le32] -> retained;
-    mem[192:le32] -> total;
+    extent = { isWasm() => total; memoryAlign(total); };
+    mem[192:le32] -> extent;
     0;
 }
 // The rule evaluator has finished by the time we prune unreachable frames.
@@ -445,15 +489,39 @@ joinRecordReads() = {
     0;
 }
 
+memoryInitFrames() = {
+    mem[OwnerCode.put:le32] -> 0;
+    mem[OwnerCode.get:le32] -> 0;
+    mem[OwnerCode.arena:le32] -> 32;
+    when isArm() and !isWasm() and !cAbiMode() {
+        put = memoryInitFrame(23352);
+        get = memoryInitFrame(23360);
+        mem[OwnerCode.put:le32] -> put;
+        mem[OwnerCode.get:le32] -> get;
+    }
+    0;
+}
+memoryInitLayout() = {
+    when mem[OwnerCode.put:le32] == 0 and mem[OwnerCode.get:le32] != 0 {
+        mem[OwnerCode.arena:le32] -> memoryInitAccessArena(mem[OwnerCode.get:le32],false);
+    }
+    when mem[OwnerCode.put:le32] != 0 {
+        arena = memoryInitAccessArena(mem[OwnerCode.put:le32],true);
+        mem[OwnerCode.arena:le32] -> arena;
+        when memoryInitAccessArena(mem[OwnerCode.get:le32],false) != arena { mem[OwnerCode.get:le32] -> 0; }
+    }
+    0;
+}
 linkRelease() = {
     each i < 5 { mem[8448 + 4 * i:le32] -> 0; }
     mem[8388:le32] -> 0;
     mem[23140:le32] -> 0;
-    directory() != 0 => linkShared();
-    when !isWasm() { do nativeGuards(); do fuseMemoryLoops(); }
+    directory() != 0 => { mem[OwnerCode.arena:le32] -> 32; linkShared(); }
+    when !isWasm() { do nativeGuards(); do memoryViews(); do fuseMemoryLoops(); }
     do markFunctions();
     each i < bufferCount() { mem[1292 + 16 * i:le32] -> 0; }
     size = placeFunctions();
+    do memoryInitFrames();
     start = label(entry());
     do fix(0, start);
     mem[168:le32] -> start;
@@ -491,9 +559,10 @@ linkRelease() = {
             pos -> pos + 5;
         }
     }
-    do compactBuffers();
     pos != size => stop 70;
     mem[152:le32] -> size;
+    do memoryInitLayout();
+    do compactBuffers();
     when !isWasm() and mem[8448:le32] > 1 { do joinRecordReads(); }
     0;
 }

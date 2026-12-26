@@ -238,6 +238,17 @@ function wasmSelection(compile,seedCompile) {
       images++
       return {...result,bytes}
     }
+    // 2,081,000 bytes of JIR before the last function. The Wasm frame
+    // chain crosses the native dispatch table and the old image base.
+    // Keep a real call and an import on the far side of the boundary.
+    const huge="big(x)={x==0=>{"+"do read;".repeat(208100)+
+      "1;}x;}end(x)={x+%1;}main={write 83;end(big(41));}"
+    check(huge,42,[],[83])
+    if(!release) {
+      assert.throws(()=>seedCompile(huge,"linux-arm64"),/compiler limit exceeded/)
+      const beyond="main={"+"do 1;".repeat(263000)+"42;}"
+      assert.throws(()=>seedCompile(beyond,"wasm32"),/compiler limit exceeded/)
+    }
     const packed=packedOperations()
     check(packed.source,42,[255],[...Buffer.from(packed.expected)])
     const tiny=check("main=42;",42)

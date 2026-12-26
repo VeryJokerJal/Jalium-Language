@@ -173,7 +173,88 @@ memoryFuse(first,mid) = {
     start;
 }
 
+// The successful put returns the stored word and a zero status. Forward
+// both through an immediately following get of that exact location.
+// Only redirect the success edge. A failed put retains its own cleanup,
+// and other paths into the get still perform a checked read.
+memoryInitForward(at) = {
+    put = mem[23352:le32];
+    get = mem[23360:le32];
+    at < 40 or put < 10 or put >= here() or get < 10 or get >= here()
+        or !scanOp(at-15,0,99,put) or !scanOp(put,0,70,66305) or !scanOp(get,0,70,66048)
+        or opcode(at-10) != 115 or !scanOp(at-5,0,103,operand(at-10)) => 0;
+    status = operand(at-10);
+    dest = operand(at);
+    dest <= at+5 or dest+35 >= here() or !scanOp(dest,0,100,0)
+        or !scanOp(dest,3,99,get) or !scanOp(dest,4,115,status)
+        or !scanOp(dest,5,103,status) or opcode(dest+30) != 90
+        or operand(dest+30) <= dest+35 or operand(dest+30) >= here() => 0;
+    each i < 3 {
+        p = at-30+5*i;
+        op = opcode(p);
+        op != 105 and op != 103 or op == 103 and operand(p) == status => 0;
+        i != 2 and !scanOp(dest,1+i,op,operand(p)) => 0;
+    }
+    each j < 6 { label(at-5*j) != 0 => 0; }
+    after = operand(dest+30);
+    do setLabel(after,1);
+    fix(at,after);
+}
+
+// Once an owner has been acquired, the first operation must be one
+// complete initialization. Accept only total word expressions without
+// reads, calls, traps, stores or branches before the checked put.
+memoryInitValues(first,last,put,status) [p=first,depth=0] = {
+    p+15 >= last => false;
+    op = opcode(p);
+    op == 99 => depth == 1 and operand(p) == put
+        and scanOp(p,1,115,status) and scanOp(p,2,103,status)
+        and scanOp(p,3,90,last);
+    op == 105 or op == 103 and operand(p) != status => next p+5,depth+1;
+    depth >= 2 and memoryWord(op) and operand(p) == 0 => next p+5,depth-1;
+    false;
+}
+memoryInitWhole(at,put) = {
+    src = opcode(at-5);
+    src != 103 and src != 105 or mem[labelBase()+4+at] == 1
+        or !scanOp(at,1,126,0) or opcode(at+10) != 115
+        or !scanOp(at,3,src,operand(at-5)) or opcode(at+20) != 115
+        or !scanOp(at,5,105,0) or opcode(at+30) != 115 => false;
+    handle = operand(at+10);
+    index = operand(at+30);
+    handle == 0 or handle+1 >= index or index >= 128
+        or src == 103 and operand(at-5) == handle
+        or operand(at+20) != index-1 or !scanOp(at,7,103,index)
+        or !scanOp(at,8,103,index-1) or !scanOp(at,9,60,0)
+        or opcode(at+50) != 90 or !scanOp(at,11,103,handle)
+        or !scanOp(at,12,103,index) => false;
+    end = operand(at+50);
+    end < at+105 or end >= here() or end > at+640
+        or !scanOp(end-15,0,100,0) or !scanOp(end-10,0,65,256+index)
+        or !scanOp(end-5,0,74,at+35) => false;
+    memoryInitValues(at+65,end-15,put,index+1);
+}
+// _ini is an optional, private Memory contract. In a fresh Owned block,
+// put cannot fail for an in-range index. An older package, a changed
+// bound or a partial/interrupted first use retains normal zeroing.
+memoryInitOwners() = {
+    raw = mem[23348:le32];
+    put = mem[23352:le32];
+    alloc = mem[23356:le32];
+    here() < 115 or raw < 10 or raw > here()-35 or alloc < 10 or alloc >= here()
+        or put < 10 or put >= here() or !scanOp(raw,0,70,65792)
+        or !scanOp(raw,1,103,129) or !scanOp(raw,2,105,1) or opcode(raw+15) != 99
+        or !scanOp(raw,4,126,0) or !scanOp(raw,5,105,0) or !scanOp(raw,6,82,257)
+        or !scanOp(put,0,70,66305) or opcode(alloc) != 70 or (operand(alloc)>>8) != 257 => 0;
+    each i in 3..here()/5-20 {
+        p = 5*i;
+        when scanOp(p,0,99,alloc) and memoryInitWhole(p,put) { do fix(p,raw); }
+    }
+    0;
+}
+
 fuseMemoryLoops() = {
+    when mem[23348:le32] != 0 and !cAbiMode() and directory() == 0 { do memoryInitOwners(); }
     bufferCount() < 2 or capacity() < 1024 or cAbiMode() => 0;
     // Only build the use index after seeing a plausible adjacent pair.
     walk [p=15,ready=false,known=0] = {
@@ -188,4 +269,57 @@ fuseMemoryLoops() = {
         next joined,true,memoryStart(joined);
     };
     walk;
+}
+
+// Recognize the actual checked Memory accessor, including the optional
+// sparse log. The package supplies the arena number and both branches.
+// Never use a private layout based on a method's spelling alone.
+memoryInitAccessCheck(p,owner,key,index,writePath:bool) = {
+    extra = { writePath => 259; 258; };
+    when key != 0 {
+        !scanOp(p,1,103,key) or !scanOp(p,2,105,3) or !scanOp(p,3,43,0) => false;
+    }
+    key == 0 and !scanOp(p,1,105,11) => false;
+    q = { key == 0 => p+10; p+20; };
+    scanOp(p,0,103,index) and scanOp(q,0,111,owner)
+        and scanOp(q,1,4,0) and scanOp(q,2,90,q+30)
+        and scanOp(q,3,89,1) and scanOp(q,4,105,75) and scanOp(q,5,82,extra);
+}
+memoryInitAccessWord(p,owner,key,index,writePath:bool) = {
+    when key != 0 {
+        !scanOp(p,0,103,key) or !scanOp(p,1,105,1) or !scanOp(p,2,43,0) => false;
+    }
+    key == 0 and !scanOp(p,0,105,9) => false;
+    q = { key == 0 => p+5; p+15; };
+    !scanOp(q,0,111,owner) or !scanOp(q,1,105,2) or !scanOp(q,2,43,0)
+        or !scanOp(q,3,103,index) or !scanOp(q,4,43,0) => false;
+    !writePath => scanOp(q,5,111,owner) and scanOp(q,6,105,0) and scanOp(q,7,82,258);
+    scanOp(q,5,103,129) and scanOp(q,6,112,owner) and scanOp(q,7,103,129)
+        and scanOp(q,8,105,0) and scanOp(q,9,82,259);
+}
+memoryInitAccessLog(p,owner) =
+    scanOp(p,0,105,2) and scanOp(p,1,111,owner) and scanOp(p,2,115,1)
+    and scanOp(p,3,103,1) and scanOp(p,4,105,0) and scanOp(p,5,2,0) and scanOp(p,6,90,p+85)
+    and scanOp(p,7,105,262079) and scanOp(p,8,103,1) and scanOp(p,9,43,0)
+    and scanOp(p,10,103,130) and scanOp(p,11,112,owner)
+    and scanOp(p,12,105,2) and scanOp(p,13,103,1) and scanOp(p,14,105,1)
+    and scanOp(p,15,45,0) and scanOp(p,16,112,owner);
+memoryInitAccessArena(frame,writePath:bool) = {
+    size = { writePath => 64; 43; };
+    frame < 10 or frame+5*size > here() or !scanEnd(frame,size) => 32;
+    owner = operand(frame+35);
+    owner >= bufferCount() or stride(owner) != 4 or bufferSize(owner) != 262144
+        or automatic(owner) or isList(owner) => 32;
+    shape = { writePath => 66305; 66048; };
+    first = { writePath => frame+150; frame+65; };
+    second = { writePath => frame+205; frame+110; };
+    key = { writePath => 131; 130; };
+    !scanOp(frame,0,70,shape) or !scanOp(frame,1,103,key)
+        or !scanOp(frame,2,105,8) or !scanOp(frame,3,1,0) or !scanOp(frame,4,90,second)
+        or !memoryInitAccessCheck(frame+25,owner,0,key-1,writePath)
+        or writePath and !memoryInitAccessLog(frame+65,owner)
+        or !memoryInitAccessWord(first,owner,0,key-1,writePath)
+        or !memoryInitAccessCheck(second,owner,key,key-1,writePath)
+        or !memoryInitAccessWord(second+50,owner,key,key-1,writePath) => 32;
+    owner;
 }

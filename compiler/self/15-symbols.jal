@@ -1,0 +1,214 @@
+// Canonical package symbols for equation statements. These slots are
+// parser scratch above the decimal output and ownership tables. Never
+// resolve a runtime call through a user import or a spelling alias.
+module Formula {
+    begin = 23364;
+    set = 23368;
+    power = 23372;
+    run = 23376;
+    get = 23380;
+    pop = 23384;
+    complex = 23388;
+    realLine = 23392;
+    complexLine = 23396;
+    issue = 23400;
+    line = 23404;
+    square = 23408;
+    pair = 23412;
+    one = 23416;
+    system = 23420;
+    put = 23424;
+    first = 23428;
+    name = 23432;
+    path = 23440;
+    mix = 23452;
+    brace = 23456;
+    factors = 23460;
+    symmetric = 23476;
+    nth = 23480;
+    circle = 23484;
+    trinomial = 23488;
+    base = Layout.addressSpace - 8 * Layout.MiB;
+    names = base + 32;
+    rows = names + 256;
+    literals = base + 1024;
+    buckets = base + 768 * 1024;
+    // The first 8192 words belong to the term collector.
+    lines = buckets + 32768;
+    terms = base + 896 * 1024;
+    scratch = terms + 8192 * 256;
+}
+eqReset() = {
+    mem[Formula.mix:le32] -> 0;
+    mem[Formula.brace:le32] -> 0;
+    mem[Formula.factors:le32] -> 0;
+    mem[Formula.symmetric:le32] -> 0;
+    mem[Formula.nth:le32] -> 0;
+    mem[Formula.circle:le32] -> 0;
+    mem[Formula.trinomial:le32] -> 0;
+    each i < 17 { mem[Formula.begin+4*i:le32] -> 0; }
+    0;
+}
+eqObserve(id) = {
+    mem[8560] == 0 or mem[mem[id:le32]] != '_' => 0;
+    owner = mem[currentModule():le32];
+    when mem[owner:le32] == le"Real" and (mem[owner+4:le32]&65535) == le"IO"
+        and !isWord(mem[owner+6]) {
+        when word4(id,le"_out") { mem[Formula.realLine:le32] -> id; }
+        when word4(id,le"_fmt") { mem[Formula.complexLine:le32] -> id; }
+    }
+    when mem[owner:le32] == le"Syst" and mem[owner+4:le32] == le"emRo"
+        and (mem[owner+8:le32]&0xffffff) == le"ots" and !isWord(mem[owner+11]) {
+        when word4(id,le"_pow") { mem[Formula.power:le32] -> id; }
+        when word4(id,le"_run") { mem[Formula.run:le32] -> id; }
+        when word4(id,le"_sys") { mem[Formula.system:le32] -> id; }
+        when word4(id,le"_put") { mem[Formula.put:le32] -> id; }
+    }
+    mem[owner:le32] != le"Root" or mem[owner+4] != 's' or isWord(mem[owner+5]) => 0;
+    when word4(id,le"_err") { mem[Formula.issue:le32] -> id; }
+    when word4(id,le"_mix") { mem[Formula.mix:le32] -> id; }
+    when word4(id,le"_lin") { mem[Formula.line:le32] -> id; }
+    when word4(id,le"_sqr") { mem[Formula.square:le32] -> id; }
+    when word4(id,le"_two") { mem[Formula.pair:le32] -> id; }
+    when word4(id,le"_fac") { mem[Formula.factors:le32] -> id; }
+    when word4(id,le"_tri") { mem[Formula.trinomial:le32] -> id; }
+    when word4(id,le"_cir") { mem[Formula.circle:le32] -> id; }
+    when word4(id,le"_nth") { mem[Formula.nth:le32] -> id; }
+    when word4(id,le"_sym") { mem[Formula.symmetric:le32] -> id; }
+    when word4(id,le"_uni") { mem[Formula.one:le32] -> id; }
+    when word4(id,le"_beg") { mem[Formula.begin:le32] -> id; }
+    when word4(id,le"_set") { mem[Formula.set:le32] -> id; }
+    when word4(id,le"_get") { mem[Formula.get:le32] -> id; }
+    when word4(id,le"_pop") { mem[Formula.pop:le32] -> id; }
+    when word4(id,le"_Zed") { mem[Formula.complex:le32] -> id; }
+    0;
+}
+// Independent equations with different names share just Roots. A
+// semicolon separates rows inside solve/each groups, so err on the
+// side of loading SystemRoots when the token before { is uncertain.
+eqSeparate(first) = {
+    boundary = mem[Formula.brace:le32];
+    first < boundary => true;
+    when boundary != 0 and mem[boundary-1] == '{' {
+        prev [p=boundary-2] = {
+            p <= Layout.source => 0;
+            c = mem[p];
+            c == ' ' or c == 9 => next p-1;
+            c;
+        };
+        prev <= 32 or prev == 'e' or prev == 'h' or prev == 'x' => false;
+    }
+    semicolon [p=first] = {
+        p >= cursor() => false;
+        c = mem[p];
+        c == '/' and mem[p+1] == '/' => next gap(p,false);
+        c == '"' or c == '\'' or c == 0 => false;
+        c == ';' => true;
+        next p+1;
+    };
+    semicolon;
+}
+// Keep lazy package loading. Legacy fit and keep expressions use ==,
+// and a fallible function often ends with an adjacent question mark.
+eqRequest() = {
+    mem[Formula.run:le32] != 0 or !isLetter(mem[cursor()]) => 0;
+    // A declaration like f()?noalloc=0 has no unknown.
+    when mem[cursor()-2] == ')' and mem[cursor():le32] == le"noal"
+        and (mem[cursor()+4:le32]&0xffffff) == le"loc" and !isWord(mem[cursor()+7]) { true => 0; }
+    first = mem[Formula.first:le32];
+    when first != 0 {
+        same [i=0] = {
+            a = mem[first+i]; b = mem[cursor()+i];
+            !isWord(a) => !isWord(b);
+            a != b => false;
+            next i+1;
+        };
+        same => { mem[Formula.first:le32] -> cursor(); 0; }
+    }
+    found [at=cursor()] = {
+        c = mem[at];
+        c == 0 or c == ';' or c == '{' or c == '}' => false;
+        c == '/' and mem[at+1] == '/' => next gap(at,false);
+        c == '=' => mem[at+1] != '=' and mem[at+1] != '>';
+        next at+1;
+    };
+    when !found {
+        left [at=cursor()-2] = {
+            c = mem[at];
+            c == 0 or c == ';' or c == '{' or c == '}' or at <= Layout.source => false;
+            c == '=' => mem[at-1] != '=' and mem[at-1] != '!' and mem[at-1] != '<'
+                and mem[at-1] != '>' and mem[at+1] != '=' and mem[at+1] != '>';
+            next at-1;
+        };
+        !left => 0;
+    }
+    first != 0 and !eqSeparate(first) => 2;
+    mem[Formula.first:le32] -> cursor();
+    mem[Formula.one:le32] != 0 => 0;
+    1;
+}
+openFormula() = {
+    request = eqRequest();
+    request == 0 => 0;
+    raw = {
+        request == 1 => {
+            mem[Formula.name:le32] -> le"Root";
+            mem[Formula.name+4:le32] -> 's';
+            intern(Formula.name,5,11185);
+        }
+        mem[Formula.path:le32] -> le"Syst";
+        mem[Formula.path+4:le32] -> le"emRo";
+        mem[Formula.path+8:le32] -> le"ots";
+        intern(Formula.path,11,9922);
+    };
+    when stdIndexed() { do stdDirectory(); }
+    node = { stdIndexed() => moduleMember(stdRoot,raw); raw; };
+    do stdLoad(node);
+    mem[144:le32] -> '?';
+    0;
+}
+eqComplex(id) = id != 0 and id == mem[Formula.complex:le32];
+eqPart(id) = {
+    do need('.');
+    field = takeName();
+    offset = {
+        word2(field,le"re") => 0;
+        word2(field,le"im") => 2;
+        failBadField();
+    };
+    do emit(103,slot(id)+offset);
+    do emit(103,slot(id)+offset+1);
+    nmType(576);
+}
+eqCallee(at,count) = {
+    id = mem[at:le32];
+    id == 0 => stdMissing();
+    checked = at == Formula.run or at == Formula.trinomial or at == Formula.factors or at == Formula.symmetric or at == Formula.circle or at == Formula.nth or at == Formula.mix or at >= Formula.line and at <= Formula.one;
+    (flags(id)&255) != count or ((flags(id)&0x10000000) != 0) != checked => stdBad();
+    when at == Formula.get or at == Formula.line {
+        kind(id) < 4096 or kind(id) >= 65536 or kind(id)*16 != nmType(576) => stdBad();
+    }
+    when at == Formula.square or at == Formula.pair or at == Formula.mix or at == Formula.circle or at == Formula.nth or at == Formula.trinomial {
+        kind(id) < 4096 or kind(id) >= 65536 or flags(kind(id)*16) != 5 => stdBad();
+        true => id;
+    }
+    when at == Formula.symmetric {
+        kind(id) < 4096 or kind(id) >= 65536 or flags(kind(id)*16) != 9 => stdBad();
+        true => id;
+    }
+    at != Formula.get and at != Formula.line and kind(id) != 3 => stdBad();
+    id;
+}
+eqCall(at,count) = {
+    id = eqCallee(at,count);
+    do callEffects(id);
+    do emit(99,slot(id));
+    at == Formula.run or at == Formula.trinomial or at == Formula.factors or at == Formula.symmetric or at == Formula.circle or at == Formula.nth or at == Formula.get or at == Formula.mix or at >= Formula.line and at <= Formula.one => 0;
+    simple(100);
+}
+eqPrint(type) = {
+    type < 65536 or mem[Formula.realLine:le32] == 0 => false;
+    eqComplex(type) => { do eqCall(Formula.complexLine,4); true; }
+    slot(type) == 8608 and mem[type:le32] == 576 => { do eqCall(Formula.realLine,2); true; }
+    false;
+}

@@ -1,6 +1,6 @@
 // Offline distribution step only. No package generation at compile time.
 import { readFileSync, writeFileSync, readdirSync } from "node:fs"
-import { packStandard } from "./standard-package.mjs"
+import { compact, packStandard } from "./standard-package.mjs"
 import { collectionFunctions } from "./standard-collections.mjs"
 import { fixedNumbers } from "./standard-numbers.mjs"
 import { strict as assert } from "node:assert"
@@ -30,7 +30,7 @@ const sources = files.map(name => {
 const [option,...roots]=process.argv.slice(2)
 assert(!option || option==="--check" || option==="--select" && roots.length,
   "Usage: node tools/pack-stdlib.mjs [--check | --select Std.Module ...]")
-const {bytes,catalogue}=packStandard(sources,option==="--select" ? roots : undefined)
+const {bytes,catalogue}=packStandard(sources.map(compact),option==="--select" ? roots : undefined)
 if (option==="--select") {
   process.stdout.write(bytes)
 } else {

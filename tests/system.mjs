@@ -83,6 +83,22 @@ function realFile(compile,release) {
       }
       run("probe",probe,[],"verified\n")
       run("slots",slots)
+      // All possible octets, two full host transfer windows and a tail.
+      run("binary",`use Std.IO.File; use Std.IO.Stream;
+        buffer payload[131105]; buffer check[131105];
+        main={
+          each i < payload.size { payload[i] -> (i*137)&255; }
+          file=File.replace("blocks.bin")?;
+          defer File.dispose(file);
+          do File.writeAll(file,payload)?;
+          do File.seek(file,0)?;
+          do Stream.readExact(file,edit check)?;
+          each i < payload.size { payload[i]!=check[i] => 1; }
+          0;
+        }`)
+      const blocks=read(join(folder,"blocks.bin"))
+      assert.equal(blocks.length,131105)
+      assert.deepEqual(blocks,Buffer.from(Array.from(blocks,(_,i)=>i*137)))
       if(target===local && process.platform!=="win32")
         run("args",argumentsSource,["a 路径"],"a 路径")
     }

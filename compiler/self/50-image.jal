@@ -116,9 +116,14 @@ registerKind(frame) = {
             // Scalar buffer loads and stores use only scratch registers.
             // Their failure path exits and cannot clobber a live local.
             or op == 108 or op == 111 or op == 118 or op == 112 or op == 147
+            // Ordinary floating operations use W0..W8 and vector
+            // scratch. Keep the single-word FP planner and the
+            // fallible float-to-integer return convention separate.
+            or op == 149 and isArm() and (operand(at) >= 11 and operand(at) <= 13
+                or isRelease() and shape >= 65536 and (operand(at)&255)-%15 >= 2)
             // ARM row bounds, addressing and loads/stores use W0..W10.
             // A register leaf keeps its scalar slots in W11..W16.
-            or (op == 75 or op == 68) and isArm()
+            or (op == 75 or op == 68 or op == 72 and isRelease()) and isArm()
             or inlineOperator(op) => next at + 5, selfCalls, incoming;
         0;
     };

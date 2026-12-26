@@ -1,0 +1,301 @@
+// Dispatch guarded numeric loops before the general register window.
+armStreamSpecial(at,index,exit,arm:bool) = {
+    index < 2 or !scanOp(at,1,103,index-1) or exit < at+45 => false;
+    arm and armStreamBitSchedule(at,index,exit) => true;
+    first = at+20; last = exit-15;
+    arm and opcode(last) == 115 and armStreamTempLoop(at,index,first,last) => true;
+    arm and opcode(last) == 115 and armStreamCounters(at,index,first,last) => true;
+    arm and opcode(last) == 115 and armStreamWalkRun(at,index,exit) => true;
+    arm and opcode(last) == 112 and armStreamWalks(at,index,exit) => true;
+    arm and opcode(last) == 68 and armStreamSweeps(at,index,exit) => true;
+    arm and opcode(last) == 82 and (armStreamNonzero(at,index,first,last)
+        or armStreamFind(at,index,first,last)) => true;
+    arm and opcode(last) == 100 and armStreamCheckedPut(at,index,first,last) => true;
+    arm and armStreamSlices(at,index,first,last) => true;
+    arm and (opcode(last) == 68 or opcode(last) == 112 or opcode(last) == 118)
+        and armStreamViewFill(at,index,first,last) => true;
+    arm and opcode(last) == 115 and last-first <= 60 and armStreamRankWords(at,index,first,last) => true;
+    arm and opcode(last) == 115 and last-first >= 155 and armStreamRankBits(at,index,first,last) => true;
+    opcode(first) != 103 => false;
+    span = last-first;
+    owner = operand(last);
+    sink = opcode(last);
+    arm and sink == 115 and armStreamFoldRank(at,index,first,last) => true;
+    arm and sink == 115 and armStreamRanks(at,index,first,last) => true;
+    owner == 32 and (sink == 112 or sink == 118) => false;
+    state = operand(first);
+    kindNo = {
+        arm and state == index and (span == 20 or span == 25)
+            and armStreamConvertShape(first,last,index) => 10;
+        state == index and sink == 68 => 1;
+        state == index and span == 10 and (sink == 112 or sink == 118)
+            and memoryOwner(last) and armStreamScalar(last-5,index) => 2;
+        arm and state == index and sink == 112 and memoryOwner(last)
+            and armStreamSequence(first,last,index,0) => 8;
+        span == 20 and (sink == 112 or sink == 118) and memoryOwner(last)
+            and armStreamScalar(last-5,index) and (scanOp(first,2,141,0) or scanOp(first,2,144,0))
+            and (state == index and armStreamScalar(first+5,index)
+                or scanOp(first,1,103,index) and armStreamScalar(first,index)) => 2;
+        arm and state == index and (sink == 112 or sink == 118) and memoryOwner(last) => 9;
+        sink != 115 or state != owner or state == 0 or state >= index-1 => 0;
+        span == 20 and opcode(first+5) == 105 and scanOp(first,2,38,0)
+            and (opcode(last-5) == 111 or opcode(last-5) == 108) and memoryOwner(last-5)
+            and operand(first+5) < bufferSize(operand(last-5)) and armMask(operand(first+5)) != 0xffffffff => 3;
+        span == 50 and armStreamScalar(first+5,index) and !scanOp(first,1,103,state)
+            and scanOp(first,2,42,0) and armStreamScalar(first+15,index) and !scanOp(first,3,103,state)
+            and scanOp(first,4,43,0) and scanOp(first,5,103,state) and opcode(first+30) == 105
+            and scanOp(first,7,38,0) and (opcode(last-10) == 111 or opcode(last-10) == 108)
+            and memoryOwner(last-10) and operand(first+30) < bufferSize(operand(last-10))
+            and armMask(operand(first+30)) != 0xffffffff
+            and (scanOp(last-5,0,94,0) or scanOp(last-5,0,43,0)) => 3;
+        arm and armStreamDivisions(first,last,index) => 7;
+        span < 25 or !scanOp(first,1,103,index) or !memoryOwner(first+10) => 0;
+        span == 35 and opcode(first+10) == 111 and opcode(first+15) == 105
+            and scanOp(first,4,38,0) and (opcode(first+25) == 108 or opcode(first+25) == 111)
+            and memoryOwner(first+25) and scanOp(first,6,43,0)
+            and operand(first+15) < bufferSize(operand(first+25))
+            and armMask(operand(first+15)) != 0xffffffff => 4;
+        opcode(first+10) != 108 and opcode(first+10) != 111 => 0;
+        opcode(last-10) != 149 or operand(last-10) < 11 or operand(last-10) > 13
+            or operand(last-10) != 13 and opcode(first+10) != 111
+            or opcode(last-5) != 43 and opcode(last-5) != 141
+            or operand(last-5) != 0 => 0;
+        span == 25 => 5;
+        span == 40 and scanOp(first,3,103,index) and opcode(first+20) == opcode(first+10)
+            and memoryOwner(first+20) and (opcode(first+25) == 94 or opcode(first+25) == 38
+            or opcode(first+25) == 124) and operand(first+25) == 0 => 6;
+        0;
+    };
+    arm and (kindNo == 0 or kindNo == 9) and armStreamFields(at,index,first,last) => true;
+    kindNo == 0 or !arm and (kindNo < 5 or operand(last-10) != 13) => false;
+    each j in 1..(exit-at)/5 { mem[labelBase()+4+at+j*5] == 1 => false; }
+    call = { kindNo == 1 => armStreamRootTail(first,last,index); 0; };
+    stop = { call == 0 => last; call; };
+    input = { call == 0 => first+5; first; };
+    limit = {
+        kindNo == 1 => armStreamFloat(input,last,index,0,stop);
+        kindNo == 2 or kindNo == 8 => bufferSize(owner);
+        kindNo == 9 => armStreamMap(first+5,last,index,0);
+        kindNo == 3 => 0xffffffff;
+        kindNo == 7 => bufferSize(operand(first+15));
+        a = bufferSize(operand(first+10));
+        kindNo == 10 and bufferSize(owner) < a => bufferSize(owner);
+        kindNo == 6 and bufferSize(operand(first+20)) < a => bufferSize(operand(first+20));
+        a;
+    };
+    !arm => armStreamXCount(at,index,first,last,limit);
+    step = {
+        (kindNo == 1 or kindNo == 9) and limit != 0 => 64/stride(owner);
+        kindNo == 2 => 32/stride(owner);
+        kindNo == 5 or kindNo == 6 => 64/stride(operand(first+10));
+        // Match a pair of key loads to four independent table reads.
+        kindNo == 4 and isDarwin() => 4;
+        kindNo == 7 => 4;
+        kindNo == 10 and operand(first+15) >= 256 => 8;
+        16;
+    };
+    limit < step => false;
+    do armLocal(103,index,3); do armLocal(103,index-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do armCompareLimit(4,limit);
+    outside = position(); do word32(0);
+    when kindNo == 9 {
+        do armStreamMap(first+5,last,index,1);
+        do armStreamPointer(0,owner);
+    }
+    minimum = { call == 0 => step; step+1; };
+    do word32(0x7100_00bf+minimum*1024);
+    short = position(); do word32(0);
+    offset = kindNo == 2 and span == 20;
+    extraCheck := 0;
+    when offset {
+        base = { state == index => first+5; first; };
+        do armStreamValue(base,6);
+        do armLiteral(0,limit);
+        do word32(0x4b04_0000);
+        do word32(0x6b00_00df);
+        loc = position(); extraCheck -> loc; do word32(0);
+        do word32(0x0b06_0063);
+    }
+    when kindNo == 1 { do armStreamFloatBatch(input,last,index,step,stop); }
+    when kindNo == 2 { do armStreamFillBatch(last,step,false); }
+    when kindNo == 3 or kindNo == 4 { do armStreamIndirect(first,last,step); }
+    when kindNo == 5 or kindNo == 6 { do armStreamPopBatch(first,last,step); }
+    when kindNo == 7 { do armStreamDivisionBatch(first,last); }
+    when kindNo == 8 { do armStreamSequence(first,last,index,1); }
+    when kindNo == 10 { do armStreamConvertBatch(first,last,step); }
+    when kindNo == 9 {
+        batch = position();
+        do armStreamMap(first+5,last,index,2);
+        do word32(0x4c9f_2000);
+        do armStreamNext(batch,step);
+    }
+    do word32(0x4b05_0083);
+    do armLocal(115,index,3);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    when offset { do image32(extraCheck,0x5400_0008+(position()-extraCheck)*8); }
+    do setLabel(at,position());
+    true;
+}
+// Map a sequence of bit numbers through an interleaved bitmap rank
+// directory. The scalar branch for small keys remains the fallback.
+// Recognize a word key, an invariant bias and scale, an arbitrary
+// small-key arm, and a single wrapping rank expression. No assumption
+// about how any directory or key was constructed enters the proof.
+armStreamLookup(at,cur,exit) = {
+    cur < 2 or cur > 122 or exit > here() or exit < at+430 or exit > at+760
+        or !scanOp(at,1,103,cur-1) or !scanOp(exit-5,0,74,at)
+        or !scanOp(exit-10,0,65,257+cur) or !scanOp(exit-15,0,65,1024+cur) => false;
+    n = cur+2; bit = cur+3; pair = cur+4; value = cur+5; scratch = cur+6;
+    // bit = (key -% bias) >> shift; pair = (bit >> 5) << 1.
+    bias = operand(at+40);
+    shift = operand(at+50);
+    cutoff = operand(at+100);
+    p = exit-330;
+    out = operand(exit-85);
+    dir = operand(p+15);
+    bias > 4095 or shift > 25 or cutoff > 4095 or dir < 129 or dir > 255 or out < 129 or out > 255
+        or !scanOp(at,4,103,cur) or !scanOp(at,5,111,32) or !scanOp(at,6,115,n)
+        or !scanOp(at,7,103,n) or opcode(at+40) != 105 or !scanOp(at,9,45,0)
+        or opcode(at+50) != 105 or !scanOp(at,11,6,0) or !scanOp(at,12,115,bit)
+        or !scanOp(at,13,103,bit) or !scanOp(at,14,105,5) or !scanOp(at,15,6,0)
+        or !scanOp(at,16,105,1) or !scanOp(at,17,5,0) or !scanOp(at,18,115,pair)
+        or !scanOp(at,19,103,n) or opcode(at+100) != 105 or !scanOp(at,21,60,0)
+        or !scanOp(at,22,90,p) or p < at+115 => false;
+    // Only the taken arm is copied. Verify the pair reads, the mask
+    // including the indicated bit, the wrapping sum and the single store.
+    !scanOp(p,0,103,pair) or !armStreamViewPair(p,p+5,p+70)
+        or !scanOp(p,1,115,scratch) or !scanOp(p,2,103,scratch)
+        or !scanOp(p,3,103,dir) or !scanOp(p,4,103,dir+1) or !scanOp(p,5,45,0)
+        or !scanOp(p,6,105,4) or !scanOp(p,7,47,0)
+        or !scanOp(p,8,4,0) or !scanOp(p,9,72,0) or !scanOp(p,10,103,scratch)
+        or !scanOp(p,11,105,4) or !scanOp(p,12,42,0)
+        or !scanOp(p,13,103,dir+1) or !scanOp(p,14,43,0)
+        or !scanOp(p,34,105,0xffff_ffff) or !scanOp(p,35,103,bit)
+        or !scanOp(p,36,105,0xffff_ffff) or !scanOp(p,37,94,0)
+        or !scanOp(p,38,105,31) or !scanOp(p,39,38,0) or !scanOp(p,40,6,0)
+        or !scanOp(p,41,38,0) or !scanOp(p,42,149,13) or !scanOp(p,43,43,0)
+        or !scanOp(p,44,115,value) or !scanOp(p,45,74,p+230)
+        or !scanOp(p,46,103,cur+1) or !armStreamPairStore(p+235,scratch,out,value) => false;
+    // Retry at each 64th element. A small first key must not disable
+    // prefetch for the rest of a long batch. W3/W4 are byte offsets.
+    do armLocal(103,cur+1,0);
+    do word32(0x7200_141f);
+    start = position(); do word32(0);
+    do armLocal(103,cur,3); do armLocal(103,cur-1,4);
+    do word32(0x6b03_0085);
+    empty = position(); do word32(0);
+    do word32(0x7200_04bf);
+    uneven = position(); do word32(0);
+    group = 8;
+    ahead = 128;
+    test = 0x7100_00bf+(ahead+group)*4096;
+    do word32(test);
+    short = position(); do word32(0);
+    do armCompareLimit(4,capacity());
+    outside = position(); do word32(0);
+    do armLocal(103,dir,6); do armLocal(103,dir+1,7);
+    do armLocal(103,out+1,8); do armLocal(103,out,9);
+    do armCompareLimit(9,capacity());
+    bad = position(); do word32(0);
+    do armCompareLimit(6,capacity());
+    far = position(); do word32(0);
+    do word32(0x6b08_0120);
+    reversed = position(); do word32(0);
+    do armLocal(103,cur+1,1);
+    do word32(0x6b40_083f);
+    late = position(); do word32(0);
+    do word32(0x0b01_0908);
+    do word32(0x4b08_0120);
+    do word32(0x6b05_001f);
+    small = position(); do word32(0);
+    do word32(0x6b07_00c0);
+    backwards = position(); do word32(0);
+    do word32(0x7100_201f);
+    narrow = position(); do word32(0);
+    // Neither the unread keys nor the directory may overlap writes.
+    do word32(0x6b04_011f);
+    do word32(0x5400_0062);
+    do word32(0x6b03_013f);
+    overlap = position(); do word32(0);
+    do word32(0x6b06_011f);
+    do word32(0x5400_0062);
+    do word32(0x6b07_013f);
+    alias = position(); do word32(0);
+    do word32(0x8b03_026a);
+    do word32(0x8b07_0269);
+    do word32(0x8b08_0268);
+    do word32(0x4b07_00c6);
+    do word32(0x5303_7cc6);
+    do word32(0x1280_0007);
+    // Keep the cold exit outside the unrolled group. X8 advances
+    // through the output, X9 addresses pairs and X10 supplies keys.
+    // W5 counts outstanding bytes, W6 is the number of complete pairs.
+    do word32(0x1400_0002);
+    fallbackAt = position(); do word32(0);
+    loop = position();
+    each j < group {
+        do word32(0xb940_0140+(ahead+j)*1024);
+        do word32(0x5100_0000+bias*1024);
+        do word32(0x5305_7c00+shift*65536);
+        do word32(0x6b06_001f);
+        do word32(0x5400_0042);
+        do word32(0xf8a0_5924);
+    }
+    each j < group {
+        do word32(0xb940_0140+j*1024);
+        do word32(0x7100_001f+cutoff*1024);
+        do word32(0x5500_0003-(position()-fallbackAt)*8);
+        do word32(0x5100_0000+bias*1024);
+        do word32(0x5300_7c00+shift*65536);
+        do word32(0x5305_7c01);
+        do word32(0x6b06_003f);
+        do word32(0x5500_0002-(position()-fallbackAt)*8);
+        do word32(0x8b01_0d21);
+        do word32(0x2940_0821);
+        do word32(0x2a20_03e0);
+        do word32(0x1ac0_24e0);
+        do word32(0x0a00_0042);
+        do word32(0x1e27_0040);
+        do word32(0x4e20_5800);
+        do word32(0x4e31_b800);
+        do word32(0x1e26_0000);
+        do word32(0x0b00_0020);
+        do word32(0xb900_0100);
+        do word32(0x9100_1108);
+        do word32(0x5100_10a5);
+    }
+    do word32(0x9100_014a+group*4096);
+    do word32(test);
+    do word32(0x5500_0002-(position()-loop)*8);
+    do image32(fallbackAt,0x1400_0000+(position()-fallbackAt)/4);
+    // Repeat the last complete pair in the scalar path. This restores
+    // every temporary before the small-key arm can observe any local.
+    do word32(0x4b03_0081);
+    do word32(0x6b05_0021);
+    noWork = position(); do word32(0);
+    do word32(0x5100_1021);
+    do word32(0x0b01_0063);
+    do word32(0x5302_7c24);
+    do armLocal(103,cur+1,0); do word32(0x0b00_0084);
+    do armLocal(115,cur+1,4); do armLocal(115,cur,3);
+    do image32(start,0x5400_0001+(position()-start)*8);
+    do image32(empty,0x5400_0009+(position()-empty)*8);
+    do image32(uneven,0x5400_0001+(position()-uneven)*8);
+    do image32(short,0x5400_0003+(position()-short)*8);
+    do image32(outside,0x5400_0008+(position()-outside)*8);
+    do image32(bad,0x5400_0008+(position()-bad)*8);
+    do image32(far,0x5400_0008+(position()-far)*8);
+    do image32(reversed,0x5400_0003+(position()-reversed)*8);
+    do image32(late,0x5400_0008+(position()-late)*8);
+    do image32(small,0x5400_0003+(position()-small)*8);
+    do image32(backwards,0x5400_0003+(position()-backwards)*8);
+    do image32(narrow,0x5400_0003+(position()-narrow)*8);
+    do image32(overlap,0x5400_0008+(position()-overlap)*8);
+    do image32(alias,0x5400_0008+(position()-alias)*8);
+    do image32(noWork,0x5400_0000+(position()-noWork)*8);
+    true;
+}

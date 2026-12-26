@@ -1,0 +1,60 @@
+// Sixty-four real quadratics with a dense Jacobian. The initial point
+// never contains a solution. Vary all coordinates on every solve.
+use Std.Equations as E;
+buffer x[64]:f64;
+buffer goal[64]:f64;
+buffer rows[65]:u32;
+buffer c[4224]:f64;
+buffer exponents[270336]:u32;
+buffer w[6528]:f64;
+buffer request[9];
+
+setup() noalloc = {
+    each i<64 {
+        t=i*66;
+        rows[i]->t;
+        c[t]->32.0;
+        exponents[t*64+i]->2;
+        each j<64 {
+            c[t+j+1]->0.0625;
+            exponents[(t+j+1)*64+j]->1;
+        }
+    }
+    rows[64]->4224;
+    0;
+}
+
+batch(seed,n,extent)? noalloc = {
+    h:=seed;
+    each i<n {
+        sum:=0.0;
+        each j<64 {
+            v=1.0+f64.cast((seed+%i+%j*%4591)&1023)/4096.0;
+            goal[j]->v;
+            sum->sum+v;
+            x[j]->1.125;
+        }
+        each j<64 {
+            v=goal[j];
+            c[j*66+65]->0.0-32.0*v*v-0.0625*sum;
+        }
+        steps=E.solve(edit x,edit w[0..extent],rows,c,exponents,1e-12,32)?;
+        // @coordinates print steps;each j<64 {print bits(x[j]);print bits(x[j],1);}
+        each j<64 {
+            !(f64.abs(x[j]-goal[j])<=1e-9)=>fail 93;
+            h->h*%31+%bits(x[j]);
+        }
+        h->h+%steps;
+    }
+    h;
+}
+
+main noalloc [ready=false]={
+    !ready=>{do setup();write 1;next true;}
+    m=read into request[0..9]; m==0=>0; m!=9=>65;
+    op=request[0];seed=request[1:le32];n=request[5:le32];
+    n==0 or op<8 or op>9=>65;
+    extent={op==8=>E.workspace(64,64)?;E.workspaceForTerms(64,64,4224)?;};
+    print batch(seed,n,extent)?;
+    next true;
+}

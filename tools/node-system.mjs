@@ -13,21 +13,25 @@ export function nodeSystem(args) {
       open(path,mode=0) {
         const name=Buffer.from(path)
         if (mode===3) return {dir:fs.opendirSync(name,{encoding:"buffer"})}
-        return {fd:fs.openSync(name,["r","wx+","w+",null,"r+"][mode],0o600),at:null}
+        return {fd:fs.openSync(name,["r","wx+","w+",null,"r+"][mode],0o600),at:null,position:0}
       },
       read(file,n) {
         const out=Buffer.alloc(n)
         const used=fs.readSync(file.fd,out,0,n,file.at)
-        if(file.at!==null)file.at+=used
+        file.position+=used
+        if(file.at!==null)file.at=file.position
         return out.subarray(0,used)
       },
       write(file,bytes) {
         const n=fs.writeSync(file.fd,bytes,0,bytes.length,file.at)
-        if(file.at!==null)file.at+=n
+        file.position+=n
+        if(file.at!==null)file.at=file.position
         return n
       },
       publish(from,to) { fs.renameSync(Buffer.from(from),Buffer.from(to)) },
-      seek(file,n) { file.at=n },
+      seek(file,n) { file.position=file.at=n },
+      info(file) { return {position:file.position,length:fs.fstatSync(file.fd).size} },
+      setLength(file,n) { fs.ftruncateSync(file.fd,n) },
       flush(file) { fs.fsyncSync(file.fd) },
       entries(file,n) {
         const out=Buffer.alloc(n)

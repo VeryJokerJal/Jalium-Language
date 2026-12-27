@@ -1,0 +1,145 @@
+    // Bits 0..3 are persistent (opt-in, inspector, HUD, picking). The
+    // host sets bit 4 or 5 for one independent surface request only.
+    _debugInput(e:Window.Event,mode,panel:bool)? noalloc = {
+        k=e.kind;id=e.x;
+        key=k==Window.keyDown;
+        pickMode=(mode&8)!=0;
+        opened=(mode&2)!=0;
+        key and e.y==0 and id==114=>mode^4;
+        toggle=key and e.y==0 and id==123;
+        pickKey=key and id==67 and e.y==3;
+        when toggle or pickKey or panel and k==Window.action and id==62001 {do _stopContent();}
+        when !opened and (toggle or pickKey) {
+            _viewOpen[_events]->0;_viewOpen[_askFocus]->1;_viewOpen[_reveal]->1;
+            _viewOpen[_hoverId]->0;
+            _viewOpen[_hotX]->0;_viewOpen[_hotY]->0;_viewOpen[_down]->0;_viewOpen[_drag]->0;
+            _viewOpen[60]->0;_viewOpen[61]->0;_viewOpen[_logOffset]->0;
+            _viewOpen[_started]->Memory._event(15);
+        }
+        toggle=>(mode^2)&7;
+        when pickKey or panel and k==Window.action and id==62002 {
+            _viewOpen[_pickX]->0;_viewOpen[_pickY]->0;
+            _viewOpen[_events]->0;
+            true=>(mode|2)^8;
+        }
+        pickMode and !panel=>{
+            when k==Window.pointerMove or k==Window.pointerUp {
+                _viewOpen[_pickX]->e.x;_viewOpen[_pickY]->e.y;
+            }
+            when k==Window.pointerUp {
+                _viewOpen[_chosen]->inspectPick(e.x,e.y)?;
+                _viewOpen[_queryLength]->0;_viewOpen[_propOffset]->0;
+                _viewOpen[_reveal]->1;
+            }
+            k==Window.pointerUp or k==Window.cancelled or key and id==27=>{
+                _viewOpen[_askFocus]->1;
+                mode&7;
+            }
+            mode;
+        }
+        !opened=>mode;
+        key and id==27 and pickMode=>mode&7;
+        key and id==27 or panel and k==Window.action and id==62001=>mode&5;
+        !panel=>mode;
+        when k==Window.pointerMove or k==Window.pointerDown or k==Window.pointerUp {
+            _viewOpen[_hotX]->id;_viewOpen[_hotY]->e.y;
+            when k!=Window.pointerMove {_viewOpen[_down]->_dflag(k==Window.pointerDown,1);}
+        }
+        when k==Window.cancelled {_viewOpen[_hotX]->0;_viewOpen[_hotY]->0;_viewOpen[_down]->0;}
+        do _inspectorInput(e)?;
+        mode;
+    }
+    _debugReceive(e:Window.Event)? noalloc = {
+        old=Memory._event(12);
+        old==0 or closed(e)=>e;
+        when e.kind==Window.focusIn {_viewOpen[_focusId]->e.x;}
+        when e.kind==Window.focusOut and _viewOpen[_focusId]==e.x {_viewOpen[_focusId]->0;}
+        mode=_debugInput(e,old,false)?;
+        do Memory._debugMode(mode);
+        when old!=mode or (old&8)!=0 {
+            true=>Window.Event(Window.redraw,e.width,e.height,0,0,e.scale,e.flags,e.state);
+        }
+        when (mode&2)!=0 and e.kind!=Window.redraw and e.kind!=Window.tick {
+            head=_viewOpen[60];
+            focus=_viewOpen[_focusId];
+            do DevTools.log(edit _viewOpen[60..318],e,focus)?;
+            _viewOpen[320+head]->Memory._event(15)-%_viewOpen[_started];
+        }
+        e;
+    }
+    _debugHighlight(id)? noalloc = {
+        id==0 or id==_viewOpen[_rootId] or frameBytes()>262144-32 or find(id)?==0=>0;
+        b=visibleBox(id)?;
+        b.width<6 or b.height<6=>0;
+        s=style();
+        role=roleOf(id)?;
+        when role==Accessibility.heading or role==Accessibility.label {
+            x=b.x-_dmin(2,b.x);y=b.y-_dmin(2,b.y);
+            r=_dmin(_viewOpen[_dw],b.x+b.width+2);bottom=_dmin(_viewOpen[_dh],b.y+b.height+2);
+            r<=x+2 or bottom<=y+2=>0;
+            do outline(x,y,r-x,bottom-y,1,1,s.accent)?;
+            true=>0;
+        }
+        do outline(b.x+1,b.y+1,b.width-2,b.height-2,2,2,s.accent)?;
+        0;
+    }
+    // Surface requests are serviced between application frames. Consume
+    // the mailbox directly, so tool input never enters Window._observe or
+    // advances application animations. The active app state word is kept.
+    _debugSurface(channel)? noalloc = {
+        kind=Memory._takeEvent();
+        mode=channel&15;
+        w=Memory._event(1);h=Memory._event(2);state=Memory._event(8);
+        hud=(channel&32)!=0;
+        w<264 or h<116 or !hud and (w<420 or h<306)=>fail System.invalid;
+        e=Window.Event(kind,w,h,Memory._event(3),Memory._event(4),Memory._event(5),Memory._event(6),state);
+        s=style();
+        // The rounded HUD panel owns the fill. Leave the rest of its
+        // surface transparent so the actual window shows through the corners.
+        bg={hud=>0;s.base;};
+        do Controls.begin(edit _toolNodes)?;
+        do Drawing.beginFrame(edit _toolBytes,state,bg)?;
+        when hud {
+            do Widgets.label(edit _toolNodes,edit _toolBytes,62000,0,Accessibility.group,0,Layout.Box(0,0,w,h),14,s.text,"性能监视")?;
+            do _debugHud(w,h)?;
+        }
+        when !hud {
+            nextMode=_debugInput(e,mode,true)?;
+            do Memory._debugMode(nextMode);
+            prior=_viewOpen[_hoverId];
+            _viewOpen[_hoverId]->0;
+            do _debugPanel(w,h)?;
+            do ScrollViewer.scrollClock(edit _toolBytes,_viewOpen[_treeMotion.._treeMotion+12])?;
+            do ScrollViewer.scrollClock(edit _toolBytes,_viewOpen[_propMotion.._propMotion+12])?;
+            when prior!=_viewOpen[_hoverId] {do Memory._redrawTarget();}
+            _viewOpen[_askFocus]->0;
+        }
+        when hud {do Memory._debugMode(mode);}
+        do Window.present(_toolBytes)?;
+        Window.Event(0,0,0,0,0,0,0,state);
+    }
+    receive()? noalloc = {
+        do _syncLabels()?;
+        channel=Memory._event(12);
+        (channel&48)!=0=>_debugSurface(channel)?;
+        e=Window.receive()?;
+        when e.kind!=0 {_viewOpen[_dw]->e.width;_viewOpen[_dh]->e.height;}
+        _debugReceive(e)?;
+    }
+    present()? noalloc = {
+        do _ready()?;
+        mode=Memory._event(12);
+        _viewOpen[_size]->frameBytes();
+        when (mode&8)!=0 {
+            hit=inspectPick(_viewOpen[_pickX],_viewOpen[_pickY])?;
+            do _debugHighlight(hit)?;
+        }
+        when (mode&10)==2 and _viewOpen[_events]==0 {
+            hover=_viewOpen[_hoverId];
+            when hover!=0 {do _highlightBox(hover)?;}
+            when hover==0 {do _debugHighlight(_viewOpen[_chosen])?;}
+        }
+        bytes=Window.present(_viewBytes)?;
+        _viewOpen[0]->0;
+        bytes;
+    }

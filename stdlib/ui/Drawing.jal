@@ -25,11 +25,101 @@ module UI.Drawing {
         dst[0:le32] -> p+32;
         p+32;
     }
+    // Signed 16.16 offsets and unsigned 16.16 scales on the wire.
+    _fixedOffset(n:f32) noalloc = {
+        n<0.0=>0-%u32.cast((f32.cast(0.0)-n)*65536.0+0.5);
+        u32.cast(n*65536.0+0.5);
+    }
+    // Offset and scale the following drawing commands in DIP space.
+    // Pair with restore. Controls keep their original layout and input IDs.
+    pushTransform(edit dst:[u8],x:f32,y:f32,scaleX:f32,scaleY:f32)? noalloc = {
+        (bits(x)&0x7fffffff)>0x46fffe00 or (bits(y)&0x7fffffff)>0x46fffe00
+            or bits(scaleX)<0x3b800000 or bits(scaleX)>0x43800000
+            or bits(scaleY)<0x3b800000 or bits(scaleY)>0x43800000=>fail 65;
+        end=command(edit dst,16,0,0,0,0,0,0,0)?;
+        dst[end-28:le32] -> _fixedOffset(x);dst[end-24:le32] -> _fixedOffset(y);
+        dst[end-20:le32] -> _fixedOffset(scaleX);dst[end-16:le32] -> _fixedOffset(scaleY);
+        end;
+    }
+    // Place an integral primitive on a fractional interval. Start and
+    // length are in thousandths of a DIP. The encoded scale is used to
+    // calculate the origin as well, including on long tracks at high DPI.
+    _span(edit dst:[u8],origin,start,length,vertical:bool)? noalloc = {
+        extra=start%1000;
+        length==0 or extra==0 and length%1000==0=>0;
+        extent=i64.cast((length+999)/1000);
+        target=i64.cast(length);
+        raw=u32.cast((target*65536+extent*500)/(extent*1000));
+        scale={raw<256=>f32.cast(0.00390625);f32.cast(raw)/65536.0;};
+        shift=f32.cast(extra)/1000.0+f32.cast(origin)*(f32.cast(1.0)-scale);
+        // The upper half of the 16-bit DIP space can require two
+        // translations when a sub-DIP item lies near the far edge.
+        split=shift>32766.0;
+        delta={split=>shift/2.0;shift;};
+        dx={vertical=>f32.cast(0.0);delta;};
+        dy={vertical=>delta;f32.cast(0.0);};
+        when split {do pushTransform(edit dst,dx,dy,1.0,1.0)?;}
+        when vertical {do pushTransform(edit dst,dx,dy,1.0,scale)?;}
+        when !vertical {do pushTransform(edit dst,dx,dy,scale,1.0)?;}
+        split=>2;
+        1;
+    }
+    pushOffset(edit dst:[u8],x:f32,y:f32)? noalloc = pushTransform(edit dst,x,y,1.0,1.0)?;
+    // One fragment evaluation per pixel. Both clocks are needed when a
+    // held wave stops travelling at release while its rim continues fading.
+    bloom(edit dst:[u8],x,y,w,h,px,py,age,clock,fade,corner,ink)? noalloc = {
+        w==0 or h==0 or px>w or py>h or age>1100 or clock<age or clock>2000
+            or fade>1000 or corner>w/2 or corner>h/2=>fail 65;
+        stop=command(edit dst,17,x,y,w,h,ink,fade,corner)?;
+        dst[stop-28:le32]->x|(px<<16);dst[stop-24:le32]->y|(py<<16);
+        dst[stop-20:le32]->w|(age<<16);dst[stop-16:le32]->h|(clock<<16);
+        stop;
+    }
     rect(edit dst:[u8],x,y,w,h,color)? noalloc = command(edit dst,1,x,y,w,h,color,color,0)?;
     rounded(edit dst:[u8],x,y,w,h,r,color)? noalloc = command(edit dst,1,x,y,w,h,color,color,r)?;
+    // Clockwise interval [first,after) from 12 o'clock. 4000 is one turn.
+    // Hole is a percentage. Joined is for adjacent opaque slices in order.
+    sector(edit dst:[u8],x,y,w,h,first,after,hole,color,joined:bool)? noalloc = {
+        w==0 or h==0 or w>4096 or h>4096 or x>65536-w or y>65536-h
+            or first>=after or after>4000 or hole>95 or (joined and color>>24!=255)=>fail 65;
+        flag={joined=>128;0;};
+        command(edit dst,15,x,y,w,h,color,first|(after<<12),hole|flag)?;
+    }
+    // A hollow, antialiased inset border. The centre remains unchanged.
+    outline(edit dst:[u8],x,y,w,h,r,weight,color)? noalloc = {
+        weight==0 or weight>255 or weight>w/2 or weight>h/2 or r>w/2 or r>h/2=>fail 65;
+        command(edit dst,12,x,y,w,h,color,weight,r)?;
+    }
     gradient(edit dst:[u8],x,y,w,h,top,bottom)? noalloc = command(edit dst,1,x,y,w,h,top,bottom,0)?;
     clip(edit dst:[u8],x,y,w,h)? noalloc = command(edit dst,2,x,y,w,h,0,0,0)?;
+    // JUI1 op 2, same 32-byte record as clip. The four radii are DIPs in
+    // clockwise order. A zero payload still describes a plain scissor.
+    clipCorners(edit dst:[u8],x,y,w,h,tl,tr,br,bl,inverse:bool)? noalloc = {
+        (tl|tr|br|bl)>65535 or w==0 or h==0=>fail 65;
+        outside={inverse=>1;0;};
+        command(edit dst,2,x,y,w,h,tl|(tr<<16),br|(bl<<16),outside)?;
+    }
+    // Even-odd polygon in local DIP coordinates, implicitly closed.
+    // Packed vertices are transformed by the renderer, never rounded to
+    // device pixels. Repeated vertices and concave contours are allowed.
+    clipPolygon(edit dst:[u8],x,y,w,h,xy:[u32],inverse:bool)? noalloc = {
+        count=xy.size/2;
+        w==0 or h==0 or xy.size%2!=0 or count<3 or count>128=>fail 65;
+        each i<count {xy[i*2]>w or xy[i*2+1]>h=>fail 65;}
+        dst.size<16 or dst[0:le32]>dst.size or dst.size-dst[0:le32]<32+count*4=>fail 75;
+        outside={inverse=>1;0;};
+        tail=command(edit dst,19,x,y,w,h,count,0,outside)?;
+        each i<count {dst[tail+i*4:le32]->xy[2*i]|(xy[2*i+1]<<16);}
+        stop=tail+count*4;dst[0:le32]->stop;
+        stop;
+    }
+    clipRounded(edit dst:[u8],x,y,w,h,r)? noalloc =
+        clipCorners(edit dst,x,y,w,h,r,r,r,r,false)?;
     restore(edit dst:[u8])? noalloc = command(edit dst,3,0,0,0,0,0,0,0)?;
+    _endSpan(edit dst:[u8],depth)? noalloc = {
+        each i<depth {do restore(edit dst)?;}
+        0;
+    }
     text(edit dst:[u8],x,y,size,color,utf8:[u8])? noalloc = {
         dst.size<16 or utf8.size>4096 or size==0 or size>512 => fail 65;
         p=dst[0:le32];
@@ -61,13 +151,14 @@ module UI.Drawing {
         rect(edit dst,t.x+map(t,x)?,t.y+map(t,y)?,map(t,w)?,map(t,h)?,color)?;
     _delta(a,b) noalloc = {a>b=>a-b;b-a;}
     _lerp(a,b,i,n) noalloc = {a>b=>a-(a-b)*i/n;a+(b-a)*i/n;}
-    // Rasterize connected segments with the existing rectangle primitives.
+    // Preserve straight strip edges. Diagonals share the smooth device-space stroke.
     line(edit dst:[u8],x,y,toX,toY,weight,color)? noalloc = {
         x>65535 or y>65535 or toX>65535 or toY>65535 or weight==0 or weight>512 => fail 65;
         dx=_delta(x,toX);
         dy=_delta(y,toY);
         dy==0 => {left={x<toX=>x;toX;};rect(edit dst,left,y,dx+1,weight,color)?;}
         dx==0 => {top={y<toY=>y;toY;};rect(edit dst,x,top,weight,dy+1,color)?;}
+        dx<=4096 and dy<=4096=>command(edit dst,11,x,y,toX,toY,color,weight,0)?;
         steps={dx>dy=>dx;dy;};
         dst.size<16 or dst[0:le32]>dst.size or dst.size-dst[0:le32]<(steps+1)*32 => fail 75;
         each i<steps+1 {
@@ -89,5 +180,42 @@ module UI.Drawing {
             when c>>24!=0 { do rect(edit dst,x+i%columns*cell,y+i/columns*cell,cell,cell,c)?; }
         }
         dst[0:le32];
+    }
+
+    // Fixed-point centre coordinates with 6 fractional bits. Split long
+    // strokes without rounding their intermediate joints to logical pixels.
+    // Products stay below 2^32 since each axis spans at most 4096 DIP.
+    stroke64(edit dst:[u8],x,y,toX,toY,weight,color)? noalloc = {
+        (x|y|toX|toY)>4194303 or weight==0 or weight>12=>fail 65;
+        dx=_delta(x,toX);dy=_delta(y,toY);
+        dx>262144 or dy>262144=>fail 65;
+        span={dx>dy=>dx;dy;};
+        steps={span==0=>1;(span+8191)/8192;};
+        dst.size<16=>fail 75;
+        p=dst[0:le32];
+        p<16 or p>dst.size or dst.size-p<steps*32=>fail 75;
+        a:=x;b:=y;
+        each i in 1..steps+1 {
+            c=(x*(steps-i)+toX*i+steps/2)/steps;
+            d=(y*(steps-i)+toY*i+steps/2)/steps;
+            style=weight|((a&63)<<8)|((b&63)<<14)|((c&63)<<20)|((d&63)<<26);
+            do command(edit dst,11,a>>6,b>>6,c>>6,d>>6,color,style,3)?;
+            a -> c;b -> d;
+        }
+        dst[0:le32];
+    }
+    // Short strokes have centres at the given DIP coordinates. Caps and
+    // edges are antialiased in device space, including at fractional DPI.
+    roundLine(edit dst:[u8],x,y,toX,toY,weight,color)? noalloc = {
+        _delta(x,toX)>128 or _delta(y,toY)>128 or weight==0 or weight>12=>fail 65;
+        command(edit dst,11,x,y,toX,toY,color,weight,2)?;
+    }
+    // The common JAL renderer expands each stroke once, including its
+    // antialiased boundaries. All platforms receive the same endpoints.
+    smoothLine(edit dst:[u8],x,y,toX,toY,weight,color)? noalloc = {
+        x>65535 or y>65535 or toX>65535 or toY>65535 or weight==0 or weight>512=>fail 65;
+        x==toX or y==toY=>line(edit dst,x,y,toX,toY,weight,color)?;
+        _delta(x,toX)>4096 or _delta(y,toY)>4096=>fail 65;
+        command(edit dst,11,x,y,toX,toY,color,weight,0)?;
     }
 }

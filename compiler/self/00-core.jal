@@ -1,7 +1,7 @@
 // Jalium compiler. An optional R precedes the target byte and UTF-8 source.
 // Only the pages actually touched need physical storage on a native host.
 // 0..1 MiB        scanner, bindings, relation storage, output metadata
-// 1..27 MiB       normal session source and eight zero sentinel bytes
+// 1..27 MiB       optional Std package, source and their lookahead bytes
 // 27..29 MiB      two session directories, one for a shared full build
 // 29..41 MiB      instructions, each one opcode plus a little-endian u32
 // A large source shifts directories and instructions in 1.25 MiB steps,
@@ -46,10 +46,11 @@ module Layout {
     lastImageWord = imageBytes - 4;
     singleLabels = instructions - instructionBytes;
     // Each shift preserves both 16 KiB pages and five-byte instruction
-    // boundaries. Retain a minimum of 5.75 MiB for the largest parse.
+    // boundaries. Std shares the expandable input area. Keep at least one
+    // partial step for code, including the final instruction sentinel.
     shiftStep = 5 * MiB / 4;
-    sessionMax = source + 32 * MiB - 8;
-    singleMax = sessionMax;
+    sourceBytes = 32 * MiB - 8;
+    inputEnd = directoryA + ((instructionBytes - 1) / shiftStep) * shiftStep - 8;
     directorySum = directoryA + directoryB;
     // Offsets within each 1 MiB session directory. Text references grow
     // down into unused name space. Six words follow the saved body area.
@@ -81,6 +82,22 @@ sourceOrigin(size) = {
     size <= normal => 0;
     (1 + (size - normal - 1) / Layout.shiftStep) * Layout.shiftStep;
 }
+
+// A package that outgrows its isolated region uses a prefix of the input
+// arena. Neither placement changes user-visible diagnostic offsets.
+// Leave an aligned word of scanner lookahead even for an unaligned package.
+stdSize() = mem[8552:le32];
+packageBase(bytes) = { bytes <= Layout.stdBytes => Layout.addressSpace; Layout.source; }
+applicationBase(bytes) = {
+    bytes <= Layout.stdBytes => Layout.source;
+    Layout.source + ((bytes + 15) & 0xffff_fff8);
+}
+applicationStart() = applicationBase(stdSize());
+applicationLimit(start) = {
+    start + Layout.sourceBytes > Layout.inputEnd => Layout.inputEnd;
+    start + Layout.sourceBytes;
+}
+inputSize(start, size) = start - Layout.source + size;
 
 // Frequently read state. All source and instruction offsets are byte offsets.
 cursor() = mem[128:le32];

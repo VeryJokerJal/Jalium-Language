@@ -1,0 +1,77 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridSummary as S;
+use Std.UI.GridClipboard as C;
+use Std.UI.GridFiles as F;
+use Std.UI.GridSelection as A;
+use Std.UI.GridTotals as T;
+use Std.UI.GridView as V;
+use Std.UI.GridLayout as X;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Window as Evt;
+use Std.UI.Layout as L;
+use Std.UI.Controls as K;
+buffer s[1800]:u32;
+buffer cells[1056];
+buffer totals[96];
+buffer nodes[6145]:u32;
+buffer frame[65536];
+buffer skin[32]:u32;
+buffer groups[320]:u32;
+buffer buf[2048];
+buffer custom[1]:i128;
+buffer paths[8]:u32;
+buffer map[24]:u32;
+buffer out[10]:i128;
+buffer stack[128]:i128;
+buffer code[256];
+buffer bytes[2048];
+buffer context[160];
+saveFile(kind,opts:C.Options)? noalloc = {
+    token=F.beginExport(edit s,opts)?;
+    a=F.exportRows(edit s,edit bytes,edit context,cells,paths[0..0],totals,opts,kind,token,1)?;
+    a!=F.writing=>fail System.invalid;
+    b=F.exportRows(edit s,edit bytes,edit context,cells,paths[0..0],totals,opts,kind,token,1)?;
+    b!=F.complete=>fail System.invalid;
+    s[G.inspectColumn];
+}
+render(w,h)? noalloc = {
+    do Evt._observe(Evt.tick,16,0,0,0);
+    do K.begin(edit nodes)?;
+    do D.beginFrame(edit frame,0,0)?;
+    body=L.Box(12,2,w,h);
+    top=T.region(body,3,S.top,28);bottom=T.region(body,3,S.bottom,28);
+    area=T.region(body,3,0,28);
+    top.y+top.height!=area.y or area.y+area.height!=bottom.y or bottom.y+bottom.height!=h+2=>fail System.invalid;
+    style=W.miniStyle(0,0)?;
+    do V.gridView(edit nodes,edit frame,edit s,edit groups,edit skin,edit buf,cells,100,0,0,area,style,64,"清单")?;
+    do T.gridTotalRow(edit nodes,edit frame,s,skin,totals,12,0,0,top,style,"合计")?;
+    T.gridTotalRow(edit nodes,edit frame,s,skin,totals,13,0,0,bottom,style,"合计")?;
+}
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(10,4,24,5),2)?;
+    do DataGrid.load(edit cells,24,4,"品名\t数\t价\t在库\nA\t1\t5.2\t1\nB\t2\t6.4\t0")?;
+    each i<4 {
+        type={i==0=>G.text;i==3=>G.check;G.number;};
+        do G.configure(edit s,i,G.Column(type,G.enabledColumn,G.fixed,104,20,148))?;
+        stat={i==0=>S.count;i==1=>S.sum;i==2=>S.average;S.numericCount;};
+        do S.calculate(edit out,edit stack,edit code,edit map[0..4],s,cells,S.all(s),i,2,custom[0..0])?;
+        when i==0 or i==3 {do T.set(edit totals,out,s,cells,i,stat,2,"F0")?;}
+        when i==1 or i==2 {do T.set(edit totals,out,s,cells,i,stat,2,"F1")?;}
+    }
+    totals[1]!=50 or totals[25..28]!="3.0" or totals[49..52]!="5.8"=>1;
+    opts=C.Options(A.allData,44,C.headers|C.rowNumbers|C.totals);
+    n=saveFile(F.json,opts)?;
+    bytes[0..n]!="[{\"#\":1,\"品名\":\"A\",\"数\":1,\"价\":5.2,\"在库\":true},{\"#\":2,\"品名\":\"B\",\"数\":2,\"价\":6.4,\"在库\":false},{\"#\":\"合计\",\"品名\":\"2\",\"数\":3.0,\"价\":5.8,\"在库\":\"2\"}]"=>2;
+    m=saveFile(F.csv,opts)?;
+    bytes[0..m]!="#,品名,数,价,在库\r\n1,A,1,5.2,1\r\n2,B,2,6.4,0\r\n合计,2,3.0,5.8,2"=>3;
+    do X.freeze(edit s,1,0,0,0)?;
+    render(440,382)?!=13 or K.roleOf(nodes,12)?!=1 or K.roleOf(nodes,13)?!=1=>4;
+    do X.scroll(edit s,82,0)?;
+    render(305,230)?!=13=>5;
+    render(140,88)?!=0=>6;
+    0;
+}

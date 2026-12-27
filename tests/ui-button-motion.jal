@@ -1,0 +1,229 @@
+use Std.UI.Motion as M;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Theme as T;
+use Std.UI.Window as E;
+use Std.UI.Accessibility as A;
+use Std.UI.Controls as C;
+use Std.UI.Inspector as I;
+use Std.UI.Overlays as O;
+use Std.UI.Shapes as S;
+use Std.System;
+buffer frame[4096];
+buffer tree[265]:u32;
+buffer xy[12]:u32;
+buffer stats[14]:u32;
+buffer title[16];
+buffer points[256]:u32;
+
+b() noalloc = L.Box(16,24,100,40);
+palette() noalloc = W.ButtonColors(0xffaa0607,0xffc51f99,0xff0a1670,0xff557799,0xff229955,0xff9b9b9b);
+custom() noalloc = {
+    xy[0]->0;xy[1]->0;
+    xy[2]->84;xy[3]->0;
+    xy[4]->100;xy[5]->20;
+    xy[6]->84;xy[7]->40;
+    xy[8]->0;xy[9]->40;
+    xy[10]->16;xy[11]->20;
+    0;
+}
+start(kind,x,y)? noalloc = {
+    do E._observe(kind,x,y,0,0);
+    do C.begin(edit tree)?;
+    D.beginFrame(edit frame,0,0)?;
+}
+render(kind,x,y,f)? noalloc = {
+    do start(kind,x,y)?;
+    do W.pathButton(edit tree,edit frame,45,0,f,b(),W.miniStyle(1,0)?,palette(),xy,true,false,"Save","")?;
+    I.profile(edit stats,frame)?;
+}
+index(op)? noalloc = {
+    find [p=16]={
+        p==frame[0:le32]=>0;
+        frame[p:le32]==op=>p;
+        next I.nextCommand(frame,p)?;
+    };
+    find;
+}
+fill()? noalloc = {
+    p=index(1)?;
+    p==0=>fail System.missing;
+    frame[p+20:le32];
+}
+cases()? noalloc = {
+    do custom();
+    do render(E.redraw,0,0,0)?;
+    p=index(19)?;
+    p==0 or frame[p+20:le32]!=6 or frame[p+52:le32]!=(16|(20<<16))=>1;
+    fill()?!=palette().normal or stats[6]!=1 or stats[11]!=1 or index(6)?==0=>2;
+    do render(E.pointerMove,91,55,A.focus)?;
+    do render(E.tick,200,0,A.focus)?;
+    fill()?!=palette().hover or index(16)?==0 or index(18)?==0=>3;
+    at=index(18)?;
+    last=frame[0:le32];
+    frame[at+4:le32]!=16 or frame[at+12:le32]!=100 or (frame[at+25]&A.focus)==0=>4;
+    frame[last-4:le32]!=(1030|(1030<<16)) or I.nameAt(edit title,frame,0)?!=4 or title[0..4]!="Save"=>5;
+    C.hit(tree,15,26)?!=0 or C.hit(tree,16,24)?!=45 or C.hit(tree,115,63)?!=45 or C.hit(tree,116,63)?!=0=>6;
+    do render(E.pointerDown,35,27,0)?;
+    do render(E.tick,88,0,0)?;
+    wave=index(17)?;
+    wave==0 or frame[wave+4:le32]>>16!=19 or frame[wave+8:le32]>>16!=3 or frame[wave+20:le32]!=palette().highlight=>7;
+    index(19)?>=wave or fill()?!=palette().pressed or stats[13]!=3=>8;
+    do render(E.pointerMove,200,90,0)?;
+    do render(E.tick,260,0,0)?;
+    fill()?!=palette().normal=>9;
+    do render(E.pointerMove,74,44,0)?;
+    do render(E.tick,220,0,0)?;
+    fill()?!=palette().pressed=>10;
+    do render(E.pointerUp,200,90,0)?;
+    do render(E.tick,90,0,0)?;
+    release=index(17)?;
+    release==0 or frame[release+24:le32]>=1000=>11;
+    do render(E.tick,1000,0,A.selected)?;
+    fill()?!=palette().checked or index(17)?!=0=>12;
+    do render(E.action,45,0,0)?;
+    key=index(17)?;
+    key==0 or frame[key+4:le32]>>16!=50 or frame[key+8:le32]>>16!=20=>13;
+    do render(E.tick,61,0,A.focus)?;
+    do O.shield(edit tree,edit frame,L.Box(110,26,6,10),false)?;
+    tip=index(18)?;
+    tip==0 or (frame[tip+25]&A.hidden)==0 or C.hit(tree,22,34)?!=0=>14;
+    do render(E.tick,16,0,A.disabled)?;
+    index(17)?!=0 or stats[11]!=0 or fill()?!=palette().disabled=>15;
+    render(E.tick,16,0,A.hidden)?!=0 or frame[0:le32]!=16=>16;
+    0;
+}
+derived(mode,base)? noalloc = {
+    s=W.miniStyle(mode,0)?;
+    do start(E.tick,210,0)?;
+    do W.colorButton(edit tree,edit frame,48,0,0,b(),s,W.ButtonColors(base,0,0,0,0,0),0,true,false,"Run","")?;
+    bg=fill()?;
+    item={index(18)?!=0=>index(18)?;index(6)?;};
+    foreground=frame[item+32:le32];
+    W._contrast(W._base(bg,s.base)?,foreground)<45=>fail System.invalid;
+    bg;
+}
+colors()? noalloc = {
+    do start(E.pointerMove,40,36)?;
+    light=derived(1,0xffffffff)?;
+    dark=derived(1,0xff000000)?;
+    glass=derived(1,0)?;
+    shade=derived(2,0)?;
+    light==0xffffffff or dark==0xff000000 or glass>>24==0 or glass==shade=>17;
+    do start(E.pointerDown,40,36)?;
+    do W.colorButton(edit tree,edit frame,48,0,0,b(),W.miniStyle(2,0)?,palette(),0,true,false,"Run","")?;
+    active=derived(2,0)?;
+    active>>24<=shade>>24=>18;
+    do start(E.pointerDown,40,36)?;
+    do W.colorButton(edit tree,edit frame,45,0,0,b(),W.miniStyle(2,0)?,palette(),20,true,true,"Saving","")?;
+    node=index(6)?;
+    C.accepts(tree,45)? or node==0 or frame[node+36:le32]!=8 or frame[node+46..node+54]!="JAL:busy" or index(17)?!=0=>19;
+    do start(E.cancelled,0,0)?;
+    xy[2]->101;
+    bad=W.pathButton(edit tree,edit frame,45,0,0,b(),W.miniStyle(2,0)?,palette(),xy,true,false,"Run","") catch err=>err;
+    bad!=System.invalid or frame[0:le32]!=16 or C.count(tree)?!=0=>20;
+    0;
+}
+arranged(role,flags,corner)? noalloc = {
+    do start(E.cancelled,0,0)?;
+    do C.add(edit tree,49,0,role,flags,b())?;
+    s=W.miniStyle(2,0)?;
+    white=W.ButtonColors(0xffffffff,0,0,0,0xffffffff,0);
+    face=W.beginButtonFace(tree,edit frame,49,s,white,corner,0xffffffff,0)?;
+    when face.id!=0 {
+        face.background!=0xffffffff or W._contrast(face.background,face.foreground)<45=>fail System.invalid;
+        do D.rect(edit frame,20,39,8,8,face.foreground)?;
+    }
+    do W.endButtonFace(tree,edit frame,face,15,"Page","")?;
+    face.id;
+}
+faces()? noalloc = {
+    arranged(A.button,A.selected|A.focus,8)?!=49=>21;
+    C.count(tree)?!=1 or C.hit(tree,30,35)?!=49 or I.nameAt(edit title,frame,0)?!=4 or title[0..4]!="Page"=>22;
+    arranged(A.button,A.hidden,8)?!=0 or frame[0:le32]!=16=>23;
+    role=arranged(A.label,0,8) catch err=>err;
+    radius=arranged(A.button,0,21) catch err=>err;
+    role!=System.invalid or radius!=System.invalid or frame[0:le32]!=16=>24;
+    0;
+}
+toggle(kind,x,y,on:bool)? noalloc = {
+    do start(kind,x,y)?;
+    do W.toggleButton(edit tree,edit frame,55,0,0,b(),W.miniStyle(1,0)?,on,"Pin")?;
+    p=index(17)?;
+    p==0=>0;
+    frame[p+20:le32];
+}
+waves()? noalloc = {
+    s=W.miniStyle(1,0)?;
+    toChecked=T._highlight(s.accent)?;
+    toNormal=T._highlight(s.control)?;
+    // The future colour must arrive from the actual point of contact,
+    // before model commit. Neither hover nor check interpolation owns it.
+    toggle(E.redraw,0,0,false)?!=0=>25;
+    toggle(E.pointerDown,32,44,false)?!=toChecked=>26;
+    toggle(E.tick,124,0,false)?!=toChecked or toggle(E.pointerUp,32,44,false)?!=toChecked=>27;
+    toggle(E.action,55,0,true)?!=toChecked or toggle(E.tick,63,0,true)?!=toChecked=>28;
+    // Reverse before the old fade or check animation finishes.
+    toggle(E.pointerDown,107,47,true)?!=toNormal=>29;
+    p=index(17)?;
+    frame[p+4:le32]>>16!=91 or frame[p+12:le32]>>16!=0=>30;
+    toggle(E.tick,600,0,true)?!=toNormal or toggle(E.pointerUp,107,47,true)?!=toNormal=>31;
+    toggle(E.action,55,0,false)?!=toNormal or toggle(E.tick,920,0,false)?!=0=>32;
+    toggle(E.action,55,0,true)?!=toChecked or toggle(E.tick,120,0,true)?!=toChecked=>33;
+    // An explicit pressed surface is lifted once, independent of the
+    // normal/hover colour and of the foreground chosen for contrast.
+    do start(E.pointerDown,42,36)?;
+    shades=W.ButtonColors(0xffc82e21,0xffa84eee,0xff224b82,0,0,0);
+    do W.colorButton(edit tree,edit frame,56,0,0,b(),s,shades,12,true,false,"OK","")?;
+    q=index(17)?;
+    q==0 or frame[q+20:le32]!=0xff54749e=>34;
+    T._highlight(0xff4f4f4f)?!=0xff777777 or T._highlight(0x804f4f4f)?!=0x80777777=>35;
+    do start(E.tick,112,0)?;
+    do W.colorButton(edit tree,edit frame,56,0,0,b(),s,shades,12,true,false,"OK","")?;
+    // The pressed hue belongs to the advancing wave, not the old surface.
+    fill()?!=shades.normal or frame[index(17)?+20:le32]!=0xff54749e=>36;
+    do start(E.tick,1,0)?;
+    do W.colorButton(edit tree,edit frame,56,0,A.disabled,b(),s,shades,12,true,false,"OK","")?;
+    index(17)?!=0=>37;
+    0;
+}
+iconFace(kind,x,y)? noalloc = {
+    do start(kind,x,y)?;
+    do C.add(edit tree,90,0,A.button,A.leadingIcon|A.centered,b())?;
+    scheme=W.ButtonColors(0xff573a7b,0,0,0xff7cede0,0,0);
+    face=W.beginButtonFace(tree,edit frame,90,W.miniStyle(2,0)?,scheme,10,0,0)?;
+    do S.svgPath(edit frame,edit points,L.Box(24,30,24,24),24,24,
+        "M12 22 C9 19 1 14 1 8 C1 2 8 0 12 5 C16 0 23 2 23 8 C23 14 15 19 12 22 Z",face.foreground)?;
+    do W.endButtonFace(tree,edit frame,face,15,"Like","")?;
+    index(22)?;
+}
+foreground()? noalloc = {
+    iconFace(E.redraw,0,0)?!=0=>38;
+    do iconFace(E.pointerDown,19,44)?;
+    p=iconFace(E.tick,118,0)?;
+    wave=index(17)?;mask=index(19)?;node=index(18)?;
+    wave==0 or p!=wave+32 or frame[p+4:le32]!=90 or mask<=p or node<=mask=>39;
+    frame[p+8:le32]!=frame[node+32:le32] or frame[mask+20:le32]!=41=>40;
+    frame[p+12:le32]==frame[p+24:le32] or frame[p+28]>=frame[p+29]=>41;
+    I.profile(edit stats,frame)?==0 or stats[11]!=1 or C.hit(tree,17,28)?!=90=>42;
+    hold=iconFace(E.tick,600,0)?;
+    each i<3 {frame[hold+12:le32]!=frame[hold+16+4*i:le32]=>43;}
+    do iconFace(E.pointerUp,19,44)?;
+    iconFace(E.tick,1000,0)?!=0=>44;
+    do start(E.cancelled,0,0)?;
+    bad=S.svgPath(edit frame,edit points,b(),24,24,"M2 2 H40 V4 Z",0xffffffff) catch err=>err;
+    small=S.svgPath(edit frame,edit points[0..4],b(),24,24,"M0 0 L24 0 24 24Z",0xffffffff) catch err=>err;
+    bad!=System.invalid or small!=System.exhausted or frame[0:le32]!=16=>45;
+    do S.svgPath(edit frame,edit points,b(),16,16,"m2,2 h8 v4 l-1.5 2 q-2,0 -4,4 z",0xffffffff)?;
+    points[0]!=128 or points[2]!=640 or points[5]!=384 or points[6]!=544 or points[26]!=288 or points[27]!=768=>46;
+    0;
+}
+main noalloc = {
+    do M.configure(true,100,22,2,850)?;
+    a=cases()?;a!=0=>a;
+    c=colors()?;c!=0=>c;
+    f=faces()?;f!=0=>f;
+    w=waves()?;w!=0=>w;
+    foreground()?;
+}

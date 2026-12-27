@@ -59,6 +59,8 @@ fileop:
  b.eq flushfile
  cmp w3,#29
  b.eq entries
+ cmp w3,#31
+ b.eq filecontrol
 #ifdef WIN
  cmp w3,#26
  b.eq writefile
@@ -137,9 +139,88 @@ publish:
  tbnz x0,#63,error
 #endif
  b success
+// op 31. Transfer full-width offsets through a checked guest record.
+// The host only sees aligned local scratch, never a retained guest pointer.
+filecontrol:
+ cmp w2,#16
+ b.ne invalid
+ mov x20,x0
+ mov x21,x1
+ ldr w9,[x21]
+ cbz w9,fileinfo
+ ldr x1,[x21,#8]
+ tbnz x1,#63,invalid
+ cmp w9,#2
+ b.eq seekwide
+ cmp w9,#1
+ b.ne invalid
+#ifdef WIN
+ str x1,[sp,#112]
+ mov w1,#6
+ add x2,sp,#112
+ mov w3,#8
+ ldr x16,[x22,#736]
+ blr x16
+ cbz w0,error
+#elif defined(MAC)
+ mov x16,#201
+ svc #0x80
+ b.cs error
+#else
+ mov x8,#46
+ svc #0
+ tbnz x0,#63,error
+#endif
+ b success
+fileinfo:
+#ifdef WIN
+ mov w1,#1
+ add x2,sp,#112
+ mov w3,#24
+ ldr x16,[x22,#720]
+ blr x16
+ cbz w0,error
+ mov x0,x20
+ mov x1,#0
+ add x2,sp,#112
+ mov w3,#1
+ ldr x16,[x22,#712]
+ blr x16
+ cbz w0,error
+ ldp x0,x1,[sp,#112]
+#else
+ // fstat followed by SEEK_CUR leaves the file cursor untouched.
+ add x1,sp,#112
+#ifdef MAC
+ mov x16,#339
+ svc #0x80
+ b.cs error
+ mov x16,#199
+#else
+ mov x8,#80
+ svc #0
+ tbnz x0,#63,error
+ mov x8,#62
+#endif
+ mov x0,x20
+ mov x1,#0
+ mov x2,#1
+#ifdef MAC
+ svc #0x80
+ b.cs error
+ ldr x1,[sp,#208]
+#else
+ svc #0
+ tbnz x0,#63,error
+ ldr x1,[sp,#160]
+#endif
+#endif
+ stp x0,x1,[x21]
+ b success
 // op 27 passes the absolute position in w2, not a guest pointer.
 seekfile:
  mov w1,w2
+seekwide:
  mov x2,#0
 #ifdef WIN
  mov x3,#0
@@ -178,13 +259,32 @@ success:
 entries:
 #ifdef WIN
  // FILE_ID_BOTH_DIR_INFO. The final record has NextEntryOffset = 0.
- mov w21,w2
- mov w3,w2
- mov x2,x1
+ // Align within the borrowed slice, including a slice starting at +1.
+ mov x20,x1
+ and w9,w1,#7
+ mov w10,#8
+ sub w9,w10,w9
+ and w9,w9,#7
+ subs w21,w2,w9
+ b.ls invalid
+ mov w3,w21
+ add x2,x1,x9
+ str x2,[sp,#112]
  mov w1,#10
  ldr x16,[x22,#720]
  blr x16
  cbz w0,direrror
+ ldr x9,[sp,#112]
+ cmp x9,x20
+ b.eq dirready
+ mov x10,#0
+dirslide:
+ ldrb w11,[x9,x10]
+ strb w11,[x20,x10]
+ add x10,x10,#1
+ cmp w10,w21
+ b.lo dirslide
+dirready:
  mov w0,w21
  b done
 direrror:

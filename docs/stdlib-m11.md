@@ -8,7 +8,7 @@
 
 ## 直接运行
 
-在 `bin/releases/Std2-M12-UI` 中，浏览器可直接打开 `index.html`。原生应用请解压对应的 `Jalium-Bay-目标.zip`，保留同目录资源。macOS 运行 `./Start.command`，Windows 运行 `Start.cmd`，Linux 运行 `./start`。应用无需安装编译器。桌面包用于开发验证，未做商城签名、公证或安装程序。
+在 `bin/releases/Std2-M12-UI` 中，浏览器可直接打开 `index.html`。原生应用请解压对应的 `Jalium-Bay-目标.zip`，保留同目录资源。macOS 运行 `./Start.command`，Windows 运行 `Jalium.exe`，Linux 运行 `./start`。应用无需安装编译器。桌面包用于开发验证，未做商城签名、公证或安装程序。
 
 ## 编译和打包
 
@@ -41,8 +41,8 @@ bin/ui/macos-arm64/metal ./bay-scene --verify /tmp/bay
 - `use Std.UI.Window;` 只导入模块名。用 `Window.receive()?` 读取事件，处理 `redraw`、`click`、`activate` 和 `closing`。宽高与指针坐标使用左上角为原点的逻辑单位，`scale` 是每逻辑单位的物理像素数乘 1000。`Window.hit` 使用左闭右开区域。焦点、降低透明度、增强对比分别使用位 1、2、4。
 - `use Std.UI.Drawing as D;` 后先调用 `D.beginFrame(edit frame,state,background)?`，再依次调用 `rect`、`rounded`、`gradient`、`text`、`clip` 与 `restore`。最后用 `Window.present(frame)?` 返回一帧。输入颜色为直通 ARGB，内部按预乘透明度合成。垂直渐变与圆角在裁剪前的矩形上计算。文字使用 UTF-8，当前图集覆盖可打印 ASCII 和示例所需的一组中文，缺字显示方框。尚无完整字体回退和复杂文字排版。
 - `use Std.UI.Materials;` 提供 `layer` 和 `ink`。覆盖层取自 Jalium.UI 的 `src/managed/Jalium.UI.Controls/Themes/Colors.jalxaml` 中的 `LayerOnAcrylicFillColorDefault` 和 `LayerOnMicaBaseAltFillColorDefault`，深色为 `#E62C2C2E`，浅色为 `#E6FFFFFF`。示例按平台传入的对比度或透明度偏好切换至纯色。此处只做应用内底色合成。背景模糊、Mica、Acrylic 和液态玻璃的光学效果留给 M15。
-- 桌面采用原生窗口进程和一个常驻 Jalium 子进程。标准输入、输出由帧协议独占，请勿在同一通道输出日志。浏览器对每个事件调用一次场景的 `main`，读完事件后返回 EOF。由宿主把应用上帧提交的 32 位状态传回，保证两个执行方式一致。关闭事件不提交帧。无窗口的 Node 可调用 `createRenderer` 回放，传入 M10 的 `{platform:5}`。当前 `macos-system` 目标不支持窗口打包。
-- 事件固定为 8 个小端 32 位字，依次为 `0x31554A00 | kind`、宽、高、x、y、scale、flags、state。返回头为总字节数、ASCII `JUI1`、state、背景色。每条命令包含 8 个字，依次为操作、x、y、宽、高、首色、末色、半径。文字用宽高字段存字节数和字号，后接原始字节。操作号 1 至 4 对应矩形、裁剪入栈、出栈、文字。
+- [宿主与 JAL 场景](ui-render.md)在进程内共用事件区。每次调用 `main` 处理一个事件，再次调用 `Window.receive()` 会返回事件号 0，此时归还控制权。上帧提交的 32 位状态由 JAL 保存在当前窗口中。关闭事件不提交帧。无窗口的 Node 可调用 `createRenderer` 回放，传入 M10 的 `{platform:5}`。当前 `macos-system` 目标不支持窗口打包。
+- 事件区前 8 个小端 32 位字依次为 kind、宽、高、x、y、scale、flags、文本字节数。state 单独保存在第 9 个字中。返回头为总字节数、ASCII `JUI1`、state、背景色。每条命令包含 8 个字，依次为操作、x、y、宽、高、首色、末色、半径。文字用宽高字段存字节数和字号，后接原始字节。操作号 1 至 4 对应矩形、裁剪入栈、出栈、文字。
 - 单帧最多 256 KiB、16 层裁剪、16,384 个矩形或字形。单段文字最多 4096 字节。示例支持 280×240 至 4096×4096 逻辑尺寸，渲染表面每边最多 8192 像素，总计不超过 16,777,216 像素。浏览器与 Metal 对超预算的缩放进行限制。其他宿主对超预算帧报错。无效命令、栈不平衡、字节截断和无效 UTF-8 被拒绝。
 
 ## 实测范围
@@ -75,4 +75,4 @@ node tests/ui-browser.mjs bin/releases/Std2-M12-UI/index.html
 
 最后一项需可用的 playwright-core 和 Chromium。可用 `JALIUM_PLAYWRIGHT` 指定模块入口的绝对路径，`JALIUM_BROWSER` 指定浏览器可执行文件。可附加截图目录。Linux 需 X11、Wayland 客户端库和 Vulkan ICD，使用 `bin/ui/linux-x64/vulkan ./scene --verify` 复跑。存在 `WAYLAND_DISPLAY` 时连接 Wayland，否则连接 X11。打开 `JALIUM_UI_TRACE=1` 可记录提交尺寸和状态。
 
-修改标准库源码后运行 `node tools/pack-ui.mjs`。离线裁剪可用 `node tools/pack-ui.mjs --select Std.UI.Window Std.UI.Drawing` 输出到新包。维护宿主时，macOS 使用 `ui/native/build-metal` 或 `ARCH=x86_64 ui/native/build-metal`。Windows 交叉构建使用 `ui/native/build-d3d12 windows-x64` 或 `windows-arm64`，浏览器用 `ui/web/build`，两者可指定 `ZIG` 指向 Zig 0.13。Linux 的 `ui/native/build-vulkan` 需要 C++17、Vulkan 与 X11 头文件、wayland-scanner 和 xdg-shell 协议文件。修改 GLSL 后先用 glslang 将 `bay.vert` 和 `bay.frag` 更新为同名加 `.spv` 的文件。字体图集可用 Pillow 和思源黑体 SC Medium 运行 `python3 ui/font.py 字体路径` 重建，分发时附带 [OFL 许可](../ui/resources/FontLicense.txt)。更新资源后重建宿主。运行 `python3 -IB tools/release-ui.py 新目录` 生成扩展、独立应用以及 SHA256SUMS。
+修改标准库源码后运行 `node tools/pack-ui.mjs`。离线裁剪可用 `node tools/pack-ui.mjs --select Std.UI.Window Std.UI.Drawing` 输出到新包。维护宿主时先准备 [JAL 编译器和渲染构建工具](ui-render.md)。macOS 使用 `ui/native/build-metal` 或 `ARCH=x86_64 ui/native/build-metal`。Windows 交叉构建使用 `ui/native/build-d3d12 windows-x64` 或 `windows-arm64`，浏览器用 `ui/web/build` 并需要 Binaryen 的 `wasm-merge`。两者可指定 `ZIG` 指向 Zig 0.13。Linux 的 `ui/native/build-vulkan` 需要 C++17、Vulkan 与 X11 头文件、wayland-scanner 和 xdg-shell 协议文件。修改 GLSL 后先用 glslang 将 `bay.vert` 和 `bay.frag` 更新为同名加 `.spv` 的文件。字体图集可用 Pillow 和思源黑体 SC Medium 运行 `python3 ui/font.py 字体路径` 重建，分发时附带 [OFL 许可](../ui/resources/FontLicense.txt)。更新资源后重建宿主。运行 `python3 -IB tools/release-ui.py 新目录` 生成扩展、独立应用以及 SHA256SUMS。

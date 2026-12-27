@@ -1,0 +1,128 @@
+module UI.GridHeader {
+    use UI.GridState;
+    use UI.Plots;
+    use UI.GridSelection;
+    use UI.GridLayout;
+    use UI.GridMotion;
+    use UI.GridStyle;
+    use UI.GridPaint;
+    use UI.GridInput;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Animation;
+    use UI.Motion;
+    use UI.Accessibility;
+    use Convert;
+    use System;
+
+    _mark(edit s:[u32]) noalloc = {
+        when s[GridState.markView]!=s[GridState.viewEpoch] or s[GridState.markSelection]!=s[GridState.selectionEpoch] or s[GridState.markScope]!=s[GridState.selectionScope] {
+            mark=GridSelection.check(s,s[GridState.selectionScope],GridState.none,GridState.none);
+            s[GridState.headerMark]->mark;s[GridState.markView]->s[GridState.viewEpoch];
+            s[GridState.markSelection]->s[GridState.selectionEpoch];s[GridState.markScope]->s[GridState.selectionScope];
+        }
+        s[GridState.headerMark];
+    }
+    _filter(edit dst:[u8],s:[u32],b:Layout.Box,w:Widgets.Style,c,bg)? noalloc = {
+        active=s[GridState.col(c)+GridState.cFilterFlags]!=0;
+        hot=s[GridState.pointerColumn]==c and s[GridState.pointerPart]==GridLayout.filter;
+        show=GridMotion.flag(edit dst,s,GridState.none,c,14,active or hot,165)?;
+        x=b.x+b.width-16;y=b.y+b.height/2;
+        ink=Animation.color(w.secondary,w.accent,show)?;
+        when show!=0 {
+            face=Animation.color(bg,w.accent,show/6)?;
+            do Drawing.rounded(edit dst,x-10,y-10,20,20,5,face)?;
+        }
+        do Drawing.roundLine(edit dst,x-5,y-3,x+5,y-3,1,ink)?;
+        do Drawing.roundLine(edit dst,x-3,y,x+3,y,1,ink)?;
+        Drawing.roundLine(edit dst,x-1,y+3,x+1,y+3,1,ink)?;
+    }
+    _sortFlag(edit dst:[u8],s:[u32],c,channel,on:bool)? noalloc = {
+        // Reordering is always immediate. Shorten the header cue when
+        // there are many records, and skip it during very large updates.
+        n=s[GridState.matched];
+        n>=50000=>{on=>1000;0;}
+        ms={n>=2000=>125;185;};
+        GridMotion.flag(edit dst,s,GridState.none,c,channel,on,ms)?;
+    }
+    _arrow(edit dst:[u8],s:[u32],c,x,y,w:Widgets.Style,order)? noalloc = {
+        active=_sortFlag(edit dst,s,c,15,order!=0)?;
+        active==0=>0;
+        turn=_sortFlag(edit dst,s,c,16,order==2)?;
+        angle=turn*2;
+        color=Animation.color(w.accent&0xffffff,w.accent,active)?;
+        // Share the chart renderer's polar coordinates. The tip and arms
+        // rotate around one pivot without rounding the endpoints to DIPs.
+        tip=Plots.polar64(x,y,320,angle)?;
+        tail=Plots.polar64(x,y,320,angle+2000)?;
+        a=Plots.polar64(x,y,256,angle+1000)?;
+        b=Plots.polar64(x,y,256,angle+3000)?;
+        do Drawing.stroke64(edit dst,tip.x,tip.y,tail.x,tail.y,2,color)?;
+        do Drawing.stroke64(edit dst,tip.x,tip.y,a.x,a.y,2,color)?;
+        do Drawing.stroke64(edit dst,tip.x,tip.y,b.x,b.y,2,color)?;
+        active;
+    }
+    _heading(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],skin:[u32],cells:[u8],w:Widgets.Style,parent,c,b:Layout.Box)? noalloc = {
+        b.width==0 or b.height==0=>0;
+        p=GridState.col(c);options=s[p+GridState.cFlags];order=s[p+GridState.cSortFlags]&3;priority=s[p+GridState.cPriority];
+        hot=s[GridState.pointerColumn]==c and s[GridState.pointerRow]==GridState.none;
+        amount=GridMotion.flag(edit dst,s,GridState.none,c,17,hot,145)?;
+        selected=s[GridState.column]==c;
+        tint={selected=>102;25;};
+        face=Animation.color(w.base,w.accent,tint+amount/13)?;
+        ink={order!=0 or selected=>w.accent;w.text;};
+        do Drawing.rect(edit dst,b.x,b.y,b.width,b.height,face)?;
+        when b.height>16 {
+            divider={hot and s[GridState.pointerPart]==GridLayout.columnDivider=>w.accent;w.border;};
+            do Drawing.rect(edit dst,b.x+b.width-1,b.y+8,1,b.height-16,divider)?;
+        }
+        when s[p+GridState.cKind]==GridState.selection {
+            do GridPaint._indicator(edit dst,s,b,w,GridState.none,c,s[GridState.headerMark],false,(options&GridState.disabled)!=0)?;
+            true=>GridStyle._label(edit nodes,edit dst,s,skin,parent,b,13,ink,0,5,9,0,0,"选择所有行")?;
+        }
+        filter=b.width>=54 and b.height>=22 and (options&GridState.filterable)!=0;
+        mark={filter=>25;4;};extra={priority!=0 and s[GridState.sortCount]>1 and b.width>=86=>16;0;};
+        right=GridLayout._sub(b.width,mark);
+        sort=right>=34+extra and (options&GridState.sortable)!=0 and b.height>=18;
+        when filter {do _filter(edit dst,s,b,w,c,face)?;}
+        visible={sort=>_arrow(edit dst,s,c,b.x+right-9-extra,b.y+b.height/2,w,order)?;0;};
+        when sort {
+            when extra>0 {
+                n=Convert.formatInto(edit buf,priority)?;
+                at=Layout.Box(b.x+right-extra,b.y,extra,b.height);
+                do GridStyle._label(edit nodes,edit dst,s,skin,parent,at,11,w.accent,16,5,GridStyle.note,0,0,buf[0..n])?;
+            }
+        }
+        skin.size>=16 and skin[15]!=0 or (options&GridStyle.customHeader)!=0=>0;
+        space={sort and (order!=0 or visible!=0)=>mark+extra+18;mark;};
+        col=GridPaint.inset(b,GridState._min(12,s[p+GridState.cPadding]+2),space);
+        at=c*s[GridState.stride];n=cells[at];n>=s[GridState.stride]=>fail System.invalid;
+        n==0=>GridStyle._label(edit nodes,edit dst,s,skin,parent,col,13,ink,16,4,GridStyle.header,0,order,"—")?;
+        GridStyle._label(edit nodes,edit dst,s,skin,parent,col,13,ink,16,4,GridStyle.header,0,order,cells[at+1..at+1+n])?;
+    }
+    _draw(edit nodes:[u32],edit dst:[u8],edit buf:[u8],edit s:[u32],skin:[u32],cells:[u8],w:Widgets.Style)? noalloc = {
+        h=s[GridState.effectiveHeader];width=s[GridState.width];g=s[GridState.effectiveGutter];
+        h==0 or width==0=>0;
+        x=s[GridState.originX];y=s[GridState.originY];b=Layout.Box(x,y,width,h);
+        do Drawing.rect(edit dst,x,y,width,h,w.base)?;
+        parent=GridStyle._group(edit nodes,edit dst,s,b,Accessibility.gridRow|Accessibility.tabList,"表头")?;
+        mark=_mark(edit s);
+        when g>=16 and h>=16 {
+            corner=Layout.Box(x,y,g,h);
+            when (s[GridState.modeFlags]&GridInput.showChecks)!=0 {
+                do GridPaint._indicator(edit dst,s,corner,w,GridState.none,GridState.none,mark,false,(s[GridState.tableFlags]&GridState.disabled)!=0)?;
+                do GridStyle._label(edit nodes,edit dst,s,skin,parent,corner,13,w.secondary,0,5,9,0,0,"全选")?;
+            }
+            when (s[GridState.modeFlags]&GridInput.showChecks)==0 {do GridStyle._label(edit nodes,edit dst,s,skin,parent,corner,13,w.secondary,0,5,GridStyle.header,0,0,"#")?;}
+        }
+        each a<GridLayout.columnCount(s) {
+            c=GridState.nextColumn(s,GridLayout.columnAt(s,a));band=GridLayout.columnBand(s,c);
+            when band.pixels!=0 {
+                slot=GridMotion.place(edit dst,s,c,Layout.Box(band.start,0,band.pixels,h))?;
+                do _heading(edit nodes,edit dst,edit buf,s,skin,cells,w,parent,c,GridPaint.screen(s,slot))?;
+            }
+        }
+        Drawing.rect(edit dst,x,y+h-1,width,1,w.border)?;
+    }
+}

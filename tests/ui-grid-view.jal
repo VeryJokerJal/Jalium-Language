@@ -1,0 +1,86 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridView as V;
+use Std.UI.GridStyle as S;
+use Std.UI.GridInput as I;
+use Std.UI.GridSelection as A;
+use Std.UI.GridLayout as X;
+use Std.UI.GridDetails as T;
+use Std.UI.GridPaint as P;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Window as Evt;
+use Std.UI.Layout as L;
+use Std.UI.Controls as C;
+buffer s[3100]:u32;
+buffer cells[9072];
+buffer groups[360]:u32;
+buffer skin[160]:u32;
+buffer buf[1152];
+buffer nodes[6145]:u32;
+buffer dst[131072];
+paint(w,h,flags)? noalloc = {
+    do Evt._observe(Evt.tick,16,0,flags,0);
+    do C.begin(edit nodes)?;
+    do D.beginFrame(edit dst,0,0)?;
+    style=W.miniStyle(0,flags)?;
+    V.gridView(edit nodes,edit dst,edit s,edit groups,edit skin,edit buf,cells,100,0,0,L.Box(4,5,w,h),style,72,"清单")?;
+}
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(16,21,24,8),16)?;
+    each c<21 {
+        do G.configure(edit s,c,G.Column(c,G.enabledColumn,G.fixed,104,16,320))?;
+        cells[24*c]->1;cells[24*c+1]->65+c;
+        each r<16 {
+            a=G.at(s,r,c);
+            cells[a]->1;cells[a+1]->49+r%5;
+        }
+    }
+    s[G.modeFlags]->I.showChecks|I.allowFill;
+    do S.define(edit skin,1,S.Format(0,0,0,13,4,5,S.badge,0,0))?;
+    do S.decorate(edit s,0,0,1)?;
+    do S.picture(edit skin,1,96,8,8)?;
+    do S.decorate(edit s,0,10,1)?;
+    do A.choose(edit s,1,1,0)?;
+    do T.show(edit s,0,64,false)?;
+    do X.freeze(edit s,1,1,1,1)?;
+    do paint(924,472,0)?;
+    C.count(nodes)?<40 or C.roleOf(nodes,100)?!=1 or C.flagsOf(nodes,101)?!=160=>1;
+    do G.merge(edit s,G.Area(1,1,7,5))?;
+    do X.scroll(edit s,360,240)?;
+    do paint(392,248,0)?;
+    at=X.cellBox(s,1,1);
+    at.width==0 or at.height==0=>2;
+    do X.scroll(edit s,880,100)?;
+    do paint(976,488,16)?;
+    do X.scroll(edit s,4000,4000)?;
+    do paint(800,408,4)?;
+    do paint(16,14,0)?;
+    do paint(61,57,0)?;
+    do paint(147,89,0)?;
+    do paint(2300,810,8)?;
+    C.count(nodes)?<=252 or dst[0:le32]>=131072=>3;
+    do X.scroll(edit s,0,0)?;
+    do G.dissolve(edit s);
+    do A.deselect(edit s)?;
+    do A.configure(edit s,A.cell,A.extended,A.currentPage)?;
+    do G.merge(edit s,G.Area(2,2,3,3))?;
+    do A.choose(edit s,2,2,0)?;
+    do paint(932,450,0)?;
+    cell=P.screen(s,X.cellBox(s,2,2));
+    do D.beginFrame(edit dst,0,0)?;
+    do P._outline(edit dst,s,cell,2,2,0xff0000ff)?;
+    all=dst[0:le32];
+    do A.choose(edit s,2,4,2)?;
+    do D.beginFrame(edit dst,0,0)?;
+    do P._outline(edit dst,s,cell,2,2,0xff0000ff)?;
+    half=dst[0:le32];
+    do A.choose(edit s,3,4,2)?;
+    do D.beginFrame(edit dst,0,0)?;
+    do P._outline(edit dst,s,cell,2,2,0xff0000ff)?;
+    side=dst[0:le32];
+    all<=half or half<=side or all-half!=half-side=>4;
+    0;
+}

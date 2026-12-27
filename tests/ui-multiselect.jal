@@ -1,0 +1,58 @@
+use Std.UI.Choices as Q;
+use Std.UI.Window;
+use Std.UI.Widgets as W;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Layout as L;
+use Std.UI.Accessibility as A;
+use Std.System;
+buffer rows[19]:u32;
+buffer marks[6]:u32;
+buffer tree[121]:u32;
+buffer frame[16384];
+labels="青色\n蓝色\n水蓝\n蓝紫\n白色\n黑色";
+draw(v:Q.Cursor)? noalloc = {
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0xffffffff)?;
+    Q.multiListBox(edit tree,edit frame,100,0,0,L.Box(0,0,240,158),W.miniStyle(1,0)?,labels,rows,marks,3,v,"颜色","无匹配")?;
+}
+input(v:Q.Cursor,kind,x,y,focus,extended:bool)? noalloc =
+    Q.updateMany(tree,edit marks,rows,100,3,v,Window.Event(kind,260,380,x,y,1000,0,1),focus,extended)?;
+main noalloc = {
+    do Q.filter(edit rows,labels,"")?;
+    c=Q.cursor(rows,Q.none,3,true)?;
+    draw(c)?!=3 or (C.flagsOf(tree,101)?&A.multiple)==0=>1;
+    a=input(c,6,102,0,0,true)?;
+    a.selected!=0 or a.changed!=1 or marks[0]!=1=>2;
+    b=input(a,6,104,2,0,true)?;
+    Q.selectedCount(marks)!=2 or b.selected!=2 or marks[2]!=1=>3;
+    d=input(b,10,40,1,104,true)?;
+    d.first!=1 or d.active!=3 or d.selected!=2 or d.focus!=104 or marks[0]!=0 or marks[2]!=1 or marks[3]!=1=>4;
+    do draw(d)?;
+    e=input(d,10,35,2,104,true)?;
+    e.first!=3 or e.active!=5 or e.changed!=0 or Q.selectedCount(marks)!=2=>5;
+    do draw(e)?;
+    f=input(e,6,104,0,104,false)?;
+    Q.selectedCount(marks)!=3 or f.selected!=5=>6;
+    do Q.filter(edit rows,labels,"蓝")?;
+    filtered=Q.cursor(rows,f.selected,3,true)?;
+    do draw(filtered)?;
+    (C.flagsOf(tree,102)?&A.selected)!=0 or (C.flagsOf(tree,103)?&A.selected)==0=>7;
+    all=input(filtered,10,65,2,102,true)?;
+    Q.selectedCount(marks)!=4 or all.changed!=1 or marks[5]!=1=>8;
+    clear=input(all,10,65,3,104,true)?;
+    Q.selectedCount(marks)!=1 or clear.changed!=3 or marks[5]!=1=>9;
+    range=input(clear,6,104,1,104,true)?;
+    Q.selectedCount(marks)!=4 or range.selected!=1=>10;
+    ignore=input(range,10,65,2,99,true)?;
+    ignore.changed!=0=>11;
+    rows[9] -> 100;
+    bad=Q.selectRange(edit marks,rows,1,2,false,false) catch error=>error;
+    bad!=System.exhausted or Q.selectedCount(marks)!=4=>12;
+    do Q.filter(edit rows,labels,"灰")?;
+    empty=Q.cursor(rows,Q.none,3,true)?;
+    do draw(empty)?;
+    emptyAction=input(empty,6,102,0,102,true)?;
+    emptyAction.changed!=0 or Q.selectedCount(marks)!=4=>13;
+    0;
+}

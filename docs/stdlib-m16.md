@@ -25,9 +25,9 @@ adb -s "$SERIAL" install prism-apk/Jalium.apk
 ./jal ui package examples/ui/prism --release --target android-x64 -o prism-x64
 ```
 
-移动打包使用 Node、Python 3、POSIX 工具链及本地 SDK。在 macOS ARM64 上验证。设置 WABT 指向 WABT 1.0.42 安装根目录，需有 bin/wasm2c、include 和 share/wabt/wasm2c。构建在临时目录中将场景从 Wasm 静态转换为 C 并链接入原生宿主，结束后删除中间文件。设备不启动子进程、不下载场景、不运行 JIT。当前桥接仅支持场景事件和绘制输出，不支持导入系统调用。每次指定新输出目录。
+移动打包使用 Node、Python 3、[JAL 编译器](ui-render.md)及本地 SDK。Android 可从 Windows 构建，iOS 需要 macOS 和 Xcode。构建器将应用场景和渲染器分别编译成目标架构的 JAL 机器码，和平台接口一起链接到原生宿主，结束后删除中间文件。设备不启动子进程、不下载场景、不运行 JIT。当前桥接仅支持场景事件和绘制输出，不支持导入系统调用。每次指定新输出目录。
 
-- 苹果使用 Xcode 的 iphoneos 或 iphonesimulator SDK，最低 iOS 16。设置 JALIUM_SIGN_IDENTITY、JALIUM_PROFILE、JALIUM_ENTITLEMENTS 并提供与应用 ID 匹配的签名材料后，设备目标才会额外生成 IPA。应用 ID 为 org.jalium.m16 加工程短名。C 与 Objective-C++ 对 WABT 的线程局部存储声明必须一致。
+- 苹果使用 Xcode 的 iphoneos 或 iphonesimulator SDK，最低 iOS 16。设置 JALIUM_SIGN_IDENTITY、JALIUM_PROFILE、JALIUM_ENTITLEMENTS 并提供与应用 ID 匹配的签名材料后，设备目标才会额外生成 IPA。应用 ID 为 org.jalium.m16 加工程短名。
 - Android 使用 JDK 17、Android API 35、Build Tools 35.0.0、NDK r27c。设置 ANDROID_HOME、ANDROID_NDK_HOME，非默认构建工具目录再设置 JALIUM_BUILD_TOOLS。最低 API 26，要求 Vulkan 1.1。升级安装需保管稳定的 JALIUM_KEYSTORE、JALIUM_STORE_PASS 和 JALIUM_KEY_ALIAS。未提供仓库时，每次构建使用临时测试密钥。
 - `python3 -IB tools/release-mobile.py 新目录` 批量分发三个项目，校验 APK 签名、DEX 和 ELF 架构，检查 Apple 包的 ID、设备系列和 ARM64 架构。每个分发目录内可运行 `shasum -a 256 -c SHA256SUMS`。移动签名产物不承诺跨次构建哈希相同。
 

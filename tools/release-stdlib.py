@@ -36,6 +36,7 @@ def library(measurements):
         "docs/stdlib-m12.md", "docs/stdlib-m12-summary.json",
         "tests/tasks.jal", "tests/net*.jal", "tests/net.mjs", "tests/net-containers.py",
         "tests/isa/sockets.mjs", "tools/node-tcp.mjs",
+        "docs/stdlib-streams.md", "tests/heap.jal", "tests/stream.jal", "tests/stream-random.jal", "tests/stream.mjs",
         "tests/data*.jal", "tests/directory.jal", "tests/data.mjs", "tests/isa/data.mjs",
         "stdlib/Std.jalpkg", "stdlib/Std.index.json", "stdlib/*.jal", "stdlib/src/*.jal",
         "stdlib/unicode/*.txt", "docs/stdlib.md", "docs/stdlib-release.md", "docs/stdlib-m9.md", "docs/stdlib-m9-summary.json", "docs/stdlib-m10.md", "docs/stdlib-m10-summary.json", "docs/language.md", "docs/stdlib-summary.json",
@@ -73,7 +74,8 @@ def library(measurements):
     files["README.md"] = """# Jalium Std2 · M13
 
 请先阅读[安装与兼容说明](docs/stdlib-m13.md)及[标准库手册](docs/stdlib.md)。
-先更新至 M13 编译器及配套宿主，再将 `stdlib/Std.jalpkg` 放到匹配的工具链根目录下的 `stdlib/`。
+请使用支持文件控制操作 31 和动态内存操作 32–35 的配套编译器及宿主，再将 `stdlib/Std.jalpkg` 放到工具链根目录下的 `stdlib/`。
+文件流、内存流及堆块的用法见[字节流与动态内存](docs/stdlib-streams.md)。
 本包包含库源、生成器、示例与回归用例源码。完整测试需要工具链源码树。
 校验清单为 `SHA256SUMS`，可在本目录执行 `shasum -a 256 -c SHA256SUMS`。
 """.encode()

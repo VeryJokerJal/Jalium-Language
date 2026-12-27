@@ -1,0 +1,80 @@
+galleryPaint(e:Window.Event)? noalloc = {
+    width=e.width;height=e.height;
+    wide=width>=660 or width>=520 and height<480;
+    short=compactHeader(height);
+    head=galleryHead(width,height);
+    rail=pick(wide,galleryRail(width),0);
+    pad={short=>10;width>=1000 and height>=600=>32;width>=760 and height>=480=>20;10;};
+    space=width-rail;
+    w=min(1320,space-pad*2);
+    x=rail+(space-w)/2;
+    bottom={height<480=>10;height>=640=>20;12;};
+    h=min(height-head-bottom,1024);
+    sidePad=pick(rail>=236 or !wide,16,10);
+    side=pick(wide,rail,min(width,520));
+    sideH=min(1040,height-head)-2*sidePad;
+    heading=sideH>=348;
+    inset=pick(w>=540 and height>=540,24,12);
+    stack=w<534;
+    titleH={short=>38;stack=>125;height>=700=>112;height>=640=>96;78;};
+    guide=pick(h>=530 and w>=490,76,0);
+    top={short=>4;height<480=>8;h<410=>10;24;};
+    foot={short=>54;h<410=>74;92;};
+    body=L.Box(x+inset,head+titleH+top,w-2*inset,h-titleH-top-foot-guide);
+    column=Window.scrollColumn(e);
+    onDirectory=hub[0]==0 and (wide and column!=0 and column<=rail or !wide and indexState[8]!=0);
+    when hub[0]==0 {
+        reading=hub[1]!=0;
+        choosing=e.kind==Window.action and e.x>=30 and e.x<50 or e.kind==Window.keyDown and e.x==13 and indexState[7]==5 and indexState[2]>0;
+        when choosing {
+            hub[1] -> 0;hub[2] -> 0;
+        }
+        skip=reading and (e.kind==Window.scroll and !onDirectory or e.kind==Window.pointerDown or e.kind==Window.pointerMove or e.kind==Window.pointerUp or e.kind==Window.tick);
+        when !skip {do update(e,body,wide,directoryHeight(sideH,heading))?;}
+        when (choosing or e.kind==Window.action and e.x==90) and isType("LineChart") {options[1] -> 3;}
+        when e.kind==Window.action and e.x==4 {hub[tourBase+1] -> indexState[6]-1;}
+    }
+    when hub[0]==2 and e.kind==Window.focusIn {indexState[7]->e.x;}
+    when hub[0]==2 and e.kind==Window.focusOut and indexState[7]==e.x {indexState[7]->0;}
+    when hub[0]==2 and hub[20]==0 {do courseInput(e);}
+    when hub[0]==2 and hub[20]==1 {do grammarUpdate(e)?;}
+    when hub[0]==2 and e.kind==Window.action and e.x==4 {hub[tourBase+1] -> hub[tourBase+1]^1;}
+    when hub[1]!=0 or hub[0]==2 {
+        showing=hub[0]==2 and hub[chapterMenu]==0 or hub[0]==0 and (wide or indexState[8]==0);
+        keys=hub[0]==2 or !directoryFocus() and indexState[7]!=5;
+        grammarList=hub[0]==2 and hub[20]==1 and grammarWheel(e)?;
+        when showing {do readerInput(e,keys,!onDirectory and !grammarList)?;}
+        when keys and e.kind==Window.keyDown and e.x==27 {hub[1] -> 0;}
+    }
+    s=galleryStyle();
+    do UI.styled(s,1)?;
+    do UI.add(1,A.group,L.Box(0,0,e.width,e.height))?;
+    do UI.emit(1,16,s.text,"Jalium UI Mini","")?;
+    do galleryHeader(width,head,s,wide,short)?;
+    when hub[0]==0 {
+        when wide or indexState[8]!=0 {
+            sx=pick(wide,0,(width-side)/2);
+            do rect(sx,head,side,height-head,chromeColor())?;
+            when wide {do rect(rail-1,head,1,height-head,dividerColor())?;}
+            do catalogueSection(60002,1,L.Box(sx,head,side,height-head),"控件目录")?;
+            // The directory's scroll target extends 6 DIP into the trailing gutter.
+            divider=pick(wide,1,0);
+            padding=L.Thickness(sidePad,sidePad,sidePad-divider-6,sidePad);
+            inner=UI.setBoxModel(60002,L.uniform(0),L.Thickness(0,0,divider,0),padding)?;
+            do sidebar(L.Box(inner.x,inner.y,inner.width-6,sideH),s,chromeColor(),heading)?;
+        }
+        when wide or indexState[8]==0 {
+            margin=L.Thickness(x-rail,0,width-x-w,bottom);
+            do galleryPanel(L.Box(rail,head,space,h+bottom),margin,body,s,short,stack,titleH,pick(hub[1]==0,guide,0),e.flags)?;
+        }
+    }
+    when hub[0]==2 {
+        all=min(1380,width-2*pad);
+        offset=pick(short,0,14);
+        do catalogueSection(60012,1,L.Box(0,head,width,height-head),"JAL 教程")?;
+        left=(width-all)/2;
+        inner=UI.setBoxModel(60012,L.uniform(0),L.uniform(0),L.Thickness(left,offset,width-all-left,height-head-h))?;
+        do studyPage(inner,s,e.flags,short)?;
+    }
+    UI.present()?;
+}

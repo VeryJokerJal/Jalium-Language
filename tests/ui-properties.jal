@@ -1,0 +1,45 @@
+use Std.UI.PropertyGrid as P;
+use Std.UI.DataGrid as G;
+use Std.UI.Choices;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Controls as C;
+use Std.UI.Input as I;
+use Std.System;
+buffer labels[12]:u32;
+buffer cells[512];
+buffer kinds[7]:u32;
+buffer rows[7]:u32;
+buffer tree[301]:u32;
+buffer frame[12000];
+options="左\n中\n右";
+main noalloc = {
+    n=G.load(edit cells,32,2,"名称\t值\n标题\t首页\n高度\t64\n显示\t1\n对齐\t左\n网页\t帮助\n编号\tA-1\n颜色\t#03c")?;
+    n!=7=>1;
+    each i<7 {kinds[i] -> i;}
+    do Choices.filter(edit labels,options,"")?;
+    do P.choose(edit cells,32,kinds,3,options,labels,2)?;
+    do P.set(edit cells,32,kinds,1,"128",10,128)?;
+    do P.set(edit cells,32,kinds,2,"0",0,0)?;
+    do P.set(edit cells,32,kinds,6,"#33EE80AA",0,0)?;
+    bad=P.set(edit cells,32,kinds,1,"129",10,128) catch err=>err;
+    ro=P.set(edit cells,32,kinds,5,"X",0,0) catch err=>err;
+    hex=P.set(edit cells,32,kinds,6,"#ggg",0,0) catch err=>err;
+    bad!=System.invalid or ro!=System.invalid or hex!=System.invalid=>2;
+    P.filter(edit rows,cells,32,7,"右")?!=1 or rows[0]!=3=>3;
+    P.filter(edit rows,cells,32,7,"128")?!=1 or rows[0]!=1=>4;
+    P.filter(edit rows,cells,32,7,"ee80")?!=1 or rows[0]!=6=>5;
+    P.filter(edit rows,cells,32,7,"")?!=7=>6;
+    v=P.select(rows,10,0,4,1,I.endKey)?;
+    v.row!=6 or v.first!=3 or v.focus!=18=>7;
+    do D.beginFrame(edit frame,0,0xffffffff)?;
+    do C.begin(edit tree)?;
+    s=W.miniStyle(1,0)?;
+    panel=L.Box(0,0,228,280);
+    do P.draw(edit tree,edit frame,10,0,0,panel,s,cells,32,kinds,rows,P.View(0,1,14),"12",true,"属性")?;
+    C.count(tree)?!=15 or C.accepts(tree,22)? or !C.accepts(tree,24)?=>8;
+    (C.flagsOf(tree,14)?&(A.focus|A.numeric))!=(A.focus|A.numeric)=>9;
+    0;
+}

@@ -35,21 +35,21 @@ export function dataObserver(){
         while(view.getUint16(end,true))end+=2
         name=Buffer.from(ram.subarray(at,end)).toString("utf16le")
         assert.deepEqual([c,d,g],[7,0,0])
-        mode=f===0x2000000?3:e===3?4:e
-        assert.equal(b,mode===3?0x80000000:0xc0000000)
+        mode=f===0x2000000?3:e===3?(b===0x80000000?0:4):e
+        assert.equal(b,mode===3||mode===0?0x80000000:0xc0000000)
       }else{
         name=Buffer.from(ram.subarray(at,ram.indexOf(0,at))).toString()
         const flags=arm&&!mac?c:b
         mode=[0,mac?0xa02:194,mac?0x602:578,mac?0x100000:arm?0x4000:0x10000,2].indexOf(flags)
-        assert(mode>0,flags)
-        if(mode<3)assert.equal(arm&&!mac?d:c,0o600)
+        assert(mode>=0,flags)
+        if(mode>0&&mode<3)assert.equal(arm&&!mac?d:c,0o600)
       }
       if(mode===1&&files.has(name)){lastError=80;return win?-1:-17}
       if(mode===1||mode===2)files.set(name,Buffer.alloc(0))
-      if(mode===4)assert(files.has(name))
+      if((mode===4||mode===0)&&!files.has(name)){lastError=2;return win?-1:-2}
       if(mode===3)assert.equal(name,".")
       const fd=(win?2**32:0)+next++
-      handles.set(fd,{name,at:0})
+      handles.set(fd,{name,at:0,mode})
       return fd
     }
     if(is("MoveFileExW",128,38,82)){
@@ -73,14 +73,36 @@ export function dataObserver(){
     if(is("CloseHandle",6,57,3)){handles.delete(a);return win?1:0}
     if(is("FlushFileBuffers",95,82,74))return win?1:0
     if(is("SetFilePointerEx",199,62,8)){
-      assert.equal(c,0)
-      if(win)assert.equal(d,0)
-      file.at=b
-      return win?1:b
+      const origin=win?d:c
+      assert(origin===0||origin===1)
+      file.at=(origin?file.at:0)+b
+      if(win&&c){
+        const out=Buffer.alloc(8)
+        out.writeBigUInt64LE(BigInt(file.at))
+        put(c,out)
+      }
+      return win?1:file.at
+    }
+    if(is("GetFileInformationByHandleEx",339,80,5)&&(!win||b===1)){
+      if(win)assert.equal(d,24)
+      const out=Buffer.alloc(win?24:144)
+      out.writeBigUInt64LE(BigInt(files.get(file.name).length),win?8:mac?96:48)
+      put(win?c:b,out)
+      return win?1:0
+    }
+    if(is("SetFileInformationByHandle",201,46,77)){
+      assert(file.mode!==0)
+      if(win)assert.deepEqual([b,d],[6,8])
+      const length=win?Number(view.getBigUint64(ptr(c),true)):b
+      assert(length>=0&&length<=1048576)
+      const dst=Buffer.alloc(length)
+      files.get(file.name).copy(dst)
+      files.set(file.name,dst)
+      return win?1:0
     }
     if(is("GetFileInformationByHandleEx",344,61,217)){
       if(file.at++){lastError=18;return 0}
-      if(win)assert.equal(b,10)
+      if(win){assert.equal(b,10);assert.equal(c%8,0)}
       const data=Buffer.alloc(160),name=Buffer.from("文件.txt",win?"utf16le":"utf8")
       if(win)data.writeUInt32LE(name.length,60)
       else data.writeUInt16LE(data.length,16)

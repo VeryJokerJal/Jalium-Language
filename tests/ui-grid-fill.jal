@@ -1,0 +1,53 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridFill as F;
+use Std.UI.GridBatch as B;
+use Std.UI.GridHistory as H;
+use Std.UI.GridRules as R;
+buffer s[1700]:u32;
+buffer cells[1728];
+buffer data[4096];
+buffer log[4096];
+buffer cfg[8];
+buffer temp[256];
+buffer code[256];
+buffer stack[128]:i128;
+buffer engine[4416]:u32;
+apply(a:G.Area,d,edge,mode,flags)? noalloc = {
+    do F.stage(edit s,edit data,edit temp,edit stack,edit code,cells,a,F.Plan(d,edge,mode,flags))?;
+    !B.check(edit s,edit data,edit engine,cells,cfg)?=>0;
+    H.commit(edit s,edit cells,edit log,edit data)?;
+}
+isValue(r,c,v:[u8]) noalloc = {p=G.at(s,r,c);cells[p+1..p+1+cells[p]]==v;}
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(8,6,32,6),8)?;
+    each c<4 {do G.configure(edit s,c,G.Column(G.number,G.enabledColumn,G.fixed,80,32,120))?;}
+    do G.configure(edit s,4,G.Column(G.date,G.enabledColumn,G.fixed,120,64,160))?;
+    do G.put(edit s,edit cells,2,0,"-1.25")?;do G.put(edit s,edit cells,3,0,"0.25")?;
+    do G.put(edit s,edit cells,2,4,"2024-02-25")?;do G.put(edit s,edit cells,3,4,"2024-02-27")?;
+    do G.put(edit s,edit cells,2,5,"甲")?;do G.put(edit s,edit cells,3,5,"乙")?;
+    a=G.Area(2,0,3,0);
+    preview=F.preview(s,a,F.Plan(F.down,7,F.automatic,0))?;
+    preview.firstRow!=4 or preview.lastRow!=7 or !isValue(5,0,"")=>1;
+    apply(a,F.down,7,F.automatic,0)?!=4 or !isValue(4,0,"1.75") or !isValue(7,0,"6.25")=>2;
+    H.undo(edit s,edit cells,edit log)?!=4 or !isValue(4,0,"")=>3;
+    apply(a,F.up,0,F.numbers,0)?!=2 or !isValue(0,0,"-4.25")=>4;
+    apply(G.Area(2,4,3,5),F.down,7,F.automatic,0)?!=8 or !isValue(4,4,"2024-02-29") or !isValue(5,4,"2024-03-02")=>5;
+    !isValue(4,5,"甲") or !isValue(7,5,"乙")=>6;
+    apply(G.Area(2,4,3,4),F.up,0,F.dates,0)?!=2 or !isValue(0,4,"2024-02-21")=>7;
+    do G.put(edit s,edit cells,5,1,"100")?;do G.put(edit s,edit cells,5,2,"80")?;
+    apply(G.Area(5,1,5,2),F.left,0,F.numbers,0)?!=1 or !isValue(5,0,"120")=>8;
+    apply(G.Area(5,1,5,2),F.right,3,F.numbers,0)?!=1 or !isValue(5,3,"60")=>9;
+    do G.setFlags(edit s,6,2,G.readOnly)?;
+    do G.put(edit s,edit cells,6,0,"4")?;
+    apply(G.Area(6,0,6,0),F.right,3,F.numbers,0)?!=0 or !isValue(6,1,"")=>10;
+    apply(G.Area(6,0,6,0),F.right,3,F.numbers,B.skipReadOnly)?!=2 or !isValue(6,3,"7") or !isValue(6,2,"")=>11;
+    do G.setFlags(edit s,G.none,1,G.hidden)?;
+    do G.put(edit s,edit cells,7,0,"9")?;
+    apply(G.Area(7,0,7,0),F.right,2,F.copy,0)?!=2 or !isValue(7,2,"9") or !isValue(7,1,"")=>12;
+    do G.put(edit s,edit cells,6,4,"9999-12-31")?;
+    apply(G.Area(6,3,6,3),F.down,7,F.dates,0)?!=0 or data[B.firstError:le32]!=R.badRange=>13;
+    0;
+}

@@ -1,0 +1,189 @@
+use Std.UI.View as UI;
+use Std.UI.Window;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Plots as P;
+use Std.UI.Charts;
+use Std.UI.NumberBox as N;
+use Std.UI.Motion as M;
+use Std.UI.SwipeAction as S;
+use Std.UI.DataGrid as G;
+use Std.Convert;
+
+buffer app[32]:u32;
+buffer model[10]:i64;
+buffer expression[384]:i64;
+buffer draft[4096];
+buffer digits[48];
+buffer radio[2]:u32;
+buffer slider[2]:u32;
+buffer point[1]:u32;
+buffer week[7]:u32;
+buffer swipe[16]:u32;
+buffer lanes[16]:u32;
+buffer cells[2880];
+buffer rows[8]:u32;
+buffer order[8]:u32;
+buffer scratch[8]:u32;
+buffer kinds[5]:u32;
+buffer widths[3]:u32;
+buffer grab[1]:u32;
+buffer undo[64];
+buffer hour[4096];
+buffer address[2]:u32;
+
+min(a,b) noalloc = {a<b=>a;b;}
+options() noalloc = N.Options(2,N.nearest,N.expressions);
+scale() noalloc = W.Scale(0,100,1,10,false,false,false);
+table(size) noalloc = G.Table(8,5,64,size);
+pane(size) noalloc = {
+    fixed={size>1=>app[26];0;};
+    G.Pane(fixed,0,1,0,app[27],3);
+}
+view() noalloc = G.View(app[10],app[11],app[12],app[13],0);
+init()? noalloc = {
+    model[0] -> 7500000;model[1] -> 0;model[2] -> 24000000;
+    model[3] -> 250000;model[4] -> 1000000;
+    n=N.reset(edit model,edit draft,options())?;
+    app[2] -> n;app[4] -> 80;app[6] -> 25;app[7] -> 2;
+    radio[0] -> 25;radio[1] -> 26;
+    do G.load(edit cells,64,5,"任务\t工时\t完成\t经办\t阶段\n用户访谈\t4\t1\t小林\t调研\n梳理流程\t6\t1\t小安\t调研\n交互原型\t8\t0\t小安\t设计\n样式审查\t3\t0\t小林\t设计\n可用性测试\t6\t0\t小林\t验证\n动效调整\t5\t0\t小安\t设计\n键盘验收\t2\t0\t小安\t验证\n交付记录\t2\t0\t小林\t交付")?;
+    do G.identity(edit rows,8)?;do G.identity(edit order,8)?;
+    kinds[0] -> G.readOnly;kinds[1] -> G.number;kinds[2] -> G.check;
+    kinds[3] -> G.readOnly;kinds[4] -> G.readOnly;
+    widths[0] -> 50;widths[1] -> 25;widths[2] -> 25;
+    app[9] -> 8;app[11] -> G.none;
+    0;
+}
+planInput(e:Window.Event)? noalloc = {
+    when UI.changed(e,11) {n=UI.readText(e,edit draft)?;app[2] -> n;}
+    editResult=UI.numberInput(10,edit model,edit draft,edit expression,app[2],options(),e,app[1])?;
+    app[2] -> editResult.length;
+    when editResult.status!=N.idle or UI.changed(e,11) {
+        error={editResult.status==N.invalid=>1;0;};app[3] -> error;
+    }
+    nextValue=UI.scaleInput(edit slider,20,scale(),app[4],e,app[1])?;
+    app[4] -> nextValue;
+    when UI.clicked(e,24) {check=W.nextCheck(app[5],true)?;app[5] -> check;}
+    app[8] -> 0;
+    when UI.clicked(e,25) or UI.clicked(e,26) {app[6] -> e.x;}
+    when e.kind==Window.keyDown and (app[1]==25 or app[1]==26) {
+        id=UI.radioMove(radio,app[1],e.x)?;
+        app[6] -> id;app[8] -> id;
+    }
+    kind={app[6]==25=>P.area;P.bars;};
+    index=UI.selectPoint(edit point,60,kind,7,app[7],app[1],e)?;
+    app[7] -> index;
+    0;
+}
+config(b:L.Box)? noalloc = {
+    do S.lane(edit lanes,S.left,144,S.full,73,b.width*3/4)?;
+    do S.lane(edit lanes,S.right,88,S.execute,74,66)?;
+    do S.lane(edit lanes,S.up,56,S.reveal,0,28)?;
+    S.lane(edit lanes,S.down,56,S.reveal,0,28)?;
+}
+inboxInput(e:Window.Event,b:L.Box)? noalloc = {
+    do config(b)?;
+    do S.focusChanged(edit swipe,e,72,77)?;
+    when UI.clicked(e,76) {
+        when swipe[0]==S.opened or swipe[0]==S.closing or swipe[0]==S.opening {do S.close(edit swipe,M.reduced())?;true=>0;}
+        do S.open(edit swipe,lanes,S.left,M.reduced())?;
+    }
+    when UI.clicked(e,77) {app[21] -> app[21]^1;do S.reset(edit swipe)?;}
+    result=S.update(edit swipe,lanes,b,e,app[21]!=0,true,false)?;
+    action={e.kind==Window.action=>e.x;result.action;};
+    when action>=72 and action<=74 and (swipe[0]==S.opened or swipe[0]==S.opening) {
+        do S.beginAction(edit swipe,1)?;
+        when action==72 {app[18] -> app[18]^1;}
+        when action==73 {app[19] -> app[19]^1;}
+        when action==74 {app[20] -> app[20]^1;}
+        do S.complete(edit swipe,1,true,false,M.reduced())?;
+    }
+    0;
+}
+rebuild(size)? noalloc = {
+    t=table(size);
+    count={app[15]==0=>G.identity(edit rows,8)?;G.filterRows(edit rows,order,cells,t,2,G.equals,"0",false,0,0)?;};
+    app[9] -> count;
+    when app[14]!=0 {
+        col=(app[14]&0x7fffffff)-1;
+        do G.sort(edit rows[0..count],edit scratch,cells,t,col,col==1 or col==2,(app[14]&G.descending)!=0)?;
+    }
+    app[10] -> 0;
+    0;
+}
+changeHour(size)? noalloc = {
+    code=G.exchange(edit cells,edit undo,address[0..1],address[1..2],kinds,table(size))?;
+    code!=0=>0;
+    app[17] -> app[17]^3;
+    rebuild(size)?;
+}
+clearEditor() noalloc = {
+    app[22] -> 0;app[24] -> 0;app[25] -> 0;
+    0;
+}
+finishEdit(size,save:bool)? noalloc = {
+    when save {
+        nextValue=Convert.parseU32(hour[0..app[23]]) catch err=>0;
+        nextValue==0 or nextValue>12=>{app[24] -> 1;app[13] -> app[22];0;}
+        n=G.readInto(edit digits,cells,table(size),app[11],1)?;
+        original=Convert.parseU32(digits[0..n])?;
+        when original!=nextValue {
+            written=Convert.formatInto(edit digits,nextValue)?;
+            do G.decode(edit undo,64,1,digits[0..written],9,false)?;
+            address[0] -> app[11];address[1] -> 1;app[17] -> 2;
+            do changeHour(size)?;
+        }
+    }
+    clearEditor();
+}
+tasksInput(e:Window.Event,size)? noalloc = {
+    t=table(size);
+    app[13] -> 0;
+    n=app[9];
+    limit={n>size=>n-size;0;};
+    when app[10]>limit {app[10] -> limit;}
+    when app[22]!=0 {
+        id=app[22];
+        when UI.changed(e,id) {
+            length=UI.readText(e,edit hour)?;
+            app[23] -> length;app[24] -> 0;
+        }
+        when e.kind==Window.focusIn and e.x==id {app[25] -> 1;}
+        when e.kind==Window.resized {true=>finishEdit(size,false)?;}
+        when e.kind==Window.focusOut and e.x==id and app[25]!=0 {
+            app[25] -> 0;true=>finishEdit(size,true)?;
+        }
+        change=UI.gridPaneInput(100,t,rows[0..n],kinds,order[0..0],view(),pane(size),e,app[1],true)?;
+        change.action==G.cancel=>finishEdit(size,false)?;
+        change.action==G.commit=>finishEdit(size,true)?;
+        true=>0;
+    }
+    when n>size {
+        p=UI.trackInput(edit grab,95,e,n,size,app[10],1,true,app[1])?;
+        app[10] -> p;
+    }
+    when UI.clicked(e,90) {app[15] -> app[15]^1;true=>rebuild(size)?;}
+    when UI.clicked(e,91) and app[17]!=0 {true=>changeHour(size)?;}
+    when UI.clicked(e,92) and app[27]>0 {app[27] -> app[27]-1;true=>0;}
+    when UI.clicked(e,93) and app[27]<2 {app[27] -> app[27]+1;true=>0;}
+    when UI.clicked(e,94) {app[26] -> app[26]^1;true=>0;}
+    v=UI.gridPaneInput(100,t,rows[0..n],kinds,order[0..0],view(),pane(size),e,app[1],false)?;
+    app[27] -> v.horizontal;
+    app[10] -> v.first;app[11] -> v.row;app[12] -> v.column;app[13] -> v.focus;
+    when v.action==G.sortColumn {
+        key=G.cycleSort(app[14],v.column)?;
+        app[14] -> key;
+        true=>rebuild(size)?;
+    }
+    when v.action==G.toggle {
+        do G.flip(edit cells,t,v.row,2)?;
+        true=>rebuild(size)?;
+    }
+    when v.action==G.editText {
+        len=G.readInto(edit hour,cells,t,v.row,1)?;
+        app[22] -> v.focus;app[23] -> len;app[24] -> 0;app[25] -> 0;
+    }
+    0;
+}

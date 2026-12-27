@@ -1,0 +1,186 @@
+module UI.GridStyle {
+    use UI.GridState;
+    use UI.GridRows;
+    use UI.GridSelection;
+    use UI.GridMotion;
+    use UI.GridInput;
+    use UI.Widgets;
+    use UI.Controls;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Layout;
+    use UI.Animation;
+    use UI.Motion;
+    use UI.Overlays;
+    use System;
+
+    // 16 header words and one 16-word descriptor per application-defined
+    // cell style. Pixel data may follow the descriptors in the same view.
+    record Format(text,background,border,font,padding,alignment,flags,bar,icon);
+    record Paint(text,background,border,font,padding,alignment,flags,bar,icon,style);
+    bold=16;
+    italic=32;
+    monospace=128;
+    wrap=256;
+    badge=512;
+    bar=1024;
+    external=2048;
+    customHeader=0x100000;
+    customCell=0x200000;
+    alignRight=2;
+    header=1;
+    rowHeader=2;
+    note=3;
+    cell=0;
+    words(count) noalloc = 16+GridState._min(255,count)*16;
+    style(s:[u32],r,c) noalloc = (s[GridState.mask(s,r,c)]>>8)&255;
+    define(edit skin:[u32],id,f:Format)? noalloc = {
+        id==0 or id>255 or skin.size<words(id) or f.font!=0 and (f.font<6 or f.font>128) or f.padding>128
+            or f.alignment>10 or (f.alignment&3)>2=>fail System.invalid;
+        i=id*16;
+        skin[i]->f.text;skin[i+1]->f.background;skin[i+2]->f.border;skin[i+3]->f.font;
+        skin[i+4]->f.padding;skin[i+5]->f.alignment;skin[i+6]->f.flags;
+        skin[i+7]->f.bar;skin[i+8]->f.icon;
+        skin[4]->GridState._max(skin[4],id);
+        id;
+    }
+    picture(edit skin:[u32],id,offset,columns,rows)? noalloc = {
+        id==0 or id>255 or skin.size<words(id) or id>skin[4] or offset<words(skin[4])
+            or columns==0 or columns>256 or rows==0 or rows>256 or offset>skin.size or columns*rows>skin.size-offset=>fail System.invalid;
+        i=id*16;skin[i+9]->offset;skin[i+10]->columns;skin[i+11]->rows;
+        id;
+    }
+    // Accept host-decoded RGBA or BGRA. Validate the entire record before
+    // publishing either its descriptor or its pixels to the view.
+    loadPicture(edit skin:[u32],id,offset,columns,rows,pixels:[u8],rgba:bool)? noalloc = {
+        columns>256 or rows>256 or pixels.size!=columns*rows*4=>fail System.invalid;
+        do picture(edit skin,id,offset,columns,rows)?;
+        each i<columns*rows {
+            p=i*4;
+            color={rgba=>(pixels[p+3]<<24)|(pixels[p]<<16)|(pixels[p+1]<<8)|pixels[p+2];pixels[p:le32];};
+            skin[offset+i]->color;
+        }
+        id;
+    }
+    // The condition is supplied by the binding. Changing it does not
+    // touch the permission, validation or merge bits of the cell.
+    decorate(edit s:[u32],r,c,id)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r) or c>=s[GridState.columns] or id>255=>fail System.invalid;
+        a=GridState.mask(s,r,c);
+        when ((s[a]>>8)&255)!=id {s[GridState.row(s,r)+GridState.rStamp]->0;}
+        s[a]->(s[a]&0xffff00ff)|(id<<8);
+        id;
+    }
+    row(edit s:[u32],r,foreground,background,font)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r) or font!=0 and (font<6 or font>128)=>fail System.invalid;
+        p=GridState.row(s,r);
+        when s[p+GridState.rFont]!=font {s[p+GridState.rStamp]->0;}
+        s[p+GridState.rForeground]->foreground;s[p+GridState.rBackground]->background;s[p+GridState.rFont]->font;
+        r;
+    }
+    highlight(edit skin:[u32],r,c,start,end)? noalloc = {
+        skin.size<16 or start>end=>fail System.invalid;
+        visible={r==GridState.none=>0;1;};
+        skin[5]->visible;skin[6]->r;skin[7]->c;skin[8]->start;skin[9]->end;
+        0;
+    }
+    occlude(edit skin:[u32],b:Layout.Box)? noalloc = {
+        skin.size<16 or !Layout.valid(b)=>fail System.invalid;
+        skin[0]->b.x;skin[1]->b.y;skin[2]->b.width;skin[3]->b.height;
+        0;
+    }
+    tooltip(skin:[u32],b:Layout.Box) noalloc = skin.size>=16 and skin[12]!=0 and b.x<skin[10]+skin[12] and b.x+b.width>skin[10]
+        and b.y<skin[11]+skin[13] and b.y+b.height>skin[11];
+    covered(skin:[u32],b:Layout.Box) noalloc = skin.size>=16 and skin[2]!=0 and skin[3]!=0
+        and b.x<skin[0]+skin[2] and b.x+b.width>skin[0] and b.y<skin[1]+skin[3] and b.y+b.height>skin[1];
+    _slice(b:Layout.Box,x,width) noalloc = {
+        before={x<=b.x=>0;x-b.x;};
+        after={b.x+b.width<=x+width=>0;b.x+b.width-x-width;};
+        before>=after=>Layout.Box(b.x,b.y,before,b.height);
+        Layout.Box(x+width,b.y,after,b.height);
+    }
+    // Wide bands can stay readable alongside a popup. Use the largest
+    // continuous span outside the overlay for the heading and its subtotal.
+    band(skin:[u32],b:Layout.Box) noalloc = {
+        room={covered(skin,b)=>_slice(b,skin[0],skin[2]);b;};
+        room.width!=0 and tooltip(skin,room)=>_slice(room,skin[10],skin[12]);
+        room;
+    }
+    _or(a,b) noalloc = {a!=0=>a;b;}
+    _base(s:[u32],skin:[u32],r,c,w:Widgets.Style,background) noalloc = {
+        x=GridState.col(c);y=GridState.row(s,r);id=style(s,r,c);p=id*16;
+        ink=_or(s[x+GridState.cForeground],_or(s[y+GridState.rForeground],w.text));
+        face=_or(s[x+GridState.cBackground],background);edge=s[x+GridState.cBorder];
+        m=GridRows.metrics(s,skin,r,c);
+        flags={(s[x+GridState.cFlags]&customCell)!=0=>m.flags|external;m.flags;};
+        id==0 or skin.size<words(id) or id>skin[4]=>Paint(ink,face,edge,m.font,m.padding,m.alignment,flags,0,0,0);
+        Paint(_or(skin[p],ink),_or(skin[p+1],face),_or(skin[p+2],edge),m.font,m.padding,m.alignment,flags,skin[p+7],m.icon,id);
+    }
+    rowColor(edit dst:[u8],s:[u32],w:Widgets.Style,r,i)? noalloc = {
+        alternate={i%2==1=>Animation.color(w.control,w.base,520)?;w.control;};
+        base=_or(s[GridState.row(s,r)+GridState.rBackground],alternate);
+        hover=GridMotion.flag(edit dst,s,r,GridState.none,8,s[GridState.pointerRow]==r,145)?;
+        over=Animation.color(base,w.accent,hover/15)?;
+        active=GridMotion.flag(edit dst,s,r,GridState.none,9,GridSelection.any(s,r),165)?;
+        Animation.color(over,w.accent,active/18)?;
+    }
+    _preview(s:[u32],r,c) noalloc = {
+        s[GridState.dragMode]!=GridInput.filling or s[GridState.previewStart]==GridState.none=>false;
+        i=GridState.position(s,r);j=GridState.columnPosition(s,c);
+        i>=s[GridState.previewStart] and i<=s[GridState.previewEnd] and j>=s[GridState.previewColumn] and j<=s[GridState.previewLast];
+    }
+    paint(edit dst:[u8],s:[u32],skin:[u32],r,c,w:Widgets.Style,background)? noalloc = {
+        f=_base(s,skin,r,c,w,background);
+        access=GridState.access(s,r,c);
+        selected=GridMotion.flag(edit dst,s,r,c,10,GridSelection.contains(s,r,c),155)?;
+        over=GridMotion.flag(edit dst,s,r,c,11,s[GridState.pointerRow]==r and s[GridState.pointerColumn]==c,130)?;
+        fill=Animation.color(f.background,w.accent,selected/7+over/14)?;
+        recent=GridMotion.recent(s,r,c);
+        tint={_preview(s,r,c)=>245;recent=>GridState._min(460,s[GridState.repeatMs])/2;0;};
+        face=Animation.color(fill,w.accent,tint)?;
+        ink={(access&GridState.disabled)!=0=>w.secondary;GridState.kindOf(s,c)==GridState.link=>w.accent;f.text;};
+        edge={(access&GridState.error)!=0=>Widgets.errorInk(w);f.border;};
+        opacity=GridRows.scale(s,r);
+        Paint(Animation.color(face,ink,opacity)?,Animation.color(w.control,face,opacity)?,edge,f.font,f.padding,f.alignment,f.flags,f.bar,f.icon,f.style);
+    }
+    space(nodes:[u32]) noalloc = nodes.size>1 and nodes[0]<436 and nodes[0]+4<(nodes.size-1)/Controls.stride;
+    _id(nodes:[u32],s:[u32]) noalloc = s[GridState.gridId]+32+nodes[0];
+    _group(edit nodes:[u32],edit dst:[u8],s:[u32],b:Layout.Box,flags,title:[u8])? noalloc = {
+        !space(nodes)=>s[GridState.gridId];
+        id=_id(nodes,s);
+        do Controls.add(edit nodes,id,s[GridState.gridId],Accessibility.group,flags,b)?;
+        do Controls.emit(nodes,edit dst,id,13,0,title,"")?;
+        id;
+    }
+    // Metadata is ASCII so the host can align and wrap the native text
+    // and publish the same cell state without parsing the display value.
+    _emit(edit nodes:[u32],edit dst:[u8],id,parent,b:Layout.Box,point,color,flags,align,kind,state,sort,title:[u8])? noalloc = {
+        center={(align&3)==1=>8;0;};
+        do Controls.add(edit nodes,id,parent,Accessibility.label,(flags&176)|center,b)?;
+        n=Controls.emit(nodes,edit dst,id,point,color,title,"JAL:cellAAAA")?;
+        n==0=>0;
+        wrapped={(flags&wrap)!=0=>4;0;};
+        dst[n-4]->65+kind+wrapped;dst[n-3]->65+(align&15);
+        dst[n-2]->65+(state&15);dst[n-1]->65+(sort&3);
+        n;
+    }
+    _inside(b:Layout.Box,skin:[u32],i) noalloc = b.x>=skin[i] and b.y>=skin[i+1]
+        and b.x+b.width<=skin[i]+skin[i+2] and b.y+b.height<=skin[i+1]+skin[i+3];
+    _label(edit nodes:[u32],edit dst:[u8],s:[u32],skin:[u32],parent,b:Layout.Box,point,color,flags,align,kind,state,sort,title:[u8])? noalloc = {
+        b.width<3 or b.height<point or title.size==0=>0;
+        // Keep partial glyphs at the original origin on hosts able to
+        // subtract a later popup from already emitted semantic text.
+        exact=Overlays.clipsText();
+        covered(skin,b) and (!exact or _inside(b,skin,0))=>0;
+        tooltip(skin,b) and (!exact or _inside(b,skin,10))=>0;
+        kind!=note and s[GridState.currentGroup]!=0 and b.y<s[GridState.originY]+s[GridState.paneY]+s[GridState.groupHeaderHeight] and b.y+b.height>s[GridState.originY]+s[GridState.paneY]=>0;
+        when !space(nodes) {
+            b.height<point or dst[0:le32]+64+title.size>dst.size=>0;
+            do Drawing.clip(edit dst,b.x,b.y,b.width,b.height)?;
+            do Drawing.text(edit dst,b.x,b.y+(b.height-point)/2,point,color,title)?;
+            true=>Drawing.restore(edit dst)?;
+        }
+        id=_id(nodes,s);
+        _emit(edit nodes,edit dst,id,parent,b,point,color,flags,align,kind,state,sort,title)?;
+    }
+}

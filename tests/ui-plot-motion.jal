@@ -1,0 +1,110 @@
+use Std.UI.Motion as M;
+use Std.UI.Window as E;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Plots as P;
+use Std.UI.Charts as H;
+use Std.UI.Animation as T;
+use Std.UI.Widgets as W;
+use Std.UI.Layout as L;
+use Std.UI.Accessibility as A;
+use Std.UI.Inspector as I;
+buffer frame[49152];
+buffer nodes[120]:u32;
+buffer stats[14]:u32;
+buffer data[4]:u32;
+buffer palette[4]:u32;
+buffer spare[4]:u32;
+buffer digits[8];
+buffer marks[15]:u32;
+begin(ms)? noalloc = {
+    do E._observe(E.tick,ms,0,0,0);
+    do C.begin(edit nodes)?;
+    D.beginFrame(edit frame,0,0)?;
+}
+find(first,op)? noalloc = {
+    pos [at=first]={
+        at==frame[0:le32]=>0;
+        frame[at:le32]==op=>at;
+        next I.nextCommand(frame,at)?;
+    };
+    pos;
+}
+meter(parent)? noalloc=H.gauge(edit nodes,edit frame,edit spare,edit digits,10,parent,L.Box(10,20,100,100),W.miniStyle(1,0)?,100,100,"进度")?;
+draw(ms)? noalloc={
+    do begin(ms)?;
+    do M.timeline(400,40,T.linear)?;
+    b=L.Box(20,30,200,100);
+    ink=0xff3355bb;
+    marks[0]->frame[0:le32];
+    do P.series(edit frame,b,P.line,data,100,4,ink,0xffffffff)?;
+    marks[1]->frame[0:le32];
+    do P.series(edit frame,b,P.area,data,100,4,ink,0xffffffff)?;
+    marks[2]->frame[0:le32];
+    do P.series(edit frame,b,P.bars,data,100,4,ink,0xffffffff)?;
+    marks[3]->frame[0:le32];
+    do P.horizontalBars(edit frame,b,data,100,4,ink,0xffffffff)?;
+    marks[4]->frame[0:le32];
+    do P.ring(edit frame,b,data,palette,0)?;
+    marks[5]->frame[0:le32];
+    do P.ring(edit frame,b,data,palette,72)?;
+    marks[6]->frame[0:le32];
+    do H.scatter(edit frame,b,data,100,100,4,ink,0xffffffff)?;
+    marks[7]->frame[0:le32];
+    do P.radar(edit frame,b,data,100,3,4,ink,0)?;
+    marks[8]->frame[0:le32];
+    do meter(0)?;
+    marks[9]->frame[0:le32];
+    do P.series(edit frame,b,P.area,data,100,4,0x804422bb,0xffffffff)?;
+    marks[10]->frame[0:le32];
+    do M.timeline(400,240,T.linear)?;
+    do P.series(edit frame,b,P.bars,data,100,4,ink,0xffffffff)?;
+    marks[11]->frame[0:le32];
+    each i<11 {when marks[i]<marks[i+1] and frame[marks[i]:le32]==8 {marks[i]->marks[i]+32;}}
+    I.profile(edit stats,frame)?;
+}
+initial()? noalloc = {
+    do draw(0)?;
+    do draw(40)?;
+    frame[marks[0]:le32]!=2 or frame[marks[0]+12:le32]!=1 or frame[marks[1]+12:le32]!=1=>1;
+    marks[2]!=marks[6] or marks[10]!=marks[11]=>2;
+    frame[marks[6]+20:le32]>>24!=0 or frame[marks[7]+8:le32]!=80=>3;
+    digits[0..2]!="0%"=>4;
+    0;
+}
+half()? noalloc = {
+    do draw(200)?;
+    frame[marks[0]+12:le32]!=100 or frame[marks[1]+12:le32]!=100=>5;
+    frame[marks[0]+60:le32]!=0 or frame[marks[1]+60:le32]!=124=>6;
+    frame[marks[2]+16:le32]!=44 or frame[marks[3]+12:le32]!=100=>7;
+    frame[marks[5]-8:le32]>>12!=2000 or frame[marks[6]-8:le32]>>12!=2000 or (frame[marks[5]+28:le32]&127)!=72=>8;
+    frame[marks[6]+20:le32]>>24!=127 or frame[marks[6]+12:le32]!=4=>9;
+    frame[marks[7]+8:le32]!=59=>10;
+    p=find(marks[8],11)?;
+    digits[0..3]!="50%" or p==0 or frame[p+12:le32]!=60 or frame[p+16:le32]!=32=>11;
+    frame[marks[9]+12:le32]!=100 or marks[10]!=marks[11]=>12;
+    0;
+}
+finish()? noalloc = {
+    do draw(200)?;
+    frame[marks[0]:le32]!=13 or frame[marks[1]:le32]!=13 or frame[marks[9]:le32]!=1=>13;
+    frame[marks[2]+16:le32]!=88 or frame[marks[3]+12:le32]!=200=>14;
+    frame[marks[5]-8:le32]>>12!=4000 or frame[marks[6]-8:le32]>>12!=4000=>15;
+    frame[marks[6]+12:le32]!=8 or frame[marks[6]+20:le32]>>24!=255=>16;
+    frame[marks[7]+8:le32]!=38 or digits[0..4]!="100%"=>17;
+    frame[marks[10]+16:le32]!=44=>18;
+    do draw(200)?;
+    frame[marks[10]+16:le32]!=88 or frame[0:le32]!=marks[11]=>19;
+    do begin(1)?;
+    do C.add(edit nodes,1,0,A.group,A.hidden,L.Box(0,0,200,200))?;
+    do meter(1)?;
+    frame[0:le32]!=16=>20;
+    0;
+}
+main noalloc = {
+    data[0]->100;data[1]->50;data[2]->60;data[3]->20;
+    each i<4 {palette[i]->0xff002288+i*0x333300;}
+    a=initial()?;a!=0=>a;
+    b=half()?;b!=0=>b;
+    finish()?;
+}

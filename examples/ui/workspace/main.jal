@@ -1,0 +1,97 @@
+checklist(b:L.Box,s:W.Style)? noalloc = {
+    tall=b.height>=286;
+    when tall {do caption(b,s)?;}
+    y=b.y+pick(tall,42,0);
+    do filters(L.Box(b.x,y,b.width,36),s)?;
+    top=y+46;
+    bottom=b.y+b.height-42;
+    h=bottom-top;
+    size=min(16,max(1,h/40-1));
+    when size!=state[capacity] {
+        state[capacity] -> size;
+        state[first] -> min(state[first],max(state[count],size)-size);
+        when state[editing]!=0 {
+            pos=Grid.location(rows[0..state[count]],state[selected]);
+            start=I.reveal(state[first],pos,state[count],size)?;
+            state[first] -> start;
+            state[editing] -> 206+4*(pos-start)+state[column];
+            state[target] -> state[editing];
+        }
+    }
+    grid=L.Box(b.x,top,b.width,min(h,(size+1)*48));
+    do UI.dataGridIn(200,1,0,grid,table(),cells,rows[0..state[count]],
+        kinds,weights,view(),state[order],state[editing]!=0,
+        draft[0..state[edited]],"发布任务")?;
+    when state[count]==0 {
+        do label(70,L.Box(b.x,top+grid.height/(size+1),b.width,38),14,s.secondary,A.centered,"没有匹配的任务")?;
+    }
+    footer(L.Box(b.x,b.y+b.height-34,b.width,34),s,false)?;
+}
+document(b:L.Box,s:W.Style,night:bool)? noalloc = {
+    idx=state[sheet];
+    at=history[idx*2];skip=history[idx*2+1];countNow=state[blocksCount];
+    body=L.Box(b.x,b.y,b.width,b.height-46);
+    part=UI.markdownIn(edit scratch,edit links,600,1,body,notes,
+        blocks[0..4*countNow],at,skip,15,night)?;
+    state[linkCount] -> part.links;
+    state[hasNext] -> 0;
+    when part.row<countNow and idx+1<history.size/2 {
+        state[hasNext] -> 1;history[idx*2+2] -> part.row;history[idx*2+3] -> part.offset;
+    }
+    do UI.rect(b.x,b.y+b.height-42,b.width,1,s.border)?;
+    footer(L.Box(b.x,b.y+b.height-34,b.width,34),s,true)?;
+}
+paint(e:Window.Event)? noalloc = {
+    small=e.width<520;
+    wide=e.width>=720 and e.height>=432;
+    pad=pick(e.width<570 or e.height<450,8,20);
+    screen=L.Box(0,0,e.width,e.height);
+    when e.width<280 or e.height<306 {
+        when e.state==0 {do initialize()?;}
+        do UI.canvas(e,1,0xff151f2c)?;
+        true=>UI.present()?;
+    }
+    w=min(1160,e.width-2*pad);
+    x=(e.width-w)/2;
+    y=pad+pick(small,92,56);
+    body=L.Box(x,y,w,e.height-y-pad);
+    do dispatch(e,body,wide)?;
+    s=W.miniStyle(state[mode],e.flags)?;
+    night=Theme.isDark(state[mode],e.flags);
+    do UI.styled(s,1)?;
+    do UI.label(1,A.group,screen,14,s.text,"发布计划 · Jalium UI Mini")?;
+    do header(L.Box(x,pad,w,y-pad),s,wide,small,night)?;
+    extent=L.constrain(state[divider],0,max(w,390)-390)?;
+    when wide {
+        do side(Split.split(body,extent,16,false,Split.first)?,s,night)?;
+        grip=Split.split(body,extent,16,false,Split.handle)?;
+        do UI.splitterIn(20,1,0,grip,false,capture[0]!=0,"调整分组栏宽度")?;
+    }
+    when !wide and state[page]==2 {do side(body,s,night)?;}
+    when state[page]!=2 {
+        area={wide=>Split.split(body,extent,16,false,Split.second)?;body;};
+        do panel(area,s,night)?;
+        inner=L.inset(area,pick(area.width<470 or area.height<360,10,18))?;
+        when state[page]==0 {do checklist(inner,s)?;}
+        when state[page]==1 {do document(inner,s,night)?;}
+    }
+    when state[menuOpen]!=0 {
+        box=L.Box(body.x+body.width-178,pad+46,178,126);
+        do UI.shield(box,false)?;
+        do UI.menuIn(400,1,box,items,menu,commands,0,state[target],"更多操作")?;
+    }
+    when state[confirm]!=0 {
+        box=O.center(screen,min(e.width-16,368),178)?;
+        do UI.contentDialogIn(500,1,screen,box,O.Dialog(1,4,state[target],0),
+            "重置示例？","这会撤销本窗口的所有修改。","重置","取消")?;
+    }
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do Window.allowCompact();
+    do paint(e)?;
+    next 1;
+}

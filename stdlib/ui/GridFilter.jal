@@ -1,0 +1,353 @@
+module UI.GridFilter {
+    use UI.GridEvents;
+    use UI.GridState;
+    use UI.GridPattern;
+    use UI.GridValues;
+    use UI.GridRules;
+    use UI.GridPaging;
+    use UI.GridSort;
+    use UI.Calendar;
+    use Convert;
+    use Memory;
+    use System;
+    use Text;
+
+    equals=1;
+    different=2;
+    contains=3;
+    excludes=4;
+    startsWith=5;
+    endsWith=6;
+    empty=7;
+    notEmpty=8;
+    greater=9;
+    atLeast=10;
+    less=11;
+    atMost=12;
+    between=13;
+    outside=14;
+    today=15;
+    yesterday=16;
+    tomorrow=17;
+    thisWeek=18;
+    lastWeek=19;
+    thisMonth=20;
+    lastMonth=21;
+    thisYear=22;
+    byYear=23;
+    byMonth=24;
+    byDay=25;
+    custom=26;
+    never=27;
+    orPrevious=2048;
+    sensitive=4;
+    regex=256;
+    checked=0x80000000;
+    reset=0;
+    all=1;
+    inverse=2;
+    _head=8;
+    _rule=12;
+    _tag=0x47514631;
+    // Flat, serializable OR groups joined by AND. A draft can be copied,
+    // discarded or validated without changing the active filter or view.
+    init(edit rules:[u8])? noalloc = {
+        rules.size<_head=>fail System.exhausted;
+        rules[0:le32]->_tag;rules[4:le32]->_head;
+        _head;
+    }
+    size(rules:[u8]) noalloc = {
+        rules.size<_head or rules[0:le32]!=_tag or rules[4:le32]<_head or rules[4:le32]>rules.size=>0;
+        rules[4:le32];
+    }
+    _next(rules:[u8],p) noalloc = p+_rule+rules[p+9]+rules[p+10];
+    _valid(rules:[u8]) noalloc = {
+        end=size(rules);end==0=>false;
+        ok [at=_head] = {
+            at==end=>true;
+            at>end or end-at<_rule or rules[at+8]==0 or rules[at+8]>never or rules[at+4:le32]>=4096=>false;
+            stop=_next(rules,at);
+            stop>end or !Text.validateUtf8(rules[at+_rule..at+_rule+rules[at+9]]) or !Text.validateUtf8(rules[at+_rule+rules[at+9]..stop])=>false;
+            next stop;
+        };
+        ok;
+    }
+    copy(edit dst:[u8],src:[u8])? noalloc = {
+        !_valid(src)=>fail System.invalid;
+        Memory.copy(edit dst,src[0..size(src)])?;
+    }
+    add(edit rules:[u8],c,op,flags,a:[u8],b:[u8])? noalloc = {
+        p=size(rules);
+        p==0 or c!=GridState.none and c>=128 or op==0 or op>never or flags>4095
+            or !Text.validateUtf8(a) or !Text.validateUtf8(b)=>fail System.invalid;
+        n=_rule+a.size+b.size;
+        a.size>255 or b.size>255 or n>rules.size-p=>fail System.exhausted;
+        rules[p:le32]->c;rules[p+4:le32]->flags;rules[p+8]->op;
+        rules[p+9]->a.size;rules[p+10]->b.size;rules[p+11]->0;
+        do Memory.copy(edit rules[p+_rule..p+_rule+a.size],a)?;
+        do Memory.copy(edit rules[p+_rule+a.size..p+n],b)?;
+        rules[4:le32]->p+n;
+        p+n;
+    }
+    remove(edit rules:[u8],column)? noalloc = {
+        !_valid(rules)=>fail System.invalid;
+        n=size(rules);
+        end [at=_head,dst=_head,first=true] = {
+            at==n=>dst;
+            stop=_next(rules,at);link=(rules[at+4:le32]&orPrevious)!=0;
+            rules[at:le32]==column=>next stop,dst,first or !link;
+            each j<stop-at {rules[dst+j]->rules[at+j];}
+            when first {rules[dst+4:le32]->rules[dst+4:le32]&(GridState.none-orPrevious);}
+            next stop,dst+stop-at,false;
+        };
+        rules[4:le32]->end;
+        end;
+    }
+    _dateFilter(value:[u8],a:[u8],op,now)? noalloc = {
+        d=GridValues.date(value);d==GridState.none=>false;
+        when op>=byYear {
+            key=Convert.parseU32(a)?;
+            op==byYear=>d/10000==key;
+            op==byMonth=>d/100==key;
+            true=>d==key;
+        }
+        do Calendar._checked(now)?;
+        op==today=>now==d;
+        op==yesterday=>now!=Calendar.firstDate and Calendar.shiftDay(now,1,true)?==d;
+        op==tomorrow=>now!=Calendar.lastDate and Calendar.shiftDay(now,1,false)?==d;
+        op==thisMonth=>d/100==now/100;
+        op==lastMonth=>now/100>101 and d/100==Calendar.shiftMonth(now,1,true)?/100;
+        op==thisYear=>d/10000==now/10000;
+        week=GridValues.ordinal(now)?/7;candidate=GridValues.ordinal(d)?/7;
+        op==thisWeek=>week==candidate;
+        op==lastWeek and week==candidate+1;
+    }
+    test(edit engine:[u32],value:[u8],type,op,flags,a:[u8],b:[u8],now)? noalloc = {
+        op==never=>false;
+        op==empty=>value.size==0;
+        op==notEmpty=>value.size!=0;
+        op>=today and op<=byDay=>_dateFilter(value,a,op,now)?;
+        when op>=contains and op<=endsWith or op<=different and (flags&regex)!=0 {
+            mode={op==startsWith=>GridPattern.prefix;op==endsWith=>GridPattern.suffix;op<=different=>GridPattern.exact;0;};
+            hit=GridPattern.search(edit engine,value,a,mode|(flags&(regex|sensitive)),0)?;
+            true=>(hit.start!=GridState.none)!=(op==excludes or op==different);
+        }
+        opts=flags&(sensitive|GridValues.natural|GridValues.byLength);
+        first=GridValues.compare(value,a,type,opts);
+        op==equals=>first==1;
+        op==different=>first!=1;
+        value.size==0=>false;
+        op==greater=>first==2;
+        op==atLeast=>first!=0;
+        op==less=>first==0;
+        op==atMost=>first!=2;
+        op!=between and op!=outside=>fail System.invalid;
+        last=GridValues.compare(value,b,type,opts);
+        (first!=0 and last!=2)==(op==between);
+    }
+    _term(edit engine:[u32],s:[u32],cells:[u8],customKeys:[u32],rules:[u8],at,r,now)? noalloc = {
+        c=rules[at:le32];op=rules[at+8];flags=rules[at+4:le32];
+        low=at+_rule;mid=low+rules[at+9];end=mid+rules[at+10];
+        start={c==GridState.none=>0;c;};stop={c==GridState.none=>s[GridState.columns];c+1;};
+        when op==custom {
+            n=Convert.parseU32(rules[low..mid])?;
+            index=r*s[GridState.columns]+start;
+            index>=customKeys.size=>fail System.exhausted;
+            true=>(customKeys[index]&n)!=0;
+        }
+        each j in start..stop {
+            when c!=GridState.none or (s[GridState.col(j)+GridState.cFlags]&GridState.hidden)==0 {
+                p=GridState.at(s,r,j);len=cells[p];len>=s[GridState.stride]=>fail System.invalid;
+                test(edit engine,cells[p+1..p+1+len],GridState.kindOf(s,j),op,flags,rules[low..mid],rules[mid..end],now)?=>true;
+            }
+        }
+        false;
+    }
+    _row(edit engine:[u32],s:[u32],cells:[u8],keys:[u32],rules:[u8],r,now)? noalloc [at=_head,accepted=true] = {
+        at==size(rules)=>accepted;
+        join=at!=_head and (rules[at+4:le32]&orPrevious)!=0;
+        !join and !accepted=>false;
+        join and accepted=>next _next(rules,at),true;
+        hit=_term(edit engine,s,cells,keys,rules,at,r,now)?;
+        next _next(rules,at),hit;
+    }
+    // Reject malformed operands before marking columns or dispatching a request.
+    _dateKey(a:[u8],op)? noalloc = {
+        v=Convert.parseU32(a) catch err=>0;
+        op==byYear and (v==0 or v>9999) or op==byMonth and (v<101 or v>999912)=>fail GridRules.notDate;
+        key={op==byYear=>v*10000+101;op==byMonth=>v*100+1;v;};
+        day=Calendar._checked(key) catch err=>0;
+        day==0=>fail GridRules.notDate;
+        v;
+    }
+    _operands(kind,op,a:[u8],b:[u8])? noalloc = {
+        pair=op==between or op==outside;
+        op!=equals and op!=different and (op<greater or op>outside)=>0;
+        when op>=greater and (a.size==0 or pair and b.size==0) {true=>fail GridRules.required;}
+        when a.size!=0 {
+            err=GridRules._type(kind,a);
+            err!=0=>fail err;
+        }
+        !pair=>0;
+        err=GridRules._type(kind,b);
+        err!=0=>fail err;
+        GridValues.compare(a,b,kind,0)==2=>fail GridRules.badRange;
+        0;
+    }
+    _check(edit engine:[u32],s:[u32],rules:[u8],now)? noalloc = {
+        !_valid(rules)=>fail System.invalid;
+        n=size(rules);
+        count [p=_head,i=0] = {
+            p==n=>i;
+            c=rules[p:le32];op=rules[p+8];
+            c!=GridState.none and (c>=s[GridState.columns] or (s[GridState.col(c)+GridState.cFlags]&GridState.filterable)==0)=>fail System.invalid;
+            start=p+_rule;
+            when (rules[p+4:le32]&regex)!=0 {do GridPattern.compile(edit engine,rules[start..start+rules[p+9]])?;}
+            when op>=today and op<=thisYear {do Calendar._checked(now)?;}
+            mid=start+rules[p+9];
+            when op>=byYear and op<=byDay {do _dateKey(rules[start..mid],op)?;}
+            when op==custom {do Convert.parseU32(rules[start..mid])?;}
+            when c!=GridState.none and (rules[p+4:le32]&regex)==0 {
+                do _operands(GridState.kindOf(s,c),op,rules[start..mid],rules[mid..mid+rules[p+10]])?;
+            }
+            next _next(rules,p),i+1;
+        };
+        count;
+    }
+    _mark(edit s:[u32],rules:[u8]) noalloc = {
+        each i<s[GridState.columns] {s[GridState.col(i)+GridState.cFilterFlags]->0;}
+        stop [p=_head] = {
+            p>=size(rules)=>p;
+            c=rules[p:le32];
+            when c!=GridState.none {s[GridState.col(c)+GridState.cFilterFlags]->rules[p+8];}
+            next _next(rules,p);
+        };
+        stop;
+    }
+    apply(edit s:[u32],edit tmp:[u32],edit engine:[u32],cells:[u8],keys:[u32],rules:[u8],now)? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        n=_check(edit engine,s,rules,now)?;
+        do GridState.post(edit s,GridEvents.filtering,GridState.none,GridState.none,n);
+        when GridSort.remote(s) {
+            do _mark(edit s,rules);
+            true=>GridPaging.query(edit s)?;
+        }
+        do GridSort._prepare(edit tmp,s,cells,keys)?;
+        a=GridState.source(s);
+        each i<s[GridState.rowCount] {
+            r=s[a+i];
+            accepted=_row(edit engine,s,cells,keys,rules,r,now)?;
+            flag={accepted=>0;GridState.excluded;};
+            tmp[i]->flag;
+        }
+        each i<s[GridState.rowCount] {
+            p=GridState.row(s,s[a+i])+GridState.rFlags;
+            s[p]->(s[p]&(GridState.none-GridState.excluded))|tmp[i];
+        }
+        do _mark(edit s,rules);
+        count=GridSort.apply(edit s,edit tmp,cells,keys,true)?;
+        do GridState.post(edit s,GridEvents.filtered,GridState.none,GridState.none,count);
+        count;
+    }
+    queue(edit s:[u32],delay) noalloc = {
+        do GridPaging.cancel(edit s);
+        s[GridState.filterEpoch]->GridState._bump(s[GridState.filterEpoch]);
+        s[GridState.debounce]->GridState._max(delay,1);
+        s[GridState.filterEpoch];
+    }
+    tick(edit s:[u32],elapsed) noalloc = {
+        s[GridState.debounce]==0=>0;
+        s[GridState.debounce]->s[GridState.debounce]-GridState._min(elapsed,s[GridState.debounce]);
+        s[GridState.debounce]==0=>s[GridState.filterEpoch];
+        0;
+    }
+    _hash(value:[u8],flags) noalloc [i=0,h=2166136261] = {
+        i>=value.size=>h;
+        cp=GridValues.scalar(value,i);
+        f={(flags&sensitive)!=0=>cp;GridValues.fold(cp);};
+        next i+Text.width(cp),(h^f)*%16777619;
+    }
+    _slot(s:[u32],cells:[u8],map:[u32],c,value:[u8],flags) noalloc = {
+        n=s[GridState.rowCount]*2;start=_hash(value,flags)%n;
+        each i<n {
+            index=(i+start)%n;
+            map[index]==0=>index;
+            at=GridState.at(s,map[index]-1,c);
+            GridValues.text(value,cells[at+1..at+1+cells[at]],flags&sensitive)==1=>index;
+        }
+        GridState.none;
+    }
+    // One representative per distinct visible UTF-8 value. The high bit
+    // is the panel's draft check mark. Search never mutates live filters.
+    values(edit dst:[u32],edit map:[u32],s:[u32],cells:[u8],c,query:[u8],flags)? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns]=>fail System.invalid;
+        n=s[GridState.rowCount];map.size<n*2=>fail System.exhausted;
+        each i<n*2 {map[i]->0;}
+        total:=0;
+        each i<n {
+            r=s[GridState.source(s)+i];p=GridState.at(s,r,c);len=cells[p];
+            len>=s[GridState.stride]=>fail System.invalid;
+            v=cells[p+1..p+1+len];
+            when GridPattern.literal(v,query,flags&sensitive,0).start!=GridState.none {
+                slot=_slot(s,cells,map,c,v,flags);
+                slot==GridState.none=>fail System.exhausted;
+                when map[slot]==0 {
+                    total>=dst.size=>fail System.exhausted;
+                    map[slot]->r+1;dst[total]->r;total->total+1;
+                }
+            }
+        }
+        total;
+    }
+    mark(edit options:[u32],operation)? noalloc = {
+        operation>inverse=>fail System.invalid;
+        n:=0;
+        each i<options.size {
+            row=options[i]&0x7fffffff;
+            bit={operation==all or operation==inverse and (options[i]&checked)==0=>checked;0;};
+            options[i]->row|bit;
+            when bit!=0 {n->n+1;}
+        }
+        n;
+    }
+    selected(edit rules:[u8],s:[u32],cells:[u8],options:[u32],c,flags)? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns] or size(rules)==0=>fail System.invalid;
+        cost:=0;
+        each code in options {
+            when (code&checked)!=0 {
+                r=code&0x7fffffff;
+                !GridState.live(s,r)=>fail System.invalid;
+                p=GridState.at(s,r,c);
+                cells[p]>=s[GridState.stride]=>fail System.invalid;
+                cost->cost+_rule+cells[p];
+            }
+        }
+        cost==0=>add(edit rules,c,never,0,"","")?;
+        cost>rules.size-size(rules)=>fail System.exhausted;
+        count:=0;
+        each code in options {
+            when (code&checked)!=0 {
+                r=code&0x7fffffff;p=GridState.at(s,r,c);
+                link={count==0=>0;orPrevious;};
+                do add(edit rules,c,equals,link|(flags&sensitive),cells[p+1..p+1+cells[p]],"")?;
+                count->count+1;
+            }
+        }
+        size(rules);
+    }
+    extreme(edit rules:[u8],s:[u32],cells:[u8],c,maximum:bool)? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns]=>fail System.invalid;
+        best:=GridState.none;
+        each i<s[GridState.rowCount] {
+            p=GridState.at(s,s[GridState.source(s)+i],c);len=cells[p];
+            len>=s[GridState.stride]=>fail System.invalid;
+            when len!=0 {
+                when best==GridState.none {best->p;}
+                cmp=GridValues.compare(cells[p+1..p+1+len],cells[best+1..best+1+cells[best]],GridState.kindOf(s,c),0);
+                when maximum and cmp==2 or !maximum and cmp==0 {best->p;}
+            }
+        }
+        best==GridState.none=>add(edit rules,c,never,0,"","")?;
+        add(edit rules,c,equals,0,cells[best+1..best+1+cells[best]],"")?;
+    }
+}

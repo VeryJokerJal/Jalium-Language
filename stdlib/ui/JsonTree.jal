@@ -1,0 +1,46 @@
+module UI.JsonTree {
+    use Serialization.Json;
+    use System;
+
+    // Reuse the standard JSON validator and token scanner. Each label is a
+    // span in the original document, so "name": value stays together and
+    // strings containing braces, commas or escaped quotes remain intact.
+    scratchBytes = 160;
+    _skip(src:[u8],offset) noalloc [at=offset] = {
+        at>=src.size or src[at]>32=>at;
+        next at+1;
+    }
+    _scan(edit scratch:[u8],edit labels:[u32],edit parents:[u32],src:[u8],save:bool)? noalloc [at=0,owner=0,n=0] = {
+        start=_skip(src,at);
+        start==src.size=>n;
+        c=src[start];
+        c==44=>next start+1,owner,n;
+        c==93 or c==125 => {
+            previous={save and owner!=0=>parents[owner-1];0;};
+            next start+1,previous,n;
+        }
+        token=Json.readToken(edit scratch,src,start)?;
+        colon=_skip(src,token.end);
+        value={colon<src.size and src[colon]==58=>Json.readToken(edit scratch,src,colon+1)?;token;};
+        value.end-start>4096=>fail System.exhausted;
+        when save {
+            labels[1+3*n] -> start;
+            labels[2+3*n] -> value.end;
+            labels[3+3*n] -> n;
+            parents[n] -> owner;
+        }
+        container=value.kind==123 or value.kind==91;
+        parent={container=>n+1;owner;};
+        next value.end,parent,n+1;
+    }
+    // Feed labels and parents[0..count] to TreeView. Existing indices stay
+    // valid on malformed input, excessive nesting or insufficient space.
+    index(edit scratch:[u8],edit labels:[u32],edit parents:[u32],src:[u8])? noalloc = {
+        do Json.validate(edit scratch,src)?;
+        n=_scan(edit scratch,edit labels,edit parents,src,false)?;
+        labels.size==0 or n>(labels.size-1)/3 or n>parents.size=>fail System.exhausted;
+        do _scan(edit scratch,edit labels,edit parents,src,true)?;
+        labels[0] -> n;
+        n;
+    }
+}

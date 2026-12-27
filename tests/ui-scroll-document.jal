@@ -1,0 +1,155 @@
+use Std.UI.Window as E;
+use Std.UI.Bars as B;
+use Std.UI.Reader as R;
+use Std.UI.ScrollViewer as V;
+use Std.UI.Motion as M;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Inspector as I;
+use Std.System;
+buffer frame[8192];
+buffer tree[181]:u32;
+buffer state[19]:u32;
+buffer starts[32]:u32;
+buffer stats[14]:u32;
+doc="甲\n乙\n丙\n丁\n戊\n己\n庚\n辛\n壬\n癸";
+draw(flags,pt)? noalloc = {
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0)?;
+    R.scrollDocument(edit tree,edit frame,edit starts,edit state,40,0,flags,L.Box(5,1,204,72),W.miniStyle(1,0)?,doc,pt,"阅读")?;
+}
+input(k,x,y,ms)? noalloc = {
+    flags={k==E.pointerDown or k==E.pointerMove or k==E.pointerUp=>E.touch;0;};
+    do E._observe(k,x,y,flags,0);
+    R.documentGesture(tree,edit state,40,E.Event(k,400,300,x,y,1000,flags,0),41,ms)?;
+}
+lines()? noalloc = {
+    do R.seek(edit state,0)?;
+    a=draw(0,14)?;
+    a.total!=10 or a.end!=3 or !C.accepts(tree,41)?=>1;
+    b=input(E.scroll,0,37,180)?;
+    b.offset==0 or b.offset>3 or !b.moving or b.remaining!=0=>2;
+    c=input(E.tick,20,0,180)?;
+    c.offset<=b.offset or c.offset>=24 or !c.moving=>3;
+    crop=draw(0,14)?;
+    crop.first!=0 or crop.end!=4=>4;
+    top=C.bounds(tree,42)?;bottom=C.bounds(tree,45)?;
+    top.y!=1 or top.height!=24-c.offset or bottom.height!=c.offset or bottom.y+bottom.height!=73=>5;
+    do input(E.tick,300,0,180)?;
+    mid=draw(0,14)?;
+    mid.first!=1 or mid.end!=5 or state[0]!=37=>6;
+    // Anchor by UTF-8 byte at reflow and stop the previous transition.
+    do input(E.scroll,0,150,180)?;
+    larger=draw(0,20)?;
+    larger.first!=1 or state[0]!=30 or state[7]!=0=>7;
+    rest=input(E.scroll,0,300,0)?;
+    rest.offset!=240 or rest.remaining!=90 or rest.moving=>8;
+    more=input(E.scroll,0,25,0)?;
+    more.handled or more.remaining!=25=>9;
+    end=draw(0,14)?;
+    end.end!=10 or state[0]!=168=>10;
+    0;
+}
+hide()? noalloc = {
+    do B.appearance(B.hidden,600)?;
+    do R.seek(edit state,0)?;
+    do draw(0,14)?;
+    C.find(tree,41)?!=0=>11;
+    input(E.scroll,0,56,0)?.offset!=56=>12;
+    do input(E.pointerDown,40,62,0)?;
+    moved=input(E.pointerMove,40,42,0)?;
+    !moved.dragging or moved.offset!=76=>13;
+    do draw(0,14)?;
+    do I.profile(edit stats,frame)?;
+    stats[8]==0=>14;
+    // Holding still before release cancels the fling, even when the
+    // scroll bar is hidden and there is no hover animation to tick.
+    do input(E.tick,120,0,0)?;
+    released=input(E.pointerUp,40,42,0)?;
+    released.moving or released.dragging or released.offset!=76=>15;
+    do draw(1,14)?;
+    off=input(E.scroll,0,23,0)?;
+    off.handled or off.offset!=76 or off.remaining!=23=>16;
+    do B.appearance(B.whenNeeded,600)?;
+    do M.configure(false,100,22,2,850)?;
+    do draw(0,14)?;
+    quiet=input(E.keyDown,36,0,220)?;
+    quiet.offset!=0 or quiet.moving=>17;
+    do M.configure(true,100,22,2,850)?;
+    0;
+}
+repeat()? noalloc = {
+    do draw(0,14)?;
+    a=input(E.pointerDown,192,68,0)?;
+    a.offset!=24 or a.dragging or state[6]<=65535=>18;
+    b=input(E.tick,419,0,0)?;
+    b.offset!=24=>19;
+    d=input(E.tick,1,0,0)?;
+    d.offset!=48=>20;
+    each i<5 {
+        do input(E.tick,70,0,0)?;
+        do draw(0,14)?;
+    }
+    state[0]!=168 or state[6]!=0=>21;
+    do input(E.pointerUp,192,68,0)?;
+    do input(E.pointerDown,191,3,0)?;
+    state[0]!=144 or state[6]==0=>22;
+    do input(E.cancelled,0,0,0)?;
+    state[6]!=0 or input(E.tick,1300,0,0)?.offset!=144=>23;
+    0;
+}
+clipRail()? noalloc = {
+    do B.appearance(B.always,600)?;
+    each i<2 {
+        do C.begin(edit tree)?;
+        do D.beginFrame(edit frame,0,0)?;
+        do C.add(edit tree,20,0,1,0,L.Box(8,40,148,61))?;
+        extent={i==0=>210;50;};
+        do V.track(edit tree,edit frame,21,20,0,L.Box(142,10,16,120),W.miniStyle(1,0)?,extent,60,0,true,"列表")?;
+        do I.profile(edit stats,frame)?;
+        frame[16:le32]!=2 or frame[20:le32]!=142 or frame[24:le32]!=40 or frame[28:le32]!=14 or frame[32:le32]!=61=>24;
+        when i==0 {
+            !C.accepts(tree,21)? or C.visibleBox(tree,21)?.width!=14=>25;
+            B.trackInput(tree,edit state,21,E.Event(E.pointerDown,400,220,144,119,1000,0,1),extent,60,0,1,true,21)?!=0=>26;
+        }
+        i!=0 and C.find(tree,21)?!=0=>27;
+    }
+    0;
+}
+handoff()? noalloc = {
+    do B.appearance(B.whenNeeded,600)?;
+    each i<state.size {state[i]->0;}
+    do draw(0,14)?;
+    do input(E.focusIn,12,0,0)?;
+    do input(E.pointerDown,192,6,0)?;
+    state[6]==0=>28;
+    // Native focus moves after the canvas has captured the thumb.
+    do input(E.focusOut,12,0,0)?;
+    do input(E.focusIn,41,0,0)?;
+    do input(E.pointerMove,192,69,0)?;
+    state[6]==0 or state[0]!=168=>29;
+    do input(E.cancelled,0,0,0)?;
+    do input(E.pointerMove,192,3,0)?;
+    state[6]!=0 or state[0]!=168=>30;
+    do input(E.pointerDown,191,3,0)?;
+    do input(E.focusOut,14,0,0)?;
+    do input(E.tick,421,0,0)?;
+    state[0]!=120 or state[6]==0=>31;
+    do input(E.suspended,0,0,0)?;
+    state[6]!=0 or input(E.tick,600,0,0)?.offset!=120=>32;
+    do input(E.pointerDown,40,60,0)?;
+    do input(E.focusOut,18,0,0)?;
+    do input(E.pointerMove,40,38,0)?;
+    state[0]<=120=>33;
+    do input(E.cancelled,0,0,0)?;
+    0;
+}
+main noalloc = {
+    a=lines()?;a!=0=>a;
+    b=hide()?;b!=0=>b;
+    c=repeat()?;c!=0=>c;
+    d=clipRail()?;d!=0=>d;
+    handoff()?;
+}

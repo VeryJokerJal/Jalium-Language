@@ -1,0 +1,312 @@
+module UI.GridMenu {
+    use UI.GridState;
+    use UI.GridActions;
+    use UI.GridEvents;
+    use UI.GridEditor;
+    use UI.GridLayout;
+    use UI.GridColumns;
+    use UI.GridSort;
+    use UI.GridSelection;
+    use UI.GridSource;
+    use UI.GridInput;
+    use UI.GridHistory;
+    use UI.GridTransfer;
+    use UI.GridDetails;
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Accessibility;
+    use UI.Window;
+    use UI.Widgets;
+    use UI.Motion;
+    use UI.Drawing;
+    use UI.Animation;
+    use System;
+
+    headers=2;
+    cells=3;
+    rows=4;
+    chooser=5;
+    ascending=1;
+    descending=2;
+    clearSort=3;
+    filter=4;
+    clearFilter=5;
+    group=6;
+    ungroup=7;
+    freeze=8;
+    unfreeze=9;
+    hide=10;
+    columns=11;
+    fit=12;
+    fitAll=13;
+    reset=14;
+    copyText=15;
+    cut=16;
+    paste=17;
+    clear=18;
+    editCell=19;
+    undo=20;
+    redo=21;
+    filterValue=22;
+    find=23;
+    custom=24;
+    add=25;
+    insert=26;
+    duplicate=27;
+    remove=28;
+    details=29;
+    selectRow=30;
+    rowAction=31;
+    choose=32;
+    replace=33;
+    freezeRight=34;
+    removeRows=35;
+    batchRemove=8192;
+    first=640;
+    outside=255;
+    _names="升序排列\t降序排列\t清除排序\t筛选…\t清除筛选\t按此列分组\t取消分组\t冻结至此列\t取消列冻结\t隐藏此列\t选择显示列…\t适应内容宽度\t调整所有列宽\t恢复默认布局\t复制\t剪切\t粘贴\t清空内容\t编辑单元格\t撤销\t重做\t按当前值筛选\t查找…\t更多操作\t新增行\t在上方插入\t复制此行\t删除此行\t展开或收起详情\t选择整行\t更多行操作\t切换列\t替换…\t冻结右侧列\t删除本页所选行";
+    _actions(s:[u32]) noalloc=(s[GridState.overlay]&0xffffff00)==GridActions.menu;
+    visible(s:[u32]) noalloc=s[GridState.overlay]>=headers and s[GridState.overlay]<=chooser or _actions(s);
+    _valid(s:[u32]) noalloc = {
+        r=s[GridState.menuRow];
+        r==GridState.none=>true;
+        GridState.live(s,r) and GridState.keyOf(s,r)==s[GridState.menuKey] and s[GridState.row(s,r)+GridState.rRevision]==s[GridState.menuRevision];
+    }
+    open(edit s:[u32],cmd:GridInput.Command)? noalloc = {
+        !GridState.ready(s) or cmd.kind!=GridInput.menu=>fail System.invalid;
+        r=cmd.row;c=cmd.column;
+        r!=GridState.none and !GridState.live(s,r) or c!=GridState.none and c>=s[GridState.columns]=>fail System.invalid;
+        list=(cmd.value&0xffffff00)==GridActions.menu;
+        list and (cmd.value==GridActions.menu or !GridState.focusable(s,r,c) or GridState.kindOf(s,c)!=GridState.actions)=>fail System.invalid;
+        mode={list=>cmd.value;r==GridState.none=>headers;c==GridState.none=>rows;cells;};
+        when r!=GridState.none {s[GridState.menuKey]->GridState.keyOf(s,r);s[GridState.menuRevision]->s[GridState.row(s,r)+GridState.rRevision];}
+        s[GridState.overlay]->mode;s[GridState.menuRow]->cmd.row;s[GridState.menuColumn]->cmd.column;
+        s[GridState.focusPart]->0;s[GridState.choiceStart]->0;s[GridState.pendingFocus]->3;
+        mode;
+    }
+    close(edit s:[u32]) noalloc = {
+        s[GridState.overlay]->0;s[GridState.pendingFocus]->2;s[GridState.focusPart]->0;s[GridState.choiceStart]->0;
+        0;
+    }
+    _count(s:[u32]) noalloc = {
+        _actions(s)=>s[GridState.overlay]&255;
+        s[GridState.overlay]==headers=>15;
+        s[GridState.overlay]==cells=>11;
+        s[GridState.overlay]==rows=>7;
+        s[GridState.overlay]==chooser=>s[GridState.columns];
+        0;
+    }
+    _many(s:[u32],checkPermission:bool) noalloc = {
+        (s[GridState.modeFlags]&batchRemove)==0 or !GridState.live(s,s[GridState.menuRow]) or GridSelection.check(s,GridSelection.currentPage,s[GridState.menuRow],GridState.none)!=1=>false;
+        count:=0;
+        each i<s[GridState.visible] {
+            r=GridState.item(s,i);
+            when GridSelection.any(s,r) and GridSelection.check(s,GridSelection.currentPage,r,GridState.none)==1 {
+                checkPermission and ((s[GridState.tableFlags]|s[GridState.row(s,r)+GridState.rFlags])&(GridState.readOnly|GridState.disabled))!=0=>false;
+                count->count+1;
+                !checkPermission and count>1=>true;
+            }
+        }
+        count>1;
+    }
+    command(s:[u32],index) noalloc = {
+        index>=_count(s)=>0;
+        _actions(s)=>GridActions.first+index;
+        s[GridState.overlay]==chooser=>choose;
+        s[GridState.overlay]==headers=>{index==14=>freezeRight;index+1;}
+        s[GridState.overlay]==cells=>{index==10=>replace;index+15;}
+        index==3 and _many(s,false)=>removeRows;
+        index+25;
+    }
+    enabled(s:[u32],log:[u8],cmd) noalloc = {
+        r=s[GridState.menuRow];c=s[GridState.menuColumn];
+        cmd==0 or s[GridState.editMode]!=0 or !_valid(s)=>false;
+        cmd>=GridActions.first=>_actions(s) and cmd-GridActions.first<_count(s) and GridState.focusable(s,r,c);
+        cmd==removeRows=>_many(s,true);
+        cmd==undo=>GridHistory.canUndo(log);
+        cmd==redo=>GridHistory.canRedo(log);
+        cmd==paste or cmd==cut=>GridState.editable(s,r,c) and GridTransfer.supported();
+        cmd==copyText=>GridTransfer.supported();
+        cmd==clear or cmd==editCell=>GridState.editable(s,r,c);
+        cmd==choose or cmd==columns or cmd==fitAll or cmd==reset or cmd==find or cmd==replace=>true;
+        cmd==unfreeze=>s[GridState.frozenLeft]!=0 or s[GridState.frozenRight]!=0;
+        when cmd>=add and cmd<=rowAction {
+            !GridState.live(s,r)=>false;
+            cmd>=details=>true;
+            (s[GridState.tableFlags]&(GridState.readOnly|GridState.disabled))!=0=>false;
+            cmd==remove=>(s[GridState.row(s,r)+GridState.rFlags]&(GridState.readOnly|GridState.disabled))==0;
+            true=>s[GridState.rowCount]<s[GridState.capacity];
+        }
+        c>=s[GridState.columns]=>false;
+        p=GridState.col(c);options=s[p+GridState.cFlags];
+        cmd==ascending or cmd==descending=>(options&GridState.sortable)!=0;
+        cmd==clearSort=>s[p+GridState.cPriority]!=0;
+        cmd==filter or cmd==filterValue=>(options&GridState.filterable)!=0;
+        cmd==clearFilter=>s[p+GridState.cFilterFlags]!=0;
+        cmd==group=>(options&GridState.groupable)!=0 and s[p+GridState.cGroupLevel]==0 and s[GridState.groupDepth]<16;
+        cmd==ungroup=>s[p+GridState.cGroupLevel]!=0;
+        cmd==fit=>(options&GridState.resizable)!=0;
+        cmd==hide=>s[GridState.shown]>1;
+        true;
+    }
+    _page(s:[u32],b:Layout.Box) noalloc=GridState._min(15,GridState._min(_count(s),GridLayout._sub(b.height,56)/30));
+    region(s:[u32],bounds:Layout.Box) noalloc = {
+        n=_count(s);n==0 or bounds.width<144 or bounds.height<88=>Layout.Box(0,0,0,0);
+        width=GridState._min(210,bounds.width);
+        count=_page(s,bounds);
+        height=count*30+56;
+        x=GridState._clamp(s[GridState.menuX],bounds.x,bounds.x+bounds.width-width);
+        y=GridState._clamp(s[GridState.menuY],bounds.y,bounds.y+bounds.height-height);
+        Layout.Box(x,y,width,height);
+    }
+    _focus(edit s:[u32],n,page,index) noalloc = {
+        pos=GridState._min(index,n-1);
+        start=s[GridState.choiceStart];
+        firstVisible={pos<start=>pos;pos>=start+page=>pos+1-page;start;};
+        s[GridState.focusPart]->pos;s[GridState.choiceStart]->GridState._min(firstVisible,GridLayout._sub(n,page));
+        s[GridState.pendingFocus]->3;
+        0;
+    }
+    input(edit s:[u32],log:[u8],base,b:Layout.Box,e:Window.Event)? noalloc = {
+        !GridState.ready(s) or !visible(s)=>0;
+        n=_count(s);page=_page(s,b);
+        when !_valid(s) or page==0 or e.kind==Window.keyDown and e.x==27 or e.kind==Window.pointerDown and !Layout.contains(b,e.x,e.y)
+            or e.kind==Window.action and (e.x<base+first or e.x==base+first+1 or e.x>base+first+20) {
+            do close(edit s);
+            true=>outside;
+        }
+        idx=s[GridState.focusPart];
+        back=e.kind==Window.action and e.x==base+first+2 or e.kind==Window.keyDown and e.x==33;
+        forward=e.kind==Window.action and e.x==base+first+3 or e.kind==Window.keyDown and e.x==34;
+        when forward or back or e.kind==Window.scroll and e.y!=0 {
+            up=back or e.kind==Window.scroll and e.y>0x7fffffff;
+            delta={e.kind==Window.scroll=>3;page;};
+            target={up=>GridLayout._sub(idx,delta);idx+delta;};
+            true=>_focus(edit s,n,page,target);
+        }
+        when e.kind==Window.keyDown and (e.x==38 or e.x==40 or e.x==36 or e.x==35) {
+            start={e.x==36=>0;e.x==35=>n-1;e.x==38=>(idx+n-1)%n;(idx+1)%n;};
+            each k<n {
+                pos={e.x==38 or e.x==35=>(start+n-k)%n;(start+k)%n;};
+                when enabled(s,log,command(s,pos)) {true=>_focus(edit s,n,page,pos);}
+            }
+            true=>0;
+        }
+        when (e.kind==Window.focusIn or e.kind==Window.action) and e.x>=base+first+6 and e.x<base+first+6+page {
+            at=s[GridState.choiceStart]+e.x-base-first-6;
+            s[GridState.focusPart]->at;
+            e.kind==Window.focusIn=>0;
+            cmd=command(s,at);
+            !enabled(s,log,cmd)=>0;
+            when cmd==columns {
+                s[GridState.overlay]->chooser;
+                total=s[GridState.columns];true=>_focus(edit s,total,1,0);
+            }
+            when cmd==choose {
+                on=(s[GridState.col(at)+GridState.cFlags]&GridState.hidden)==0;
+                when !on or s[GridState.shown]>1 {do GridColumns.show(edit s,at,!on)?;}
+                true=>choose;
+            }
+            do close(edit s);
+            true=>cmd;
+        }
+        0;
+    }
+    apply(edit s:[u32],cells:[u8],saved:[u32],cmd)? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        r=s[GridState.menuRow];c=s[GridState.menuColumn];
+        when cmd>=GridActions.first {
+            !_valid(s) or !GridState.focusable(s,r,c) or GridState.kindOf(s,c)!=GridState.actions=>false;
+            at=GridState.at(s,r,c);n=cells[at];n>=s[GridState.stride]=>fail System.invalid;
+            i=cmd-GridActions.first;
+            part=GridActions.part(cells[at+1..at+1+n],i);
+            part.start==part.end=>false;
+            do GridState.post(edit s,GridEvents.commandInvoked,r,c,i);
+            true=>true;
+        }
+        when cmd==custom or cmd==rowAction {do GridState.post(edit s,GridEvents.commandInvoked,r,c,cmd);true=>true;}
+        when cmd==selectRow {true=>GridSelection.choose(edit s,r,GridState.none,GridSelection.explicit)?;}
+        when cmd==reset {do GridColumns.restore(edit s,saved)?;true=>true;}
+        when cmd==fitAll {do GridColumns.autoFit(edit s,cells,GridState.none)?;true=>true;}
+        when cmd==unfreeze {
+            top=s[GridState.frozenTop];bottom=s[GridState.frozenBottom];
+            do GridLayout.freeze(edit s,0,0,top,bottom)?;
+            true=>true;
+        }
+        c>=s[GridState.columns]=>false;
+        p=GridState.col(c);
+        when cmd<=clearSort and cmd!=0 {
+            order={cmd==clearSort=>0;cmd;};options=s[p+GridState.cSortFlags]&124;
+            do GridSort.set(edit s,c,order,options,true)?;
+            true=>true;
+        }
+        when cmd==group or cmd==ungroup {
+            level={cmd==group=>s[GridState.groupDepth]+1;0;};
+            do GridSort.group(edit s,c,level,0)?;
+            true=>true;
+        }
+        when cmd==freeze or cmd==freezeRight {
+            pos=GridState.columnPosition(s,c);pos==GridState.none=>false;
+            a={cmd==freeze=>pos+1;GridState._min(pos,s[GridState.frozenLeft]);};
+            b={cmd==freezeRight=>s[GridState.shown]-pos;GridState._min(s[GridState.shown]-a,s[GridState.frozenRight]);};
+            top=s[GridState.frozenTop];bottom=s[GridState.frozenBottom];
+            do GridLayout.freeze(edit s,a,b,top,bottom)?;
+            true=>true;
+        }
+        cmd==hide and s[GridState.shown]>1=>GridColumns.show(edit s,c,false)?;
+        when cmd==fit {do GridColumns.autoFit(edit s,cells,c)?;true=>true;}
+        false;
+    }
+    _item(edit nodes:[u32],edit dst:[u8],s:[u32],cells:[u8],log:[u8],id,parent,b:Layout.Box,w:Widgets.Style,index)? noalloc = {
+        cmd=command(s,index);off={!enabled(s,log,cmd)=>Accessibility.disabled;0;};
+        focus={index==s[GridState.focusPart] and s[GridState.pendingFocus]==3=>Accessibility.focus;0;};
+        when Motion.pointer(b) or Motion.focused()==id {
+            do Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,6,Animation.color(w.control,w.accent,120)?)?;
+        }
+        when cmd>=GridActions.first {
+            at=GridState.at(s,s[GridState.menuRow],s[GridState.menuColumn]);n=cells[at];n>=s[GridState.stride]=>fail System.invalid;
+            p=GridActions.part(cells[at+1..at+1+n],index);
+            p.start==p.end=>0;
+            true=>Widgets.selectionRow(edit nodes,edit dst,id,parent,Accessibility.menuItem,off|focus|8,b,w,0,cells[at+1+p.start..at+1+p.end])?;
+        }
+        tag=GridEditor._part(_names,cmd-1);
+        when cmd==copyText or cmd==cut or cmd==paste {
+            type={cmd==cut=>GridTransfer.cut;GridTransfer.clipboard;};
+            true=>GridTransfer.fileButton(edit nodes,edit dst,id,parent,focus|off,b,14,w.text,_names[tag.start..tag.end],type,cmd!=paste)?;
+        }
+        when cmd==choose {
+            at=index*s[GridState.stride];n=cells[at];n>=s[GridState.stride]=>fail System.invalid;
+            visible=(s[GridState.col(index)+GridState.cFlags]&GridState.hidden)==0;
+            flags={visible=>Accessibility.selected|128;128;};
+            when n!=0 {true=>Widgets.selectionRow(edit nodes,edit dst,id,parent,Accessibility.menuItem,focus|flags|8,b,w,0,cells[at+1..at+1+n])?;}
+        }
+        Widgets.selectionRow(edit nodes,edit dst,id,parent,Accessibility.menuItem,off|focus|8,b,w,0,_names[tag.start..tag.end])?;
+    }
+    gridMenu(edit tree:[u32],edit frame:[u8],edit s:[u32],cells:[u8],log:[u8],base,b:Layout.Box,w:Widgets.Style)? noalloc = {
+        !GridState.dataFits(s,cells) or base>64872=>fail System.invalid;
+        when visible(s) and !_valid(s) {do close(edit s);true=>0;}
+        n=_count(s);page=_page(s,b);page==0 or b.width<144=>0;
+        id=base+first;
+        do Widgets.panel(edit frame,b,12,w.border,w.control)?;
+        do Controls.add(edit tree,id,0,Accessibility.group,Accessibility.menu,b)?;
+        do Controls.emit(tree,edit frame,id,14,w.text,"表格操作","")?;
+        firstRow=GridState._min(s[GridState.choiceStart],n-page);s[GridState.choiceStart]->firstRow;
+        y=b.y+6;
+        do Widgets.iconButton(edit tree,edit frame,id+1,id,0,Layout.Box(b.x+b.width-38,y,32,32),w,Widgets.close,"关闭菜单")?;
+        when page<n {
+            off={firstRow==0=>1;0;};last={firstRow+page>=n=>1;0;};
+            do Widgets.iconButton(edit tree,edit frame,id+2,id,off,Layout.Box(b.x+8,y,32,32),w,Widgets.up,"上页")?;
+            do Widgets.iconButton(edit tree,edit frame,id+3,id,last,Layout.Box(b.x+44,y,32,32),w,Widgets.down,"下页")?;
+        }
+        when page==n {
+            do Widgets.label(edit tree,edit frame,id+4,id,Accessibility.heading,16,Layout.Box(b.x+14,y,b.width-60,32),14,w.secondary,"表格操作")?;
+        }
+        do Drawing.rect(edit frame,b.x+12,y+36,b.width-24,1,w.border)?;
+        each i<page {
+            box=Layout.Box(b.x+6,b.y+48+i*30,b.width-12,30);
+            do _item(edit tree,edit frame,s,cells,log,id+6+i,id,box,w,firstRow+i)?;
+        }
+        s[GridState.pendingFocus]->0;
+        page;
+    }
+}

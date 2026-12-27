@@ -1,0 +1,115 @@
+flowPreview(b:L.Box,s:W.Style,src:[u8])? noalloc = {
+    // Reuse the per-example buffers. initSeries restores chart values
+    // when switching away from the diagram.
+    g=Mermaid.parse(edit scratch,edit model[512..576],src)?;
+    UI.mermaidIn(edit plotData,240,catalogueParent(),b,scratch,model[512..576],src,g,
+        options[1]%g.count)?;
+}
+diagram(b:L.Box,s:W.Style,src:[u8])? noalloc = {
+    checkpoint=UI.mark()?;
+    count=flowPreview(b,s,src) catch error=>0;
+    count!=0=>count;
+    do UI.rewind(checkpoint)?;
+    caption(281,b,14,s.secondary,"用 --> 连接节点，分支用分号分隔")?;
+}
+glyphPanel(b:L.Box,s:W.Style)? noalloc = {
+    font=isType("FontIcon");
+    strip=L.Box(b.x,b.y,b.width,38);
+    when font {do field(120,strip,s,"输入图标字形")?;}
+    when !font {do UI.tabsIn(220,catalogueParent(),strip,"星标\n音符\n搜索",model[8]%3)?;}
+    region=L.Box(b.x,b.y+42,b.width,b.height-42);
+    cell=region;
+    size=min(cell.width-12,min(cell.height-8,18+options[2]/2));
+    ink=s.accent;
+    when font and indexState[10]!=0 {
+        len=Text.nextBoundary(value[0..indexState[10]],0)?;
+        do caption(240,cell,size,ink,value[0..len])?;
+    }
+    when !font {
+        code=model[8]%3;
+        when code==0 {do caption(240,cell,size,ink,"★")?;}
+        when code==1 {do caption(240,cell,size,ink,"♫")?;}
+        when code==2 {
+            x=cell.x+cell.width/2;y=cell.y+cell.height/2;
+            r=max(5,size/4);
+            do dot(x,y,r,ink)?;
+            do dot(x,y,r-3,s.control)?;
+            do stroke(x+r*2/3,y+r*2/3,x+r+6,y+r+6,3,ink)?;
+        }
+    }
+    0;
+}
+effectText(b:L.Box,s:W.Style,p,pt,n)? noalloc = {
+    kind={isType("TypewriterEffect")=>Effects.typewriter;isType("WaveBounceEffect")=>Effects.waveBounce;
+        isType("PulsingBlurTextEffect")=>Effects.pulseBlur;isType("RiseSettleEffect")=>Effects.riseSettle;
+        isType("FadeInEffect")=>Effects.fade;Effects.stagger;};
+    when clock[4]==Anim.playing {do UI.request()?;}
+    // The fade interpolates from the widget's control colour. Start at the
+    // secondary foreground so even its first frame remains readable.
+    when kind==Effects.fade or kind==Effects.riseSettle {
+        do UI.setStyle(W.Style(s.text,s.secondary,s.secondary,s.base,s.accent,s.onAccent,s.border,s.track))?;
+    }
+    drawn=UI.animatedTextIn(250,catalogueParent(),b,value[0..n],pt,kind,p,options[29]!=0)?;
+    do UI.setStyle(s)?;
+    drawn;
+}
+inlineText(b:L.Box,s:W.Style,n,h)? noalloc = {
+    area=L.Box(b.x,b.y+44,b.width,b.height-44);
+    isType("Mnemonic") => {
+        do button(200,center(area,160,38),s,model[0]==1,value[0..n])?;
+        caption(241,L.Box(b.x,b.y+b.height-24,b.width,24),13,s.secondary,"快捷键 S")?;
+    }
+    isType("Label") => {
+        do label(248,L.Box(area.x,area.y,area.width,26),14,s.secondary,"字段标题")?;
+        label(249,L.Box(area.x,area.y+30,area.width,area.height-30),h/2+6,s.text,value[0..n])?;
+    }
+    isType("Section") => {
+        do node(245,A.heading,A.bold,L.Box(area.x,area.y,area.width,30),18,s.accent,"第一节","")?;
+        UI.pageIn(251,catalogueParent(),L.Box(area.x,area.y+36,area.width,area.height-36),
+            value[0..n],0,h/2,false)?;
+    }
+    isType("Paragraph") => UI.pageIn(250,catalogueParent(),area,value[0..n],0,h/2+1,false)?;
+    isType("Glyphs")=>effectText(area,s,1000,h,n)?;
+    when isType("TextRun") {do pill(area,9,s.base)?;}
+    split=Text.nextBoundary(value[0..n],0)?;
+    first=L.Box(area.x,area.y,h+8,area.height);
+    rest=L.Box(area.x+h+8,area.y,area.width-h-8,area.height);
+    do node(241,A.label,A.bold|A.centered,first,h,s.accent,value[0..split],"")?;
+    when n>split {do label(242,rest,pick(isType("Span"),h,h/2+2),s.text,value[split..n])?;}
+    0;
+}
+figure(b:L.Box,s:W.Style)? noalloc = {
+    right=isType("FloatingFigure");
+    width=b.width*max(25,min(60,options[2]))/100;
+    y=b.y+b.height/2;
+    paper=Reader.float(b,width,b.height,12,right,0)?;
+    x=paper.x;
+    do pill(paper,9,s.track)?;
+    do dot(x+width/2,y-20,16,0xffebb04d)?;
+    do pill(L.Box(x+8,y+10,width-16,24),10,s.accent)?;
+    col=Reader.float(b,width,b.height,12,right,1)?;
+    UI.pageIn(221,catalogueParent(),col,"归航\n远处亮起了一盏小灯。海雾散去，灯塔就在岸边。",0,16,false)?;
+}
+pageFrame(b:L.Box,s:W.Style)? noalloc = {
+    spread=isType("PageLayout") or isType("PageSequence");
+    single=isType("PrintPage");
+    count=pick(spread,2,1);
+    options[15] -> pick(single,1,6/count);
+    do pill(b,7,s.track)?;
+    each i<count {
+        slot=L.row(b,count,i,4)?;
+        paper=Z.fit(L.inset(slot,6)?,pick(isType("PrintDocument"),4,3),4,false)?;
+        do pill(paper,4,s.control)?;
+        numPage=options[1]*count+i+1;
+        do num(261+i,L.Box(paper.x,paper.y+paper.height-26,paper.width,24),13,s.secondary,numPage)?;
+        do rect(paper.x+10,paper.y+10,paper.width/2,8,s.accent)?;
+        each j<min(7,(paper.height-54)/12) {
+            do rect(paper.x+10,paper.y+26+j*12,paper.width-20-(numPage+j)%4*6,3,s.border)?;
+        }
+        when single {do UI.resizeHandles(paper,s.accent,s.control,8)?;}
+        when isType("PageSequence") {
+            do rect(paper.x+10,paper.y+paper.height-27,(paper.width-20)*numPage/6,2,s.accent)?;
+        }
+    }
+    0;
+}

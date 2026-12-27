@@ -1,12 +1,14 @@
 """Offline mobile toolchain adapter. Compile a fixed scene into each application."""
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+import time
 from zipfile import ZipFile, ZIP_DEFLATED
 import plistlib
 
@@ -30,42 +32,33 @@ if not slug[0].isalpha():
     slug = "app"+slug
 identifier = "org.jalium.m16."+slug
 title = {"prism":"光谱透镜","postcard":"山海明信片","bay":"海湾"}.get(slug,"Jalium")
-wabt = Path(os.environ["WABT"]).resolve()
-runtime = wabt / "share/wabt/wasm2c"
-if not (runtime / "wasm-rt-impl.c").exists():
-    parser.error("WABT must point to a wasm2c toolchain with runtime sources")
 
 def run(*cmd):
     subprocess.run(list(map(str,cmd)),check=True,cwd=work)
 
 def compile_scene():
-    cmd = [ROOT/"jal","ui","build",args.project.resolve(),"--target","wasm32","-o","scene.wasm"]
+    run("node",ROOT/"tools/ui-render.mjs",target,work)
+    cmd=["node",ROOT/"tools/ui-scene.mjs",args.project.resolve(),"--target",target,"-o","scene.jsc"]
     if args.release:
         cmd.append("--release")
     run(*cmd)
-    run(wabt/"bin/wasm2c","scene.wasm","-n","scene","-o","scene.c")
-    if "w2c_env_sys(" in (work/"scene.h").read_text():
-        raise ValueError("Mobile scenes require UI event I/O. Std.System imports are unavailable.")
-    flags = ["-Os" if args.release else "-O0","-I.", "-I"+str(runtime),"-I"+str(wabt/"include"),
-             "-DWASM_RT_USE_MMAP=0","-DWASM_RT_MEMCHECK_BOUNDS_CHECK=1","-DWASM_RT_MAX_CALL_STACK_DEPTH=512",
-             "-DJALIUM_MOBILE","-fvisibility=hidden","-fPIC"]
+    flags = ["-Os" if args.release else "-O0","-I.","-DJALIUM_MOBILE","-fvisibility=hidden","-fPIC"]
     if android:
         ndk=Path(os.environ["ANDROID_NDK_HOME"])
         tools=next((ndk/"toolchains/llvm/prebuilt").glob("*/bin"))
         arch="aarch64" if target=="android-arm64" else "x86_64"
-        cc=[tools/(arch+"-linux-android26-clang")]
-        cxx=[tools/(arch+"-linux-android26-clang++")]
+        ext=".exe" if os.name=="nt" else ""
+        cc=[tools/("clang"+ext),"--target="+arch+"-linux-android26"]
+        cxx=[tools/("clang++"+ext),"--target="+arch+"-linux-android26"]
     else:
         sdk="iphonesimulator" if sim else "iphoneos"
         prefix=["xcrun","--sdk",sdk]
         flags+=["-target","arm64-apple-ios16.0"+("-simulator" if sim else "")]
         cc=prefix+["clang"]
-        # WABT 1.0.42 enables _Thread_local for C11, but leaves the same
-        # declarations non-TLS in Apple C++. Keep both sides ABI-compatible.
-        cxx=prefix+["clang++","-DWASM_RT_C11_AVAILABLE"]
-    sources=[work/"scene.c",runtime/"wasm-rt-impl.c",runtime/"wasm-rt-mem-impl.c",runtime/"wasm-rt-exceptions-impl.c"]
-    run(*cc,*flags,"-std=gnu11","-c",*sources)
-    args2=[*cxx,*flags,"-std=c++17",*[p.stem+".o" for p in sources]]
+        cxx=prefix+["clang++"]
+    run(*cc,*flags,"-c",MOBILE/"scene.S","-o","scene.o")
+    run(*cxx,*flags,"-std=c++17","-fno-lto","-c","ui-jal.cpp",ROOT/"ui/native/bindings.cpp")
+    args2=[*cxx,*flags,"-std=c++17","ui-jal.o","bindings.o","scene.o"]
     if android:
         run(*args2,MOBILE/"android.cpp","-shared","-static-libstdc++","-Wl,--no-undefined","-Wl,-z,max-page-size=16384",
             "-landroid","-lvulkan","-llog","-o","libjalium.so")
@@ -76,8 +69,6 @@ def compile_scene():
 def assets(folder,names):
     for name in names:
         shutil.copy(ROOT/"ui/shaders"/name,folder/name)
-    shutil.copy(MOBILE/"LICENSE-WABT.txt",folder)
-    (folder/"NOTICE.txt").write_text("Includes wasm2c runtime, Copyright 2018 WebAssembly Community Group participants. Apache License 2.0.\n")
 
 def ios():
     bundle=output/"Jalium.app"
@@ -107,6 +98,23 @@ def ios():
         else:
             print("Device app requires a matching provisioning profile and signing identity before installation.")
 
+def android_services():
+    project=args.project.resolve()
+    file=project/"ui-services.json" if project.is_dir() else project.with_suffix(".ui-services.json")
+    if not file.exists():
+        return ""
+    config=json.loads(file.read_text("utf8"))
+    permissions={"camera":"CAMERA","notifications":"POST_NOTIFICATIONS"}
+    if isinstance(config,dict) and isinstance(config.get("activeX"),str):
+        del config["activeX"]  # Only the linked Windows host can load a COM control.
+    if not isinstance(config,dict) or any(k not in permissions or type(v) is not bool for k,v in config.items()):
+        parser.error("ui-services.json accepts only camera and notifications booleans")
+    tags=['<uses-permission android:name="android.permission.'+v+'"/>' for k,v in permissions.items() if config.get(k)]
+    if config.get("camera"):
+        tags += ['<uses-feature android:name="android.hardware.'+feature+'" android:required="false"/>'
+                 for feature in ["camera","camera.autofocus","camera.any"]]
+    return "\n  ".join(tags)
+
 def apk():
     sdk=Path(os.environ["ANDROID_HOME"])
     tools=Path(os.getenv("JALIUM_BUILD_TOOLS",sdk/"build-tools/35.0.0"))
@@ -117,19 +125,21 @@ def apk():
     if not jar.is_file():
         parser.error("Missing SDK platform: "+str(jar))
     manifest=(MOBILE/"AndroidManifest.xml").read_text().replace("@APP_ID@",identifier).replace("@TITLE@",title)
-    (work/"AndroidManifest.xml").write_text(manifest)
+    (work/"AndroidManifest.xml").write_text(manifest.replace("@SERVICES@",android_services()), encoding="utf8")
     res=work/"assets"
     res.mkdir()
     assets(res,["materials.spv","bay.vert.spv","bay.frag.spv"])
-    run(tools/"aapt2","link","-I",jar,"--manifest","AndroidManifest.xml","-A",res,"-o","base.apk")
+    exe=".exe" if os.name=="nt" else ""
+    script=".bat" if os.name=="nt" else ""
+    run(tools/("aapt2"+exe),"link","-I",jar,"--manifest","AndroidManifest.xml","-A",res,"-o","base.apk")
     (work/"classes").mkdir()
-    run("javac","-encoding","UTF-8","--release","11","-classpath",jar,"-d","classes",MOBILE/"Main.java")
-    run(tools/"d8","--min-api","26","--lib",jar,"--output",".",*sorted((work/"classes").rglob("*.class")))
+    run("javac","-encoding","UTF-8","--release","11","-classpath",jar,"-d","classes",MOBILE/"Main.java",MOBILE/"Services.java",MOBILE/"SheetDocuments.java")
+    run(tools/("d8"+script),"--min-api","26","--lib",jar,"--output",".",*sorted((work/"classes").rglob("*.class")))
     abi="arm64-v8a" if target=="android-arm64" else "x86_64"
     with ZipFile(work/"base.apk","a",ZIP_DEFLATED) as z:
         z.write(work/"classes.dex","classes.dex")
         z.write(work/"libjalium.so",f"lib/{abi}/libjalium.so")
-    run(tools/"zipalign","-f","4","base.apk","aligned.apk")
+    run(tools/("zipalign"+exe),"-f","4","base.apk","aligned.apk")
     keystore=os.getenv("JALIUM_KEYSTORE")
     alias=os.getenv("JALIUM_KEY_ALIAS","jalium")
     if not keystore:
@@ -138,9 +148,9 @@ def apk():
         run("keytool","-genkeypair","-keyalg","RSA","-keysize","2048","-storepass:env","JALIUM_STORE_PASS",
             "-alias",alias,"-keystore",keystore,"-validity","365","-dname","CN=Jalium local test")
         print("Using an ephemeral development certificate. Use a stable keystore for upgrades.")
-    run(tools/"apksigner","sign","--v4-signing-enabled","false","--ks",keystore,"--ks-key-alias",alias,
+    run(tools/("apksigner"+script),"sign","--v4-signing-enabled","false","--ks",keystore,"--ks-key-alias",alias,
         "--ks-pass","env:JALIUM_STORE_PASS","--out",output/"Jalium.apk","aligned.apk")
-    run(tools/"apksigner","verify",output/"Jalium.apk")
+    run(tools/("apksigner"+script),"verify",output/"Jalium.apk")
 
 with tempfile.TemporaryDirectory(prefix="jalium-mobile-",dir=dest.parent) as tmp:
     work=Path(tmp)
@@ -150,7 +160,16 @@ with tempfile.TemporaryDirectory(prefix="jalium-mobile-",dir=dest.parent) as tmp
     (apk if android else ios)()
     (output/"SHA256SUMS").write_text("".join(hashlib.sha256(p.read_bytes()).hexdigest()+"  "+str(p.relative_to(output))+"\n"
                                       for p in sorted(output.rglob("*")) if p.is_file()))
-    if dest.exists():
-        raise FileExistsError(dest)
-    output.rename(dest)
+    # A newly verified APK may briefly be open without delete sharing on
+    # Windows. Preserve atomic publication and never replace a user's output.
+    for attempt in range(6):
+        if dest.exists():
+            raise FileExistsError(dest)
+        try:
+            output.rename(dest)
+            break
+        except PermissionError as error:
+            if getattr(error,"winerror",None) not in (5,32) or attempt==5:
+                raise
+            time.sleep(.05*2**attempt)
     print(target,identifier,dest)

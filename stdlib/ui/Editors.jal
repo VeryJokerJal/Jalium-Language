@@ -1,0 +1,268 @@
+module UI.Editors {
+    use Text;
+    use Memory;
+    use System;
+    use UI.Typography;
+    use UI.Reader;
+    use UI.Layout;
+    use UI.Syntax;
+    use UI.Widgets;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Controls;
+
+    // Editors which already track UTF-8 byte spans can keep a change
+    // journal. Its addresses are relative, so growing or relocating the
+    // arena preserves history. The client owns the validated source and
+    // applies all mutations through replaceBytes/restoreBytes until reset.
+    record Bytes(size,anchor,caret);
+    record ByteChange(size,anchor,caret,first,removed,inserted);
+    _byteHeader=0x3144454a;
+    // A boundary between ordinary ASCII bytes or immediately after a
+    // line ending resets UAX #29 state. Never start in the middle of CRLF.
+    _safeStart(src:[u8],at) noalloc [i=at] = {
+        i==0=>0;
+        a=src[i-1];
+        a==10=>i;
+        i<src.size and a<128 and src[i]<128 and (a!=13 or src[i]!=10)=>i;
+        next i-1;
+    }
+    alignByte(src:[u8],at)? noalloc = {
+        at>src.size=>fail System.invalid;
+        at==0 or at==src.size=>at;
+        end [i=_safeStart(src,at)]={i>=at=>i;next Text.nextBoundary(src,i)?;};
+        end;
+    }
+    previousByte(src:[u8],at)? noalloc = {
+        at>src.size=>fail System.invalid;
+        at==0=>0;
+        start [i=_safeStart(src,at-1)]={
+            end=Text.nextBoundary(src,i)?;
+            end>=at=>i;
+            next end;
+        };
+        start;
+    }
+    beginBytes(edit journal:[u8],src:[u8])? noalloc = {
+        journal.size<48=>fail System.exhausted;
+        !Text.validateUtf8(src)=>fail System.invalid;
+        journal[0:le32]->_byteHeader;
+        journal[4:le32]->src.size;
+        journal[8:le32]->16;
+        journal[12:le32]->16;
+        0;
+    }
+    _healthy(journal:[u8]) noalloc = journal.size>=48 and journal[0:le32]==_byteHeader and
+        journal[8:le32]>=16 and journal[8:le32]<=journal[12:le32] and journal[12:le32]<=journal.size;
+    canRestoreBytes(journal:[u8],back:bool) noalloc = _healthy(journal) and
+        (back and journal[8:le32]>=48 or !back and journal[12:le32]-journal[8:le32]>=32);
+    _splice(edit src:[u8],used,at,removed,insert:[u8])? noalloc = {
+        when removed!=insert.size {do Memory.move(edit src,at+insert.size,at+removed,used-at-removed)?;}
+        do Memory.copy(edit src[at..at+insert.size],insert)?;
+        used-removed+insert.size;
+    }
+    replaceBytes(edit journal:[u8],edit src:[u8],selection:Bytes,insert:[u8])? noalloc = {
+        used=selection.size;
+        !_healthy(journal) or used>src.size or journal[4:le32]!=used or !Text.validateUtf8(insert)=>fail System.invalid;
+        a=alignByte(src[0..used],selection.anchor)?;
+        c=alignByte(src[0..used],selection.caret)?;
+        first={a<c=>a;c;};
+        last={a<c=>c;a;};
+        removed=last-first;
+        insert.size>src.size-(used-removed)=>fail System.exhausted;
+        src[first..last]==insert=>ByteChange(used,last,last,first,0,0);
+        removed>journal.size-48 or insert.size>journal.size-48-removed=>fail System.exhausted;
+        span=32+removed+insert.size;
+        pos=journal[8:le32];
+        // Discard the redo tail, and only as many complete oldest records as necessary.
+        keep [j=16]={
+            pos-j<=journal.size-16-span=>j;
+            pos-j<32=>fail System.invalid;
+            width=journal[j:le32];
+            width<32 or width>pos-j or journal[j+width-4:le32]!=width=>fail System.invalid;
+            next j+width;
+        };
+        when keep!=16 {do Memory.move(edit journal,16,keep,pos-keep)?;}
+        slot=16+pos-keep;
+        journal[slot:le32]->span;
+        journal[slot+4:le32]->first;
+        journal[slot+8:le32]->removed;
+        journal[slot+12:le32]->insert.size;
+        journal[slot+16:le32]->a;
+        journal[slot+20:le32]->c;
+        data=slot+28;
+        do Memory.copy(edit journal[data..data+removed],src[first..last])?;
+        do Memory.copy(edit journal[data+removed..data+removed+insert.size],insert)?;
+        journal[slot+span-4:le32]->span;
+        n=_splice(edit src,used,first,removed,insert)?;
+        to=alignByte(src[0..n],first+insert.size)?;
+        journal[slot+24:le32]->to;
+        journal[4:le32]->n;
+        journal[8:le32]->slot+span;
+        journal[12:le32]->slot+span;
+        ByteChange(n,to,to,first,removed,insert.size);
+    }
+    restoreBytes(edit journal:[u8],edit src:[u8],back:bool)? noalloc = {
+        !canRestoreBytes(journal,back)=>fail System.missing;
+        used=journal[4:le32];pos=journal[8:le32];
+        width={back=>journal[pos-4:le32];journal[pos:le32];};
+        width<32 or back and width>pos-16 or !back and width>journal[12:le32]-pos=>fail System.invalid;
+        slot={back=>pos-width;pos;};
+        journal[slot:le32]!=width or journal[slot+width-4:le32]!=width=>fail System.invalid;
+        first=journal[slot+4:le32];old=journal[slot+8:le32];added=journal[slot+12:le32];
+        old>width-32 or added!=width-32-old=>fail System.invalid;
+        removed={back=>added;old;};
+        inserted={back=>old;added;};
+        used>src.size or first>used or removed>used-first or inserted>src.size-(used-removed)=>fail System.invalid;
+        data=slot+28;
+        check={back=>data+old;data;};
+        start={back=>data;data+old;};
+        src[first..first+removed]!=journal[check..check+removed] or !Text.validateUtf8(journal[start..start+inserted])=>fail System.invalid;
+        a={back=>journal[slot+16:le32];journal[slot+24:le32];};
+        c={back=>journal[slot+20:le32];journal[slot+24:le32];};
+        a>used-removed+inserted or c>used-removed+inserted=>fail System.invalid;
+        (first<used and (src[first]&192)==128) or
+            (first+removed<used and (src[first+removed]&192)==128)=>fail System.invalid;
+        n=_splice(edit src,used,first,removed,journal[start..start+inserted])?;
+        journal[4:le32]->n;
+        when back {journal[8:le32]->slot;}
+        when !back {journal[8:le32]->slot+width;}
+        ByteChange(n,a,c,first,removed,inserted);
+    }
+
+    record State(size,anchor,caret);
+    // Header: stride, oldest slot, logical position, length. Slots keep
+    // UTF-8 text plus two grapheme indices, never platform UTF-16 indices.
+    _slot(journal:[u8],pos)? noalloc = {
+        journal.size<16=>fail System.invalid;
+        step=journal[0:le32];
+        step<12=>fail System.invalid;
+        count=(journal.size-16)/step;
+        first=journal[4:le32];
+        n=journal[12:le32];
+        count<2 or first>=count or n>count or pos>=n or journal[8:le32]>=n=>fail System.invalid;
+        16+(first+pos)%count*step;
+    }
+    _write(edit journal:[u8],slot,src:[u8],anchor,caret)? noalloc = {
+        journal[slot:le32] -> src.size;
+        journal[slot+4:le32] -> anchor;
+        journal[slot+8:le32] -> caret;
+        Memory.copy(edit journal[slot+12..journal.size],src)?;
+    }
+    start(edit journal:[u8],capacity,src:[u8],anchor,caret)? noalloc = {
+        journal.size<40 or capacity>(journal.size-40)/2 or src.size>capacity=>fail System.exhausted;
+        count=Text.length(src)?;
+        anchor>count or caret>count=>fail System.invalid;
+        journal[0:le32] -> capacity+12;
+        journal[4:le32] -> 0;
+        journal[8:le32] -> 0;
+        journal[12:le32] -> 1;
+        _write(edit journal,16,src,anchor,caret)?;
+    }
+    canRestore(journal:[u8],back:bool) noalloc = {
+        journal.size<16=>false;
+        pos=journal[8:le32];
+        n=journal[12:le32];
+        pos<n and (back and pos!=0 or !back and n-pos>1);
+    }
+    restore(edit journal:[u8],edit text:[u8],back:bool)? noalloc = {
+        !canRestore(journal,back)=>fail System.missing;
+        pos=journal[8:le32];
+        to={back=>pos-1;pos+1;};
+        slot=_slot(journal,to)?;
+        n=journal[slot:le32];
+        n>journal[0:le32]-12=>fail System.invalid;
+        a=journal[slot+4:le32]; c=journal[slot+8:le32];
+        count=Text.length(journal[slot+12..slot+12+n])?;
+        a>count or c>count=>fail System.invalid;
+        do Memory.copy(edit text,journal[slot+12..slot+12+n])?;
+        journal[8:le32] -> to;
+        State(n,a,c);
+    }
+    // Selection-only changes preserve the redo chain. New edits truncate
+    // it, or evict just the oldest revision when the ring is full.
+    save(edit journal:[u8],src:[u8],anchor,caret)? noalloc = {
+        journal.size<16=>fail System.invalid;
+        pos=journal[8:le32];
+        slot=_slot(journal,pos)?;
+        step=journal[0:le32];
+        src.size>step-12=>fail System.exhausted;
+        clusters=Text.length(src)?;
+        anchor>clusters or caret>clusters=>fail System.invalid;
+        journal[slot:le32]==src.size and journal[slot+12..slot+12+src.size]==src=>{
+            journal[slot+4:le32] -> anchor;
+            journal[slot+8:le32] -> caret;
+            pos;
+        }
+        count=(journal.size-16)/step;
+        full=pos+1==count;
+        head={full=>(journal[4:le32]+1)%count;journal[4:le32];};
+        at={full=>pos;pos+1;};
+        do _write(edit journal,16+(head+at)%count*step,src,anchor,caret)?;
+        journal[4:le32] -> head;
+        journal[8:le32] -> at;
+        journal[12:le32] -> at+1;
+        at;
+    }
+    // An insertion can join the adjacent graphemes on either side.
+    // Snap a byte caret inside the resulting cluster to its trailing edge.
+    caretAt(src:[u8],offset)? noalloc [i=0,count=0] = {
+        offset>src.size=>fail System.invalid;
+        i>=offset=>count;
+        end=Text.nextBoundary(src,i)?;
+        next end,count+1;
+    }
+    replace(edit journal:[u8],edit text:[u8],st:State,insert:[u8])? noalloc = {
+        st.size>text.size or journal.size<16 or !Text.validateUtf8(insert)=>fail System.invalid;
+        pos=journal[8:le32];
+        slot=_slot(journal,pos)?;
+        cap=journal[0:le32]-12;
+        st.size>cap or journal[slot:le32]!=st.size or journal[slot+12..slot+12+st.size]!=text[0..st.size]=>fail System.invalid;
+        a=Typography.position(text[0..st.size],st.anchor)?;
+        c=Typography.position(text[0..st.size],st.caret)?;
+        first={a<c=>a;c;};
+        last={a<c=>c;a;};
+        rest=st.size-(last-first);
+        insert.size>cap-rest or insert.size>text.size-rest=>fail System.exhausted;
+        n=Typography.replace(edit text,st.size,Typography.Selection(st.anchor,st.caret),insert)?;
+        at=caretAt(text[0..n],first+insert.size)?;
+        journal[slot+4:le32] -> st.anchor;
+        journal[slot+8:le32] -> st.caret;
+        do save(edit journal,text[0..n],at,at)?;
+        State(n,at,at);
+    }
+    // Replace one committed IME line, retaining its original line ending.
+    commitLine(edit journal:[u8],edit text:[u8],size,starts:[u32],index,insert:[u8])? noalloc = {
+        size>text.size=>fail System.invalid;
+        span=Reader.line(starts,text[0..size],index)?;
+        first=Text.length(text[0..span.first])?;
+        last=first+Text.length(text[span.first..span.end])?;
+        replace(edit journal,edit text,State(size,first,last),insert)?;
+    }
+    // Use the source and styles of the full buffer for scrollable previews.
+    // IDs above base address the visible rows. The selected line uses a
+    // platform-backed text input so composition stays with the system IME.
+    codeView(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,night:bool,src:[u8],styles:[u8],starts:[u32],first,active,pt,name:[u8])? noalloc = {
+        !Layout.valid(b) or pt<8 or pt>64 or b.width<40 or first>starts.size or styles.size!=src.size=>fail System.invalid;
+        h=Layout.constrain(pt+18,32,82)?;
+        visible=Layout.constrain(starts.size-first,0,b.height/h)?;
+        n=Syntax.palette(edit scratch,night)?;
+        each j<visible {
+            i=first+j;
+            r=Reader.line(starts,src,i)?;
+            y=b.y+h*j;
+            cell=Layout.Box(b.x,y,b.width,h);
+            when i==active {
+                do Widgets.textBox(edit tree,edit frame,base+j,parent,0,cell,s,name,src[r.first..r.end])?;
+            }
+            when i!=active and r.first!=r.end {
+                len=r.end-r.first;
+                len>3996 or len>scratch.size-n=>fail System.exhausted;
+                do Memory.copy(edit scratch[n..n+len],styles[r.first..r.end])?;
+                row=Layout.Box(b.x+10,y,b.width-20,h);
+                do Syntax.label(edit tree,edit frame,base+j,parent,row,pt,s.text,src[r.first..r.end],scratch[0..n+len])?;
+            }
+        }
+        first+visible;
+    }
+}

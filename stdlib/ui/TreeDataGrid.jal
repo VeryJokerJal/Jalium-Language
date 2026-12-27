@@ -1,0 +1,45 @@
+module UI.TreeDataGrid {
+    use UI.DataGrid;
+    use UI.TreeView;
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Drawing;
+    use UI.Window;
+    use System;
+
+    // The tree and table share the same filtered sequence and model row.
+    // IDs [base,base+page] belong to the outline; the table starts after it.
+    expanded = 9;
+    update(tree:[u32],edit open:[u32],base,t:DataGrid.Table,parents:[u32],rows:[u32],kinds:[u32],v:DataGrid.View,e:Window.Event,focused,editing:bool)? noalloc = {
+        t.page==0 or t.page>510 or base==0 or base>65533-t.page or t.rows!=parents.size=>fail System.invalid;
+        id={e.kind==Window.keyDown=>focused;e.x;};
+        when id>=base and id<=base+t.page and (e.kind==Window.keyDown or e.kind==Window.action) {
+            cursor=TreeView.View(v.first,v.row,v.focus,0);
+            nextView=TreeView.update(tree,edit open,base,parents,rows,t.page,cursor,e,focused)?;
+            action={nextView.changed==2=>expanded;nextView.changed==1=>DataGrid.selectCell;0;};
+            true=>DataGrid.View(nextView.first,nextView.row,v.column,nextView.focus,action);
+        }
+        when e.kind==Window.scroll {
+            cursor=TreeView.View(v.first,v.row,0,0);
+            other=TreeView.update(tree,edit open,base,parents,rows,t.page,cursor,e,focused)?;
+            other.first!=v.first => DataGrid.View(other.first,v.row,v.column,0,0);
+        }
+        DataGrid.update(tree,base+t.page+2,t,rows,kinds,v,e,focused,editing)?;
+    }
+    draw(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,flags,b:Layout.Box,width,s:Widgets.Style,t:DataGrid.Table,cells:[u8],parents:[u32],open:[u32],rows:[u32],levels:[u32],names:[u8],items:[u32],kinds:[u32],weights:[u32],v:DataGrid.View,editing:bool,draft:[u8],title:[u8])? noalloc = {
+        t.page==0 or t.page>510 or base==0 or base>65533-t.page or width<72 or b.height/(t.page+1)<36 or t.rows!=parents.size=>fail System.invalid;
+        left=Layout.split(b,width,4,false)?;
+        right=Layout.split(b,width,4,true)?;
+        header=Layout.column(left,t.page+1,0,0)?;
+        body=Layout.Box(left.x,left.y+header.height,left.width,left.height-header.height);
+        cursor=TreeView.View(v.first,v.row,v.focus,0);
+        when (flags&Accessibility.hidden)==0 {
+            do Drawing.rounded(edit frame,header.x,header.y,header.width,header.height,8,s.track)?;
+            do Widgets.label(edit tree,edit frame,base+t.page+1,parent,Accessibility.label,Accessibility.centered|Accessibility.bold,header,14,s.secondary,title)?;
+        }
+        do TreeView.draw(edit tree,edit frame,edit scratch,base,parent,flags,body,s,parents,open,rows,levels,names,items,t.page,cursor,title)?;
+        DataGrid.draw(edit tree,edit frame,base+t.page+2,parent,flags,right,s,t,cells,rows,kinds,weights,v,0,editing,draft,title)?;
+    }
+}

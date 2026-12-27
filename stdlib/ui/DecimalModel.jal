@@ -1,0 +1,282 @@
+module UI.DecimalModel {
+    use UI.DecimalMath;
+    use UI.DecimalText;
+    use UI.NumberBox;
+    use UI.Motion;
+    use System;
+    use Memory;
+    use Text;
+    // Committed data, draft and pending change live separately. A listener
+    // can reject any proposal without having to restore the bound value.
+    values=8;
+    words=36;
+    required=2150;
+    outside=2151;
+    configuration=2152;
+    changing=1;
+    changed=2;
+    textChanged=4;
+    editingStarted=8;
+    editingCompleted=16;
+    committed=32;
+    cancelled=64;
+    validationFailed=128;
+    validationSucceeded=256;
+    spinStarted=512;
+    spinCompleted=1024;
+    minimumReached=2048;
+    maximumReached=4096;
+    bindingPending=8192;
+    vetoed=16384;
+    // Validation policies, update triggers and spin placement.
+    preserve=0;
+    correct=1;
+    reject=2;
+    manual=0;
+    onInput=1;
+    onEnter=2;
+    onBlur=4;
+    hidden=0;
+    inline=1;
+    compact=2;
+    split=3;
+    stack=4;
+    standalone=5;
+    wrap=1;
+    readOnly=2;
+    disabled=4;
+    nullable=8;
+    alignStep=16;
+    selectAll=32;
+    hoverWheel=64;
+    preferSource=128;
+    noMinimum=256;
+    noMaximum=512;
+    roundPlaces=1024;
+    record Options(validation,trigger,placement,flags,delay,period,wheelUnit,significant);
+    record Spin(direction,steps,kind);
+    decrease=1;
+    increase=2;
+    small=0;
+    large=1;
+    fine=2;
+    extreme=3;
+    idle() noalloc = Spin(0,0,0);
+    options(flags) noalloc = Options(preserve,6,inline,flags,Motion.holdDelay(),Motion.holdInterval(),40,34);
+    locked(o:Options) noalloc = (o.flags&(disabled|readOnly))!=0;
+    _valid(d:DecimalText.Spec,o:Options) noalloc = DecimalText.valid(d) and o.flags<=2047 and o.validation<=reject
+        and o.trigger<=7 and o.placement<=standalone and o.delay<=60000 and o.period>0 and o.period<=60000
+        and o.wheelUnit>=1 and o.wheelUnit<=10000 and o.significant>=1 and o.significant<=34;
+    _extent(d:DecimalText.Spec)? noalloc = {
+        limit=DecimalMath.limit();
+        (d.flags&DecimalText.integer)==0=>limit;
+        unit=DecimalMath.unit(d.precision)?;
+        limit-limit%unit;
+    }
+    _lower(lower:i128,d:DecimalText.Spec,o:Options)? noalloc = {
+        low={(o.flags&noMinimum)!=0=>i128(0)-_extent(d)?;lower;};
+        low<0 and (d.flags&DecimalText.nonnegative)!=0=>i128(0);
+        low;
+    }
+    _upper(upper:i128,d:DecimalText.Spec,o:Options)? noalloc = {(o.flags&noMaximum)!=0=>_extent(d)?;upper;}
+    _bound(n:i128,lo:i128,hi:i128) noalloc = {n<lo=>lo;n>hi=>hi;n;}
+    _fit(n:i128,lo:i128,hi:i128,step:i128,d:DecimalText.Spec,o:Options)? noalloc = {
+        rounded={(o.flags&roundPlaces)!=0=>DecimalMath.round(n,DecimalMath.unit(d.precision-d.places)?,d.rounding)?;n;};
+        a=DecimalMath.significant(rounded,o.significant,d.rounding)?;
+        base={(o.flags&noMinimum)!=0=>i128(0);lo;};
+        b={(o.flags&alignStep)!=0=>DecimalMath.align(a,base,step,d.rounding)?;a;};
+        (d.flags&DecimalText.integer)!=0 and b%DecimalMath.unit(d.precision)?!=0=>fail DecimalText.fractionDenied;
+        b<lo or b>hi=>{o.validation==correct=>_bound(b,lo,hi);fail outside;}
+        b;
+    }
+    _write(edit s:[u32],edit draft:[u8],value:i128,empty:bool,d:DecimalText.Spec)? noalloc = {
+        n={empty=>0;DecimalText.editable(edit draft,value,d)?;};
+        s[1]->n;s[4]->0;s[5]->0;
+        n;
+    }
+    _ready(m:[i128],s:[u32],draft:[u8],d:DecimalText.Spec,o:Options) noalloc =
+        m.size>=values and s.size>=words and s[0]==1 and s[1]<=draft.size and draft.size>=64 and m[1]<=m[2]
+        and m[3]>0 and m[4]>0 and m[5]>0 and _valid(d,o);
+    init(edit m:[i128],edit s:[u32],edit draft:[u8],d:DecimalText.Spec,o:Options,value:i128,low:i128,high:i128,step:i128,page:i128,detail:i128,empty:bool)? noalloc = {
+        m.size<values or s.size<words or draft.size<64=>fail System.exhausted;
+        !_valid(d,o)=>fail configuration;
+        lo=_lower(low,d,o)?;hi=_upper(high,d,o)?;
+        !DecimalMath.valid(lo) or !DecimalMath.valid(hi) or lo>hi
+            or !DecimalMath.valid(value) or !DecimalMath.valid(step) or !DecimalMath.valid(page) or !DecimalMath.valid(detail)
+            or step<=0 or page<=0 or detail<=0 or empty and (o.flags&nullable)==0=>fail configuration;
+        when (d.flags&DecimalText.integer)!=0 {
+            u=DecimalMath.unit(d.precision)?;
+            step%u!=0 or page%u!=0 or detail%u!=0 or (o.flags&noMinimum)==0 and lo%u!=0 or (o.flags&noMaximum)==0 and hi%u!=0=>fail configuration;
+        }
+        v=_fit(_bound(value,lo,hi),lo,hi,step,d,o)?;
+        each i<words {s[i]->0;}
+        m[0]->v;m[1]->lo;m[2]->hi;m[3]->step;m[4]->page;m[5]->detail;m[6]->v;m[7]->v;
+        isNull={empty=>1;0;};
+        s[0]->1;s[2]->isNull;
+        _write(edit s,edit draft,v,empty,d)?;
+    }
+    _limits(m:[i128],v:i128,empty:bool) noalloc = {
+        empty=>0;
+        low={v==m[1]=>minimumReached;0;};high={v==m[2]=>maximumReached;0;};
+        low|high;
+    }
+    _assign(edit m:[i128],edit s:[u32],v:i128,isNull) noalloc = {
+        // Even when both states are null, keep the internal stepping
+        // origin within the current bounds without publishing a value.
+        when isNull!=0 and s[2]!=0 {m[0]->v;true=>0;}
+        isNull==s[2] and m[0]==v=>0;
+        m[0]->v;s[2]->isNull;s[18]->s[18]+%1;
+        changed|_limits(m,v,isNull!=0);
+    }
+    setRange(edit m:[i128],edit s:[u32],edit draft:[u8],d:DecimalText.Spec,o:Options,lower:i128,upper:i128)? noalloc = {
+        !_ready(m,s,draft,d,o) or s[6]!=0=>fail configuration;
+        lo=_lower(lower,d,o)?;hi=_upper(upper,d,o)?;
+        lo>hi or !DecimalMath.valid(lo) or !DecimalMath.valid(hi)=>fail configuration;
+        when (d.flags&DecimalText.integer)!=0 {
+            u=DecimalMath.unit(d.precision)?;
+            (o.flags&noMinimum)==0 and lo%u!=0 or (o.flags&noMaximum)==0 and hi%u!=0=>fail configuration;
+        }
+        nextValue=_bound(m[0],lo,hi);nullValue=s[2];
+        m[1]->lo;m[2]->hi;
+        when s[9]!=0 {m[7]->_bound(m[7],lo,hi);}
+        events=_assign(edit m,edit s,nextValue,nullValue);
+        when s[4]==0 {do _write(edit s,edit draft,nextValue,nullValue!=0,d)?;}
+        events;
+    }
+    bind(edit m:[i128],edit s:[u32],edit draft:[u8],d:DecimalText.Spec,o:Options,value:i128,empty:bool,revision)? noalloc = {
+        !_ready(m,s,draft,d,o) or empty and (o.flags&nullable)==0=>fail configuration;
+        revision!=0 and s[21]!=0 and (revision==s[21] or revision-%s[21]>=0x80000000)=>0;
+        v={empty=>m[0];_fit(value,m[1],m[2],m[3],d,o)?;};
+        nil={empty=>1;0;};
+        s[21]->revision;
+        when s[4]!=0 or s[6]!=0 {
+            m[7]->v;s[9]->1;s[10]->nil;
+            true=>bindingPending;
+        }
+        s[9]->0;
+        events=_assign(edit m,edit s,v,nil);
+        do _write(edit s,edit draft,v,empty,d)?;
+        events;
+    }
+    restore(edit m:[i128],edit s:[u32],edit draft:[u8],d:DecimalText.Spec)? noalloc = {
+        m.size<values or s.size<words or s[0]!=1 or draft.size<64 or !DecimalText.valid(d)=>fail configuration;
+        v={s[9]!=0=>m[7];m[0];};nil={s[9]!=0=>s[10];s[2];};
+        events=_assign(edit m,edit s,v,nil);
+        s[9]->0;s[6]->0;s[11]->0;s[12]->0;s[14]->0;
+        do _write(edit s,edit draft,v,nil!=0,d)?;
+        events|cancelled;
+    }
+    // Only a real change produces changing. Repeated Enter still reports a
+    // commit but cannot create an endless two-way binding notification.
+    approve(edit m:[i128],edit s:[u32],edit draft:[u8],d:DecimalText.Spec,allow:bool)? noalloc = {
+        s.size<words or m.size<values or s[6]==0 or draft.size<64 or !DecimalText.valid(d)=>fail configuration;
+        events=s[6];nil=s[7];v=m[6];rewrite=s[8]!=0;
+        s[6]->0;
+        when !allow {
+            s[12]->0;s[14]->0;
+            true=>vetoed|(events&(textChanged|spinCompleted));
+        }
+        direction={v>m[0]=>increase;v<m[0]=>decrease;0;};
+        delta=_assign(edit m,edit s,v,nil);
+        when rewrite {
+            s[9]->0;
+            do _write(edit s,edit draft,v,nil!=0,d)?;
+        }
+        when delta!=0 and direction!=0 and rewrite {s[16]->direction;s[17]->180;}
+        events|delta;
+    }
+    _offer(edit m:[i128],edit s:[u32],edit draft:[u8],d:DecimalText.Spec,value:i128,nil,rewrite:bool,events)? noalloc = {
+        m[6]->value;s[7]->nil;
+        final={rewrite=>1;0;};s[8]->final;
+        delta=nil!=s[2] or nil==0 and value!=m[0];
+        extra={delta=>changing;0;};
+        s[6]->events|extra;
+        delta=>s[6];
+        approve(edit m,edit s,edit draft,d,true)?;
+    }
+    // Used by both standalone and transactional grid number editors.
+    _advance(v:i128,lo:i128,hi:i128,change:i128,spin:Spin,cycle:bool) noalloc = {
+        back=spin.direction==decrease;
+        spin.kind==extreme=>{back=>lo;hi;}
+        result:=v;
+        each i<spin.steps {
+            n={back=>result-change;result+change;};
+            nextValue={n<lo and cycle=>hi;n>hi and cycle=>lo;_bound(n,lo,hi);};
+            result->nextValue;
+        }
+        result;
+    }
+    _step(m:[i128],v:i128,spin:Spin,o:Options) noalloc = {
+        change={spin.kind==extreme=>i128(0);m[3+spin.kind];};
+        _advance(v,m[1],m[2],change,spin,(o.flags&wrap)!=0);
+    }
+    _error(edit m:[i128],edit s:[u32],edit draft:[u8],d:DecimalText.Spec,o:Options,reason,typing:bool)? noalloc = {
+        when typing and reason==DecimalText.incomplete {s[5]->0;true=>textChanged;}
+        when !typing and o.validation==correct {
+            result=restore(edit m,edit s,edit draft,d)?;
+            true=>result|validationFailed;
+        }
+        s[5]->reason;
+        changedText={typing and o.validation!=reject=>textChanged;0;};
+        changedText|validationFailed;
+    }
+    _save(edit s:[u32],edit draft:[u8],src:[u8])? noalloc = {
+        src.size>draft.size or src.size>4096=>fail System.exhausted;
+        do Memory.copy(edit draft,src)?;
+        s[1]->src.size;s[4]->1;
+        0;
+    }
+    _parse(m:[i128],edit stackData:[i128],edit code:[u8],src:[u8],d:DecimalText.Spec,o:Options,fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8])? noalloc = {
+        DecimalText._trimStart(src)==src.size=>{(o.flags&nullable)==0=>fail required;m[0];}
+        raw=DecimalText.parseFormatted(edit stackData,edit code,src,d,fmt,prefix,suffix,unit)?;
+        _fit(raw,m[1],m[2],m[3],d,o)?;
+    }
+    typed(edit m:[i128],edit s:[u32],edit draft:[u8],edit stackData:[i128],edit code:[u8],src:[u8],d:DecimalText.Spec,o:Options,fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8])? noalloc = {
+        !_ready(m,s,draft,d,o) or s[6]!=0 or stackData.size<128 or code.size<256=>fail configuration;
+        locked(o) or draft[0..s[1]]==src=>0;
+        when src.size>draft.size or src.size>4096 {
+            s[5]->DecimalText.tooLong;
+            true=>validationFailed;
+        }
+        !Text.validateUtf8(src)=>fail System.invalid;
+        value=_parse(m,edit stackData,edit code,src,d,o,fmt,prefix,suffix,unit) catch e=>DecimalMath.limit()+i128.cast(e);
+        when value>DecimalMath.limit() {
+            err=u32.cast(value-DecimalMath.limit());
+            pending=err==DecimalText.incomplete or err==required and src.size==0;
+            when o.validation!=reject or pending {do _save(edit s,edit draft,src)?;}
+            reason={pending=>DecimalText.incomplete;err;};
+            true=>_error(edit m,edit s,edit draft,d,o,reason,true)?;
+        }
+        do _save(edit s,edit draft,src)?;
+        s[5]->0;
+        events=textChanged|validationSucceeded;
+        (o.trigger&onInput)==0=>events;
+        nil={DecimalText._trimStart(src)==src.size=>1;0;};
+        _offer(edit m,edit s,edit draft,d,value,nil,false,events)?;
+    }
+    commit(edit m:[i128],edit s:[u32],edit draft:[u8],edit stackData:[i128],edit code:[u8],d:DecimalText.Spec,o:Options,fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8],spin:Spin)? noalloc = {
+        !_ready(m,s,draft,d,o) or s[6]!=0 or stackData.size<128 or code.size<256 or spin.direction>increase
+            or spin.kind>extreme or spin.steps>256 or spin.direction!=0 and spin.steps==0=>fail configuration;
+        locked(o)=>0;
+        fromSource=s[9]!=0 and (o.flags&preferSource)!=0;
+        isEmpty={fromSource=>s[10]!=0;s[4]==0=>s[2]!=0;DecimalText._trimStart(draft[0..s[1]])==s[1];};
+        value={fromSource=>m[7];s[4]==0 or spin.kind==extreme=>m[0];
+            _parse(m,edit stackData,edit code,draft[0..s[1]],d,o,fmt,prefix,suffix,unit) catch e=>DecimalMath.limit()+i128.cast(e);};
+        when value>DecimalMath.limit() {
+            reason=u32.cast(value-DecimalMath.limit());
+            when spin.direction==0 or o.validation!=correct {
+                true=>_error(edit m,edit s,edit draft,d,o,reason,false)?;
+            }
+        }
+        v={value>DecimalMath.limit()=>m[0];value;};
+        nil={isEmpty and spin.direction==0=>1;0;};
+        nextValue={spin.direction==0=>v;_step(m,v,spin,o);};
+        rounded={(o.flags&roundPlaces)!=0=>DecimalMath.round(nextValue,DecimalMath.unit(d.precision-d.places)?,d.rounding) catch e=>DecimalMath.limit()+i128.cast(e);nextValue;};
+        rounded>DecimalMath.limit()=>_error(edit m,edit s,edit draft,d,o,DecimalMath.overflow,false)?;
+        result=DecimalMath.significant(rounded,o.significant,d.rounding) catch err=>DecimalMath.limit()+i128.cast(err);
+        result>DecimalMath.limit()=>_error(edit m,edit s,edit draft,d,o,DecimalMath.overflow,false)?;
+        final=_bound(result,m[1],m[2]);
+        s[5]->0;
+        _offer(edit m,edit s,edit draft,d,final,nil,true,committed|validationSucceeded)?;
+    }
+}

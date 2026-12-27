@@ -5,6 +5,7 @@ link("write",L,I,P,L)
 link("fsync",I,I)
 link("rename",I,P,P)
 link("lseek",L,I,L,I)
+link("ftruncate",I,I,L)
 link("__getdirentries64",L,I,P,L,P)
 link("close",I,I)
 link("read",L,I,P,L)
@@ -50,6 +51,12 @@ const service=createSystem(()=>app.exports.memory.buffer,{
       checked(+$.rename(bytes,dest))
     },
     seek(fd,n){checked(+$.lseek(fd,n,0))},
+    info(fd){
+      const position=checked(+$.lseek(fd,0,1))
+      try { return {position,length:checked(+$.lseek(fd,0,2))} }
+      finally { checked(+$.lseek(fd,position,0)) }
+    },
+    setLength(fd,n){checked(+$.ftruncate(fd,n))},
     flush(fd){checked(+$.fsync(fd))},
     entries(fd,n){
       const pos=alloc(8)

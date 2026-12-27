@@ -2,6 +2,7 @@ module UI.Plots {
     use UI.Layout;
     use UI.Drawing;
     use UI.Animation;
+    use UI.Motion;
     use System;
 
     line=1;
@@ -11,7 +12,7 @@ module UI.Plots {
     area=5;
     _min(a,b) noalloc = {a<b=>a;b;}
     _max(a,b) noalloc = {a>b=>a;b;}
-    _box(b:Layout.Box) noalloc = b.width>=32 and b.width<=4096 and b.height>=32 and b.height<=4096;
+    _box(b:Layout.Box) noalloc = b.x<=65535 and b.y<=65535 and b.width<=65536-b.x and b.height<=65536-b.y and b.width>=32 and b.width<=4096 and b.height>=32 and b.height<=4096;
     _valid(data:[u32],limit) noalloc = {
         limit==0 or limit>65535 or data.size==0 or data.size>512 => false;
         each n in data {n>limit=>false;}
@@ -23,6 +24,106 @@ module UI.Plots {
         each i<cols+1 {do Drawing.rect(edit dst,b.x+(b.width-1)*i/cols,b.y,1,b.height,color)?;}
         0;
     }
+    // A three-pixel antialiased stroke from (x,y) to (x+dx,endY).
+    // The next segment owns the last column. A nonzero baseline adds a fade.
+    segment(edit dst:[u8],b:Layout.Box,x,y,dx,endY,ink,baseline)? noalloc = {
+        b.height==0 or b.y>65535 or b.height>65536-b.y => fail System.invalid;
+        last=b.y+b.height-1;
+        dx==0 or dx>4096 or x>65536-dx or ink>>24!=255 => fail System.invalid;
+        y<b.y or y>last or endY<b.y or endY>last => fail System.invalid;
+        baseline!=0 and (baseline<b.y or baseline>last) => fail System.invalid;
+        Drawing.command(edit dst,10,x,y,dx,endY,ink,b.y|last<<16,baseline)?;
+    }
+    // Preserve 1/256 DIP heights through scaling. Retain segment() for
+    // callers needing the previous column rasterisation and arbitrary clips.
+    trace(edit dst:[u8],x,y256,dx,end256,ink,baseline)? noalloc = {
+        dx==0 or dx>4096 or x>65536-dx or ink>>24!=255=>fail System.invalid;
+        y256>0xffffff or end256>0xffffff or _max(y256,end256)-_min(y256,end256)>1048576=>fail System.invalid;
+        baseline>65535 or (baseline!=0 and baseline*256<_max(y256,end256))=>fail System.invalid;
+        Drawing.command(edit dst,13,x,y256>>8,dx,end256>>8,ink,(y256&255)|((end256&255)<<8),baseline)?;
+    }
+    // Monotone cubic handles keep smoothed lines inside their samples,
+    // even with uneven slopes or adjacent turning points.
+    _handle(left,at,right) noalloc = {
+        left<at and at<right=>at+_min(at-left,right-at)/3;
+        left>at and at>right=>at-_min(left-at,at-right)/3;
+        at;
+    }
+    _mix(a,b,t,n) noalloc = (a*(n-t)+b*t+n/2)/n;
+    _cubic(a,b,c,d,t,n) noalloc = {
+        // De Casteljau interpolation at the actual X coordinate, including
+        // the remainder columns. Work relative to the local minimum to fit
+        // (height - 12) * 256 * (width - 12) in u32.
+        origin=_min(a,d);
+        p=_mix(a-origin,b-origin,t,n);
+        q=_mix(b-origin,c-origin,t,n);
+        r=_mix(c-origin,d-origin,t,n);
+        origin+_mix(_mix(p,q,t,n),_mix(q,r,t,n),t,n);
+    }
+    _span(edit dst:[u8],b:Layout.Box,values:[u32],limit,i,left,dx,p,q,ink,fill,smooth:bool,first)? noalloc = {
+        !smooth or dx<3=>trace(edit dst,left,p,dx,q,ink,fill)?;
+        h=(b.height-12)*256;base=(b.y+b.height-6)*256;
+        a={i==0=>(2*p+q)/3;_handle(base-Motion._scaled(first,i-1,values[i-1],limit,h),p,q);};
+        z={i+2==values.size=>(2*q+p)/3;_handle(base-Motion._scaled(first,i+2,values[i+2],limit,h),q,p);};
+        p==q and a==p and z==p=>trace(edit dst,left,p,dx,q,ink,fill)?;
+        rise=(_max(p,q)-_min(p,q))/256;
+        n=_min(dx,_min(32,_max(6,_max(dx/8,rise/4))));
+        each j<n {
+            x=dx*j/n;
+            end=dx*(j+1)/n;
+            y=_cubic(p,a,z,q,x,dx);
+            nextY=_cubic(p,a,z,q,end,dx);
+            do trace(edit dst,left+x,y,end-x,nextY,ink,fill)?;
+        }
+        0;
+    }
+    curve(edit dst:[u8],b:Layout.Box,kind,values:[u32],limit,selected,ink,paper,smooth:bool,square:bool)? noalloc = {
+        !_box(b) or b.x>65535-b.width or b.y>65535-b.height or !_valid(values,limit) or values.size<2 or values.size>b.width-11 or ink>>24!=255 => fail System.invalid;
+        kind!=line and kind!=sparkline and kind!=area=>fail System.invalid;
+        w=b.width-12;h=b.height-12;
+        base=b.y+6+h;
+        fill={kind==area=>base;0;};
+        n=values.size-1;
+        key=Motion._chart(kind);
+        progress=Motion.plot(edit dst,key,0,1000000)?;
+        first=Motion._samples(edit dst,key,values,false)?;
+        // The selection halo extends past the samples. Include it in the
+        // sweep so dropping the clip cannot flash the last half-circle.
+        when progress!=1000000 {
+            pad={selected<=n and kind!=sparkline=>7;0;};
+            x=b.x-_min(pad,b.x);y=b.y-_min(pad,b.y);
+            width=_min(65536-x,b.x-x+b.width+pad);
+            height=_min(65536-y,b.y-y+b.height+pad);
+            do Drawing.clip(edit dst,x,y,_max(1,(width*progress+500000)/1000000),height)?;
+        }
+        each i<n {
+            left=w*i/n;
+            dx=w*(i+1)/n-left;
+            p=base*256-Motion._scaled(first,i,values[i],limit,h*256);
+            q=base*256-Motion._scaled(first,i+1,values[i+1],limit,h*256);
+            do _span(edit dst,b,values,limit,i,b.x+6+left,dx,p,q,ink,fill,smooth,first)?;
+        }
+        when kind!=sparkline {
+            each i,v in values {
+                px=b.x+6+w*i/n;
+                y256=base*256-Motion._scaled(first,i,v,limit,h*256);
+                py=y256/256;
+                when y256%256!=0 {do Drawing.pushOffset(edit dst,0.0,f32.cast(y256%256)/256.0)?;}
+                r={i==selected=>6;4;};
+                when i==selected and px>=12 and py>=12 {
+                    do Drawing.rounded(edit dst,px-12,py-12,24,24,12,(ink&0xffffff)|0x34000000)?;
+                }
+                corner={square=>2;r;};
+                inner={square=>1;r-2;};
+                do Drawing.rounded(edit dst,px-r,py-r,2*r,2*r,corner,ink)?;
+                do Drawing.rounded(edit dst,px-r+2,py-r+2,2*r-4,2*r-4,inner,paper)?;
+                when i==selected and smooth {do Drawing.rounded(edit dst,px-2,py-2,4,4,2,ink)?;}
+                when y256%256!=0 {do Drawing.restore(edit dst)?;}
+            }
+        }
+        when progress!=1000000 {do Drawing.restore(edit dst)?;}
+        values.size;
+    }
     // Data points and hit tests use identical rounding at the plot edges.
     nearest(b:Layout.Box,count,x)? noalloc = {
         !_box(b) or count<2 or count>512 => fail System.invalid;
@@ -30,82 +131,143 @@ module UI.Plots {
         p=Layout.constrain(x,b.x+6,b.x+6+w)?-b.x-6;
         (p*(count-1)+w/2)/w;
     }
+    // Keep the stationary edge anchored. Only the interval along the
+    // animated axis is fractional (thousandths of a logical pixel).
+    _bar(edit dst:[u8],start,length,cross,thickness,vertical:bool,corner,ink)? noalloc = {
+        length==0=>0;
+        origin=start/1000;
+        extent=(length+999)/1000;
+        r=_min(corner,(_min(thickness,extent)+1)/2);
+        depth=Drawing._span(edit dst,origin,start,length,vertical)?;
+        when vertical {do Drawing.rounded(edit dst,cross,origin,thickness,extent,r,ink)?;}
+        when !vertical {do Drawing.rounded(edit dst,origin,cross,extent,thickness,r,ink)?;}
+        Drawing._endSpan(edit dst,depth)?;
+    }
+    _dot(edit dst:[u8],x,y,radius,ink)? noalloc = {
+        left=x-radius;top=y-radius;
+        d=(2*radius+999)/1000;
+        dx=Drawing._span(edit dst,left/1000,left,2*radius,false)?;
+        dy=Drawing._span(edit dst,top/1000,top,2*radius,true)?;
+        do Drawing.rounded(edit dst,left/1000,top/1000,d,d,(d+1)/2,ink)?;
+        Drawing._endSpan(edit dst,dx+dy)?;
+    }
     series(edit dst:[u8],b:Layout.Box,kind,values:[u32],limit,selected,color,inner)? noalloc = {
         !_box(b) or !_valid(values,limit) or values.size<2 or kind<1 or kind>5 => fail System.invalid;
         n=values.size;
         n>b.width/2 => fail System.invalid;
+        kind!=bars and kind!=scatter and color>>24==255=>curve(edit dst,b,kind,values,limit,selected,color,inner,false,false)?;
+        key=Motion._chart(kind);
+        first=Motion._samples(edit dst,key,values,kind==bars)?;
+        progress={kind==bars=>1000000;Motion.plot(edit dst,key,0,1000000)?;};
+        reveal=kind!=scatter and progress!=1000000;
+        when reveal {do Drawing.clip(edit dst,b.x,b.y,_max(1,(b.width*progress+500000)/1000000),b.height)?;}
         x=b.x+6;
         base=b.y+b.height-6;
         w=b.width-12;
         h=b.height-12;
         each i<n {
             px=x+w*i/(n-1);
-            py=base-h*values[i]/limit;
-            when kind==bars and py!=base {
+            height=Motion._scaled(first,i,values[i],limit,h*1000);
+            py=base-height/1000;
+            when kind==bars {
                 left=b.x+b.width*i/n;
                 cell=b.x+b.width*(i+1)/n-left;
                 bar=_max(1,cell*2/3);
                 ink={i==selected=>inner;color;};
-                do Drawing.rounded(edit dst,left+(cell-bar)/2,py,bar,base-py,_min(5,_min(bar,base-py)/2),ink)?;
+                do _bar(edit dst,base*1000-height,height,left+(cell-bar)/2,bar,true,5,ink)?;
             }
             when i>0 and kind!=bars and kind!=scatter {
                 ox=x+w*(i-1)/(n-1);
-                oy=base-h*values[i-1]/limit;
+                oy=base-Motion._scaled(first,i-1,values[i-1],limit,h*1000)/1000;
                 when kind==area and px>ox {
                     each j<px-ox {
                         top=(oy*(px-ox-j)+py*j)/(px-ox);
-                        when top<base {do Drawing.gradient(edit dst,ox+j,top,1,base-top,(color&0xffffff)|0x44000000,color&0xffffff)?;}
+                        when top<base {do Drawing.gradient(edit dst,ox+j,top,1,base-top,(color&0xffffff)|((color>>24)*68/255<<24),color&0xffffff)?;}
                     }
                 }
-                do Drawing.line(edit dst,ox-1,oy-1,px-1,py-1,3,color)?;
+                from=base*64-Motion._scaled(first,i-1,values[i-1],limit,h*64);
+                to=base*64-Motion._scaled(first,i,values[i],limit,h*64);
+                do Drawing.stroke64(edit dst,ox*64,from,px*64,to,3,color)?;
             }
         }
         when kind!=sparkline and kind!=bars {
             each i<n {
                 px=x+w*i/(n-1);
-                py=base-h*values[i]/limit;
-                r={i==selected=>6;4;};
-                do Drawing.rounded(edit dst,px-r,py-r,2*r,2*r,r,color)?;
-                when kind!=scatter {do Drawing.rounded(edit dst,px-r+2,py-r+2,2*r-4,2*r-4,r-2,inner)?;}
+                py=base*1000-Motion._scaled(first,i,values[i],limit,h*1000);
+                size={i==selected=>6;4;};
+                r={kind==scatter=>_max(1000,size*progress/1000);size*1000;};
+                dot={kind==scatter=>Animation.color(color&0xffffff,color,progress/1000)?;color;};
+                do _dot(edit dst,px*1000,py,r,dot)?;
+                when kind!=scatter {do _dot(edit dst,px*1000,py,r-2000,inner)?;}
             }
         }
+        when reveal {do Drawing.restore(edit dst)?;}
         n;
     }
     heatmap(edit dst:[u8],b:Layout.Box,values:[u32],cols,limit,cold,hot)? noalloc = {
         !_box(b) or !_valid(values,limit) or cols==0 or values.size%cols!=0 => fail System.invalid;
         rows=values.size/cols;
         b.width<cols*6 or b.height<rows*6 => fail System.invalid;
+        first=Motion._samples(edit dst,Motion._chart(6),values,true)?;
         each i,v in values {
             c=Layout.grid(b,cols,rows,i,3)?;
-            ink=Animation.color(cold,hot,v*1000/limit)?;
+            value=Motion._scaled(first,i,v,limit,1000);
+            ink=Animation.color(cold,hot,value)?;
             do Drawing.rounded(edit dst,c.x,c.y,c.width,c.height,_min(5,_min(c.width,c.height)/2),ink)?;
         }
         values.size;
     }
+    _quote(edit dst:[u8],key,value,floor,limit,height)? noalloc = {
+        v=Motion.plot(edit dst,key,floor<<16,value<<16)?;
+        clipped=_min(limit<<16,_max(floor<<16,v));
+        Motion._scale(clipped-(floor<<16),limit-floor,height);
+    }
     // OHLC tuples. For a doji the one-pixel body remains visible.
-    candles(edit dst:[u8],b:Layout.Box,data:[u32],limit,up,down)? noalloc = {
-        !_box(b) or !_valid(data,limit) or data.size%4!=0 or b.width<data.size => fail System.invalid;
+    candleRange(edit dst:[u8],b:Layout.Box,data:[u32],floor,limit,up,down)? noalloc = {
+        floor>=limit or !_box(b) or !_valid(data,limit) or data.size%4!=0 or b.width<data.size=>fail System.invalid;
         count=data.size/4;
         each i<count {
-            o=data[i*4]; high=data[i*4+1]; low=data[i*4+2]; c=data[i*4+3];
-            high<_max(o,c) or low>_min(o,c) => fail System.invalid;
+            o=data[i*4];high=data[i*4+1];low=data[i*4+2];c=data[i*4+3];
+            low<floor or high<_max(o,c) or low>_min(o,c)=>fail System.invalid;
+        }
+        key=Motion._chart(7);
+        h=(b.height-1)*1000;
+        y=b.y*1000+h;
+        each i<count {
+            j=i*4;
+            o=_quote(edit dst,key+j,data[j],floor,limit,h)?;
+            c=_quote(edit dst,key+j+3,data[j+3],floor,limit,h)?;
+            high=_max(_max(o,c),_quote(edit dst,key+j+1,data[j+1],floor,limit,h)?);
+            low=_min(_min(o,c),_quote(edit dst,key+j+2,data[j+2],floor,limit,h)?);
             cell=Layout.row(b,count,i,0)?;
-            y=b.y+b.height-1;
-            h=b.height-1;
             ink={o>c=>down;up;};
-            do Drawing.rect(edit dst,cell.x+cell.width/2,y-h*high/limit,1,h*high/limit-h*low/limit+1,ink)?;
-            do Drawing.rect(edit dst,cell.x+cell.width/4,y-h*_max(o,c)/limit,cell.width/2,h*_max(o,c)/limit-h*_min(o,c)/limit+1,ink)?;
+            body=_max(2,cell.width/2);
+            top=_max(o,c);
+            do _bar(edit dst,y-high,high-low+1000,cell.x+cell.width/2,1,true,0,ink)?;
+            do _bar(edit dst,y-top,top-_min(o,c)+1000,cell.x+(cell.width-body)/2,body,true,2,ink)?;
         }
         count;
     }
+    candles(edit dst:[u8],b:Layout.Box,data:[u32],limit,up,down)? noalloc =
+        candleRange(edit dst,b,data,0,limit,up,down)?;
     gantt(edit dst:[u8],b:Layout.Box,pairs:[u32],limit,color,accent)? noalloc = {
         !_box(b) or !_valid(pairs,limit) or pairs.size%2!=0 or b.height<pairs.size*3 => fail System.invalid;
+        each i<pairs.size/2 {pairs[i*2]>pairs[i*2+1]=>fail System.invalid;}
+        key=Motion._chart(8);
+        span=b.width*1000;
         each i<pairs.size/2 {
-            start=pairs[i*2]; end=pairs[i*2+1];
-            start>end => fail System.invalid;
+            // On entry both edges start at the task's own start date.
+            // Later edits retarget the two displayed edges independently.
+            start=pairs[i*2]<<16;
+            end=pairs[i*2+1]<<16;
+            a=Motion.plot(edit dst,key+i*2,start,start)?;
+            z=Motion.plot(edit dst,key+i*2+1,start,end)?;
+            left=_min(span-1000,Motion._scale(_min(a,limit<<16),limit,span));
+            right=_max(left+1000,Motion._scale(_min(z,limit<<16),limit,span));
             ink={i%2==0=>color;accent;};
             c=Layout.column(b,pairs.size/2,i,2)?;
-            do Drawing.rounded(edit dst,c.x+c.width*start/limit,c.y+c.height/4,_max(1,c.width*(end-start)/limit),c.height/2,2,ink)?;
+            h=c.height/2;
+            do _bar(edit dst,c.x*1000+left,right-left,c.y+(c.height-h)/2,h,false,5,ink)?;
         }
         pairs.size/2;
     }
@@ -116,16 +278,42 @@ module UI.Plots {
         sum==0 => fail System.invalid;
         sum;
     }
+    // Allocate the leftover whole percentage points to the largest
+    // fractional remainders. Ties go to the earlier slice.
+    percent(data:[u32],index)? noalloc = {
+        sum=_total(data)?;
+        index>=data.size=>fail System.invalid;
+        target=data[index]*100%sum;
+        used:=0;ahead:=0;
+        each i,v in data {
+            used -> used+v*100/sum;
+            rem=v*100%sum;
+            when rem>target or (rem==target and i<index) {ahead -> ahead+1;}
+        }
+        whole=data[index]*100/sum;
+        ahead<100-used=>whole+1;
+        whole;
+    }
     treeMap(edit dst:[u8],b:Layout.Box,data:[u32],colors:[u32])? noalloc = {
         sum=_total(data)?;
         !_box(b) or colors.size<data.size => fail System.invalid;
-        x:=b.x; y:=b.y; w:=b.width; h:=b.height; remaining:=sum;
+        key=Motion._chart(9);
+        first=Motion._samples(edit dst,key,data,false)?;
+        progress=Motion.plot(edit dst,key,0,1000)?;
+        remaining:=i64(0);
         each i,v in data {
+            displayed=Motion.displayed(first,i,v<<16,65535<<16);
+            remaining -> remaining+i64.cast(displayed);
+        }
+        x:=b.x; y:=b.y; w:=b.width; h:=b.height;
+        each i,value in data {
+            v=i64.cast(Motion.displayed(first,i,value<<16,65535<<16));
             when v>0 {
                 wide=w>=h;
-                width={wide=>w*v/remaining;w;};
-                height={wide=>h;h*v/remaining;};
-                when width>2 and height>2 {do Drawing.rect(edit dst,x+1,y+1,width-2,height-2,colors[i])?;}
+                width={wide=>u32.cast(i64.cast(w)*v/remaining);w;};
+                height={wide=>h;u32.cast(i64.cast(h)*v/remaining);};
+                ink=Animation.color(colors[i]&0xffffff,colors[i],progress)?;
+                when width>2 and height>2 {do Drawing.rect(edit dst,x+1,y+1,width-2,height-2,ink)?;}
                 when wide {x -> x+width;w -> w-width;}
                 when !wide {y -> y+height;h -> h-height;}
                 remaining -> remaining-v;
@@ -133,54 +321,121 @@ module UI.Plots {
         }
         sum;
     }
-    // Approximate atan2 clockwise from 12 o'clock. A full turn is 4000.
+    // Clockwise from 12 o'clock, in thousandths of a quadrant. Match the
+    // renderer's atan polynomial (maximum error below 0.012 units).
     _angle(x,y,r) noalloc = {
         dx=_max(x,r)-_min(x,r);
         dy=_max(y,r)-_min(y,r);
-        t=_min(dx,dy)*1000/_max(1,_max(dx,dy));
-        phi=t*(500000+174*(1000-t))/1000000;
-        a={dx>dy=>1000-phi;phi;};
-        x>=r and y<=r => a;
-        x>=r => 2000-a;
-        y>r => 2000+a;
-        4000-a;
+        t=f32.cast(_min(dx,dy))/f32.cast(_max(1,_max(dx,dy)));
+        q=t*t;
+        phi=t*(f32.cast(636.535874)+q*(q*(f32.cast(114.762712)+q*(q*13.277836-54.277507))-210.298916));
+        a={dx>dy=>f32.cast(1000.0)-phi;phi;};
+        x>=r and y<=r=>u32.cast(a);
+        x>=r=>u32.cast(f32.cast(2000.0)-a);
+        y>r=>u32.cast(f32.cast(2000.0)+a);
+        _min(3999,u32.cast(f32.cast(4000.0)-a));
     }
-    // Coalesce same-colour runs. Bound raster resolution independently of DPI.
+    _slice(data:[u32],target) noalloc = {
+        acc:=0;
+        each i,v in data {
+            acc -> acc+v;
+            target<acc=>i;
+        }
+        data.size-1;
+    }
+    // Hit-testing shares the same center, angular scale and quantization
+    // as ring(). A point in the hole or outside the disc has no slice.
+    hitRing(b:Layout.Box,data:[u32],hole,x,y)? noalloc = {
+        sum=_total(data)?;
+        !_box(b) or hole>95=>fail System.invalid;
+        side=_min(b.width,b.height);
+        x0=b.x+(b.width-side)/2;y0=b.y+(b.height-side)/2;
+        x<x0 or x-x0>=side or y<y0 or y-y0>=side=>0xffffffff;
+        px=(x-x0)*2+1;py=(y-y0)*2+1;
+        dx=_max(px,side)-_min(px,side);dy=_max(py,side)-_min(py,side);
+        d=dx*dx+dy*dy;
+        inner=f32.cast(side*hole)*0.01;
+        d>=side*side or f32.cast(d)<inner*inner=>0xffffffff;
+        _slice(data,_angle(px,py,side)*sum/4000);
+    }
+    // One command per nonempty sector. Round cumulative boundaries up so
+    // hitRing's integer partition selects the same slice at every boundary.
     ring(edit dst:[u8],b:Layout.Box,data:[u32],colors:[u32],hole)? noalloc = {
         sum=_total(data)?;
-        !_box(b) or colors.size<data.size or hole>95 => fail System.invalid;
+        !_box(b) or colors.size<data.size or hole>95=>fail System.invalid;
         side=_min(b.width,b.height);
-        r=_min(110,side/2);
-        x0=b.x+(b.width-side)/2;
-        y0=b.y+(b.height-side)/2;
-        inner=r*hole/100;
-        each y<r*2 {
-            start:=0;
-            last:=0;
-            each x<r*2+1 {
-                dx=_max(x,r)-_min(x,r);
-                dy=_max(y,r)-_min(y,r);
-                d=dx*dx+dy*dy;
-                ink:=0;
-                when d<r*r and d>=inner*inner {
-                    target=_angle(x,y,r)*sum/4000;
-                    acc:=0;
-                    each i,v in data {
-                        when target>=acc and target<acc+v {ink -> colors[i];}
-                        acc -> acc+v;
-                    }
-                }
-                when ink!=last {
-                    when last!=0 {
-                        left=start*side/(2*r);
-                        top=y*side/(2*r);
-                        do Drawing.rect(edit dst,x0+left,y0+top,x*side/(2*r)-left,(y+1)*side/(2*r)-top,last)?;
-                    }
-                    start -> x;
-                    last -> ink;
-                }
+        x0=b.x+(b.width-side)/2;y0=b.y+(b.height-side)/2;
+        joined:=true;
+        each i,v in data {when v!=0 and colors[i]>>24!=255 {joined -> false;}}
+        key=Motion._chart(10);
+        sweep=Motion.plot(edit dst,key,0,1000000)?;
+        first:=0;
+        cumulative:=0;
+        each i,v in data {
+            cumulative -> cumulative+v;
+            target=(cumulative*4000+sum-1)/sum;
+            angle=Motion.plot(edit dst,key+1+i,target,target)?;
+            after=_max(first,(angle*sweep+500000)/1000000);
+            when after>first {
+                do Drawing.sector(edit dst,x0,y0,side,side,first,after,hole,colors[i],joined)?;
             }
+            first -> after;
         }
         sum;
+    }
+
+    // Clockwise polar coordinates in 1/64 DIP, with 4000 units per turn.
+    // Sine is biased by 1000 to keep the calculation unsigned.
+    _sine(angle) noalloc = {
+        a=angle%2000;
+        k=a*(2000-a);
+        value=4000*k/(5000000-k);
+        angle%4000>=2000=>1000-value;
+        1000+value;
+    }
+    record Polar(x,y);
+    polar64(cx,cy,radius,angle)? noalloc = {
+        radius>131072 or cx>65535 or cy>65535 or radius>cx*64 or radius>cy*64=>fail System.invalid;
+        x=cx*64-radius+(_sine(angle)*radius+500)/1000;
+        y=cy*64+radius-(_sine(angle%4000+1000)*radius+500)/1000;
+        Polar(x,y);
+    }
+    // Draw the full grid only on the first series. Call again for each
+    // additional series with gridInk=0 and a separate colour.
+    radar(edit dst:[u8],b:Layout.Box,values:[u32],limit,levels,selected,ink,gridInk)? noalloc = {
+        !_box(b) or !_valid(values,limit) or values.size<3 or values.size>64 or levels==0 or levels>10=>fail System.invalid;
+        cx=b.x+b.width/2;cy=b.y+b.height/2;r=_min(b.width,b.height)/2-8;
+        first=Motion._samples(edit dst,Motion._chart(11),values,true)?;
+        each i<values.size {
+            z=(i+1)%values.size;
+            a=4000*i/values.size;c=4000*z/values.size;
+            when gridInk>>24!=0 {
+                tip=polar64(cx,cy,r*64,a)?;
+                do Drawing.stroke64(edit dst,cx*64,cy*64,tip.x,tip.y,1,gridInk)?;
+                each level in 1..levels+1 {
+                    step=r*level*64/levels;
+                    p=polar64(cx,cy,step,a)?;q=polar64(cx,cy,step,c)?;
+                    do Drawing.stroke64(edit dst,p.x,p.y,q.x,q.y,1,gridInk)?;
+                }
+            }
+            left=Motion._scaled(first,i,values[i],limit,r*64);
+            right=Motion._scaled(first,z,values[z],limit,r*64);
+            p=polar64(cx,cy,left,a)?;q=polar64(cx,cy,right,c)?;
+            do Drawing.stroke64(edit dst,p.x,p.y,q.x,q.y,2,ink)?;
+            size={i==selected=>6;3;};
+            do _dot(edit dst,p.x*1000/64,p.y*1000/64,size*1000,ink)?;
+        }
+        values.size;
+    }
+    horizontalBars(edit dst:[u8],b:Layout.Box,values:[u32],limit,selected,color,accent)? noalloc = {
+        !_box(b) or !_valid(values,limit) or values.size>b.height/2=>fail System.invalid;
+        first=Motion._samples(edit dst,Motion._chart(12),values,true)?;
+        each i,v in values {
+            row=b.height*i/values.size;step=b.height*(i+1)/values.size-row;
+            h=_max(1,step*2/3);w=Motion._scaled(first,i,v,limit,b.width*1000);
+            ink={selected==i=>accent;color;};
+            do _bar(edit dst,b.x*1000,w,b.y+row+(step-h)/2,h,false,5,ink)?;
+        }
+        values.size;
     }
 }

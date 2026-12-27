@@ -1,0 +1,247 @@
+module UI.SwipeItems {
+    use UI.SwipeAction;
+    use UI.Layout;
+    use UI.RichText;
+    use UI.Window;
+    use UI.Motion;
+    use UI.Theme;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Animation;
+    use UI.Components;
+    use UI.Accessibility;
+    use UI.Controls;
+    use System;
+
+    // The caller owns the table. Each entry describes one action. Slot order
+    // starts at the physical outside edge on both horizontal and vertical lanes.
+    stride=10;
+    hidden=1;
+    unavailable=2;
+    primary=4;
+    allowFull=8;
+    confirm=16;
+    deferred=32;
+    collapse=0;
+    stay=1;
+    remove=2;
+    custom=3;
+    record Action(id,direction,command,parameter,options,after);
+    record Size(width,height,minWidth,maxWidth,minHeight,maxHeight,margin);
+    record Face(fill,ink,hover,pressed,disabled,outline,radius,pad,pt,font,align,layout,icon);
+    textOnly=0;
+    iconOnly=1;
+    beside=2;
+    above=3;
+    template=4;
+    start=0;
+    middle=1;
+    end=2;
+
+    size(width,height) noalloc = Size(width,height,24,16384,24,16384,0);
+    face(s:Widgets.Style) noalloc = Face(s.accent,s.onAccent,0,0,s.track,0,8,3,14,0,middle,textOnly,0);
+    put(edit items:[u32],index,a:Action,z:Size)? noalloc = {
+        index>=items.size/stride or items.size%stride!=0 or a.id<1 or a.id>65535 or a.direction<1 or a.direction>4
+            or a.options>63 or a.after>custom or z.margin>1024 or z.minWidth<24 or z.minHeight<24
+            or z.maxWidth>16384 or z.maxHeight>16384 or z.maxHeight<z.minHeight or z.maxWidth<z.minWidth=>fail System.invalid;
+        each k<items.size/stride {k!=index and items[k*stride]==a.id=>fail System.invalid;}
+        w=Layout.constrain(z.width,z.minWidth,z.maxWidth)?;
+        h=Layout.constrain(z.height,z.minHeight,z.maxHeight)?;
+        w+2*z.margin>16384 or h+2*z.margin>16384=>fail System.invalid;
+        p=index*stride;
+        items[p]->a.id;items[p+1]->a.direction;items[p+2]->a.command;items[p+3]->a.parameter;
+        items[p+4]->a.options;items[p+5]->a.after;items[p+6]->w;items[p+7]->h;items[p+8]->z.margin;
+        extent={a.direction<=2=>w;h;};
+        items[p+9]->extent+2*z.margin;
+        index;
+    }
+    lookup(items:[u32],id) noalloc = {
+        id==0=>SwipeAction.none;
+        each i<items.size/stride {items[i*stride]==id=>i;}
+        SwipeAction.none;
+    }
+    get(items:[u32],index)? noalloc = {
+        index>=items.size/stride=>fail System.invalid;
+        p=index*stride;
+        items[p]==0=>fail System.missing;
+        Action(items[p],items[p+1],items[p+2],items[p+3],items[p+4],items[p+5]);
+    }
+    canInvoke(items:[u32],id,dir,fast:bool) noalloc = {
+        index=lookup(items,id);
+        index==SwipeAction.none=>false;
+        p=index*stride;options=items[p+4];
+        items[p+1]==dir and (options&(hidden|unavailable))==0 and (!fast or (options&(primary|allowFull))==(primary|allowFull));
+    }
+    _visible(items:[u32],p,d) noalloc = items[p]!=0 and items[p+1]==d and (items[p+4]&hidden)==0;
+    configure(edit lanes:[u32],items:[u32],d,mode,threshold)? noalloc = {
+        items.size%stride!=0=>fail System.invalid;
+        total:=0;mainId:=0;count:=0;
+        each i<items.size/stride {
+            p=i*stride;
+            when _visible(items,p,d) {
+                extent=items[p+9];
+                extent<24 or extent>16384-total=>fail System.invalid;
+                total->total+extent;
+                when (items[p+4]&primary)!=0 {
+                    count->count+1;
+                    when canInvoke(items,items[p],d,true) {mainId->items[p];}
+                }
+            }
+        }
+        count>1=>fail System.invalid;
+        do SwipeAction.lane(edit lanes,d,total,mode,mainId,threshold)?;
+        total;
+    }
+    _edge(at,mode,n,limit) noalloc = {
+        n>=limit=>at*n/limit;
+        mode==SwipeAction.drawer=>at*n/limit*n/limit;
+        mode==SwipeAction.stretch=>at*n/limit;
+        delta={mode==SwipeAction.drag=>limit-n;mode==SwipeAction.parallax=>(limit-n)/2;0;};
+        at<delta=>0;
+        Motion._min(n,at-delta);
+    }
+    _none() noalloc = Layout.Box(0,0,0,0);
+    // Public geometry for custom templates, hit testing and animation.
+    _slot(items:[u32],index,s:[u32],lanes:[u32],b:Layout.Box,rtl:bool,mode,fullSize:bool)? noalloc = {
+        s.size<16 or lanes.size<16 or index>=items.size/stride or !Layout.valid(b) or s[1]>4 or mode>SwipeAction.parallax=>fail System.invalid;
+        p=index*stride;dir=s[1];
+        dir==0 or s[2]==0 or !_visible(items,p,dir)=>_none();
+        d=SwipeAction._physical(dir,rtl);
+        at=(dir-1)*4;limit=lanes[at];length=SwipeAction._length(b,d);
+        s[2]>length or length>16384 or limit<24 or limit>length=>fail System.invalid;
+        n={fullSize and s[2]<limit and mode!=SwipeAction.drawer and mode!=SwipeAction.stretch=>limit;s[2];};
+        before:=0;mainAt:=SwipeAction.none;
+        each j<items.size/stride {
+            q=j*stride;
+            when _visible(items,q,dir) {
+                when j<index {before->before+items[q+9];}
+                when items[q]==lanes[at+2] {mainAt->j;}
+            }
+        }
+        before>limit or items[p+9]>limit-before=>fail System.invalid;
+        reveal=n>limit and lanes[at+1]==SwipeAction.full and mainAt!=SwipeAction.none;
+        reach=lanes[at+3];
+        reveal and reach<=limit=>fail System.invalid;
+        amount={reveal=>Motion._min(1000,(n-limit)*1000/(reach-limit));0;};
+        targetA={index<=mainAt=>0;n;};targetB={index<mainAt=>0;n;};
+        a=Animation.mix(_edge(before,mode,n,limit),targetA,amount)?;
+        z=Animation.mix(_edge(before+items[p+9],mode,n,limit),targetB,amount)?;
+        gap=items[p+8];cross={d<=2=>b.height;b.width;};
+        z<=a or z-a<=gap*2 or cross<=gap*2=>_none();
+        width=z-a-gap*2;
+        side={d<=2=>items[p+7];items[p+6];};
+        height=Motion._min(cross-gap*2,side);off=(cross-height)/2;
+        d==SwipeAction.left=>Layout.Box(b.x+b.width-z+gap,b.y+off,width,height);
+        d==SwipeAction.right=>Layout.Box(b.x+a+gap,b.y+off,width,height);
+        d==SwipeAction.up=>Layout.Box(b.x+off,b.y+b.height-z+gap,height,width);
+        Layout.Box(b.x+off,b.y+a+gap,height,width);
+    }
+    slot(items:[u32],index,s:[u32],lanes:[u32],b:Layout.Box,rtl:bool,mode)? noalloc =
+        _slot(items,index,s,lanes,b,rtl,mode,false)?;
+    // Fixed, dragged and parallax items retain their complete layout until
+    // they clear the clip. Custom templates can reuse this same pair.
+    source(items:[u32],index,s:[u32],lanes:[u32],b:Layout.Box,rtl:bool,mode)? noalloc =
+        _slot(items,index,s,lanes,b,rtl,mode,true)?;
+    actionLayer(s:[u32],lanes:[u32],visible:Layout.Box,rtl:bool,mode)? noalloc = {
+        s.size<16 or lanes.size<16 or s[1]<1 or s[1]>4 or mode>SwipeAction.parallax=>fail System.invalid;
+        limit=lanes[(s[1]-1)*4];
+        limit>16384=>fail System.invalid;
+        remain=limit-Motion._min(limit,s[2]);
+        delta={mode==SwipeAction.drag=>remain;mode==SwipeAction.parallax=>remain/2;0;};
+        d=SwipeAction._physical(s[1],rtl);
+        dx={d==SwipeAction.left=>delta;d==SwipeAction.right=>0-%delta;0;};
+        dy={d==SwipeAction.up=>delta;d==SwipeAction.down=>0-%delta;0;};
+        SwipeAction.Layer(visible.x,visible.y,visible.width,visible.height,dx,dy);
+    }
+    _align(space,width,alignment) noalloc = {alignment==start=>0;alignment==middle=>(space-width)/2;space-width;}
+    _glyph(b:Layout.Box,f:Face) noalloc = {
+        b.width<16 or b.height<16 or f.layout==textOnly or f.layout==template=>_none();
+        center=(b.width-16)/2;mid=(b.height-16)/2;
+        f.layout==above and b.height>=f.pt+22=>Layout.Box(b.x+center,b.y+(b.height-f.pt-20)/2,16,16);
+        f.layout==beside and b.width>=f.pt+24=>Layout.Box(b.x,b.y+mid,16,16);
+        Layout.Box(b.x+_align(b.width,16,f.align),b.y+mid,16,16);
+    }
+    _title(b:Layout.Box,f:Face,text:[u8])? noalloc = {
+        f.layout==iconOnly or f.layout==template or b.height<f.pt or b.width<f.pt=>_none();
+        v=f.layout==above;h=f.layout==beside;
+        v and b.height<f.pt+22 or h and b.width<f.pt+24=>_none();
+        dx={h=>20;0;};dy={v=>20;0;};
+        hgt=Motion._min(b.height-dy,f.pt+6);
+        weight={(f.font&Accessibility.bold)!=0=>RichText.bold;0;};
+        mono={(f.font&128)!=0=>RichText.code;0;};
+        maxWidth=b.width-dx;
+        width:=maxWidth;
+        when f.align==end and f.pt>=6 and f.pt<=256 {
+            line=RichText.measure(text,f.pt,weight|mono,maxWidth)?;
+            when line.end==text.size {size=Motion._min(maxWidth,line.width+2);width->size;}
+        }
+        Layout.Box(b.x+dx+_align(b.width-dx,width,f.align),b.y+dy+(b.height-dy-hgt)/2,width,hgt);
+    }
+    _paint(edit frame:[u8],id,textId,b:Layout.Box,f:Face,off:bool,button:bool,armed:bool,pixels:[u32],columns)? noalloc = {
+        v=Motion.sample(edit frame,id,b,off or !button,0,false)?;
+        token=Motion.project(edit frame,b,v)?;
+        hover={f.hover!=0=>f.hover;Animation.color(f.fill,f.ink,140)?;};
+        press={f.pressed!=0=>f.pressed;Animation.color(f.fill,f.ink,250)?;};
+        rest=Animation.color(f.fill,hover,v.hover)?;
+        // An action can supply its own pressed surface independently
+        // of the glow. Only replace the automatic full-face tint.
+        background={off=>f.disabled;armed=>press;v.fade!=0 and f.pressed==0=>Animation.color(rest,f.fill,v.fade)?;
+            Animation.color(rest,press,v.press)?;};
+        edge={f.outline==0=>background;f.outline;};
+        radius=Motion._min(f.radius,Motion._min(b.width,b.height)/2);
+        when radius==0 {
+            do Drawing.rect(edit frame,b.x,b.y,b.width,b.height,background)?;
+            when f.outline!=0 {do Drawing.outline(edit frame,b.x,b.y,b.width,b.height,0,1,edge)?;}
+        }
+        when radius!=0 {do Widgets._panel(edit frame,b,radius,edge,background)?;}
+        when !off and v.fade!=0 {
+            target={f.pressed!=0=>f.pressed;f.fill;};
+            light=Theme._fixedInkLight(background,f.ink,Theme._highlight(target)?)?;
+            do Controls._bloomInk(edit frame,b,v,radius,light,textId,background,f.ink)?;
+        }
+        inset=Motion._min(f.pad,Motion._min(b.width,b.height)/2);
+        area=Layout.inset(b,inset)?;
+        image=_glyph(area,f);
+        when image.width!=0 {
+            when pixels.size==0 {do Widgets.icon(edit frame,image,f.icon,f.ink)?;}
+            when pixels.size!=0 {do Components.bitmap(edit frame,image,columns,pixels)?;}
+        }
+        do Motion.finish(edit frame,token)?;
+        area;
+    }
+    // Button semantics live on the full slot. During a drag or settle the
+    // same painted area has no button node, even if it already looks open.
+    swipeCommand(edit tree:[u32],edit frame:[u8],textId,parent,flags,items:[u32],index,s:[u32],lanes:[u32],b:Layout.Box,rtl:bool,mode,f:Face,title:[u8],pixels:[u32],columns)? noalloc = {
+        r=slot(items,index,s,lanes,b,rtl,mode)?;
+        r.width<3 or r.height<3=>_none();
+        f.layout>template or f.align>end or f.pt==0 or f.pt>512 or (f.font&79)!=0 or title.size==0 or title.size>4096=>fail System.invalid;
+        a=get(items,index)?;
+        off=(a.options&unavailable)!=0 or (flags&Accessibility.disabled)!=0;
+        button=s[0]==SwipeAction.opened and r.width>=24 and r.height>=24;
+        unavailableFlag={off=>Accessibility.disabled;0;};
+        when button {
+            do Controls.add(edit tree,a.id,parent,Accessibility.button,flags|unavailableFlag|Accessibility.centered,r)?;
+        }
+        visible={button=>Controls.visibleBox(tree,a.id)?;parent==0=>r;Layout.intersect(Controls.visibleBox(tree,parent)?,r)?;};
+        visible.width==0 or visible.height==0 or (flags&Accessibility.hidden)!=0=>_none();
+        blocked=off or button and (Controls.flagsOf(tree,a.id)?&Accessibility.disabled)!=0;
+        z=actionLayer(s,lanes,visible,rtl,mode)?;
+        faceBox=source(items,index,s,lanes,b,rtl,mode)?;
+        do SwipeAction.beginSwipe(edit frame,z)?;
+        armed=s[0]==SwipeAction.armed and (a.options&primary)!=0;
+        area=_paint(edit frame,a.id,textId,faceBox,f,blocked,button,armed,pixels,columns)?;
+        do SwipeAction.endSwipe(edit frame)?;
+        when button {do Controls.emit(tree,edit frame,a.id,f.pt,f.ink," ",title)?;}
+        t=_title(area,f,title)?;
+        when t.width!=0 {
+            place={f.align==middle=>Accessibility.centered;0;};
+            when button {
+                do Controls.add(edit tree,textId,parent,Accessibility.label,place|f.font,t)?;
+                do Controls._movingLabel(tree,edit frame,textId,a.id,f.pt,f.ink,title)?;
+            }
+            when !button {do SwipeAction.swipeLabel(edit tree,edit frame,textId,parent,place|f.font,t,z,f.pt,f.ink,title)?;}
+        }
+        button=>area;
+        Layout.inset(r,Motion._min(f.pad,Motion._min(r.width,r.height)/2))?;
+    }
+}

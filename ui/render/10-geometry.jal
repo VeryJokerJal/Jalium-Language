@@ -1,0 +1,493 @@
+// Draw in packet order. Preserve the original (unclipped) gradient,
+// signed distance and glyph domains even when the clip moves.
+sameWords(a:[u32],i,b:[u32],j,n)={
+    each k<n { a[i+k]!=b[j+k]=>false; }
+    true;
+}
+emit(left:f32,top:f32,right:f32,bottom:f32,a,z,radius:f32,slot)={
+    state[11]->state[11]+1;
+    state[11]>16384=>false;
+    state[15]!=0=>true;
+    d=state[10]*4;
+    // Cover the AA fringe at fractional DPI without changing the SDF box
+    // or gradient domain. Other primitive kinds already include their pad.
+    sdf=(slot==0 and radius>0.0) or (slot&0x40000000)!=0;
+    segment=(slot&0x20000000)!=0;
+    ellipse=(slot&0xfe000000)==0x08000000;
+    // Bloom and polygon coverage already include the antialias fringe.
+    // A tight rectangular edge here would multiply its coverage twice.
+    glow=(slot&0xff000000)==0x04000000;
+    pad={(sdf or ellipse or glow) and state[27]==0=>f32.cast(1.0);segment=>f32.cast(0.5);f32.cast(0.0);};
+    ypad={(slot&0xf8000000)==0x18000000=>f32.cast(1.0);pad;};
+    l=hi(left-pad,clips[d]);t=hi(top-ypad,clips[d+1]);r=lo(right+pad,clips[d+2]);b=lo(bottom+ypad,clips[d+3]);
+    l>=r or t>=b=>true;
+    rad=lo(radius,lo(right-left,bottom-top)*0.5);
+    n=state[4]; at=n*18;
+    scratch[0]->bits(left);scratch[1]->bits(top);scratch[2]->bits(right);scratch[3]->bits(bottom);
+    scratch[4]->bits(l);scratch[5]->bits(t);scratch[6]->bits(r);scratch[7]->bits(b);
+    scratch[8]->bits(red(a));scratch[9]->bits(green(a));scratch[10]->bits(blue(a));scratch[11]->bits(alpha(a));
+    scratch[12]->bits(red(z));scratch[13]->bits(green(z));scratch[14]->bits(blue(z));scratch[15]->bits(alpha(z));
+    when (slot&0xff000000)==0x04000000 {
+        // A bloom is a single quad. Its second colour carries the exact
+        // local origin, DIP conversion and release intensity.
+        each i<4 {scratch[12+i]->bits(values[i]);}
+    }
+    scratch[16]->bits(rad);scratch[17]->slot;
+    // The lower 16 bits remain the geometric clip. Only the foreground
+    // follows the wave. Preserve alpha, holes, photos and other brushes.
+    brush=inkHead[state[10]];
+    tint={brush!=0 and !glow and a==z and (a&0xffffff)==(clipData[brush]&0xffffff)=>brush;0;};
+    mask=maskHead[state[10]]|(tint<<16);
+    when n>=state[7] or maskDirty[state[10]]!=0 or clipData[n]!=mask or !sameWords(quad,at,scratch,0,18) {
+        clipData[n]->mask;
+        when n<state[7] and state[14]==0 {do mark(getBox(boxes,4*n));}
+        visible=Box(u32.cast(l),u32.cast(t),ceilPos(r),ceilPos(b));
+        when state[14]==0 {do mark(visible);}
+        do putBox(edit boxes,4*n,visible);
+        copy scratch into quad[at];
+    }
+    do stageQuad(n,left,top,right,bottom,l,t,r,b,a,z,rad,slot);
+    state[4]->n+1;
+    true;
+}
+bloom(x,y,w,h,ink,fade,corner)={
+    width=w&65535;height=h&65535;
+    px=x>>16;py=y>>16;age=w>>16;clock=h>>16;
+    width==0 or height==0 or px>width or py>height or age>1100 or clock<age
+        or clock>2000 or fade>1000 or corner>min(width,height)/2=>false;
+    state[15]!=0 or ink>>24==0 or fade==0=>true;
+    l=x&65535;t=y&65535;
+    values[0]->sx(l+px);values[1]->sy(t+py);
+    values[2]->unit();values[3]->fl(fade)/1000.0;
+    state[30]->1;
+    emit(sx(l),sy(t),sx(l+width),sy(t+height),ink,ink,fl(corner)*unit(),0x04000000|age|(clock<<11));
+}
+// Op 22 may only immediately follow a validated bloom. Capture the same
+// transformed press point and the same radial clock as bloomPaint. Do
+// this for metadata frames too, even if the face itself is fully clipped.
+inkWave(p,x,y,w,h)={
+    id=word(p+4);key=word(p+8);band=word(p+28);
+    first=band>>16&255;last={band>>16==0=>104;band>>24;};
+    i1=band&255;i2=band>>8&255;
+    depth=state[10];at=state[28];row=state[32];
+    id>65535 or key>>24==0 or at>clipData.size-10 or row>inkWaves.size-10
+        or first>=i1 or i1>=i2 or i2>=last or last>104=>false;
+    l=x&65535;t=y&65535;u=unit();
+    px=sx(l+(x>>16));py=sy(t+(y>>16));
+    right=sx(l+(w&65535));bottom=sy(t+(h&65535));
+    dx=hi(px-sx(l),right-px)/u;
+    dy=hi(hi(py-sy(t),bottom-py)/u,(bottom-sy(t))/u-2.0);
+    age=lo(1.0,fl(w>>16)/540.0);
+    front=(f32.sqrt(dx*dx+dy*dy)+26.0)*age*(1.33-0.33*age);
+    scratch[0]->key;scratch[1]->bits(px);scratch[2]->bits(py);
+    // Normalize a narrower double crossover into the standard 104-unit
+    // gradient interval. Every consumer receives the same four stops.
+    span=last-first;
+    ratio=fl(span)/104.0;
+    radius=front-64.0+fl(last);
+    radius<=0.0=>false;
+    scratch[3]->bits(radius/ratio-40.0);scratch[4]->bits(u*ratio);
+    each i<4 {
+        color=word(p+12+4*i);
+        color>>24!=255=>false;
+        scratch[5+i]->color;
+    }
+    scratch[9]->((i1-first)*104+span/2)/span|((((i2-first)*104+span/2)/span)<<8);
+    when id!=0 {
+        inkWaves[row]->id;
+        copy scratch[1..10] into inkWaves[row+1];
+        state[32]->row+10;
+    }
+    when depth!=0 and state[15]==0 {
+        when !sameWords(clipData,at,scratch,0,10) {
+            maskDirty[depth]->1;
+            copy scratch[0..10] into clipData[at];
+        }
+        inkHead[depth]->at;state[28]->at+10;
+    }
+    true;
+}
+segment(x,y,w,end,ink,limits,base)={
+    low=limits&65535; high=limits>>16;
+    w==0 or w>4096 or x+w>65536 or y<low or y>high or end<low or end>high
+        or (base!=0 and (base<low or base>high)) or ink>>24!=255=>false;
+    spread=(max(y,end)-min(y,end))/w/2;
+    rgb=ink&0xffffff;
+    each j<w {
+        v=y*(w-j)+end*j;mid=v/w;f=(v%w)*256/w;
+        t={mid-low>spread=>mid-1-spread;low;};
+        b=min(mid+2+spread,high);
+        l=sx(x+j);r=sx(x+j+1);
+        base>mid and !emit(l,sy(mid),r,sy(base),rgb|0x44000000,0,0.0,0)=>false;
+        first=rgb|((255-f)<<24);last=rgb|(f<<24);
+        !emit(l,sy(t),r,sy(t+1),first,first,0.0,0)=>false;
+        b>t+1 and !emit(l,sy(t+1),r,sy(b),ink,ink,0.0,0)=>false;
+        f!=0 and b>t and !emit(l,sy(b),r,sy(b+1),last,last,0.0,0)=>false;
+    }
+    true;
+}
+// Snapshot fallback for backends without a distance shader. Work in device pixels so
+// fractional DPI never magnifies a cached coverage mask. Walk the long
+// axis in ascending order, coalescing whole runs of opaque inner pixels.
+roundSpan(steep:bool,i,from,to,ink,opacity)={
+    opacity==0 or from==to=>true;
+    color=(ink&0xffffff)|(opacity<<24);
+    steep=>emit(fl(from),fl(i),fl(to),fl(i+1),color,color,0.0,0);
+    emit(fl(i),fl(from),fl(i+1),fl(to),color,color,0.0,0);
+}
+capOpacity(distance2:f32,radius:f32,alpha8)={
+    outer=radius+0.5;
+    distance2>=outer*outer=>0;
+    inner=radius-0.5;
+    inner>=0.0 and distance2<=inner*inner=>alpha8;
+    // Only the one-pixel fringe needs a distance. Refine an upper
+    // estimate locally instead of importing a host math library.
+    distance2==0.0=>u32.cast(lo(1.0,outer)*fl(alpha8)+0.5);
+    d=(outer+distance2/outer)*0.5;
+    e=(d+distance2/d)*0.5;
+    f=(e+distance2/e)*0.5;
+    g=(f+distance2/f)*0.5;
+    u32.cast(hi(0.0,lo(1.0,outer-g))*fl(alpha8)+0.5);
+}
+capRows(steep:bool,x:f32,y:f32,toX:f32,toY:f32,radius:f32,ink)={
+    axis={steep=>1;0;};
+    bound=state[axis];cross=state[1-axis];
+    first=min(bound,edge(x-radius-0.5));
+    end=min(bound,ceilPos(toX+radius+0.5));
+    first>=end=>true;
+    dx=toX-x;dy=toY-y;
+    along={dx>0.0=>dy/dx;f32.cast(0.0);};
+    norm=dx*dx+dy*dy;
+    inv={norm>0.0=>f32.cast(1.0)/norm;f32.cast(0.0);};
+    reach=(radius+0.5)*1.415;
+    each i in first..end {
+        p=fl(i)+0.5-x;
+        center=y+lo(dx,hi(0.0,p))*along;
+        left=min(cross,edge(center-reach));
+        right=min(cross,ceilPos(center+reach));
+        when left<right {
+            start:=left;last:=0;
+            each j in left..right {
+                q=fl(j)+0.5-y;
+                t=lo(1.0,hi(0.0,(p*dx+q*dy)*inv));
+                a=p-t*dx;b=q-t*dy;
+                coverage=capOpacity(a*a+b*b,radius,ink>>24);
+                when coverage!=last {
+                    !roundSpan(steep,i,start,j,ink,last)=>false;
+                    start->j;last->coverage;
+                }
+            }
+            !roundSpan(steep,i,start,right,ink,last)=>false;
+        }
+    }
+    true;
+}
+strokeDevice(a:f32,b:f32,c:f32,d:f32,ink,radius:f32)={
+    // The frame retains the unclipped bounds. Slot bits select a segment
+    // and the sign of its slope. A half-pixel guard band includes both caps.
+    when state[27]==0 {
+        pad=radius+0.5;
+        kind={(a>c)!=(b>d)=>0x20000001;0x20000000;};
+        true=>emit(lo(a,c)-pad,lo(b,d)-pad,hi(a,c)+pad,hi(b,d)+pad,ink,ink,radius,kind);
+    }
+    absf(c-a)>=absf(d-b)=>{
+        a<=c=>capRows(false,a,b,c,d,radius,ink);
+        capRows(false,c,d,a,b,radius,ink);
+    }
+    b<=d=>capRows(true,b,a,d,c,radius,ink);
+    capRows(true,d,c,b,a,radius,ink);
+}
+// The legacy endpoints describe the first covered cell on the major
+// axis, and the start of a weight-wide strip on its minor axis. Retain
+// those anchors, but evaluate the distance in continuous device space.
+// Split very long diagonals into disjoint work regions. Every region
+// uses the original endpoints so translucent joins are never composited twice.
+strokeCoverage(x,y,u,v,ink,weight)={
+    dx=max(x,u)-min(x,u);dy=max(y,v)-min(y,v);
+    dx==0 or dy==0 or dx>4096 or dy>4096 or weight==0 or weight>512=>false;
+    state[15]!=0 or ink>>24==0=>true;
+    vertical=dy>dx;
+    wx={vertical=>fl(weight)*0.5;f32.cast(0.5);};
+    wy={vertical=>f32.cast(0.5);fl(weight)*0.5;};
+    left=tx(fl(min(x,u))+wx);right=tx(fl(max(x,u))+wx);
+    startY={x<u=>y;v;};endY={x<u=>v;y;};
+    p=ty(fl(startY)+wy);q=ty(fl(endY)+wy);
+    radius=unit()*fl(weight)*0.5;
+    state[27]!=0 or min(dx,dy)<=128=>strokeDevice(left,p,right,q,ink,radius);
+    at=state[10]*4;
+    l=clips[at];t=clips[at+1];r=clips[at+2];b=clips[at+3];
+    n=(min(dx,dy)+127)/128;
+    pad=(radius+1.0)*(f32.cast(1.0)+absf(q-p)/(right-left));
+    each i<n {
+        a={i==0=>l;hi(l,fl(ceilPos(left+(right-left)*fl(i)/fl(n))));};
+        z={i+1==n=>r;lo(r,fl(ceilPos(left+(right-left)*fl(i+1)/fl(n))));};
+        when z>a {
+            first=p+(q-p)*lo(1.0,hi(0.0,(a-left)/(right-left)));
+            last=p+(q-p)*lo(1.0,hi(0.0,(z-left)/(right-left)));
+            clips[at]->a;clips[at+1]->hi(t,lo(first,last)-pad);
+            clips[at+2]->z;clips[at+3]->lo(b,hi(first,last)+pad);
+            !strokeDevice(left,p,right,q,ink,radius)=>false;
+        }
+    }
+    clips[at]->l;clips[at+1]->t;clips[at+2]->r;clips[at+3]->b;
+    true;
+}
+roundStroke(x,y,u,v,ink,weight)={
+    max(x,u)-min(x,u)>128 or max(y,v)-min(y,v)>128 or weight==0 or weight>12=>false;
+    state[15]!=0 or ink>>24==0=>true;
+    radius=fl(weight)*unit()*0.5;
+    radius>48.0=>false;
+    strokeDevice(sx(x),sy(y),sx(u),sy(v),ink,radius);
+}
+fractionStroke(x,y,u,v,ink,style)={
+    weight=style&255;
+    a=(x<<6)|((style>>8)&63);b=(y<<6)|((style>>14)&63);
+    c=(u<<6)|((style>>20)&63);d=(v<<6)|(style>>26);
+    weight==0 or weight>12 or max(a,c)-min(a,c)>8192 or max(b,d)-min(b,d)>8192=>false;
+    state[15]!=0 or ink>>24==0=>true;
+    radius=fl(weight)*unit()*0.5;
+    radius>48.0=>false;
+    strokeDevice(tx(fl(a)/64.0),ty(fl(b)/64.0),tx(fl(c)/64.0),ty(fl(d)/64.0),ink,radius);
+}
+// Antialiased chart segments. The fade slopes between the two heights
+// without expanding into logical-pixel strips on a shader-capable backend.
+plotFill(left:f32,y:f32,right:f32,end:f32,base:f32,ink)={
+    top=lo(y,end);
+    top>=base or right<=left=>true;
+    color=(ink&0xffffff)|0x44000000;
+    y==end=>emit(left,top,right,base,color,0,0.0,0);
+    when state[27]==0 {
+        delta=lo(1.0,absf(end-y)/(base-top));
+        code={y>end=>0x10010000;0x10000000;};
+        true=>emit(left,top,right,base,color,color,0.0,code|u32.cast(delta*65535.0+0.5));
+    }
+    first=min(state[0],edge(left));limit=min(state[0],edge(right));
+    first>=limit=>true;
+    each i in first..limit {
+        t=lo(1.0,hi(0.0,(fl(i)+0.5-left)/(right-left)));
+        line=y+(end-y)*t;
+        line<base and !emit(fl(i),line,fl(i+1),base,color,0,0.0,0)=>false;
+    }
+    true;
+}
+plotTrace(x,y,w,end,ink,fractions,base)={
+    w==0 or w>4096 or x+w>65536 or fractions>65535 or ink>>24!=255=>false;
+    a=y*256+(fractions&255);b=end*256+(fractions>>8);
+    dy=max(a,b)-min(a,b);
+    dy>1048576 or (base!=0 and base*256<max(a,b))=>false;
+    state[15]!=0=>true;
+    left=sx(x);right=sx(x+w);
+    p=ty(fl(a)/256.0);q=ty(fl(b)/256.0);
+    base!=0 and !plotFill(left,p,right,q,sy(base),ink)=>false;
+    // Bound overdraw for long or steep lines. Shared endpoints are exact.
+    count=(max(w,(dy+255)>>8)+95)/96;
+    radius=unit()*1.5;
+    each i<count {
+        s=fl(i)/fl(count);t=fl(i+1)/fl(count);
+        !strokeDevice(left+(right-left)*s,p+(q-p)*s,left+(right-left)*t,p+(q-p)*t,ink,radius)=>false;
+    }
+    true;
+}
+// A filled flow band occupies one quad. The signed top and bottom gaps
+// are relative to its full height. Decode before clipping so a scissor
+// never restarts the easing function at the visible left edge.
+gapTag(a,b,height)={
+    ratio=((max(a,b)-min(a,b))*4095+height/2)/height;
+    a>=b=>ratio;
+    ratio|4096;
+}
+bandSlice(x,to,y,z,ink,opacity:f32)={
+    x>=to or y>=z or opacity<=0.0=>true;
+    a=u32.cast(fl(ink>>24)*lo(1.0,opacity)+0.5);
+    a==0=>true;
+    c=(ink&0xffffff)|(a<<24);
+    emit(fl(x),fl(y),fl(to),fl(z),c,c,0.0,0);
+}
+flowBand(x,from,w,to,ink,packed,last)={
+    // Bit 31 alone selects a signed, straight area from the trace to
+    // its baseline (last). Ordinary flow diagrams retain eased bands.
+    straight=packed==0x80000000;
+    count={straight=>1;(packed>>16)+1;};
+    first=packed&65535;
+    count>256 or w==0 or w>4096 or x+w>65536=>false;
+    !straight and (from+first>65536 or to+last>65536 or first==0 and last==0)=>false;
+    top={straight=>min(last,min(from,to));min(from,to);};
+    low={straight=>max(last,max(from,to));max(from+first,to+last);};
+    height=low-top;
+    height==0 or height>4096=>false;
+    state[15]!=0 or ink>>24==0=>true;
+    l=sx(x);r=sx(x+w);
+    from==to and (straight or first==last)=>emit(l,sy(top),r,sy(low),ink,ink,0.0,0);
+    when straight and state[27]==0 {
+        // Of the two endpoints and the baseline, only one can lie
+        // strictly inside [top,low]. Store that free ratio at 23 bits
+        // so a tall chart does not quantize its baseline to whole DIPs.
+        direction={from>to=>0x02000000;0;};
+        side={last==top=>0x01000000;last==low=>0x00800000;0;};
+        dist={side==0=>last-top;max(from,to)-min(from,to);};
+        ratio=min(0x007fffff,u32.cast(fl(dist)*8388607.0/fl(height)+0.5));
+        true=>emit(l,sy(top),r,sy(low),ink,ink,0.0,0x1c000000|direction|side|ratio);
+    }
+    when state[27]==0 {
+        a=gapTag(from,to,height);
+        b=gapTag(to+last,from+first,height);
+        true=>emit(l,sy(top),r,sy(low),ink,ink,0.0,0x18000000|a|(b<<13));
+    }
+    // GTK snapshot nodes have no custom fragment stage. Allocate at most
+    // 4000 slices across a diagram, covering both fractional ends.
+    start=min(state[0],edge(l));limit=min(state[0],edge(r));
+    start>=limit=>true;
+    step=((limit-start)*count+3999)/4000;
+    each i<(limit-start+step-1)/step {
+        p=start+i*step;q=min(limit,p+step);
+        u=lo(1.0,hi(0.0,((fl(p)+fl(q))*0.5-l)/(r-l)));
+        f={straight=>u;u*u*(f32.cast(3.0)-u*2.0);};
+        line=sy(from)+(sy(to)-sy(from))*f;
+        other={straight=>sy(last);line+heightOf(first)+(heightOf(last)-heightOf(first))*f;};
+        y=hi(0.0,lo(fl(state[1]),lo(line,other)));
+        z=hi(0.0,lo(fl(state[1]),hi(line,other)));
+        a=u32.cast(y);b=u32.cast(z);
+        when b==a {!bandSlice(p,q,a,a+1,ink,z-y)=>false;}
+        when b>a {
+            !bandSlice(p,q,a,a+1,ink,fl(a+1)-y)=>false;
+            !bandSlice(p,q,a+1,b,ink,1.0)=>false;
+            !bandSlice(p,q,b,b+1,ink,z-fl(b))=>false;
+        }
+    }
+    true;
+}
+// Return the scalar and the number of consumed bytes together. NUL,
+// overlong sequences, surrogates and truncated sequences are invalid.
+scalar(p,end)={
+    c=packet[p];
+    c<128=>{c==0=>0;(c<<3)|1;}
+    c<194 or c>244=>0;
+    n={c<224=>1;c<240=>2;3;};
+    end-p<=n=>0;
+    value:=c&(63>>n);
+    each i<n {
+        byte=packet[p+i+1];
+        (byte&192)!=128=>0;
+        value->(value<<6)|(byte&63);
+    }
+    (n==2 and value<2048) or (n==3 and value<65536) or
+        (value>=0xd800 and value<=0xdfff) or value>0x10ffff=>0;
+    (value<<3)|(n+1);
+}
+validText(p,end)={
+    p==end=>true;
+    c=scalar(p,end);
+    c==0=>false;
+    next p+(c&7),end;
+}
+glyph(c)={
+    each i in 1..256 {font[8*i:le32]==c=>i;}
+    1;
+}
+textRun(p,end,x,y,h,ink)[pos=p,pen=fl(x)]={
+    pos==end=>true;
+    c=scalar(pos,end);
+    c==0=>false;
+    slot=glyph(c>>3);u=fl(h)/26.0;
+    l=pen-u*3.0;
+    !emit(tx(l),sy(y),tx(l+u*32.0),ty(fl(y)+u*32.0),ink,ink,0.0,slot)=>false;
+    next pos+(c&7),pen+fl(font[slot*8+4:le32])*u/64.0;
+}
+// GTK snapshots receive clipped spans. Device paths carry the original
+// ellipse and both angles to the fragment or compute shader in one quad.
+sectorAngle(x:f32,y:f32)={
+    dx=hi(x,f32.cast(0.0)-x);dy=hi(y,f32.cast(0.0)-y);
+    t=lo(dx,dy)/hi(0.00000001,hi(dx,dy));
+    q=t*t;
+    phi=t*(f32.cast(636.535874)+q*(q*(f32.cast(114.762712)+q*(q*13.277836-54.277507))-210.298916));
+    a={dx>dy=>f32.cast(1000.0)-phi;phi;};
+    b={y>0.0=>f32.cast(2000.0)-a;a;};
+    x<0.0=>f32.cast(4000.0)-b;
+    b;
+}
+sectorSample(x:f32,y:f32,radius:f32,inner:f32,alpha8,first,after)={
+    norm=x*x+y*y;
+    d=norm*radius*radius;
+    outer=capOpacity(d,radius,alpha8);
+    outer==0=>0;
+    when first!=0 or after!=4000 {
+        angle=sectorAngle(x,y);
+        angle<fl(first) or angle>=fl(after)=>0;
+    }
+    inner<=0.0=>outer;
+    cut=capOpacity(d,inner,alpha8);
+    outer-min(outer,cut);
+}
+sector(x,y,w,h,ink,angles,kind)={
+    first=angles&4095;after=angles>>12;hole=kind&127;
+    w==0 or h==0 or w>4096 or h>4096 or x>65536-w or y>65536-h
+        or first>=after or after>4000 or hole>95 or kind>255 or (kind>=128 and ink>>24!=255)=>false;
+    state[15]!=0 or ink>>24==0=>true;
+    l=sx(x);t=sy(y);r=sx(x+w);b=sy(y+h);
+    radius=lo(r-l,b-t)*0.5;
+    when state[27]==0 {
+        slot=0x08000000|angles|((kind&128)<<17);
+        true=>emit(l,t,r,b,ink,ink,radius*fl(hole)*0.01,slot);
+    }
+    r-l==b-t and first==0 and after==4000 and hole==0=>emit(l,t,r,b,ink,ink,radius,0);
+    cols=min(256,max(1,ceilPos(r-l)));rows=min(256,max(1,ceilPos(b-t)));
+    dx=(r-l)/fl(cols);dy=(b-t)/fl(rows);
+    limit=lo(fl(cols),fl(rows))*0.5;
+    inner=limit*fl(hole)*0.01;
+    each row<rows {
+        py=fl(2*row+1)/fl(rows)-1.0;
+        start:=0;last:=0;
+        each col<cols+1 {
+            a={col==cols=>0;sectorSample(fl(2*col+1)/fl(cols)-1.0,py,limit,inner,ink>>24,first,after);};
+            when a!=last {
+                when last>0 {
+                    c=(ink&0xffffff)|(last<<24);
+                    !emit(l+fl(start)*dx,t+fl(row)*dy,l+fl(col)*dx,t+fl(row+1)*dy,c,c,0.0,0)=>false;
+                }
+                start->col;last->a;
+            }
+        }
+    }
+    true;
+}
+// Platforms that supply text with native labels still draw the track and
+// thumb in JAL. Paint them after all effects and clip to the control bounds.
+switches()={
+    each i<state[12] {
+        p=nodes[i];style=word(p+24);
+        when (style&0x40ff)==4 {
+            x=word(p+4);y=word(p+8);w=word(p+12);h=word(p+16);
+            each j<4 {transforms[4+j]->transforms[j];}
+            state[10]->1;
+            maskHead[1]->0;maskDirty[1]->0;
+            clips[4]->sx(x);clips[5]->sy(y);
+            clips[6]->lo(sx(x+w),clips[2]);clips[7]->lo(sy(y+h),clips[3]);
+            u=unit();l=sx(x+w)-46.0*u;mid=sy(y)+heightOf(h)*0.5;
+            on=(style&512)!=0;
+            alphaMask={(style&256)!=0=>0x8c000000;0xff000000;};
+            track={on=>0x145b60;0x687780;};
+            fill=alphaMask|track;
+            ink=alphaMask|0xffffff;
+            cx={on=>l+31.0*u;l+13.0*u;};
+            !emit(l,mid-13.0*u,l+44.0*u,mid+13.0*u,fill,fill,13.0*u,0)=>false;
+            !emit(cx-10.0*u,mid-10.0*u,cx+10.0*u,mid+10.0*u,ink,ink,10.0*u,0)=>false;
+            state[10]->0;
+        }
+    }
+    true;
+}
+control(at,links,style,n)={
+    count=state[12];end=state[16];
+    state[10]!=0 or count>=512 or end-at<40 or n==0 or n>4096=>0;
+    id=links&65535;parent=links>>16;role=style&255;size=style>>16;
+    len=word(at+36);p=at+40;
+    id==0 or role==0 or role>23 or size==0 or size>512 or len>4096 or end-p<n+len=>0;
+    found:=parent==0;
+    each i<count {
+        ids[i]==id=>0;
+        when ids[i]==parent {found->true;}
+    }
+    !found or !validText(p,p+n) or !validText(p+n,p+n+len)=>0;
+    ids[count]->id;nodes[count]->at;state[12]->count+1;
+    p+n+len;
+}

@@ -50,10 +50,11 @@ tcpSpan(op) = {
 // JIR 110 shares one dispatch entry. Track each family separately so
 // release linking can discard all unused services, including imports.
 socketUsed() = mem[23140:le32] & 1;
+heapUsed() = (mem[23140:le32] >> 3) & 1;
 systemUsed() = (mem[23140:le32] >> 1) & 1;
 noteHost(op) = {
     mem[8388:le32] -> 1;
-    bit = { op >= 8 and op <= 10 => 7; op < 16 => 1; 2; };
+    bit = { op >= 32 => 10; op >= 8 and op <= 10 => 7; op < 16 => 1; 2; };
     mem[23140:le32] -> mem[23140:le32] | bit;
     0;
 }
@@ -65,7 +66,7 @@ hostCall() = {
     do need('(');
     token() != 'N' => failType();
     op = numberValue();
-    op < 8 or op > 10 and op < 16 or op > 30 => failType();
+    op < 8 or op > 10 and op < 16 or op > 38 => failType();
     do advance();
     do need(',');
     do requireInt(expression());
@@ -77,7 +78,7 @@ hostCall() = {
     }
     when op >= 16 and op <= 17 or op == 23 or op == 24 or op == 26 or op >= 29 {
         do need(',');
-        mode = { op == 16 or op == 26 or op == 30 => 7; 6; };
+        mode = { op == 16 or op == 26 or op == 30 or op == 35 or op == 38 => 7; 6; };
         do tcpSpan(mode);
     }
     when op == 27 {

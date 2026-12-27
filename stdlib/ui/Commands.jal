@@ -1,0 +1,208 @@
+module UI.Commands {
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.Motion;
+    use UI.Theme;
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Accessibility;
+    use UI.Choices;
+    use UI.Components;
+    use UI.Window;
+    use UI.Input;
+    use UI.RichText;
+    use System;
+
+    // Application command IDs remain stable across a bar, flyout and
+    // keyboard shortcut. The library never follows a link on its own.
+    toggle = 1;
+    checked = 2;
+    disabled = 4;
+    separator = 8;
+    submenu = 16;
+    destructive = 32;
+    none = 0xffffffff;
+    record Result(index,focus,close);
+    record Bar(visible,overflow,used);
+
+    splitButton(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,title:[u8],menu:[u8],open:bool)? noalloc = {
+        b.width<92 or b.height<32 or b.height>80 => fail System.invalid;
+        do Controls.reserve(tree,base,parent,2)?;
+        gap=Theme.metrics().inlineGap;
+        tail={b.height>44=>44;b.height;};
+        do Widgets.button(edit tree,edit frame,base,parent,flags,Layout.split(b,b.width-tail-gap,gap,false)?,s,true,title,"")?;
+        arrow={open=>Widgets.up;Widgets.down;};
+        Widgets.iconButton(edit tree,edit frame,base+1,parent,flags&251,Layout.split(b,b.width-tail-gap,gap,true)?,s,arrow,menu)?;
+    }
+    hyperlink(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,title:[u8],visited:bool)? noalloc = {
+        b.height<24 or b.width<24 => fail System.invalid;
+        do Controls.add(edit tree,id,parent,Accessibility.button,flags|Accessibility.centered,b)?;
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0 => 0;
+        ink={(f&Accessibility.disabled)!=0 or visited=>s.secondary;s.accent;};
+        line=RichText.measure(title,15,0,b.width-8)?;
+        w={line.end<title.size=>b.width-8;line.width;};
+        clip=Controls.visibleBox(tree,id)?;
+        v=Motion.sampleIn(edit frame,id,b,clip,(f&Accessibility.disabled)!=0,0)?;
+        moved=Motion.project(edit frame,b,v)?;
+        when w!=0 and clip.width!=0 and clip.height!=0 {
+            do Drawing.clip(edit frame,clip.x,clip.y,clip.width,clip.height)?;
+            do Drawing.rect(edit frame,b.x+(b.width-w)/2,b.y+b.height/2+10,w,1,ink)?;
+            do Drawing.restore(edit frame)?;
+        }
+        do Controls._feedback(edit frame,b,v,6,ink,id,ink)?;
+        do Motion.finish(edit frame,moved)?;
+        Controls.emit(tree,edit frame,id,15,ink,title,"")?;
+    }
+    // The large hold surface receives pointer capture. A separate
+    // single-step action remains accessible to keyboard and switch users.
+    repeatButton(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,held:bool,title:[u8],stepTitle:[u8])? noalloc = {
+        b.height<32 or b.width<128=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,2)?;
+        metrics=Theme.metrics();gap=metrics.inlineGap;
+        area=Layout.split(b,b.width-40-gap,gap,false)?;
+        do Controls.add(edit tree,base,parent,Accessibility.label,(flags&251)|Accessibility.centered|Accessibility.bold,area)?;
+        f=Controls.flagsOf(tree,base)?;
+        (f&Accessibility.hidden)!=0=>0;
+        when held and (f&Accessibility.disabled)==0 {do Motion.inputClock(edit frame)?;}
+        off=(f&Accessibility.disabled)!=0;
+        v=Motion.sampleIn(edit frame,base,area,Controls.visibleBox(tree,base)?,off,0)?;
+        muted=off or held and v.fade==0;
+        fill={muted=>s.track;s.accent;};
+        light={v.fade!=0=>Theme._highlight(s.accent)?;0;};
+        ink={muted=>Widgets._secondaryInk(s,fill)?;Widgets.buttonInk(s,fill)?;};
+        visual=area;
+        moved=Motion.project(edit frame,area,v)?;
+        do Drawing.rounded(edit frame,visual.x,visual.y,visual.width,visual.height,metrics.buttonRadius,fill)?;
+        do Controls._bloomInk(edit frame,visual,v,metrics.buttonRadius,light,base,fill,ink)?;
+        do Motion.finish(edit frame,moved)?;
+        do Controls._movingLabel(tree,edit frame,base,base,14,ink,title)?;
+        Widgets.iconButton(edit tree,edit frame,base+1,parent,flags,Layout.split(b,b.width-40-gap,gap,true)?,s,Widgets.plus,stepTitle)?;
+    }
+    repeat(tree:[u32],edit state:[u32],base,e:Window.Event,delay,period)? noalloc = {
+        state.size<2 or base==0 or base>65534 or period==0=>fail System.invalid;
+        !Controls.enabled(tree,base)? or e.kind==Window.closing=>{state[0] -> 0;0;}
+        e.kind==Window.action and e.x==base+1 and Controls.accepts(tree,e.x)?=>1;
+        Components.repeatTick(edit state,e,Controls.visibleBox(tree,base)?,delay,period)?;
+    }
+    available(flags) noalloc = (flags&(disabled|separator))==0;
+    shortcut(keys:[u32],modifiers:[u32],flags:[u32],e:Window.Event)? noalloc = {
+        keys.size!=modifiers.size or keys.size!=flags.size=>fail System.invalid;
+        e.kind!=Window.keyDown=>none;
+        each i,key in keys {
+            key!=0 and available(flags[i]) and Input.shortcut(e.x,e.y,key,modifiers[i])=>i;
+        }
+        none;
+    }
+    // Reserve overflow only when it is really needed. A command that
+    // does not fit moves with the rest of its group to the overflow menu.
+    measure(widths:[u32],width,gap,more)? noalloc = {
+        width>65535 or widths.size>510 or gap>512 or more<24 or more>width => fail System.invalid;
+        used:=0;fit:=0;before:=0;
+        each i,w in widths {
+            w<24 or w>65535=>fail System.invalid;
+            when i>0 {used -> used+gap;}
+            used -> used+w;
+            when used+gap+more<=width {fit -> i+1;before -> used;}
+        }
+        used<=width=>Bar(widths.size,0,used);
+        Bar(fit,widths.size-fit,before);
+    }
+    item(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,mode,title:[u8],bar:bool)? noalloc = {
+        b.width<24 or b.height<24 or mode>63=>fail System.invalid;
+        when (mode&separator)!=0 {
+            when bar {true=>Drawing.rect(edit frame,b.x+b.width/2,b.y+4,1,b.height-8,s.border)?;}
+            true=>Drawing.rect(edit frame,b.x+6,b.y+b.height/2,b.width-12,1,s.border)?;
+        }
+        off={available(mode)=>0;Accessibility.disabled;};
+        on={(mode&checked)!=0=>Accessibility.selected|Accessibility.bold;0;};
+        select={(mode&toggle)!=0=>Accessibility.selectable;0;};
+        role={bar=>Accessibility.button;Accessibility.menuItem;};
+        do Controls.add(edit tree,id,parent,role,flags|off|on|select|Accessibility.centered,b)?;
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0=>0;
+        ink={(f&Accessibility.disabled)!=0=>s.secondary;(mode&destructive)!=0=>0xffd84b52;on!=0=>s.accent;s.text;};
+        chosen={on!=0=>1;0;};
+        motion={bar=>Motion.sampleIn(edit frame,id,b,Controls.visibleBox(tree,id)?,(f&Accessibility.disabled)!=0,chosen)?;
+            Motion.State(0,0,chosen*1000,0,8000,8000,0,0,0,0,0,0);};
+        moved=Motion.project(edit frame,b,motion)?;
+        when motion.check!=0 {do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,7,(s.accent&0xffffff)|((motion.check*32/1000)<<24))?;}
+        when !bar and on!=0 and b.width>=80 {do Widgets.icon(edit frame,Layout.Box(b.x+4,b.y,20,b.height),Widgets.check,ink)?;}
+        when bar {do Controls._feedback(edit frame,b,motion,7,ink,id,ink)?;}
+        when (mode&submenu)!=0 and b.width>=80 {
+            arrow={bar=>Widgets.down;Widgets.right;};
+            do Widgets.icon(edit frame,Layout.Box(b.x+b.width-22,b.y,18,b.height),arrow,ink)?;
+        }
+        do Motion.finish(edit frame,moved)?;
+        Controls.emit(tree,edit frame,id,14,ink,title,"")?;
+    }
+    commandBar(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,labels:[u8],items:[u32],modes:[u32],widths:[u32],moreTitle:[u8])? noalloc = {
+        n=Choices.count(items)?;
+        modes.size!=n or widths.size!=n or n==0 or b.height<28=>fail System.invalid;
+        plan=measure(widths,b.width,4,32)?;
+        do Controls.reserve(tree,base,parent,n+1)?;
+        before:=0;
+        each i<plan.visible {
+            ref=Choices.item(items,i,labels.size)?;
+            box=Layout.Box(b.x+before,b.y,widths[i],b.height);
+            do item(edit tree,edit frame,base+i,parent,flags,box,s,modes[i],labels[ref.first..ref.end],true)?;
+            before -> before+widths[i]+4;
+        }
+        when plan.overflow!=0 {
+            do Widgets.iconButton(edit tree,edit frame,base+n,parent,flags,Layout.Box(b.x+b.width-32,b.y,32,b.height),s,Widgets.more,moreTitle)?;
+        }
+        plan;
+    }
+    menu(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8],items:[u32],modes:[u32],first,focus,title:[u8])? noalloc = {
+        n=Choices.count(items)?;
+        modes.size!=n or first>=n or n>510 or b.width<84 or b.height<8+(n-first)*28=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,n+1)?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,Accessibility.menu,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        do Widgets.panel(edit frame,b,11,s.border,s.control)?;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,"")?;
+        inside=Layout.inset(b,4)?;
+        each i in first..n {
+            ref=Choices.item(items,i,labels.size)?;
+            box=Layout.column(inside,n-first,i-first,0)?;
+            bits={focus==base+1+i=>Accessibility.focus;0;};
+            do item(edit tree,edit frame,base+1+i,base,bits,box,s,modes[i],labels[ref.first..ref.end],false)?;
+        }
+        n-first;
+    }
+    move(modes:[u32],current,first,back:bool)? noalloc = {
+        n=modes.size;
+        n==0 or first>=n or n>65535=>fail System.invalid;
+        start={current<first or current>=n=>{back=>first;n-1;};current;};
+        each i<n-first {
+            pos={back=>(start-first+n-first-1-i)%(n-first);(start-first+i+1)%(n-first);};
+            available(modes[first+pos])=>first+pos;
+        }
+        none;
+    }
+    update(tree:[u32],base,modes:[u32],first,focused,restore,e:Window.Event)? noalloc = {
+        n=modes.size;
+        n==0 or first>=n or n>510 or base==0 or base>65535-n=>fail System.invalid;
+        stay=Result(none,0,0);
+        !Controls.enabled(tree,base)? => stay;
+        quit=Result(none,restore,1);
+        e.kind==Window.cancelled or e.kind==Window.suspended => quit;
+        e.kind==Window.pointerDown and !Layout.contains(Controls.bounds(tree,base)?,e.x,e.y) => quit;
+        e.kind==Window.keyDown and e.x==Input.escape => quit;
+        when e.kind==Window.action {
+            e.x<=base or e.x>base+n or e.x-base-1<first=>quit;
+            index=e.x-base-1;
+            !available(modes[index]) or !Controls.accepts(tree,e.x)?=>stay;
+            (modes[index]&submenu)!=0=>Result(index,e.x,0);
+            true=>Result(index,restore,1);
+        }
+        e.kind!=Window.keyDown or !Input.forward(e.x) and !Input.backward(e.x)=>stay;
+        back=Input.backward(e.x);
+        current={focused<=base or focused>base+n or e.x==Input.home or e.x==Input.endKey=>none;focused-base-1;};
+        when e.x==Input.right and current<n and (modes[current]&submenu)!=0 and available(modes[current]) {true=>Result(current,focused,0);}
+        previous={e.x==Input.home=>false;e.x==Input.endKey=>true;back;};
+        target=move(modes,current,first,previous)?;
+        target==none=>stay;
+        Result(none,base+target+1,0);
+    }
+}

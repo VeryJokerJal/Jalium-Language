@@ -1,0 +1,102 @@
+module UI.GridPager {
+    use UI.GridState;
+    use UI.GridPaging;
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.Window;
+    use UI.Layout;
+    use UI.Accessibility;
+    use Convert;
+    use Memory;
+    use System;
+
+    // Page input is separate from the committed page. Its draft, errors
+    // and focus survive resize, and invalid input never issues a request.
+    bytes=32;
+    ignored=0;
+    handled=1;
+    submitted=2;
+    closed=3;
+    active(draft:[u8]) noalloc=draft.size>=bytes and draft[0]!=0;
+    label(edit dst:[u8],s:[u32])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        n=GridPaging.pages(s);p={n==0=>0;s[GridState.pageIndex]+1;};
+        a=Convert.formatInto(edit dst,p)?;
+        k=Memory.copy(edit dst[a..dst.size]," / ")?;
+        pos=a+k;
+        end={n==GridState.none=>Memory.copy(edit dst[pos..dst.size],"…")?;Convert.formatInto(edit dst[pos..dst.size],n)?;};
+        pos+end;
+    }
+    begin(edit draft:[u8],s:[u32])? noalloc = {
+        draft.size<bytes=>fail System.exhausted;
+        !GridState.ready(s) or s[GridState.pageMode]==GridPaging.stream or GridPaging.pages(s)==0=>false;
+        n=Convert.formatInto(edit draft[4..bytes],s[GridState.pageIndex]+1)?;
+        draft[0]->2;draft[1]->0;draft[2]->n;
+        true;
+    }
+    set(edit draft:[u8],value:[u8])? noalloc = {
+        !active(draft)=>fail System.invalid;
+        when value.size>bytes-4 {draft[1]->1;true=>false;}
+        n=Memory.copy(edit draft[4..bytes],value)?;
+        draft[2]->n;draft[1]->0;
+        true;
+    }
+    submit(edit s:[u32],edit draft:[u8])? noalloc = {
+        !active(draft) or draft[2]>bytes-4=>fail System.invalid;
+        when draft[1]==1 {draft[0]->2;true=>handled;}
+        page=Convert.parseU32(draft[4..4+draft[2]]) catch e=>0;
+        size=s[GridState.pageSize];
+        when page==0 or page>GridPaging.pages(s) or page-1>(GridState.none-size)/size {draft[1]->2;draft[0]->2;true=>handled;}
+        do GridPaging.jump(edit s,page)?;
+        draft[0]->0;
+        submitted;
+    }
+    input(edit s:[u32],edit draft:[u8],edit buf:[u8],id,b:Layout.Box,e:Window.Event)? noalloc = {
+        !active(draft)=>ignored;
+        when e.kind==Window.changed and e.x==id+1 {
+            n=Window.readText(e,edit buf)?;
+            do set(edit draft,buf[0..n])?;
+            true=>handled;
+        }
+        when e.kind==Window.keyDown and e.x==27 or e.kind==Window.action and e.x==id+3 {
+            draft[0]->0;s[GridState.pendingFocus]->2;
+            true=>closed;
+        }
+        when e.kind==Window.keyDown and e.x==13 or e.kind==Window.action and e.x==id+2 {
+            status=submit(edit s,edit draft)?;
+            when status==submitted {s[GridState.pendingFocus]->2;}
+            true=>status;
+        }
+        when e.kind==Window.pointerDown and !Layout.contains(b,e.x,e.y) or e.kind==Window.action and (e.x<id or e.x>id+4) {
+            draft[0]->0;
+            true=>ignored;
+        }
+        e.kind==Window.keyDown or e.kind==Window.changed or e.kind==Window.action=>handled;
+        ignored;
+    }
+    _hint(edit buf:[u8],s:[u32],bad:bool)? noalloc = {
+        n=GridPaging.pages(s);
+        bad and n==GridState.none=>Memory.copy(edit buf,"页码无效")?;
+        n==GridState.none=>Memory.copy(edit buf,"输入页码")?;
+        a={bad=>Memory.copy(edit buf,"请输入 1–")?;Memory.copy(edit buf,"页码 1–")?;};
+        len=Convert.formatInto(edit buf[a..buf.size],n)?;
+        a+len;
+    }
+    gridPageEntry(edit tree:[u32],edit frame:[u8],edit draft:[u8],edit buf:[u8],s:[u32],id,parent,flags,b:Layout.Box,w:Widgets.Style)? noalloc = {
+        !active(draft) or b.width<244 or b.height<32=>0;
+        !GridState.ready(s) or id==0 or id>65531 or draft[2]>bytes-4 or !Layout.valid(b)=>fail System.invalid;
+        do Controls.add(edit tree,id,parent,Accessibility.group,flags,b)?;
+        do Controls.emit(tree,edit frame,id,14,w.text,"跳转页码","")?;
+        bad=draft[1]!=0;ink={bad=>Widgets.errorInk(w);w.secondary;};
+        n=_hint(edit buf,s,bad)?;
+        right=b.x+b.width;y=b.y+(b.height-32)/2;field=GridState._min(134,GridState._max(54,(b.width-156)/2));
+        x=right-104-field;
+        do Widgets.label(edit tree,edit frame,id+4,id,Accessibility.status,0,Layout.Box(b.x,y,x-b.x-4,32),13,ink,buf[0..n])?;
+        want={draft[0]==2=>Accessibility.focus;0;};
+        do Widgets.textBox(edit tree,edit frame,id+1,id,want,Layout.Box(x,y,field,32),w,"页码",draft[4..4+draft[2]])?;
+        do Widgets.button(edit tree,edit frame,id+2,id,0,Layout.Box(right-98,y,60,32),w,true,"跳转","")?;
+        do Widgets.iconButton(edit tree,edit frame,id+3,id,0,Layout.Box(right-32,y,32,32),w,Widgets.close,"取消跳转")?;
+        draft[0]->1;
+        id;
+    }
+}

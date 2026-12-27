@@ -1,0 +1,117 @@
+panel(b:L.Box,s:W.Style,night:bool)? noalloc = {
+    fill={night=>0xff151f2c;0xffffffff;};
+    edge={night=>0xff253345;0xffdbe3ea;};
+    UI.panel(b,15,edge,fill)?;
+}
+label(id,b:L.Box,pt,ink,flags,src:[u8])? noalloc =
+    UI.labelIn(id,1,A.label,flags,b,pt,ink,src)?;
+status(id,b:L.Box,ink,src:[u8])? noalloc =
+    UI.labelIn(id,1,A.status,0,b,13,ink,src)?;
+chunk(at,src:[u8])? noalloc = at+Memory.copy(edit scratch[at..scratch.size],src)?;
+number(at,value)? noalloc = at+Convert.formatInto(edit scratch[at..scratch.size],value)?;
+request(id) noalloc = pick(state[target]==id,A.focus,0);
+
+header(b:L.Box,s:W.Style,wide:bool,stack:bool,night:bool)? noalloc = {
+    x=b.x;y=b.y;
+    do UI.rounded(x,y+5,30,30,9,s.accent)?;
+    do UI.icon(L.Box(x+2,y+7,26,26),W.check,s.onAccent)?;
+    do UI.labelIn(2,1,A.heading,A.bold,L.Box(x+40,y,92,40),19,s.text,
+        "发布计划")?;
+    when b.width>816 {
+        do UI.rounded(x+134,y+7,54,26,8,s.track)?;
+        do label(5,L.Box(x+134,y+7,54,26),13,s.secondary,A.centered|A.bold,"v0.8")?;
+    }
+    wideTabs=pick(wide,2,3);
+    tabs[0] -> wideTabs;
+    navWidth={wide=>204;stack=>b.width;min(246,b.width-278);};
+    nav={stack=>L.Box(x,y+46,b.width,36);L.Box(x+(b.width-navWidth)/2,y,navWidth,40);};
+    do UI.navigationIn(10,1,nav,titles,tabs,modes[0..wideTabs],
+        state[page],state[target],false,"页面")?;
+    do UI.toggleSwitchIn(3,1,0,L.Box(x+b.width-136,y+2,92,36),night,"深色")?;
+    do UI.iconButtonIn(4,1,request(4),L.Box(x+b.width-36,y+2,36,36),
+        W.more,"更多操作")?;
+    0;
+}
+side(b:L.Box,s:W.Style,night:bool)? noalloc = {
+    do panel(b,s,night)?;
+    x=b.x+12;w=b.width-24;y=b.y+8;
+    do label(22,L.Box(x+6,y,w-12,26),13,s.secondary,A.bold,"任务分组")?;
+    treeHeight=min(200,min(b.height-50,max(146,b.height-178)));
+    box=L.Box(x,y+32,w,treeHeight);
+    do UI.treeViewIn(edit scratch,100,1,0,box,groups,expanded,
+        visible[0..state[treeSize]],levels,names,groupIndex,5,
+        T.View(0,state[group],state[target],0),"任务分组")?;
+    sep=box.y+box.height+14;
+    sep+38+80+6>b.y+b.height=>0;
+    do UI.rect(x+4,sep,w-8,1,s.border)?;
+    do label(23,L.Box(x+6,sep+10,w-12,24),13,s.secondary,A.bold,"整体进度")?;
+    complete:=0;
+    each i<16 {when cells[(i+1)*240+161]==49 {complete -> complete+1;}}
+    h=sep+38;
+    size=min(148,min(w-10,b.y+b.height-h-6));
+    do UI.gaugeIn(edit temp,edit scratch,150,1,
+        L.Box(x+(w-size)/2,h,size,size),complete,16,"全部任务完成比例")?;
+    when h+size+32<b.y+b.height {
+        n=chunk(number(chunk(0,"已完成 ")?,complete)?," / 16 项")?;
+        do label(24,L.Box(x,h+size+4,w,24),13,s.secondary,A.centered,scratch[0..n])?;
+    }
+    0;
+}
+caption(b:L.Box,s:W.Style)? noalloc = {
+    item=Q.item(groupIndex,state[group],names.size)?;
+    do label(30,L.Box(b.x,b.y,94,32),18,s.text,A.bold,names[item.first..item.end])?;
+    n=number(chunk(number(chunk(number(chunk(0,"已完成 ")?,state[done])?," / ")?,state[count])?,"   ·   ")?,state[hours])?;
+    length=chunk(n," 小时")?;
+    when b.width>=348 {
+        do status(31,L.Box(b.x+106,b.y,min(b.width-106,230),32),s.secondary,scratch[0..length])?;
+    }
+    when b.width<348 {
+        p=chunk(number(chunk(0,"共 ")?,state[count])?," 项")?;
+        do status(31,L.Box(b.x+100,b.y,b.width-104,32),s.secondary,scratch[0..p])?;
+    }
+    0;
+}
+filters(b:L.Box,s:W.Style)? noalloc = {
+    w=min(308,b.width-106);
+    do UI.textBoxIn(40,1,request(40),L.Box(b.x,b.y,w,36),"搜索任务",
+        text[0..state[query]])?;
+    when state[query]==0 and focus[0]!=40 {do UI.hintIn(43,1,40,"搜索任务")?;}
+    when state[query]!=0 and w+148<=b.width {
+        do UI.iconButtonIn(42,1,0,L.Box(b.x+w+6,b.y+2,32,32),W.close,"清除搜索")?;
+    }
+    UI.toggleButtonIn(41,1,0,L.Box(b.x+b.width-96,b.y,96,36),
+        state[pending]!=0,"仅未完成")?;
+}
+footer(b:L.Box,s:W.Style,doc:bool)? noalloc = {
+    x=b.x;y=b.y;w=b.width;
+    when state[editing]!=0 {
+        do UI.iconButtonIn(56,1,0,L.Box(x+w-76,y,34,34),W.close,"取消编辑")?;
+        do UI.iconButtonIn(55,1,0,L.Box(x+w-34,y,34,34),W.check,"保存编辑")?;
+        msg=L.Box(x,y,w-82,34);
+        errorColor=pick((s.text&255)>(s.base&255),0xffffa88d,0xffa63421);
+        state[message]==1=>status(54,msg,errorColor,"请输入 1 至 12 个字符")?;
+        state[message]==2=>status(54,msg,errorColor,"工时应在 1 至 99 之间")?;
+        true=>status(54,msg,s.secondary,"回车保存，Esc 取消")?;
+    }
+    backward={doc=>state[sheet]!=0;state[first]!=0;};
+    forward={doc=>state[hasNext]!=0;state[first]+state[capacity]<state[count];};
+    do UI.iconButtonIn(52,1,pick(backward,0,A.disabled),
+        L.Box(x+w-76,y,34,34),W.left,"上一页")?;
+    do UI.iconButtonIn(53,1,pick(forward,0,A.disabled),
+        L.Box(x+w-34,y,34,34),W.right,"下一页")?;
+    info=L.Box(x,y,w-86,34);
+    doc=>{
+        len=chunk(number(chunk(0,"第 ")?,state[sheet]+1)?," 页")?;
+        status(51,info,s.secondary,scratch[0..len])?;
+    }
+    when w>=448 {
+        msg=L.Box(x+142,y,w-230,34);
+        when state[message]==3 {do status(54,msg,s.accent,"更改已保存在此窗口")?;}
+        when state[message]==0 {do status(54,msg,s.secondary,"点击单元格编辑，列名排序")?;}
+    }
+    start=pick(state[count]==0,0,state[first]+1);
+    a=chunk(number(0,start)?," – ")?;
+    z=chunk(number(a,min(state[count],state[first]+state[capacity]))?," / ")?;
+    size=chunk(number(z,state[count])?," 项")?;
+    status(51,info,s.secondary,scratch[0..size])?;
+}

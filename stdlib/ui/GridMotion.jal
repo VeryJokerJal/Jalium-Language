@@ -1,0 +1,167 @@
+module UI.GridMotion {
+    use UI.GridState;
+    use UI.GridLayout;
+    use UI.GridRows;
+    use UI.GridSource;
+    use UI.GridGroups;
+    use UI.GridPan;
+    use UI.GridInput;
+    use UI.GridDetails;
+    use UI.Animation;
+    use UI.Motion;
+    use UI.Layout;
+    use System;
+
+    entering=1;
+    leaving=2;
+    collapsed=3;
+    _fast(s:[u32]) noalloc = s[GridState.fastScroll]!=0 or s[GridState.dragMode]==GridInput.sizingColumn or s[GridState.dragMode]==GridInput.sizingRow
+        or s[GridState.indicator]!=0 and s[GridState.rowCount]>50000 or Motion.reduced();
+    // Stable keys scope transitions to a grid and a data item, never to
+    // the recycled visual row. Reserve a disjoint key family for grids.
+    key(s:[u32],r,c,channel) noalloc = {
+        item=GridState.keyOf(s,r);
+        seed=(item*%0x9e3779b9)^(s[GridState.gridId]*%0xc2b2ae35)^((c+%1)*%0x85ebca6b)^(channel*%0x27d4eb2f);
+        0x60000000|((seed^(seed>>15))&0xfffffff);
+    }
+    tween(edit dst:[u8],s:[u32],r,c,channel,to,ms)? noalloc = {
+        _fast(s)=>to;
+        Motion.tween(edit dst,key(s,r,c,channel),to,to,ms,0,Animation.outCubic)?;
+    }
+    flag(edit dst:[u8],s:[u32],r,c,channel,on:bool,ms)? noalloc = {
+        to={on=>1000;0;};
+        tween(edit dst,s,r,c,channel,to,ms)?;
+    }
+    // A remove request may be reversed until the owner acknowledges it.
+    rowTransition(edit s:[u32],r,remove:bool)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r)=>fail System.invalid;
+        key=GridState.keyOf(s,r);
+        s[GridState.indicator]!=0 and s[GridState.rowAnimationKey]!=key=>fail System.exists;
+        start={s[GridState.indicator]!=0=>s[GridState.rowAnimation];remove=>1000;0;};
+        intent={remove=>leaving;entering;};
+        s[GridState.indicator]->intent;s[GridState.rowAnimationKey]->key;s[GridState.rowAnimation]->start;
+        do GridRows.dirty(edit s,r);
+        key;
+    }
+    readyToRemove(s:[u32]) noalloc = s[GridState.indicator]==collapsed;
+    removeRow(edit s:[u32],edit cells:[u8])? noalloc = {
+        !GridState.dataFits(s,cells) or !readyToRemove(s)=>fail System.invalid;
+        r=GridState.find(s,s[GridState.rowAnimationKey]);r==GridState.none=>fail System.missing;
+        n=GridSource.erase(edit s,edit cells,r)?;
+        s[GridState.indicator]->0;s[GridState.rowAnimationKey]->0;
+        n;
+    }
+    _row(edit dst:[u8],edit s:[u32])? noalloc = {
+        state=s[GridState.indicator];state==0=>0;
+        r=GridState.find(s,s[GridState.rowAnimationKey]);
+        when r==GridState.none {s[GridState.indicator]->0;s[GridState.rowAnimationKey]->0;true=>0;}
+        state==collapsed=>0;
+        goal={state==entering=>1000;0;};
+        value={_fast(s) or GridState.position(s,r)==GridState.none=>goal;
+            Motion.tween(edit dst,key(s,r,GridState.none,1),s[GridState.rowAnimation],goal,200,0,Animation.inOutCubic)?;};
+        when value!=s[GridState.rowAnimation] {s[GridState.rowAnimation]->value;do GridRows.dirty(edit s,r);}
+        when value==goal and state==entering {s[GridState.indicator]->0;s[GridState.rowAnimationKey]->0;}
+        when value==goal and state==leaving {s[GridState.indicator]->collapsed;do Motion.inputClock(edit dst)?;}
+        value;
+    }
+    _details(edit dst:[u8],edit s:[u32],r,desired)? noalloc = {
+        p=GridState.row(s,r);
+        when (s[GridState.detailMode]&3)!=0 {
+            initial={(s[GridState.detailMode]&GridDetails.measured)!=0 and s[p+GridState.rDetailTarget]!=0=>0;desired;};
+            do GridDetails.sync(edit s,r,initial)?;
+        }
+        h=s[p+GridState.rDetailHeight];target=s[p+GridState.rDetailTarget];
+        h==target and s[p+GridState.rDetailPhase]!=GridDetails.opening and s[p+GridState.rDetailPhase]!=GridDetails.closing=>h;
+        value={_fast(s)=>target;Motion.tween(edit dst,key(s,r,GridState.none,2),h,target,GridState._max(1,Motion.detailTime()),0,Animation.inOutCubic)?;};
+        do GridDetails.height(edit s,r,value)?;
+        value;
+    }
+    recent(s:[u32],r,c) noalloc = s[GridState.repeatMs]!=0 and r>=s[GridState.activeRow] and r<=s[GridState.lastDirty]
+        and c<s[GridState.columns] and GridState.live(s,r) and (s[GridState.mask(s,r,c)]&GridState.changed)!=0;
+    _change(edit dst:[u8],edit s:[u32])? noalloc = {
+        when s[GridState.firstDirty]!=GridState.none {
+            bulk=s[GridState.lastDirty]>s[GridState.firstDirty]+32;
+            when bulk {s[GridState.fastScroll]->1;}
+            s[GridState.activeRow]->s[GridState.firstDirty];s[GridState.activeColumn]->s[GridState.dirtyColumn];
+            s[GridState.repeatMs]->460;s[GridState.firstDirty]->GridState.none;s[GridState.dirtyColumn]->GridState.none;
+        }
+        s[GridState.repeatMs]==0=>0;
+        remaining={_fast(s)=>0;GridLayout._sub(s[GridState.repeatMs],Motion.elapsed());};
+        s[GridState.repeatMs]->remaining;
+        when remaining==0 {
+            first=s[GridState.activeRow];last=s[GridState.lastDirty];
+            do GridState._clearChanges(edit s,first,last);
+            true=>0;
+        }
+        do Animation.request(edit dst)?;
+        remaining;
+    }
+    _prepare(edit dst:[u8],edit s:[u32],edit groups:[u32],cells:[u8],b:Layout.Box,base,detailHeight)? noalloc = {
+        !GridState.dataFits(s,cells) or !Layout.valid(b) or detailHeight>2048=>fail System.invalid;
+        s[GridState.gridId]->base;
+        when GridGroups.valid(s,groups) and groups[GridGroups.transitioning]!=0 {
+            dt={_fast(s)=>60000;Motion.elapsed();};
+            when GridGroups.tick(edit s,edit groups,dt)? {do Animation.request(edit dst)?;}
+        }
+        do _row(edit dst,edit s)?;
+        do _change(edit dst,edit s)?;
+        do GridPan.layout(edit s,b)?;
+        0;
+    }
+    _finish(edit dst:[u8],edit s:[u32],b:Layout.Box,detailHeight)? noalloc = {
+        n=GridState.realized(s);
+        each i<n {
+            r=GridState.item(s,GridState.realizedIndex(s,i));
+            do _details(edit dst,edit s,r,detailHeight)?;
+        }
+        when s[GridState.layoutDirty]!=0 {do GridPan.layout(edit s,b)?;}
+        do GridInput.gridClock(edit dst,s)?;
+        GridState.realized(s);
+    }
+    prepare(edit dst:[u8],edit s:[u32],edit groups:[u32],cells:[u8],b:Layout.Box,base,detailHeight)? noalloc = {
+        do _prepare(edit dst,edit s,edit groups,cells,b,base,detailHeight)?;
+        when s[GridState.autoHeight]!=0 {do GridLayout.fitViewport(edit s,cells)?;}
+        _finish(edit dst,edit s,b,detailHeight)?;
+    }
+    styled(edit dst:[u8],edit s:[u32],edit groups:[u32],cells:[u8],skin:[u32],b:Layout.Box,base,detailHeight)? noalloc = {
+        do _prepare(edit dst,edit s,edit groups,cells,b,base,detailHeight)?;
+        when s[GridState.autoHeight]!=0 {do GridLayout.fitStyled(edit s,cells,skin)?;}
+        _finish(edit dst,edit s,b,detailHeight)?;
+    }
+    // Geometry follows scrolling and direct manipulation immediately.
+    // Programmatic focus changes interpolate over the current viewport.
+    focus(edit dst:[u8],s:[u32],b:Layout.Box)? noalloc = {
+        immediate=_fast(s) or s[GridState.jumpRow]!=s[GridState.scrollY] or s[GridState.jumpColumn]!=s[GridState.scrollX] or s[GridState.dragMode]!=0;
+        x=Motion.moveTo(edit dst,key(s,GridState.none,GridState.none,3),b.x,immediate,Animation.outQuint)?;
+        y=Motion.moveTo(edit dst,key(s,GridState.none,GridState.none,4),b.y,immediate,Animation.outQuint)?;
+        w=Motion.moveTo(edit dst,key(s,GridState.none,GridState.none,5),b.width,immediate,Animation.outCubic)?;
+        h=Motion.moveTo(edit dst,key(s,GridState.none,GridState.none,6),b.height,immediate,Animation.outCubic)?;
+        Layout.Box(x,y,w,h);
+    }
+    shift(edit dst:[u8],s:[u32],c)? noalloc = {
+        shift:=16384;
+        when s[GridState.dragMode]==GridInput.movingColumn and s[GridState.markerColumn]!=GridState.none {
+            rank=GridState.columnPosition(s,c);first=GridState.columnPosition(s,s[GridState.dragColumn]);last=s[GridState.markerColumn];
+            amount=GridState._min(16384,s[GridState.col(s[GridState.dragColumn])+GridState.cActual]);
+            when rank>first and rank<=last {shift->16384-amount;}
+            when rank<first and rank>=last {shift->16384+amount;}
+        }
+        tween(edit dst,s,GridState.none,c,107+%(s[GridState.columnEpoch]*%109),shift,150)?;
+    }
+    place(edit dst:[u8],s:[u32],c,b:Layout.Box)? noalloc = {
+        // The preview takes the dragged column's place for the entire
+        // gesture. Otherwise neighbours paint through its old glyphs.
+        when s[GridState.dragMode]==GridInput.movingColumn and s[GridState.dragColumn]==c and s[GridState.mergeCount]==0 {
+            true=>Layout.Box(b.x,b.y,0,b.height);
+        }
+        value=shift(edit dst,s,c)?;
+        value==16384 or s[GridState.mergeCount]!=0=>b;
+        i=GridState.columnPosition(s,c);
+        section=GridState.partition(i,s[GridState.shown],s[GridState.actualLeft],s[GridState.actualRight]);
+        lo={section==0=>s[GridState.effectiveGutter];section==1=>s[GridState.paneX];s[GridState.width]-s[GridState.rightWidth];};
+        hi={section==0=>s[GridState.paneX];section==1=>s[GridState.paneX]+s[GridState.paneWidth];s[GridState.width];};
+        x=GridState._clamp(GridLayout._sub(b.x+value,16384),lo,hi);
+        z=GridState._clamp(GridLayout._sub(b.x+b.width+value,16384),lo,hi);
+        Layout.Box(x,b.y,z-x,b.height);
+    }
+}

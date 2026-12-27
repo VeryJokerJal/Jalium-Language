@@ -1,0 +1,68 @@
+paint(e:Window.Event)? noalloc = {
+    width=min(1180,e.width);height=min(790,e.height);
+    wide=width>=660 or width>=520 and height<480;
+    pad={width>=780 and height>=480=>22;10;};
+    x=(e.width-width)/2+pad;top=(e.height-height)/2;
+    w=width-pad*2;head={height<425=>46;66;};
+    h=height-head-pad;
+    side=pick(wide,min(278,w*35/100),w);
+    right=pick(wide,side+pad,0);
+    panel=L.Box(x+right,top+head,w-right,h);
+    inset=pick(panel.width>=408 and height>=460,24,12);
+    short=height<420;
+    titleH={short=>38;72;};
+    body=L.Box(panel.x+inset,panel.y+titleH,panel.width-2*inset,panel.height-titleH-pick(short,54,82));
+    do update(e,body,wide,directoryHeight(h,false))?;
+    s=W.style(indexState[6],e.flags)?;
+    do UI.styled(s,1)?;
+    do UI.add(1,A.group,L.Box(0,0,e.width,e.height))?;
+    do UI.emit(1,16,s.text,"Jalium 控件库","")?;
+    do catalogueSection(60001,1,L.Box(x,top,w,head),"主导航")?;
+    cy=top+head/2;
+    each j<4 {
+        ink=pick(j==1,s.border,s.accent);
+        do UI.rounded(x+(j%2)*14,cy-13+j/2*14,11,11,3,ink)?;
+    }
+    when wide {
+        do node(2,A.heading,A.bold,L.Box(x+36,cy-19,170,38),21,s.text,"Jalium 控件库","")?;
+        do num(7,L.Box(x+198,cy-16,52,32),15,s.accent,indexState[2])?;
+    }
+    when !wide {
+        when indexState[8]==0 {do UI.buttonIn(3,catalogueParent(),pick(indexState[12]==3,A.focus,0),
+            L.Box(x+36,cy-18,82,36),false,"控件目录","")?;}
+        when indexState[8]!=0 {do UI.buttonIn(3,catalogueParent(),pick(indexState[12]==3,A.focus,0),
+            L.Box(x+36,cy-18,82,36),false,"返回预览","")?;}
+    }
+    do UI.toggleSwitchIn(4,catalogueParent(),0,L.Box(x+w-120,cy-19,120,38),
+        Theme.isDark(indexState[6],e.flags),"深色模式")?;
+    when wide or indexState[8]!=0 {
+        do catalogueSection(60002,1,L.Box(x,top+head,side+6,h),"控件目录")?;
+        do sidebar(L.Box(x,top+head,side,h),s,s.base,false)?;
+    }
+    when wide or indexState[8]==0 {
+        do catalogueSection(60006,1,panel,"控件示例")?;
+        do pill(panel,16,s.control)?;
+        idx=indexState[4];
+        pt=min(pick(short or body.width<310,18,24),max(11,body.width*10/(7*lengths[idx])));
+        do node(9,A.heading,A.bold,L.Box(body.x,panel.y+pick(short,0,6),body.width,38),pt,s.text,names[offsets[idx]..offsets[idx]+lengths[idx]],"")?;
+        when !short {
+            do categoryText(L.Box(body.x,panel.y+40,body.width-98,23),s)?;
+            do levelText(L.Box(body.x+body.width-96,panel.y+40,96,23),s)?;
+        }
+        do catalogueSection(60008,60006,body,"预览画布")?;
+        do renderType(body,s)?;
+        do catalogueSection(60009,60006,L.Box(panel.x,panel.y+panel.height-pick(short,54,82),panel.width,pick(short,54,82)),"示例操作")?;
+        do footer(L.Box(body.x,panel.y+panel.height-pick(short,44,60),body.width,36),s)?;
+    }
+    UI.present()?;
+}
+main noalloc [running=0] = {
+    e=UI.receive()?;
+    // A debug surface yields with the current application state intact.
+    e.kind==0 and e.state==0 and running==0 => 69;
+    UI.closed(e) => 0;
+    e.width<280 or e.height<306 or e.width<520 and e.height<480 => 65;
+    when e.state==0 {do Window.useDeveloperTools();}
+    do paint(directoryInput(e)?)?;
+    next 1;
+}

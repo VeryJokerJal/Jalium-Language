@@ -1,0 +1,52 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridSelection as A;
+use Std.UI.GridPaging as P;
+use Std.UI.GridSort as Q;
+use Std.UI.GridValues as V;
+buffer s[1600]:u32;
+buffer cells[704];
+buffer temp[24]:u32;
+buffer ranks[40]:u32;
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(10,4,16,5),6)?;
+    do DataGrid.load(edit cells,16,4,"项目\t成本\t日期\t启用\nitem10\t4.5\t2025-1-1\t1\nItem2\t-2\t2026-2-1\t0\nitem2\t4.5\t2024-9-1\t1\nitem2\t4.50\t2024-3-1\t0\nOther\t\t2026-2-2\t0\nItem12\t7\t2025-2-2\t1")?;
+    do G.configure(edit s,1,G.Column(G.number,G.enabledColumn,G.fixed,120,60,240))?;
+    do G.configure(edit s,2,G.Column(G.date,G.enabledColumn,G.fixed,120,60,240))?;
+    do G.configure(edit s,3,G.Column(G.check,G.enabledColumn,G.fixed,120,60,240))?;
+    do A.choose(edit s,1,2,0)?;
+    do Q.set(edit s,0,1,V.natural,false)?;
+    do Q.apply(edit s,edit temp,cells,ranks,false)?;
+    G.item(s,0)!=1 or G.item(s,1)!=2 or G.item(s,2)!=3 or G.item(s,3)!=0 or G.item(s,4)!=5=>1;
+    do Q.set(edit s,1,2,0,true)?;
+    do Q.apply(edit s,edit temp,cells,ranks,false)?;
+    G.item(s,0)!=2 or G.item(s,1)!=3 or G.item(s,2)!=1 or s[G.col(1)+G.cPriority]!=2=>2;
+    Q.cycle(edit s,0,true)?!=2 or Q.cycle(edit s,0,true)?!=0 or s[G.col(1)+G.cPriority]!=1=>3;
+    do Q.apply(edit s,edit temp,cells,ranks,false)?;
+    G.item(s,0)!=5 or G.item(s,5)!=4 or !A.contains(s,1,2) or G.position(s,1)!=4=>4;
+    do Q.clear(edit s);
+    do Q.apply(edit s,edit temp,cells,ranks,true)?;
+    each i<6 {G.item(s,i)!=i=>5;}
+    s[G.sortMode]->2;
+    do Q.set(edit s,2,2,0,false)?;
+    Q.cycle(edit s,2,false)?!=1=>6;
+    do Q.apply(edit s,edit temp,cells,ranks,false)?;
+    G.item(s,0)!=3 or G.item(s,1)!=2 or G.item(s,5)!=4=>7;
+    do Q.group(edit s,3,1,Q.value)?;
+    do Q.group(edit s,2,1,Q.year)?;
+    Q.groupColumn(s,1)!=2 or Q.groupColumn(s,2)!=3=>8;
+    do Q.apply(edit s,edit temp,cells,ranks,false)?;
+    G.item(s,0)!=3 or G.item(s,1)!=2 or G.item(s,2)!=0=>9;
+    do Q.group(edit s,2,0,Q.value)?;
+    do Q.group(edit s,3,0,Q.value)?;
+    each i<6 {ranks[4*i]->5-i;}
+    do Q.set(edit s,0,1,V.customRank,false)?;
+    do Q.apply(edit s,edit temp,cells,ranks,false)?;
+    each i<6 {G.item(s,i)!=5-i=>10;}
+    do P.configure(edit s,P.server,3,24,0)?;
+    k=Q.apply(edit s,edit temp,cells,ranks,true)?;
+    k==0 or !P.active(s,k)=>11;
+    0;
+}

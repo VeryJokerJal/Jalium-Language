@@ -4,9 +4,19 @@
 listStart(id) = word4(id, le"list") and isLetter(mem[gap(cursor(), false)]);
 
 defineList() = {
-    currentModule() != 0 or !storageOpen() => failBufferOrder();
+    packaged = mem[8560] != 0;
+    currentModule() != 0 and !packaged or !storageOpen() => failBufferOrder();
     do advance();
     id = takeName();
+    when packaged {
+        mem[mem[id:le32]] != '_' => stdBad();
+        owner = currentModule();
+        mem[owner+12:le32] -> flags(owner) | 8;
+        kind(id) != 0 => failDuplicate();
+        mem[id+12:le32] -> mem[23040:le32];
+        mem[23040:le32] -> id;
+        mem[1160] -> 1;
+    }
     size = {
         token() != '[' => 0;
         do advance();
@@ -21,20 +31,36 @@ defineList() = {
     mem[1920 + 4 * index:le32] -> capacity();
     head = capacity() + 4;
     mem[192:le32] -> head;
-    when size != 0 { do addBuffer(id, size, type); }
-    when size == 0 {
+    // Private package lists need a known .limit while parsing the
+    // package, but their data belongs after all application storage.
+    packaged and size == 0 => stdBad();
+    lazy = size == 0 or packaged and size > 1;
+    when !lazy { do addBuffer(id, size, type); }
+    when lazy {
         do addBuffer(id, 1, type);
         mem[192:le32] -> head;
+        when packaged { mem[1284 + 16 * index:le32] -> size; }
         mem[1144:le32] -> mem[1144:le32] | (1 << index);
     }
     terminator();
 }
 placeLists() = {
-    mem[1144:le32] == 0 or mem[1152] != 0 => 0;
+    mem[1144:le32] == 0 or mem[1152] != 0 or mem[8560] != 0 => 0;
     mem[1152] -> 1;
     mem[1148:le32] -> capacity();
     count := 0;
-    each i < bufferCount() { when automatic(i) { count -> count + 1; } }
+    remaining := Layout.dataLimit - capacity();
+    each i < bufferCount() {
+        when automatic(i) {
+            limit = bufferSize(i);
+            when limit == 1 { count -> count + 1; }
+            when limit != 1 {
+                width = stride(i);
+                limit > remaining / width => failTooLarge();
+                remaining -> remaining - limit * width;
+            }
+        }
+    }
     // Preserve existing .limit values. A large explicit arena can still
     // contain automatic lists without reserving the full native limit.
     available = {
@@ -42,11 +68,11 @@ placeLists() = {
         Layout.dataLimit - capacity() < Layout.addressSpace => Layout.dataLimit - capacity();
         Layout.addressSpace;
     };
-    budget = available / count;
+    budget = { count == 0 => 0; remaining < available => remaining / count; available / count; };
     each i < bufferCount() {
         when automatic(i) {
             width = stride(i);
-            n = budget / width;
+            n = { bufferSize(i) == 1 => budget / width; bufferSize(i); };
             n == 0 => failTooLarge();
             mem[1280 + 16 * i:le32] -> capacity();
             mem[1284 + 16 * i:le32] -> n;
@@ -282,7 +308,7 @@ allocationError(node, key) = {
     stop 70;
 }
 checkAllocation() = {
-    mem[1156:le32] == 0 or mem[1144:le32] == 0 and mem[23028:le32] == 0 => 0;
+    mem[1156:le32] == 0 or mem[1144:le32] == 0 and mem[23028:le32] == 0 and heapUsed() == 0 => 0;
     // The effects and flags have already been recorded in the session
     // directory. Reuse the root's effect slot for the annotation line.
     roots [at = mem[1156:le32]] = {
@@ -306,6 +332,7 @@ checkAllocation() = {
         mem[node:le32] == mem[23028:le32] => allocationError(node, 0);
         edges [at = slot(mem[node:le32]) + 5] = {
             at == here() or opcode(at) == 70 => 0;
+            opcode(at) == 110 and operand(at) == 32 => allocationError(node, 0);
             opcode(at) == 86 and operand(at) >= 131072 => allocationError(node, operand(at));
             when opcode(at) == 99 {
                 child = allocationNode(operand(at));

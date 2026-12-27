@@ -1,0 +1,127 @@
+module UI.GridSummary {
+    use UI.GridState;
+    use UI.GridSelection;
+    use UI.GridGroups;
+    use UI.GridValues;
+    use UI.DecimalMath;
+    use UI.DecimalText;
+    use UI.NumberBox;
+    use Memory;
+    use System;
+
+    count=0;
+    sum=1;
+    average=2;
+    minimum=3;
+    maximum=4;
+    distinct=5;
+    numericCount=6;
+    custom=7;
+    first=8;
+    last=9;
+    words=10;
+    top=1;
+    bottom=2;
+    groupHead=4;
+    groupFoot=8;
+    record Region(scope,start,end,selected:bool);
+    page(s:[u32]) noalloc = Region(GridSelection.filtered,s[GridState.scopeFirst],s[GridState.scopeEnd],false);
+    selection(s:[u32]) noalloc = Region(GridSelection.allData,0,s[GridState.rowCount],true);
+    all(s:[u32]) noalloc = Region(GridSelection.allData,0,s[GridState.rowCount],false);
+    filtered(s:[u32]) noalloc = Region(GridSelection.filtered,0,s[GridState.matched],false);
+    group(s:[u32],groups:[u32],id)? noalloc = {
+        !GridGroups.valid(s,groups) or id==0 or id>groups[GridGroups.count]=>fail System.invalid;
+        p=GridGroups.node(id);
+        Region(GridSelection.filtered,groups[p+GridGroups.first],groups[p+GridGroups.end],false);
+    }
+    slot(s:[u32],area:Region,c,i) noalloc = {
+        i<area.start or i>=area.end=>GridState.none;
+        r=GridSelection.slot(s,area.scope,i);
+        area.selected and !GridSelection.contains(s,r,c)=>GridState.none;
+        r;
+    }
+    _compare(s:[u32],cells:[u8],r,c,other) noalloc = {
+        a=GridState.at(s,r,c);b=GridState.at(s,other,c);
+        GridValues.compare(cells[a+1..a+1+cells[a]],cells[b+1..b+1+cells[b]],GridState.kindOf(s,c),GridValues.sensitive);
+    }
+    _slot(map:[u32],s:[u32],cells:[u8],value:[u8],type,r,c) noalloc = {
+        hash=GridGroups._hashValue(value,0,type,GridValues.sensitive,2166136261,16777619);
+        size=map.size;
+        start=hash%size;
+        each i<size {
+            j=(start+i)%size;
+            map[j]==0 or _compare(s,cells,r,c,map[j]-1)==1=>j;
+        }
+        GridState.none;
+    }
+    _accumulate(edit out:[i128],v:i128)? noalloc = {
+        n=out[numericCount];
+        total=DecimalMath.check(out[sum]+v)?;
+        out[sum]->total;
+        when n==0 or v<out[minimum] {out[minimum]->v;}
+        when n==0 or v>out[maximum] {out[maximum]->v;}
+        out[numericCount]->n+1;
+        0;
+    }
+    // customValues supplies the application's projection of each physical
+    // record. More general reducers can iterate exactly the same Region
+    // with slot(). Numeric results carry the supplied decimal scale.
+    calculate(edit out:[i128],edit stack:[i128],edit code:[u8],edit map:[u32],s:[u32],cells:[u8],area:Region,c,scale,customValues:[i128])? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns] or scale>30 or area.start>area.end or area.scope>GridSelection.allData
+            or area.end>GridSelection.count(s,area.scope)=>fail System.invalid;
+        buckets=2*(area.end-area.start);
+        out.size<words or map.size<buckets or customValues.size!=0 and customValues.size<s[GridState.capacity]=>fail System.exhausted;
+        each i<words {out[i]->i128(0);}
+        each j<buckets {map[j]->0;}
+        lo:=GridState.none;hi:=GridState.none;
+        o=DecimalText.spec(scale,scale,0);type=GridState.kindOf(s,c);
+        each i in area.start..area.end {
+            r=slot(s,area,c,i);
+            when r!=GridState.none {
+                out[count]->out[count]+1;
+                when customValues.size!=0 {
+                    v=DecimalMath.check(customValues[r])?;
+                    nextValue=DecimalMath.check(out[custom]+v)?;
+                    out[custom]->nextValue;
+                }
+                p=GridState.at(s,r,c);n=cells[p];n>=s[GridState.stride]=>fail System.invalid;
+                when n!=0 {
+                    value=cells[p+1..p+1+n];
+                    index=_slot(map[0..buckets],s,cells,value,type,r,c);
+                    index==GridState.none=>fail System.exhausted;
+                    when map[index]==0 {map[index]->r+1;out[distinct]->out[distinct]+1;}
+                    when lo==GridState.none or _compare(s,cells,r,c,lo)==0 {lo->r;}
+                    when hi==GridState.none or _compare(s,cells,r,c,hi)==2 {hi->r;}
+                    when GridValues.numeric(type) {
+                        v=DecimalText.parse(edit stack,edit code,value,o,"","","")?;
+                        do _accumulate(edit out,v)?;
+                    }
+                    when type==GridState.check or type==GridState.toggle {
+                        state=GridValues.boolean(value);state==GridState.none=>fail System.invalid;
+                        v=i128.cast(state)*DecimalMath.unit(scale)?;
+                        do _accumulate(edit out,v)?;
+                    }
+                }
+            }
+        }
+        out[first]->i128.cast(lo);out[last]->i128.cast(hi);
+        when out[numericCount]>0 {
+            mean=DecimalMath.ratio(out[sum],i128(1),out[numericCount],NumberBox.nearest)?;
+            out[average]->mean;
+        }
+        u32.cast(out[count]);
+    }
+    format(edit dst:[u8],out:[i128],s:[u32],cells:[u8],c,stat,scale,pattern:[u8])? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns] or stat>custom or out.size<words=>fail System.invalid;
+        when (stat==minimum or stat==maximum) and out[numericCount]==0 {
+            r={stat==minimum=>u32.cast(out[first]);u32.cast(out[last]);};
+            !GridState.live(s,r)=>0;
+            p=GridState.at(s,r,c);
+            cells[p]>=s[GridState.stride]=>fail System.invalid;
+            true=>Memory.copy(edit dst,cells[p+1..p+1+cells[p]])?;
+        }
+        stat==average and out[numericCount]==0=>0;
+        precision={stat==count or stat==distinct or stat==numericCount=>0;scale;};
+        DecimalText.format(edit dst,out[stat],DecimalText.spec(precision,precision,0),pattern,"","","")?;
+    }
+}

@@ -1,0 +1,60 @@
+module UI.Feedback {
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Drawing;
+    use UI.Layout;
+    use System;
+
+    // Feedback draw over an already arranged control without registering a
+    // competing hit target. Only the ancestor clips the outer focus gap.
+    area(tree:[u32],id,margin)? noalloc = {
+        margin>255=>fail System.invalid;
+        b=Controls.bounds(tree,id)?;
+        b.x>65535 or b.y>65535 or b.width>65535-b.x or b.height>65535-b.y=>fail System.invalid;
+        x={b.x<margin=>0;b.x-margin;};
+        y={b.y<margin=>0;b.y-margin;};
+        right=Layout.constrain(b.x+b.width+margin,x,65535)?;
+        bottom=Layout.constrain(b.y+b.height+margin,y,65535)?;
+        Layout.Box(x,y,right-x,bottom-y);
+    }
+    focus(tree:[u32],edit frame:[u8],id,gap,radius,weight,color)? noalloc = {
+        gap>240 or weight==0 or weight>15 or radius>65535=>fail System.invalid;
+        !Controls.accepts(tree,id)?=>0;
+        outer=area(tree,id,gap+weight)?;
+        parent=Controls.parentOf(tree,id)?;
+        limit={parent==0=>outer;Controls.visibleBox(tree,parent)?;};
+        visible=Layout.intersect(outer,limit)?;
+        visible.width==0 or visible.height==0=>0;
+        r=Layout.constrain(radius+gap+weight,0,outer.width/2)?;
+        corner=Layout.constrain(r,0,outer.height/2)?;
+        frame.size<16 or frame[0:le32]>frame.size or frame.size-frame[0:le32]<96=>fail System.exhausted;
+        do Drawing.clip(edit frame,visible.x,visible.y,visible.width,visible.height)?;
+        do Drawing.outline(edit frame,outer.x,outer.y,outer.width,outer.height,corner,weight,color)?;
+        Drawing.restore(edit frame)?;
+    }
+    // An error adornment carries an accessible status as well as colour.
+    _report(edit tree:[u32],edit frame:[u8],base,parent,field,message:Layout.Box,ink,pt,title:[u8],outline:bool)? noalloc = {
+        b=Controls.visibleBox(tree,field)?;
+        b.width<4 or b.height<4 or (Controls.flagsOf(tree,field)?&Accessibility.hidden)!=0=>0;
+        do Controls.add(edit tree,base,parent,Accessibility.status,Accessibility.errorFor,message)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        r=Layout.constrain(10,0,b.width/2)?;
+        corner=Layout.constrain(r,0,b.height/2)?;
+        when outline {do Drawing.outline(edit frame,b.x,b.y,b.width,b.height,corner,2,ink)?;}
+        // Reserve a fixed-width ASCII reference. An ID belongs to the frame,
+        // so a message can be placed anywhere without reparenting the field.
+        end=Controls.emit(tree,edit frame,base,pt,ink,title,"00000")?;
+        value:=field;
+        each i<5 {
+            frame[end-1-i] -> 48+value%10;
+            value -> value/10;
+        }
+        end;
+    }
+    // Editors with an animated error border only need the associated
+    // message. Other fields can request both the outline and the message.
+    errorNote(edit tree:[u32],edit frame:[u8],base,parent,field,message:Layout.Box,ink,pt,title:[u8])? noalloc =
+        _report(edit tree,edit frame,base,parent,field,message,ink,pt,title,false)?;
+    error(edit tree:[u32],edit frame:[u8],base,parent,field,message:Layout.Box,ink,pt,title:[u8])? noalloc =
+        _report(edit tree,edit frame,base,parent,field,message,ink,pt,title,true)?;
+}

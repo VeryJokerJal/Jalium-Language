@@ -1,0 +1,125 @@
+module UI.PropertyGrid {
+    use System;
+    use Text;
+    use Convert;
+    use UI.DataGrid;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Controls;
+    use UI.Workspace;
+    use UI.ColorPicker;
+    use UI.Choices;
+    use UI.Input;
+
+    // A two-column DataGrid table, with the editor type selected per row.
+    text=0;
+    number=1;
+    check=2;
+    choice=3;
+    link=4;
+    readOnly=5;
+    color=6;
+    record View(first,row,focus);
+
+    _key(cells:[u8],stride,row)? noalloc = {
+        stride<2 or stride>256 or cells.size/stride<2 or row>=cells.size/stride/2-1=>fail System.invalid;
+        start=(row+1)*stride*2;
+        cells[start]==0 or cells[start]>=stride or cells[start+stride]>=stride=>fail System.invalid;
+        start;
+    }
+    filter(edit rows:[u32],cells:[u8],stride,count,query:[u8])? noalloc = {
+        !Text.validateUtf8(query)=>fail System.invalid;
+        n:=0;
+        each i<count {
+            key=_key(cells,stride,i)?;
+            value=key+stride;
+            when Choices.matches(cells[key+1..key+1+cells[key]],query) or Choices.matches(cells[value+1..value+1+cells[value]],query) {
+                n==rows.size=>fail System.exhausted;
+                rows[n] -> i;
+                n -> n+1;
+            }
+        }
+        n;
+    }
+    // Validate the entire draft before publishing any property change.
+    set(edit cells:[u8],stride,kinds:[u32],row,value:[u8],min,max)? noalloc = {
+        row>=kinds.size or kinds[row]>color=>fail System.invalid;
+        key=_key(cells,stride,row)?;
+        k=kinds[row];
+        when k==color {do ColorPicker.parseHex(value)?;}
+        when k==number {
+            v=Convert.parseU32(value)?;
+            v<min or v>max=>fail System.invalid;
+        }
+        k==readOnly or k==link or k==choice=>fail System.invalid;
+        k==check and value!="0" and value!="1"=>fail System.invalid;
+        Workspace.editCell(edit cells,stride,key/stride+1,value)?;
+    }
+    choose(edit cells:[u8],stride,kinds:[u32],row,labels:[u8],options:[u32],index)? noalloc = {
+        row>=kinds.size or kinds[row]!=choice=>fail System.invalid;
+        key=_key(cells,stride,row)?;
+        item=Choices.item(options,index,labels.size)?;
+        Workspace.editCell(edit cells,stride,key/stride+1,labels[item.first..item.end])?;
+    }
+    select(rows:[u32],base,first,visible,index,key)? noalloc = {
+        index>=rows.size or base==0 or base>65533 or visible>(65536-base-1)/2=>fail System.invalid;
+        i=Input.travel(index,rows.size,visible,key)?;
+        top=Input.reveal(first,i,rows.size,visible)?;
+        View(top,rows[i],base+2+2*(i-top));
+    }
+    row(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,kind,title:[u8],value:[u8],active:bool)? noalloc = {
+        !Layout.valid(b) or b.width<212 or b.height<40 or b.width>65535 or kind>color=>fail System.invalid;
+        keyWidth=b.width*42/100;
+        key=Layout.Box(b.x+8,b.y,keyWidth-16,b.height);
+        y=b.y+(b.height-34)/2;
+        area=Layout.Box(b.x+keyWidth,y,b.width-keyWidth-4,34);
+        do Widgets.label(edit tree,edit frame,id,parent,Accessibility.label,flags&65,key,14,s.secondary,title)?;
+        when active {do Drawing.rect(edit frame,b.x,b.y+8,2,b.height-16,s.accent)?;}
+        kind==check=>{
+            value!="1" and value!="0"=>fail System.invalid;
+            value=="1"=>Widgets.switchCaption(edit tree,edit frame,id+1,parent,flags,area,s,true,"开",title)?;
+            Widgets.switchCaption(edit tree,edit frame,id+1,parent,flags,area,s,false,"关",title)?;
+        }
+        kind==readOnly=>{
+            do Controls.add(edit tree,id+1,parent,Accessibility.label,flags&65,area)?;
+            value.size==0=>Controls.emit(tree,edit frame,id+1,14,s.secondary,"—",title)?;
+            Controls.emit(tree,edit frame,id+1,14,s.secondary,value,title)?;
+        }
+        kind==link or kind==choice=>{
+            value.size==0=>Widgets.button(edit tree,edit frame,id+1,parent,flags,area,s,false,"—",title)?;
+            Widgets.button(edit tree,edit frame,id+1,parent,flags,area,s,false,value,title)?;
+        }
+        left={kind==color=>32;0;};
+        when kind==color {
+            argb=ColorPicker.parseHex(value) catch err=>0;
+            do ColorPicker.preview(edit frame,Layout.Box(area.x,area.y+5,24,24),argb)?;
+        }
+        input=Layout.Box(area.x+left,y,area.width-left,34);
+        bits={kind==number=>Accessibility.numeric;0;};
+        Widgets.textBox(edit tree,edit frame,id+1,parent,flags|bits,input,s,title,value)?;
+    }
+    draw(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,cells:[u8],stride,kinds:[u32],rows:[u32],v:View,draft:[u8],editing:bool,title:[u8])? noalloc = {
+        v.first>rows.size or !Layout.valid(b) or b.height<40 or b.height>65535=>fail System.invalid;
+        count=Layout.constrain(rows.size-v.first,0,b.height/40)?;
+        do Controls.reserve(tree,base,parent,1+2*count)?;
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,flags&65,b,14,s.text,title)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        each j<count {
+            i=rows[v.first+j];
+            i>=kinds.size=>fail System.invalid;
+            start=_key(cells,stride,i)?;
+            cell=start+stride;
+            name=cells[start+1..start+1+cells[start]];
+            box=Layout.Box(b.x,b.y+j*40,b.width,40);
+            id=base+1+j*2;
+            bit={v.focus==id+1=>Accessibility.focus;0;};
+            current=v.row==i;
+            pending=editing and current and (kinds[i]==text or kinds[i]==number or kinds[i]==color);
+            when pending {do row(edit tree,edit frame,id,base,bit,box,s,kinds[i],name,draft,true)?;}
+            when !pending {do row(edit tree,edit frame,id,base,bit,box,s,kinds[i],name,cells[cell+1..cell+1+cells[cell]],current)?;}
+        }
+        count;
+    }
+}

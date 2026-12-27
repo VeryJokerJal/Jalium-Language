@@ -1,0 +1,177 @@
+directorySearch(b:L.Box,s:W.Style)? noalloc = {
+    do catalogueSection(60003,60002,b,"控件搜索")?;
+    n=indexState[5];
+    flags=pick(indexState[12]==5,A.focus,0);
+    state=T.visualState(5,flags,b,0);
+    active=(state&T.focused)!=0;
+    edge=pick(active,2,1);
+    palette=W.fieldColors(s);
+    brushes=T.resolve(palette,state);
+    // The focus stroke grows into the inset. The editor and clear action
+    // keep separate hit targets, even on hosts with native edit providers.
+    inner=UI.setBoxModel(60003,L.uniform(0),L.uniform(edge),L.uniform(2-edge))?;
+    do UI.border(b,edge,9,brushes.border,brushes.background)?;
+    suffix=pick(n==0,0,inner.height);
+    editor=L.Box(inner.x,inner.y,inner.width-suffix,inner.height);
+    t=T.Template(T.custom,0,0,10,0,pick(n==0,10,2),0,26,0,15,1);
+    hint="搜索控件或分类";
+    do UI.templatedTextBoxIn(5,catalogueParent(),flags,editor,t,palette,0,"搜索控件",query[0..n],
+        hint[0..pick(b.width>=168,hint.size,"搜索控件".size)])?;
+    icon=T.leadingSlot(editor,t)?;
+    ix=icon.x;iy=icon.y+icon.height/2-8;
+    ink=pick(active,brushes.border,brushes.placeholder);
+    do UI.outline(ix,iy,14,14,7,2,ink)?;
+    do stroke(ix+11,iy+11,ix+16,iy+16,2,ink)?;
+    when n!=0 {
+        slot=L.Box(editor.x+editor.width,inner.y,suffix,inner.height);
+        do catalogueIconButton(6,catalogueParent(),0,L.inset(slot,2)?,W.close,"清空搜索")?;
+    }
+    0;
+}
+sidebar(b:L.Box,s:W.Style,paper,heading:bool)? noalloc = {
+    x=b.x;y=b.y;w=b.width;h=b.height;
+    do directorySearch(L.Box(x,y,w,40),s)?;
+    queryLen=indexState[5];
+    // The thumb's hit target extends six DIP beyond the row edge.
+    do catalogueSection(60004,60002,L.Box(x,y+40,w+6,h-40),"目录列表")?;
+    do UI.setBoxModel(60004,L.uniform(0),L.uniform(0),L.Thickness(0,pick(heading,9,11),0,0))?;
+    count=indexState[2];
+    when heading {
+        title=L.Box(x+10,y+49,w-62,32);
+        when queryLen==0 {do node(13,A.heading,A.bold,title,14,s.text,"全部控件","")?;}
+        when queryLen>0 {do node(13,A.heading,A.bold,title,14,s.text,"搜索结果","")?;}
+        do pill(L.Box(x+w-47,y+54,42,22),6,s.track)?;
+        do num(7,L.Box(x+w-47,y+54,42,22),13,s.secondary,count)?;
+    }
+    height=directoryHeight(h,heading);
+    view=directoryView(count,height,indexState[3])?;
+    indexState[3] -> view.offset;indexState[9] -> height;
+    indexState[directoryFirst] -> view.first;
+    indexState[directorySlots] -> view.end-view.first;
+    scrolling=view.extent>height;
+    // Leave 13 DIP from the rail centre for the pressed direction button.
+    list=L.Box(x,y+h-height,w-pick(scrolling,16,0),height);
+    when scrolling {
+        do contentClock(0)?;
+        do UI.scrollTrackAreaIn(directoryTrack,60004,0,L.Box(x+w-12,list.y+2,18,height-4),list,
+            view.extent,height,view.offset,true,"控件目录滚动条",60004)?;
+    }
+    each i<view.end-view.first {
+        at=filtered[view.first+i];
+        selected=at==indexState[4];
+        cell=rowBox(view,list,view.first+i,0,3)?;
+        ix=cell.x+13;iy=cell.y+cell.height/2;
+        icon=cell.width>=204 or lengths[at]<=14;
+        indent=pick(icon,42,8);
+        arrow=selected and cell.width>=190 and lengths[at]<=15;
+        flags=A.selectable|pick(icon,A.leadingIcon,A.centered)|pick(selected,A.selected|A.bold,0)|pick(indexState[12]==30+i,A.focus,0);
+        inset=L.Thickness(indent,0,pick(arrow,28,4),0);
+        fill=pick(selected,s.track,paper);
+        space=cell.width-inset.left-inset.right;
+        fontSize=min(14,max(11,space*10/(lengths[at]*6)));
+        full=wholeRow(cell,list);
+        when full {do UI.arrangeBoxIn(30+i,catalogueParent(),A.button,flags,cell,L.uniform(0),L.uniform(0),inset)?;}
+        face={full=>catalogueButtonFace(30+i,8,fill,s.text,0)?;W.ButtonFace(0,fill,s.text,0);};
+        when !full {
+            do UI.clippedRowIn(30+i,catalogueParent(),A.button,flags,cell,list,fontSize,s.text,
+                names[offsets[at]..offsets[at]+lengths[at]],"")?;
+            do UI.setBoxModel(30+i,L.uniform(0),L.uniform(0),inset)?;
+        }
+        when !full {
+            do UI.clip(list.x,list.y,list.width,list.height)?;
+            do pill(cell,8,fill)?;
+        }
+        when selected {do pill(L.Box(cell.x,iy-10,3,20),1,s.accent)?;}
+        when icon {do catalogueMark(at,ix,iy,pick(selected,s.accent,s.secondary),face.background)?;}
+        when arrow {
+            ax=cell.x+cell.width-20;
+            do stroke(ax,iy-4,ax+4,iy,2,s.accent)?;
+            do stroke(ax+4,iy,ax,iy+4,2,s.accent)?;
+        }
+        when !full {do UI.restore()?;}
+        do UI.endButtonFace(face,fontSize,names[offsets[at]..offsets[at]+lengths[at]],"")?;
+    }
+    when count==0 {
+        mid=list.y+list.height/2-24;
+        do caption(18,L.Box(x,mid-22,w,22),14,s.text,"没有匹配的控件")?;
+        do caption(17,L.Box(x,mid+3,w,22),13,s.secondary,"试试英文名或中文分类")?;
+        do button(22,L.Box(x,mid+36,w,36),s,false,"显示全部控件")?;
+    }
+    0;
+}
+footer(bar:L.Box,s:W.Style)? noalloc = {
+    g=category();
+    simple=g==familyCommand or g==familyCheck or g==familyInput or g==familyDate or g==familyTable or g==familyTree or g==familyMenu or g==familyQr or g==familyStatus or g==familyEditors or g==familyService;
+    x=bar.x;y=bar.y;w=bar.width;h=bar.height;
+    isType("RepeatButton") => button(120,L.Box(x,y,114,h),s,true,"执行一次")?;
+    do button(90,L.Box(x+w-66,y,66,h),s,false,"重置")?;
+    isType("NumberBox")=>button(91,L.Box(x,y,132,h),s,false,"切换步进布局")?;
+    isType("Calendar") and model[516]>=194=>{
+        mode=L.Box(x,y,min(128,w-78),h);
+        model[510]!=0=>button(235,mode,s,false,"返回单日")?;
+        button(235,mode,s,false,"选择区间")?;
+    }
+    isType("DataGrid")=>jobsFooter(bar,s)?;
+    simple or mapType() or dockTabs() or swipe() or dockPoint() => 0;
+    isType("Mnemonic") or isType("Expander") => 0;
+    isType("ListItem") or isType("ListBoxItem") or isType("ListViewItem") or isType("NavigationViewItem") or isType("NavigationViewItemHeader") or isType("NavigationViewItemSeparator") => 0;
+    isType("MermaidDiagram") or g==familyMarkdown and !isType("MarkdownFootnote")=>0;
+    g==familyDocument and !isType("Figure") and !isType("FloatingFigure") => {
+        // Bare pages have no embedded toolbar. Keep text sizing available
+        // even when the entire example fits and paging becomes unnecessary.
+        when (isType("DocumentPage") or isType("Article")) and (options[15]<=1 or w>=320) {
+            tx=pick(options[15]<=1,x,x+150);
+            do UI.buttonIn(120,catalogueParent(),pick(options[14]<=12,A.disabled,0),
+                L.Box(tx,y,44,h),false,"A−","缩小字号")?;
+            do UI.buttonIn(121,catalogueParent(),pick(options[14]>=24,A.disabled,0),
+                L.Box(tx+50,y,44,h),false,"A+","放大字号")?;
+        }
+        options[15]<=1=>0;
+        do UI.buttonIn(91,catalogueParent(),pick(options[1]==0,A.disabled,0),L.Box(x,y,64,h),
+            false,"上一页","")?;
+        UI.buttonIn(92,catalogueParent(),pick(options[1]+1>=options[15],A.disabled,0),
+            L.Box(x+70,y,64,h),false,"下一页","")?;
+    }
+    g==familyList => 0;
+    hasJournal() => {
+        do UI.buttonIn(91,catalogueParent(),pick(model[48]==0,A.disabled,0),L.Box(x,y,64,h),
+            false,"后退","")?;
+        UI.buttonIn(92,catalogueParent(),pick(model[48]+1>=model[49],A.disabled,0),
+            L.Box(x+70,y,64,h),false,"前进","")?;
+    }
+    g==familyEffects => button(91,L.Box(x,y,108,h),s,true,"重新播放")?;
+    g==familyInk => {
+        width=min(64,(w-82)/3);
+        do UI.buttonIn(91,catalogueParent(),pick(strokes[0]==0,A.disabled,0),
+            L.Box(x,y,width,h),false,"撤销","撤销笔画")?;
+        do UI.buttonIn(92,catalogueParent(),pick(model[512]<=strokes[0],A.disabled,0),
+            L.Box(x+width+5,y,width,h),false,"重做","恢复笔画")?;
+        UI.buttonIn(93,catalogueParent(),
+            pick(strokes[0]>strokes.size-5 or strokes[1]!=0,A.disabled,0),
+            L.Box(x+2*width+10,y,width,h),false,"示例","添加示例笔画")?;
+    }
+    isType("LineChart") and w>=430=>{
+        do UI.buttonIn(93,catalogueParent(),A.bold,L.Box(x,y,112,h),true,"下一个点  ›","选择下一个数据点")?;
+        do rect(x+134,y+6,1,h-12,s.track)?;
+        do label(94,L.Box(x+157,y,60,h),14,s.secondary,"系列 A")?;
+        do UI.buttonIn(91,catalogueParent(),pick(plotData[options[1]]==0,A.disabled,0),
+            L.Box(x+217,y,38,h),false,"−","减小系列 A 的值")?;
+        do num(95,L.Box(x+255,y,52,h),16,s.text,plotData[options[1]])?;
+        UI.buttonIn(92,catalogueParent(),pick(plotData[options[1]]==100,A.disabled,0),
+            L.Box(x+307,y,38,h),false,"+","增大系列 A 的值")?;
+    }
+    when g==familyChart {do button(93,L.Box(x,y,86,h),s,true,"下一点")?;}
+    offset=pick(g==familyChart,92,0);
+    back=g==familyNavigation or g==familyMarkdown or g==familyDiagram;
+    when back {
+        do button(91,L.Box(x,y,64,h),s,false,"上一项")?;
+        do button(92,L.Box(x+70,y,64,h),s,false,"下一项")?;
+    }
+    when !back {
+        do UI.buttonIn(91,catalogueParent(),0,L.Box(x+offset,y,34,h),false,"−","减小")?;
+        do UI.buttonIn(92,catalogueParent(),0,L.Box(x+offset+38,y,34,h),false,"+","增大")?;
+    }
+    0;
+}
+// Text has a native provider. The leading icon reuses its ID and activates
+// on release, so canvas pointer-down cannot steal the requested focus.

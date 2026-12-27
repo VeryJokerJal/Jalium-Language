@@ -1,0 +1,36 @@
+use Std.System;
+use Std.UI.Feedback as AD;
+use Std.UI.Accessibility as A;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Inspector;
+buffer frame[1024];
+buffer tree[128]:u32;
+buffer stats[14]:u32;
+main noalloc = {
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0xff123456)?;
+    do C.add(edit tree,1,0,A.group,0,L.Box(10,10,200,100))?;
+    b=L.Box(11,12,112,36);
+    do C.add(edit tree,2,1,A.button,0,b)?;
+    do C.add(edit tree,3,1,A.button,A.disabled,L.Box(12,61,120,43))?;
+    outer=AD.area(tree,2,5)?;
+    outer.x!=6 or outer.y!=7 or outer.width!=122 or outer.height!=46=>1;
+    AD.focus(tree,edit frame,3,3,10,2,0xff20deba)?!=0=>2;
+    AD.focus(tree,edit frame,2,3,10,2,0xff20deba)?!=112=>3;
+    frame[16:le32]!=2 or frame[20:le32]!=10 or frame[24:le32]!=10=>4;
+    frame[48:le32]!=12 or frame[52:le32]!=6 or frame[56:le32]!=7 or frame[72:le32]!=2 or frame[76:le32]!=15=>5;
+    C.hit(tree,12,12)?!=2 or C.hit(tree,10,10)?!=0 or C.count(tree)?!=3=>6;
+    (AD.focus(tree,edit frame[0..200],2,3,10,2,0xff20deba) catch err=>err)!=System.exhausted or frame[0:le32]!=112=>7;
+    do W.panel(edit frame,b,8,0xff123456,0)?;
+    frame[112:le32]!=12 or frame[0:le32]!=144=>8;
+    do AD.error(edit tree,edit frame,4,1,2,L.Box(12,66,173,28),0xffcc0000,14,"请输入名称")?;
+    frame[144:le32]!=12 or C.count(tree)?!=4 or C.hit(tree,20,70)?!=0=>9;
+    at=C.find(tree,4)?;
+    tree[at+2]!=A.status or Inspector.profile(edit stats,frame)?!=6=>10;
+    end=frame[0:le32];
+    tree[at+3]!=A.errorFor or frame[end-5:le32]!=0x30303030 or frame[end-1]!=50=>11;
+    0;
+}

@@ -2,26 +2,48 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Jalium 光景 · 海湾</title>
+<title>Jalium UI</title>
 <style>
   html { color-scheme:light dark; }
-  html,body { margin:0; height:100%; background:#172450; color:#fafbff; font:18px system-ui; }
+  html,body { margin:0; height:100%; background:#172450; color:#fafbff; font:18px "Segoe UI Variable Text","Segoe UI","Microsoft YaHei UI",system-ui,sans-serif; }
   main { position:relative; height:100%; min-width:280px; min-height:480px; }
   body { box-sizing:border-box; padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   @supports(height:100dvh){body{height:100dvh}}
+  main[data-compact] { min-height:306px; }
   @media(min-width:520px) and (max-height:479px){main{min-height:306px}}
+  main[data-inspecting],main[data-inspecting] * { cursor:crosshair!important; }
   canvas[data-drag] { touch-action:pinch-zoom; }
   #controls { position:absolute; inset:0; pointer-events:none; }
   #controls * { position:absolute; margin:0; border:0; padding:0; box-sizing:border-box; background:transparent;
     font:inherit; line-height:1.3; text-overflow:ellipsis; white-space:nowrap; }
-  #controls :is(div:not([role]),h1,[role=status]) { overflow:hidden; align-content:center; }
-  #controls :is(input,button) { pointer-events:auto; border-radius:11px; touch-action:manipulation; }
+  #controls :is(div:not([role]),h1,[role=status]) { white-space:pre; overflow:hidden; align-content:center; }
+  #controls :is(input,button) { pointer-events:auto; border-radius:9px; touch-action:manipulation; scroll-margin-block:16px; }
+  #controls button[data-sheet] { background:transparent; border:0; }
+  #controls button[data-sheet]:focus-visible { box-shadow:none; }
+  #controls span { position:static; white-space:inherit; font:inherit; }
+  #controls span.jal-caption-viewport { position:absolute; inset:0; padding:inherit; align-content:center; overflow:clip; pointer-events:none; }
+  #controls span.jal-caption { display:block; width:100%; pointer-events:none; overflow:hidden; color:inherit; background:transparent; }
+  @supports (background-clip:text) or (-webkit-background-clip:text) {
+    #controls span.jal-caption[data-wave] { height:100%; align-content:center;
+      background-repeat:no-repeat; -webkit-background-clip:text; background-clip:text; color:transparent; }
+  }
   #controls input { padding:0 12px; caret-color:currentColor; }
+  #controls input::placeholder { color:var(--jal-hint,GrayText); opacity:1; }
+  #controls input::selection { background:var(--jal-selection,Highlight); }
   #controls button { cursor:pointer; overflow:hidden; }
-  #controls button:hover { background:#10454812; }
-  #controls button:active { background:#10454824; }
-  #controls button:disabled { opacity:.55; cursor:default; }
-  #controls :is(button:focus-visible,input:focus) { outline:3px solid #005d98; outline-offset:2px; box-shadow:0 0 0 6px white; }
+  #controls button:is([role=radio],[role=checkbox]) { padding-right:32px; }
+  #controls button:enabled:is([role=menuitem],[role=tab],[role=option],[role=gridcell]):hover { background:color-mix(in srgb,currentColor 7%,transparent); }
+  #controls button:disabled { cursor:default; }
+  #controls :is(button:focus-visible,input:focus) { outline:2px solid transparent; outline-offset:-2px;
+    box-shadow:inset 0 0 0 1.5px #effffb,inset 0 0 0 3px #114a3b; }
+  /* The scene paints the keyboard ring on the scrollbar thumb. */
+  #controls button[role=scrollbar]:focus-visible { box-shadow:none; }
+  #controls input[aria-invalid=true]:focus { box-shadow:inset 0 0 0 2px #b42130,inset 0 0 0 3px #fff; }
+  @media(prefers-color-scheme:dark){
+    #controls input[aria-invalid=true]:focus { box-shadow:inset 0 0 0 2px #ff949c,inset 0 0 0 3px #1a202b; }
+  }
+  /* Templated editors paint their own focus and validation borders. */
+  #controls input[data-field]:focus { box-shadow:none; }
   #controls [role=switch] { padding-right:56px; }
   [role=switch]::before,[role=switch]::after { content:""; position:absolute; border-radius:15px; }
   [role=switch]::before { right:2px; top:calc(50% - 13px); width:44px; height:26px; background:#687780; }
@@ -30,9 +52,22 @@
   [role=switch][aria-checked=true]::after { right:5px; }
   .notice:not(:empty) { position:absolute; top:8px; left:50%; transform:translateX(-50%); background:#152d39; color:white; border-radius:12px; padding:10px 16px; max-width:88%; font-size:15px; pointer-events:none; }
   @media(forced-colors:active){
-    #controls :is(input,button,h1,div:not([role])) { background:Canvas; color:CanvasText!important; }
+    #controls :is(input,button,h1,div:not([role]),span) { background:Canvas; color:CanvasText!important; }
     #controls :is(input,button) { border:1px solid ButtonText; }
+    #controls button:is([data-sheet],[role=checkbox],[role=radio],[role=slider],[role=scrollbar]) { background:transparent; border:0; }
+    /* Preserve the high-contrast artwork already drawn on the canvas.
+       Text alternatives for symbols must remain available to assistive technology. */
+    #controls [data-symbol] { forced-color-adjust:none; color:transparent!important; background:transparent; }
+    #controls :is(button,h1,div,span)[data-canvas-ink]:not([data-symbol]) {
+      forced-color-adjust:none; background:transparent; color:var(--jal-ink)!important;
+    }
+    #controls button[data-icon] { background:transparent; }
+    #controls input[data-field] { background:transparent; border:0; }
+    #controls :is(input,button):disabled { color:GrayText!important; }
+    #controls button[role=slider] { border-radius:50%; }
+    #controls button[role=slider]:focus-visible { outline-offset:-1px; }
     #controls [aria-pressed=true] { border:3px double Highlight; }
+    #controls :is(button:focus-visible,input:focus) { outline-color:Highlight; }
     [role=switch]::before { border:1px solid; }
     [role=switch]::after { background:ButtonText; }
   }

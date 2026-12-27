@@ -1,0 +1,47 @@
+// Vulkan and Metal use expanded vertices. The same storage becomes the
+// immutable compute argument stream when the frame contains filters.
+// Native paths read the device-space ellipse directly from the quad.
+stageSector(n,p)=0;
+mix(a:f32,b:f32,k:f32)=a*(f32.cast(1.0)-k)+b*k;
+flowRatio(x)={
+    p=fl(x&4095)/4095.0;
+    (x&4096)!=0=>f32.cast(0.0)-p;
+    p;
+}
+stageQuad(n,left:f32,top:f32,right:f32,bottom:f32,l:f32,t:f32,r:f32,b:f32,a,z,rad:f32,slot)={
+    state[19]==0=>0;
+    cx=(left+right)*0.5;cy=(top+bottom)*0.5;
+    // Bit 30 holds an inset border in 1/256 px, bit 29 selects a
+    // round segment. Bit 28 is the signed height ratio of a chart fade.
+    // Bit 27 carries the two 12-bit angular endpoints of an ellipse.
+    arc=slot>=0x08000000 and slot<0x0a000000;
+    band=slot>=0x18000000 and slot<0x20000000;
+    ramp=slot>=0x10000000 and slot<0x18000000;
+    ratio={(slot&65536)!=0=>f32.cast(0.0)-fl(slot&65535)/65535.0;fl(slot&65535)/65535.0;};
+    straight=band and (slot&0x04000000)!=0;
+    frac=fl(slot&0x007fffff)/8388607.0;
+    spread={(slot&0x01800000)!=0=>frac;f32.cast(1.0);};
+    zero={(slot&0x01000000)!=0=>f32.cast(0.0);(slot&0x00800000)!=0=>f32.cast(1.0);frac;};
+    shape={straight=>zero-6.0;arc=>f32.cast(0.0)-fl(8+((slot>>24)&1));slot>=0x40000000=>fl(slot&65535)/256.0;slot>=0x20000000=>f32.cast(0.0)-fl(2+(slot&1));band=>flowRatio(slot>>13)-6.0;ramp=>f32.cast(0.0)-4.0;f32.cast(0.0);};
+    each i<6 {
+        at=n*96+i*16;
+        // Expand work to whole pixels. Preserve the exact visible rectangle
+        // in normalized varying coordinates for the coverage calculation.
+        x={i==1 or i>=4=>fl(ceilPos(r));fl(u32.cast(l));};
+        y={i==2 or i==3 or i==5=>fl(ceilPos(b));fl(u32.cast(t));};
+        k=(y-top)/(bottom-top);
+        u={arc=>fl(slot&4095);slot==0 or slot>255=>f32.cast(0.00390625);(fl(slot%16)+(x-left)/(right-left))/16.0;};
+        v={arc=>fl((slot>>12)&4095);slot==0 or slot>255=>f32.cast(0.00390625);(fl(slot/16)+k)/16.0;};
+        work[at]->bits(x*(f32.cast(2.0)/fl(state[0]))-1.0);
+        work[at+1]->bits(f32.cast(1.0)-y*(f32.cast(2.0)/fl(state[1])));
+        work[at+2]->bits(u);work[at+3]->bits(v);
+        work[at+4]->bits(x-cx);work[at+5]->bits(y-cy);
+        work[at+6]->bits(right-cx-rad);work[at+7]->bits(bottom-cy-rad);
+        work[at+8]->bits(mix(red(a),red(z),k));work[at+9]->bits(mix(green(a),green(z),k));
+        work[at+10]->bits(mix(blue(a),blue(z),k));work[at+11]->bits(mix(alpha(a),alpha(z),k));
+        edgeX={straight and (slot&0x02000000)!=0=>f32.cast(4.0)-spread;straight=>f32.cast(4.0)+spread;band=>flowRatio(slot);ramp=>ratio;rad;};
+        work[at+12]->bits(edgeX);work[at+13]->bits(shape);
+        work[at+14]->bits((x-l)/(r-l));work[at+15]->bits((y-t)/(b-t));
+    }
+    0;
+}

@@ -163,6 +163,25 @@ for(const release of [true,false])for(const [target,tag] of Object.entries(targe
   console.log("ok  M13",target,release?"release":"debug")
 }
 
+// Waking before the next monotonic tick must not look like an idle
+// timeout. Exercise a delayed task and an empty queue across wraparound.
+const coarse=build(`use Std.Threading; use Std.Tasks; buffer pool[8]:u32;
+main noalloc={
+  do Tasks.init(edit pool)?;
+  key=Threading.submit(edit pool,1)?;
+  Threading.dispatch(edit pool,0)?!=key => 1;
+  do Threading.yieldWorker(edit pool,key,1)?;
+  Threading.dispatch(edit pool,5)?!=key => 2;
+  Threading.dispatch(edit pool,3)?!=0 => 3;
+  0;
+}`,"wasm32",{stdlib})
+let ticks=0x7fffffff
+const waits=[]
+assert.equal(runSystem(new WebAssembly.Module(coarse),{},{
+  ticks:()=>ticks, wait(ms){waits.push(ms);if(waits.length>1)ticks+=ms}
+}),0)
+assert.deepEqual(waits,[1,1,3])
+
 // No ambient socket API, denied access, pending connect timeout and abort.
 const testImage=Buffer.from(build(`use Std.Net.Tcp;use Std.Tasks;
 main={s=Tcp.connect(Tcp.loopback,1234,Tasks.timeout(100)?)?;Tcp.close(s)?;}`,"wasm32",{stdlib,release:true}))

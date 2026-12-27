@@ -1,5 +1,6 @@
 module UI.Input {
     use UI.Controls;
+    use UI.Window;
     use System;
     // State words: focused id, captured id, pointer, modal return id, down x/y.
     init(edit state:[u32])? noalloc = {
@@ -61,4 +62,59 @@ module UI.Input {
         focus(edit state,tree,Controls.traverse(tree,0,false)?)?;
     }
     shortcut(key,modifiers,expected,required) noalloc = key==expected and (modifiers&15)==required;
+
+    // Dispatch host focus/activation only once. A host sends Window.action
+    // when Enter or Space activates a button, so keyDown must not press it too.
+    route(edit state:[u32],tree:[u32],e:Window.Event,modal)? noalloc = {
+        state.size<6 => fail System.exhausted;
+        e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or e.kind==Window.closing => {
+            do cancel(edit state)?;
+            when e.kind==Window.closing {state[0] -> 0;state[3] -> 0;}
+            0;
+        }
+        e.kind==Window.focusOut => {
+            when state[0]==e.x {state[0] -> 0;}
+            0;
+        }
+        e.kind!=Window.focusIn and e.kind!=Window.action and e.kind!=Window.changed => 0;
+        !Controls.accepts(tree,e.x)? or modal!=0 and !Controls.belongsTo(tree,e.x,modal)? => 0;
+        state[0] -> e.x;
+        e.kind==Window.focusIn => 0;
+        e.x;
+    }
+    // Navigation keys are reported in Win32 virtual-key order on every host.
+    // Low bits of Event.y for keyboard events and semantic actions.
+    shift = 1;
+    control = 2;
+    alt = 4;
+    meta = 8;
+    pageUp = 33;
+    pageDown = 34;
+    endKey = 35;
+    home = 36;
+    left = 37;
+    upKey = 38;
+    right = 39;
+    downKey = 40;
+    escape = 27;
+    enter = 13;
+    forward(key) noalloc = key==downKey or key==right or key==pageDown or key==endKey;
+    backward(key) noalloc = key==upKey or key==left or key==pageUp or key==home;
+    travel(index,count,page,key)? noalloc = {
+        index>=count or page==0 => fail System.invalid;
+        key==home => 0;
+        key==endKey => count-1;
+        jump={key==pageUp or key==pageDown=>page;1;};
+        backward(key) => {jump>index=>0;index-jump;}
+        forward(key) => {jump>=count-index=>count-1;index+jump;}
+        index;
+    }
+    reveal(first,index,count,visible)? noalloc = {
+        index>=count or visible==0 => fail System.invalid;
+        count<=visible => 0;
+        index<first => {index>count-visible=>count-visible;index;}
+        first>count-visible => count-visible;
+        index-first>=visible => index+1-visible;
+        first;
+    }
 }

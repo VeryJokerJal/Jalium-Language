@@ -1,0 +1,323 @@
+module UI.SwipeAction {
+    use UI.Layout;
+    use UI.Window;
+    use UI.Controls;
+    use UI.Input;
+    use UI.Animation;
+    use UI.Motion;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Drawing;
+    use System;
+
+    left=1;
+    right=2;
+    up=3;
+    down=4;
+    reveal=0;
+    execute=1;
+    full=2;
+    behind=0;
+    drag=1;
+    drawer=2;
+    stretch=3;
+    parallax=4;
+    closed=0;
+    tracking=1;
+    dragging=2;
+    armed=3;
+    opening=4;
+    opened=5;
+    closing=6;
+    executing=7;
+    disabled=8;
+    started=1;
+    changed=2;
+    reached=3;
+    exited=4;
+    invoke=5;
+    cancelled=6;
+    settled=7;
+    record Result(state,direction,distance,event,action);
+    record Item(index,count,style,primary:bool);
+    // DIPs, dominance in percent, DIPs/s, minimum fling travel, resistance
+    // in DIPs, settling and hold times in ms and acceleration in DIPs/s².
+    record Gesture(start,dominance,fling,travel,resistance,duration,hold,boost);
+    gesture() noalloc = Gesture(6,110,680,12,32,Motion.swipeTime(),Motion._max(100,Motion.holdDelay()),9000);
+    validGesture(g:Gesture) noalloc = g.start>=1 and g.start<=256 and g.dominance>=100 and g.dominance<=300
+        and g.fling<=100000 and g.travel<=16384 and g.resistance<=4096 and g.duration>0 and g.duration<=60000
+        and g.hold>=100 and g.hold<=60000 and g.boost<=1000000;
+    // Four logical lanes. A zero extent disables a lane. Set primary to
+    // zero while its command is unavailable. Thresholds are in DIPs.
+    lane(edit lanes:[u32],dir,size,mode,primary,threshold)? noalloc = {
+        lanes.size<16 or dir<1 or dir>4 or size!=0 and size<24 or size>16384 or mode>full or primary>65535=>fail System.invalid;
+        size!=0 and (threshold==0 or mode!=full and threshold>size or mode==full and threshold<=size)=>fail System.invalid;
+        at=(dir-1)*4;
+        lanes[at] -> size;lanes[at+1] -> mode;lanes[at+2] -> primary;lanes[at+3] -> threshold;
+        0;
+    }
+    _physical(d,rtl:bool) noalloc = {rtl and d>=1 and d<=2=>3-d;d;}
+    _min(a,b) noalloc = {a<b=>a;b;}
+    _diff(a,b) noalloc = {a>b=>a-b;b-a;}
+    _length(b:Layout.Box,d) noalloc = {d<=2=>b.width;b.height;}
+    _result(s:[u32],event,action) noalloc = Result(s[0],s[1],s[2],event,action);
+    // State, direction, current distance, down point and baseline, target,
+    // time and start of the settle, axis, prior distance and velocity sample.
+    reset(edit s:[u32])? noalloc = {
+        s.size<16=>fail System.exhausted;
+        each i<16 {s[i] -> 0;}
+        0;
+    }
+    _settle(edit s:[u32],target,quiet:bool) noalloc = {
+        rest=quiet or s[2]==target;
+        phase={rest and target==0=>closed;rest=>opened;target==0=>closing;opening;};
+        s[0] -> phase;s[6] -> target;s[7] -> 0;s[8] -> s[2];s[9] -> 0;
+        when rest {s[2] -> target;}
+        when phase==closed {s[1] -> 0;}
+        phase;
+    }
+    open(edit s:[u32],lanes:[u32],dir,quiet:bool)? noalloc = {
+        s.size<16 or lanes.size<16 or dir<1 or dir>4 or s[0]==executing or s[0]==disabled=>fail System.invalid;
+        size=lanes[(dir-1)*4];
+        size<24 or size>16384=>fail System.invalid;
+        when s[1]!=dir {s[2] -> 0;}
+        s[1] -> dir;
+        _settle(edit s,size,quiet);
+    }
+    close(edit s:[u32],quiet:bool)? noalloc = {
+        s.size<16 or s[0]==executing=>fail System.invalid;
+        s[0]==disabled=>disabled;
+        _settle(edit s,0,quiet);
+    }
+    toggle(edit s:[u32],lanes:[u32],dir,quiet:bool)? noalloc = {
+        s.size<16 or dir<left or dir>down=>fail System.invalid;
+        s[1]==dir and (s[0]==opened or s[0]==opening)=>close(edit s,quiet)?;
+        open(edit s,lanes,dir,quiet)?;
+    }
+    // One 16-word slot per row, optionally shared by a virtualized list.
+    // Open a new row only when no in-flight operation owns the group.
+    // Passing 'none' as the active row collapses the entire group.
+    none=0xffffffff;
+    exclusive(edit states:[u32],active,quiet:bool)? noalloc = {
+        count=states.size/16;
+        states.size%16!=0 or active!=none and active>=count=>fail System.invalid;
+        each i<count {
+            phase=states[i*16];
+            phase>disabled=>fail System.invalid;
+            i!=active and phase==executing=>false;
+        }
+        each i<count {
+            at=i*16;
+            when i!=active and states[at]!=disabled and states[at]!=closed and states[at]!=closing {
+                do close(edit states[at..at+16],quiet)?;
+            }
+        }
+        true;
+    }
+    // Focus transitions between sibling actions must not close the row.
+    // On focusIn, the caller identifies its own action and trigger IDs.
+    focusChanged(edit s:[u32],e:Window.Event,first,last)? noalloc = {
+        s.size<16 or first>last or first==0=>fail System.invalid;
+        s[0]!=opening and s[0]!=opened or e.kind!=Window.focusIn or e.x>=first and e.x<=last=>false;
+        do close(edit s,Motion.reduced() or (e.flags&Window.reducedMotion)!=0)?;
+        true;
+    }
+    // A request is a proposal. The caller can cancel before starting any
+    // command. Match the token even if the row was recycled in the meantime.
+    beginAction(edit s:[u32],token)? noalloc = {
+        s.size<16 or s[0]!=opened and s[0]!=opening or token==0=>fail System.invalid;
+        s[0] -> executing;s[15] -> token;
+        token;
+    }
+    complete(edit s:[u32],token,success:bool,keepOpen:bool,quiet:bool)? noalloc = {
+        s.size<16=>fail System.invalid;
+        s[0]!=executing or token!=s[15]=>false;
+        s[15] -> 0;
+        target={success and !keepOpen=>0;s[6];};
+        do _settle(edit s,target,quiet);
+        true;
+    }
+    _cancel(edit s:[u32],quiet:bool) noalloc = {
+        s[0]==closed or s[0]==closing=>_result(s,0,0);
+        do _settle(edit s,0,quiet);
+        _result(s,cancelled,0);
+    }
+    updateWith(edit s:[u32],lanes:[u32],b:Layout.Box,e:Window.Event,rtl:bool,enabled:bool,blocked:bool,g:Gesture)? noalloc = {
+        !validGesture(g) or s.size<16 or lanes.size<16 or !Layout.valid(b) or b.width>16384 or b.height>16384 or s[1]>4 or s[0]>disabled=>fail System.invalid;
+        quiet=(e.flags&Window.reducedMotion)!=0 or Motion.reduced();
+        when !enabled {do reset(edit s)?;s[0] -> disabled;true=>_result(s,0,0);}
+        when s[0]==disabled {do reset(edit s)?;}
+        when s[1]!=0 {
+            i=(s[1]-1)*4;
+            room=_length(b,s[1]);
+            when lanes[i]<24 or lanes[i]>room or lanes[i+3]>room {
+                do reset(edit s)?;
+                true=>_result(s,cancelled,0);
+            }
+            when s[0]==opened {s[2] -> lanes[i];s[6] -> lanes[i];}
+        }
+        s[0]==executing=>_result(s,0,0);
+        Window.secondary(e)=>_cancel(edit s,quiet);
+        blocked and s[0]>=tracking and s[0]<=armed=>_cancel(edit s,quiet);
+        Motion.contact()==3 or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.closing or e.kind==Window.resized
+            or e.kind==Window.keyDown and e.x==Input.escape or e.kind==Window.scroll=>_cancel(edit s,quiet);
+        Motion.contact()==1 and !Motion.pointer(b) and s[0]!=closed=>_cancel(edit s,quiet);
+        e.kind==Window.pointerDown=>{
+            !Layout.contains(b,e.x,e.y)=>_cancel(edit s,quiet);
+            blocked=>_result(s,0,0);
+            s[3] -> e.x;s[4] -> e.y;s[5] -> s[2];s[9] -> 0;
+            s[10] -> s[2];s[11] -> 0;s[12] -> 0;s[13] -> 0;s[14] -> s[1];s[15] -> 0;
+            s[0] -> tracking;
+            _result(s,0,0);
+        }
+        when quiet and (s[0]==opening or s[0]==closing) {
+            end=s[6];do _settle(edit s,end,true);
+            true=>_result(s,settled,0);
+        }
+        when e.kind==Window.tick {
+            when s[0]==opening or s[0]==closing {
+                elapsed=Motion.tickTime(e.x);
+                s[7] -> _min(s[7]+_min(elapsed,g.duration),g.duration);
+                finish=s[7]>=g.duration or quiet;
+                progress={finish=>1000;Animation.ease(s[7]*1000/g.duration,Animation.outQuart)?;};
+                x=Animation.mix(s[8],s[6],progress)?;
+                s[2] -> x;
+                when finish {target=s[6];do _settle(edit s,target,true);true=>_result(s,settled,0);}
+            }
+            when s[0]>=tracking and s[0]<=armed {s[11] -> _min(s[11]+_min(e.x,1000),1000);}
+        }
+        s[0]<tracking or s[0]>armed or e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>_result(s,0,0);
+        first=s[0]==tracking;
+        dx=_min(_diff(e.x,s[3]),32768);dy=_min(_diff(e.y,s[4]),32768);
+        when first {
+            when dx<g.start and dy<g.start or dx*100<dy*g.dominance and dy*100<dx*g.dominance {
+                e.kind==Window.pointerUp=>_cancel(edit s,quiet);
+                true=>_result(s,0,0);
+            }
+            axis={dx>=dy=>1;2;};
+            s[9] -> axis;
+            when s[14]!=0 and (s[14]<=2)!=(axis==1) {true=>_cancel(edit s,quiet);}
+        }
+        horizontal=s[9]==1;
+        delta={horizontal=>dx;dy;};
+        negative={horizontal=>e.x<s[3];e.y<s[4];};
+        physical={horizontal and negative=>left;horizontal=>right;negative=>up;down;};
+        gesture=_physical(physical,rtl);
+        reverse=s[14]!=0 and gesture!=s[14];
+        d={reverse and delta<=s[5]=>s[14];gesture;};
+        at=(d-1)*4;
+        limit=lanes[at];mode=lanes[at+1];primary=lanes[at+2];threshold=lanes[at+3];
+        room=_length(b,d);
+        limit<24 or limit>room or threshold>room or threshold==0=>_cancel(edit s,quiet);
+        raw={reverse=>_diff(delta,s[5]);s[5]+_min(delta,room);};
+        excess={raw>limit=>raw-limit;0;};
+        distance={raw<=limit=>raw;mode==full=>_min(room,raw);_min(room,limit+excess*g.resistance/(g.resistance+excess));};
+        ready=mode!=reveal and distance>=threshold and primary!=0;
+        was=s[0]==armed;
+        when distance!=s[10] {
+            time={s[11]<16=>16;s[11];};
+            speed=_diff(distance,s[10])*1000/time;
+            towards={distance>s[10]=>1;0;};
+            // No initial boost. Require two recent samples in the same direction.
+            boost={s[12]!=0 and towards==s[13] and speed>s[12] and s[11]<100=>(speed-s[12])*1000/time;0;};
+            s[15] -> boost;s[10] -> distance;s[11] -> 0;s[12] -> speed;s[13] -> towards;
+        }
+        s[1] -> d;s[2] -> distance;
+        when e.kind==Window.pointerUp {
+            fast=s[12]>=g.fling or g.boost!=0 and s[15]>=g.boost and s[12]>=g.fling/2;
+            flick=g.fling!=0 and delta>=g.travel and fast and s[11]<100;
+            show={mode==execute=>ready;ready=>true;flick=>s[13]==1;mode==full=>distance>=limit/2;distance>=threshold;};
+            target={show=>limit;0;};
+            do _settle(edit s,target,quiet);
+            ready=>_result(s,invoke,primary);
+            true=>_result(s,changed,0);
+        }
+        phase={ready=>armed;dragging;};s[0] -> phase;
+        event={ready and !was=>reached;!ready and was=>exited;first=>started;changed;};
+        _result(s,event,0);
+    }
+    update(edit s:[u32],lanes:[u32],b:Layout.Box,e:Window.Event,rtl:bool,enabled:bool,blocked:bool)? noalloc = {
+        updateWith(edit s,lanes,b,e,rtl,enabled,blocked,gesture())?;
+    }
+    _strip(b:Layout.Box,d,n) noalloc = {
+        d==left=>Layout.Box(b.x+b.width-n,b.y,n,b.height);
+        d==right=>Layout.Box(b.x,b.y,n,b.height);
+        d==up=>Layout.Box(b.x,b.y+b.height-n,b.width,n);
+        Layout.Box(b.x,b.y,b.width,n);
+    }
+    content(edit frame:[u8],s:[u32],b:Layout.Box,rtl:bool)? noalloc = {
+        s.size<16 or s[1]>4 or s[2]>_length(b,s[1]) or !Layout.valid(b)=>fail System.invalid;
+        when s[0]>=tracking and s[0]<=opening or s[0]==closing {
+            when !Motion.reduced() and !Motion.paused() {do Animation.request(edit frame)?;}
+        }
+        d=_physical(s[1],rtl);n=s[2];
+        d==left=>Layout.Box(b.x,b.y,b.width-n,b.height);
+        d==right=>Layout.Box(b.x+n,b.y,b.width-n,b.height);
+        d==up=>Layout.Box(b.x,b.y,b.width,b.height-n);
+        d==down=>Layout.Box(b.x,b.y+n,b.width,b.height-n);
+        b;
+    }
+    // Retain the original layout on every axis. The older content()
+    // method returns just the visible part for owners with custom drawing.
+    record Layer(x,y,width,height,dx,dy);
+    view(z:Layer) noalloc = Layout.Box(z.x,z.y,z.width,z.height);
+    layer(edit frame:[u8],s:[u32],b:Layout.Box,rtl:bool)? noalloc = {
+        clip=content(edit frame,s,b,rtl)?;
+        dir=_physical(s[1],rtl);
+        n=s[2];
+        dx={dir==left=>0-%n;dir==right=>n;0;};
+        dy={dir==up=>0-%n;dir==down=>n;0;};
+        Layer(clip.x,clip.y,clip.width,clip.height,dx,dy);
+    }
+    // Draw original, unshifted geometry between beginSwipe and endSwipe.
+    // Emit semantic content afterwards, outside the command clip stack.
+    beginSwipe(edit frame:[u8],z:Layer)? noalloc = {
+        !Layout.valid(view(z)) or frame.size<16 or frame[0:le32]>frame.size or frame.size-frame[0:le32]<128=>fail System.invalid;
+        x=i32.fromBits(z.dx);y=i32.fromBits(z.dy);
+        x< -16384 or x>16384 or y< -16384 or y>16384=>fail System.invalid;
+        do Drawing.clip(edit frame,z.x,z.y,z.width,z.height)?;
+        Drawing.pushOffset(edit frame,f32.cast(x),f32.cast(y))?;
+    }
+    endSwipe(edit frame:[u8])? noalloc = {
+        do Drawing.restore(edit frame)?;
+        Drawing.restore(edit frame)?;
+    }
+    swipeLabel(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,z:Layer,pt,ink,title:[u8])? noalloc =
+        Controls.clippedLabel(edit tree,edit frame,id,parent,flags,b,view(z),z.dx,z.dy,pt,ink,title)?;
+    swipeItem(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,style:Widgets.Style,s:[u32],lanes:[u32],rtl:bool,item:Item,title:[u8])? noalloc = {
+        s.size<16 or lanes.size<16 or s[1]>4 or s[2]>_length(b,s[1]) or item.count==0 or item.index>=item.count or item.style>parallax=>fail System.invalid;
+        s[1]==0 or s[2]==0=>0;
+        d=_physical(s[1],rtl);n=s[2];limit=lanes[(s[1]-1)*4];
+        limit<24 or limit>_length(b,d) or item.count>limit/24=>fail System.invalid;
+        strip=_strip(b,d,n);
+        extent={item.style==behind=>limit;item.style==parallax=>(n+limit)/2;item.style==drag=>limit;n;};
+        span={item.style==drawer and n<limit=>n*n/limit;extent;};
+        leading=d==right or d==down;
+        shift={item.style==drag and n<limit=>limit-n;item.style==parallax and n<limit=>(limit-n)/2;0;};
+        index={leading=>item.index;item.count-1-item.index;};
+        start=span*index/item.count;end=span*(index+1)/item.count;
+        lo={start<shift=>0;_min(n,start-shift);};
+        hi={end<shift=>0;_min(n,end-shift);};
+        expand=n>limit and lanes[(s[1]-1)*4+1]==full;
+        // Expand the configured primary from its real slot. Secondary
+        // items contract toward their edge until the threshold is reached.
+        threshold=lanes[(s[1]-1)*4+3];
+        expand and threshold<=limit=>fail System.invalid;
+        ratio={expand=>_min(1000,(n-limit)*1000/(threshold-limit));0;};
+        primary=lanes[(s[1]-1)*4+2];
+        enlarge=item.primary and id==primary and (flags&Accessibility.disabled)==0;
+        progress={primary!=0=>ratio;0;};
+        baseWidth=hi-lo;
+        width={enlarge=>Animation.mix(baseWidth,n,progress)?;Animation.mix(baseWidth,0,progress)?;};
+        width==0=>0;
+        normal={leading=>lo;n-hi;};
+        pos={enlarge=>Animation.mix(normal,0,progress)?;normal+width<=n=>normal;n-width;};
+        slot={d<=2=>Layout.Box(strip.x+pos,strip.y,width,strip.height);Layout.Box(strip.x,strip.y+pos,strip.width,width);};
+        on=s[0]==opened and slot.width>=24 and slot.height>=24;
+        on=>Widgets.button(edit tree,edit frame,id,parent,flags,slot,style,true,title,"")?;
+        ink={(flags&Accessibility.disabled)!=0=>style.track;s[0]==armed=>style.accent;Animation.color(style.control,style.accent,700)?;};
+        do Drawing.rect(edit frame,slot.x,slot.y,slot.width,slot.height,ink)?;
+        when slot.width>=44 and slot.height>=24 {do Widgets.label(edit tree,edit frame,id,parent,Accessibility.label,Accessibility.centered,slot,14,style.onAccent,title)?;}
+        0;
+    }
+}

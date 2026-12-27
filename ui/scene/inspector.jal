@@ -1,0 +1,307 @@
+    _atNode(i) noalloc = 1+(i-1)*Controls.stride;
+    _nodeId(i) noalloc = {i==0=>0;_viewNodes[_atNode(i)];};
+    _nodeParent(i) noalloc = {
+        i==0=>0;
+        p=_viewNodes[_atNode(i)+1];
+        p==0=>0;
+        1+(p-1)/Controls.stride;
+    }
+    _isExpanded(i) noalloc = {
+        id=_nodeId(i);
+        (_viewOpen[_opened+id/32]&(1<<(id%32)))!=0;
+    }
+    _expand(i,on:bool) noalloc = {
+        id=_nodeId(i);slot=_opened+id/32;mask=1<<(id%32);
+        old=_viewOpen[slot];
+        value={on=>old|mask;old&(0xffffffff^mask);};
+        _viewOpen[slot]->value;
+        0;
+    }
+    _nodeName(i)? noalloc = {
+        p=_viewOpen[_commands+i];r=_viewNodes[_atNode(i)+2];
+        r==5 or r==19=>_dstr(0,"内容已隐藏")?;
+        p==0=>_drole(0,r)?;
+        name=_viewBytes[p+40..p+40+_viewBytes[p+28:le32]];
+        count [at=0] = {
+            at==name.size or at>=120=>at;
+            name[at]==10 or name[at]==13=>at;
+            k=Text.nextBoundary(name,at)?;
+            k>120=>at;
+            next k;
+        };
+        count==0 or name[0..count]==" "=>_drole(0,r)?;
+        _dstr(0,name[0..count])?;
+    }
+    _fold(c) noalloc = {c>=65 and c<=90=>c+32;c;};
+    _hasQuery(len) noalloc = {
+        n=_viewOpen[_queryLength];
+        n>len=>false;
+        each start<len-n+1 {
+            same [i=0] = {
+                i==n=>true;
+                _fold(_debugText[start+i])!=_fold(_debugText[4096+i])=>false;
+                next i+1;
+            };
+            same=>true;
+        }
+        false;
+    }
+    _matches(i)? noalloc = {
+        len=_nodeName(i)?;
+        role=_drole(_dstr(len," ")?,_viewNodes[_atNode(i)+2])?;
+        end=_dnum(_dstr(role," #")?,_nodeId(i))?;
+        _hasQuery(end);
+    }
+    _selectNode(i) noalloc = {
+        id=_nodeId(i);
+        when id!=_viewOpen[_chosen] {_viewOpen[_propOffset]->0;}
+        _viewOpen[_chosen]->id;
+        _viewOpen[_askFocus]->1;_viewOpen[_reveal]->1;
+        0;
+    }
+    // Resolve names from emitted commands, but take all relationships and
+    // clipping from Controls. Command order need not be depth-first.
+    _indexNodes(n)? noalloc = {
+        each i<n+1 {
+            _viewOpen[_commands+i]->0;_viewOpen[_kids+i]->0;
+            _viewOpen[_sibling+i]->0;_viewOpen[_match+i]->0;
+        }
+        end=frameBytes();at:=16;
+        each j<end/32+1 {
+            at==end=>0;
+            when _viewBytes[at:le32]==6 or _viewBytes[at:le32]==18 or _viewBytes[at:le32]==21 {
+                id=_viewBytes[at+20:le32]&65535;
+                entry=Controls.find(_viewNodes,id)?;
+                when entry!=0 {_viewOpen[_commands+1+(entry-1)/Controls.stride]->at;}
+            }
+            stop=nextCommand(at)?;at->stop;
+        }
+        fail System.invalid;
+    }
+    _debugSnapshot()? noalloc = {
+        n=Controls.count(_viewNodes)?;
+        do _indexNodes(n)?;
+        filtering=_viewOpen[_queryLength]!=0;
+        changedFilter=_viewOpen[_filterChanged]!=0;
+        _viewOpen[_filterChanged]->0;
+        chosen:=0;hit:=0;
+        _viewOpen[_depth]->0;
+        each k<n {
+            i=k+1;id=_nodeId(i);parent=_nodeParent(i);
+            depth={parent==0=>0;_viewOpen[_depth+parent]+1;};
+            _viewOpen[_depth+i]->depth;
+            when (_viewNodes[_atNode(i)+3]&Accessibility.hidden)==0 and _viewOpen[_commands+i]!=0 {
+                slot=_known+id/32;mask=1<<(id%32);
+                when (_viewOpen[slot]&mask)==0 {
+                    _viewOpen[slot]->_viewOpen[slot]|mask;
+                    do _expand(i,depth<2);
+                }
+                when !filtering or _matches(i)? {
+                    _viewOpen[_match+i]->1;
+                    when hit==0 {hit->i;}
+                }
+                when id==_viewOpen[_chosen] {chosen->i;}
+            }
+        }
+        when changedFilter and filtering {chosen->hit;}
+        // Parents precede children in Controls.add. Building backwards
+        // preserves sibling order and propagates matches up the entire path.
+        each k<n {
+            i=n-k;p=_nodeParent(i);
+            when _viewOpen[_match+i]!=0 {
+                _viewOpen[_sibling+i]->_viewOpen[_kids+p];
+                _viewOpen[_kids+p]->i;_viewOpen[_match+p]->1;
+                when changedFilter and filtering and p!=0 {do _expand(p,true);}
+            }
+        }
+        when chosen==0 or _viewOpen[_match+chosen]==0 {chosen->hit;}
+        when _viewOpen[_reveal]!=0 {
+            path [i=_nodeParent(chosen)] = {
+                i==0=>0;
+                do _expand(i,true);
+                next _nodeParent(i);
+            };
+        }
+        _viewOpen[_rootId]->_nodeId(_viewOpen[_kids]);
+        // If an ancestor is collapsed, keep selection on the visible branch.
+        current [i=_nodeParent(chosen),selected=chosen] = {
+            i==0=>selected;
+            keep={_isExpanded(i)=>selected;i;};
+            next _nodeParent(i),keep;
+        };
+        when _viewOpen[_chosen]!=_nodeId(current) {_viewOpen[_propOffset]->0;}
+        _viewOpen[_chosen]->_nodeId(current);_viewOpen[_selectedNode]->current;
+        total [i=_viewOpen[_kids],pos=0] = {
+            i==0=>pos;
+            _viewOpen[_visible+pos]->i;
+            when i==current {_viewOpen[_order]->pos;}
+            kid=_viewOpen[_kids+i];
+            kid!=0 and _isExpanded(i)=>next kid,pos+1;
+            sibling [j=i] = {
+                j==0=>0;
+                _viewOpen[_sibling+j]!=0=>_viewOpen[_sibling+j];
+                next _nodeParent(j);
+            };
+            next sibling,pos+1;
+        };
+        _viewOpen[_total]->total;
+        rows=_viewOpen[_treeHeight];
+        first:=_dmin(_viewOpen[_treeOffset],_scrollLimit(total*_rowStep,rows));
+        when _viewOpen[_reveal]!=0 and total>0 {
+            pos=_viewOpen[_order]*_rowStep;
+            when pos<first {first->pos;}
+            when pos+_rowStep>first+rows {first->pos+_rowStep-rows;}
+        }
+        _viewOpen[_reveal]->0;_viewOpen[_treeOffset]->first;
+        total;
+    }
+    _treeKey(key) noalloc = {
+        i=_viewOpen[_selectedNode];n=_viewOpen[_total];
+        i==0 or n==0=>0;
+        at=_viewOpen[_order];
+        child=_viewOpen[_kids+i];p=_nodeParent(i);
+        when key==37 {
+            when child!=0 and _isExpanded(i) {do _expand(i,false);true=>_selectNode(i);}
+            p!=0=>_selectNode(p);
+            true=>0;
+        }
+        when key==39 {
+            child==0=>0;
+            _isExpanded(i)=>_selectNode(child);
+            do _expand(i,true);
+            true=>_selectNode(i);
+        }
+        step={key==33 or key==34=>_viewOpen[_treeHeight]/_rowStep;1;};
+        pos={key==36=>0;key==35=>n-1;key==33 or key==38=>at-_dmin(at,step);_dmin(n-1,at+step);};
+        _selectNode(_viewOpen[_visible+pos]);
+    }
+    // Both columns have independent continuous scroll offsets. The position
+    // of each thumb is also used for track clicks and pointer capture.
+    _scrollTotal(pos) noalloc = {
+        pos==_treeOffset=>_viewOpen[_total]*_rowStep;
+        pos==_logOffset=>_viewOpen[61]*_rowStep;
+        (14+_viewOpen[_modelRows])*_propStep;
+    }
+    _scrollH(pos) noalloc = {pos==_propOffset=>_viewOpen[_propHeight];_viewOpen[_treeHeight];};
+    _scrollY(pos) noalloc = {pos==_treeOffset=>_treeTop;pos==_logOffset=>_logTop;_viewOpen[_propTop];};
+    _scrollClip(pos,x,w) noalloc = Layout.Box(x,_scrollY(pos),w,_scrollH(pos));
+    _scrollSlots(pos) noalloc = (_viewOpen[pos]%_rowStep+_scrollH(pos)+_rowStep-1)/_rowStep;
+    _thumbSize(pos) noalloc = _dmax(24,_scrollH(pos)*_scrollH(pos)/_scrollTotal(pos));
+    _thumbY(pos) noalloc = _scrollY(pos)+(_scrollH(pos)-_thumbSize(pos))*_viewOpen[pos]/(_scrollTotal(pos)-_scrollH(pos));
+    _moveThumb(pos,y) noalloc = {
+        length=_scrollH(pos)-_thumbSize(pos);
+        start=_scrollY(pos)+_viewOpen[_grab];
+        distance=_dmin(length,y-_dmin(y,start));
+        when length!=0 {_viewOpen[pos]->(distance*_scrollLimit(_scrollTotal(pos),_scrollH(pos))+length/2)/length;}
+        0;
+    }
+    _ancestor(i,distance) noalloc [j=i,n=distance] = {
+        j==0 or n==0=>j;
+        next _nodeParent(j),n-1;
+    }
+    _rowTail(w) noalloc = {w>=356=>138;w>=258=>78;20;};
+    _rowIndent(w) noalloc = {w>=356=>18;13;};
+    _rowX(w,i) noalloc = 10+_dmin(_viewOpen[_depth+i]*_rowIndent(w),w-_rowTail(w)-122);
+    _moveContent(pos,at,e:Window.Event)? noalloc = {
+        limit=_scrollLimit(_scrollTotal(pos),_scrollH(pos));
+        old=_viewOpen[pos];
+        value=ScrollViewer.contentMotion(edit _viewOpen[at..at+12],e,old,limit)?;
+        _viewOpen[pos]->value;
+        0;
+    }
+    _stopContent() noalloc = {
+        _viewOpen[_treeMotion]->0;_viewOpen[_propMotion]->0;
+        0;
+    }
+    _inspectorInput(e:Window.Event)? noalloc = {
+        k=e.kind;id=e.x;log=_viewOpen[_events]!=0;
+        split=_viewOpen[_split];
+        pos={log=>_logOffset;id>split=>_propOffset;_treeOffset;};
+        rows=_scrollH(pos);total=_scrollTotal(pos);
+        k==Window.tick=>{
+            when _viewOpen[_treeMotion]!=0 {
+                column={log=>_logOffset;_treeOffset;};
+                do _moveContent(column,_treeMotion,e)?;
+            }
+            when !log and _viewOpen[_propMotion]!=0 {do _moveContent(_propOffset,_propMotion,e)?;}
+            0;
+        }
+        when k==Window.pointerDown or k==Window.action or k==Window.keyDown or k==Window.changed or
+            k==Window.suspended or k==Window.resized {do _stopContent();}
+        when k==Window.changed and id==_debugSearch {
+            count=Memory._takeText(k,edit _debugText[4096..8192])?;
+            _viewOpen[_queryLength]->count;
+            _viewOpen[_filterChanged]->1;_viewOpen[_reveal]->1;_viewOpen[_treeOffset]->0;
+        }
+        when k==Window.action {
+            when id==62003 or id==62004 {
+                _viewOpen[_events]->id-62003;
+                _viewOpen[_reveal]->1;
+            }
+            when id==62020 {_viewOpen[_preferred]->0;}
+            when id==62007 {_viewOpen[60]->0;_viewOpen[61]->0;_viewOpen[_logOffset]->0;}
+            when id==62012 or id==62013 {
+                each j<_viewNodes[0] {do _expand(j+1,id==62012);}
+                when id==62013 {_viewOpen[_treeOffset]->0;}
+            }
+            when id==62014 {
+                _viewOpen[_queryLength]->0;_viewOpen[_reveal]->1;_viewOpen[_filterChanged]->1;
+            }
+            when id==62015 {do _selectNode(_nodeParent(_viewOpen[_selectedNode]));}
+            when id>62040 and id<=62044 {
+                ancestor=_ancestor(_viewOpen[_selectedNode],id-62040);
+                when ancestor!=0 {do _selectNode(ancestor);}
+            }
+            when !log and id>=62100 and id<62300 {
+                slot=(id-62100)%100;
+                at=slot+_viewOpen[_treeOffset]/_rowStep;
+                when slot<_scrollSlots(_treeOffset) and at<_viewOpen[_total] {
+                    i=_viewOpen[_visible+at];
+                    when id>=62200 {do _expand(i,!_isExpanded(i));}
+                    when id<62200 {do _selectNode(i);}
+                }
+            }
+        }
+        when k==Window.scroll and e.y!=0 {
+            axis={pos==_propOffset=>_propMotion;_treeMotion;};
+            do _moveContent(pos,axis,e)?;
+        }
+        when k==Window.keyDown and id>=33 and id<=40 and e.y==62020 and !log {
+            amount={id==33 or id==34=>64;16;};
+            nextX={id==36=>1;id==35=>e.width;id==37 or id==40 or id==34=>split-amount;split+amount;};
+            _viewOpen[_preferred]->_dmax(1,(nextX*1000+e.width/2)/e.width);
+            _viewOpen[_askFocus]->0;
+            true=>0;
+        }
+        when k==Window.keyDown and id>=33 and id<=40 {
+            when log {_viewOpen[_logOffset]->_scrollByKey(id,_viewOpen[_logOffset],rows,total);}
+            when !log {do _treeKey(id);}
+        }
+        when k==Window.pointerDown and e.y>=54 {
+            edge={pos==_treeOffset=>split-6;e.width;};
+            when !log and id+5>=split and id<=split+5 {_viewOpen[_drag]->1;}
+            when id+14>=edge and id<edge and rows>0 and total>rows and e.y>=_scrollY(pos) and e.y<_scrollY(pos)+_scrollH(pos) {
+                _viewOpen[_drag]->pos;
+                top=_thumbY(pos);
+                value={e.y>=top and e.y<top+_thumbSize(pos)=>e.y-top;_thumbSize(pos)/2;};
+                _viewOpen[_grab]->value;
+            }
+        }
+        drag=_viewOpen[_drag];
+        when drag!=0 and (k==Window.pointerDown or k==Window.pointerMove or k==Window.pointerUp) {
+            when drag==1 {_viewOpen[_preferred]->_dmax(1,_dmin(id,e.width)*1000/e.width);}
+            when drag!=1 and _scrollTotal(drag)>_scrollH(drag) {do _moveThumb(drag,e.y);}
+        }
+        // The disclosure button and row name have their own action events.
+        // Include the non-interactive indentation, type and ID in the row hit.
+        when k==Window.pointerUp and drag==0 and !log and id>=8 and id+20<split and e.y>=_treeTop {
+            at=(e.y-_treeTop+_viewOpen[_treeOffset])/_rowStep;
+            when e.y-_treeTop<_viewOpen[_treeHeight] and at<_viewOpen[_total] {
+                i=_viewOpen[_visible+at];dx=_rowX(split,i);
+                disclosure=_viewOpen[_kids+i]!=0 and id>=dx and id<dx+24;
+                when !disclosure and (id<dx+26 or id+_rowTail(split)>=split) {do _selectNode(i);}
+            }
+        }
+        when k==Window.pointerUp or k==Window.cancelled {_viewOpen[_drag]->0;}
+        0;
+    }

@@ -1,0 +1,25 @@
+// Host probe. The two digits report the press count and the low
+// modifier nibble. The native button must interrupt a series.
+use Std.UI.View as UI;
+use Std.UI.Window as W;
+use Std.UI.Layout as L;
+use Std.UI.Accessibility as A;
+
+buffer last[2]:u32;
+buffer caption[9];
+main noalloc = {
+    e=W.receive()?;
+    e.kind==0 or UI.closed(e)=>0;
+    when e.kind==W.pointerDown {
+        last[0]->W.pointerClicks(e);last[1]->W.pointerModifiers(e);
+    }
+    when UI.clicked(e,10) {last[0]->0;last[1]->0;}
+    s=UI.begin(e)?;
+    each i,c in "Press " {caption[i]->c;}
+    caption[6]->48+last[0];caption[7]->32;caption[8]->48+last[1];
+    do UI.label(1,A.group,L.Box(0,0,e.width,e.height),14,s.text,"Pointer input")?;
+    do UI.labelIn(2,1,A.label,0,L.Box(16,12,200,40),18,s.text,caption)?;
+    do UI.buttonIn(10,1,0,L.Box(16,64,144,40),false,"Reset","")?;
+    do UI.present()?;
+    0;
+}

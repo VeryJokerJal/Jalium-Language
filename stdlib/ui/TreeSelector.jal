@@ -1,0 +1,110 @@
+module UI.TreeSelector {
+    use UI.TreeView;
+    use UI.Bars;
+    use UI.Choices;
+    use UI.Overlays;
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.Window;
+    use UI.Input;
+    use System;
+
+    // A branch toggles its children. Only a leaf activation commits.
+    // Both row and selected are model indices, never recycled slot IDs.
+    record Cursor(first,row,selected,opened,focus,changed);
+    closed(selected) noalloc = Cursor(0,selected,selected,0,0,0);
+    _check(base,visible,n,c:Cursor)? noalloc = {
+        visible==0 or visible>510 or base==0 or base>65534-visible or c.opened>1=>fail System.invalid;
+        c.selected!=TreeView.none and c.selected>=n=>fail System.invalid;
+        c.opened!=0 and c.row>=n=>fail System.invalid;
+        0;
+    }
+    _show(rows:[u32],parents:[u32],base,visible,first,row,selected)? noalloc = {
+        v=TreeView.select(rows,parents,first,row,visible)?;
+        v.row==TreeView.none=>closed(selected);
+        pos=TreeView.position(rows,v.row);
+        Cursor(v.first,v.row,selected,1,base+2+(pos-v.first),0);
+    }
+    _track(b:Layout.Box) noalloc = Layout.Box(b.x+b.width,b.y,16,b.height);
+    update(tree:[u32],edit expanded:[u32],edit rows:[u32],edit levels:[u32],edit grab:[u32],base,parents:[u32],visible,c:Cursor,e:Window.Event,focused)? noalloc = {
+        do _check(base,visible,parents.size,c)?;
+        grab.size==0=>fail System.exhausted;
+        when c.opened==0 or e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or Window._captureBlur(e.kind,e.x) or e.kind==Window.closing {grab[0] -> 0;}
+        empty=parents.size==0;
+        when empty or !Controls.enabled(tree,base)? or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.closing {
+            grab[0]->0;
+            true=>closed(c.selected);
+        }
+        clicked=e.kind==Window.action and Controls.accepts(tree,e.x)?;
+        key=e.kind==Window.keyDown and e.y==0;
+        trigger=clicked and e.x==base;
+        when c.opened==0 {
+            !trigger and !(key and focused==base and (e.x==Input.upKey or e.x==Input.downKey))=>closed(c.selected);
+            when c.selected!=TreeView.none {do TreeView.expandTo(edit expanded,parents,c.selected)?;}
+            n=TreeView.flatten(edit rows,edit levels,parents,expanded)?;
+            true=>_show(rows[0..n],parents,base,visible,0,c.selected,c.selected)?;
+        }
+        trigger or key and e.x==Input.escape=>Cursor(0,c.selected,c.selected,0,base,0);
+        (clicked or e.kind==Window.focusIn) and e.x!=base and !Controls.belongsTo(tree,e.x,base+1)?=>closed(c.selected);
+        n=TreeView.flatten(edit rows,edit levels,parents,expanded)?;
+        when n<=visible or Bars.mode()==Bars.hidden {grab[0]->0;}
+        when n>visible and Bars.mode()!=Bars.hidden and (e.kind==Window.pointerDown or e.kind==Window.pointerMove
+            or e.kind==Window.pointerUp or e.kind==Window.tick and grab[0]>65535) {
+            content=Controls.bounds(tree,base+1)?;
+            when content.width>=48 and content.height>=24 {
+                track=_track(content);
+                captured=grab[0]!=0 or Layout.contains(track,e.x,e.y);
+                at=Bars.scroll(edit grab,e,track,n,visible,c.first,true)?;
+                captured=>Cursor(at,c.row,c.selected,1,0,0);
+            }
+        }
+        when e.kind==Window.pointerDown {
+            !Layout.contains(Controls.bounds(tree,base)?,e.x,e.y) and !Layout.contains(Controls.bounds(tree,base+1)?,e.x,e.y)=>closed(c.selected);
+        }
+        e.kind==Window.resized=>_show(rows[0..n],parents,base,visible,c.first,c.row,c.selected)?;
+        v=TreeView.View(c.first,c.row,0,0);
+        r=TreeView.update(tree,edit expanded,base+1,parents,rows[0..n],visible,v,e,focused)?;
+        r.changed==2=>{
+            m=TreeView.flatten(edit rows,edit levels,parents,expanded)?;
+            // Opening the last visible branch should expose its first
+            // child while keeping keyboard focus on the branch.
+            pos=TreeView.position(rows[0..m],r.row);
+            first={visible>1 and expanded[r.row]!=0 and pos<m-1=>Input.reveal(r.first,pos+1,m,visible)?;r.first;};
+            _show(rows[0..m],parents,base,visible,first,r.row,c.selected)?;
+        }
+        clicked and r.changed==1=>Cursor(0,r.row,r.row,0,base,1);
+        Cursor(r.first,r.row,c.selected,1,r.focus,0);
+    }
+    // Draw the anchor in the normal layout, then draw the popup after the
+    // remaining siblings so that covered controls are not actionable.
+    anchor(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,names:[u8],items:[u32],c:Cursor,placeholder:[u8])? noalloc = {
+        n=Choices.count(items)?;
+        do _check(base,1,n,c)?;
+        off={n==0=>1;0;};
+        a=Choices.cursor(items,c.selected,1,c.opened!=0)?;
+        v=Choices.Cursor(a.first,a.active,c.selected,c.opened,c.focus,0);
+        Choices.pickerButton(edit tree,edit frame,base,parent,flags|off,b,s,names,items,1,v,placeholder,true)?;
+    }
+    popup(edit tree:[u32],edit frame:[u8],edit scratch:[u8],edit rows:[u32],edit levels:[u32],base,parent,screen:Layout.Box,s:Widgets.Style,parents:[u32],expanded:[u32],names:[u8],items:[u32],visible,c:Cursor,title:[u8])? noalloc = {
+        do _check(base,visible,parents.size,c)?;
+        c.opened==0 or !Controls.enabled(tree,base)?=>0;
+        n=TreeView.flatten(edit rows,edit levels,parents,expanded)?;
+        slots=Layout.constrain(n,1,visible)?;
+        b=Choices.popupBounds(Controls.bounds(tree,base)?,screen,slots)?;
+        inside=Layout.inset(b,4)?;
+        gutter={n>slots and Bars.mode()!=Bars.hidden=>16;0;};
+        inside.width<48+gutter or items.size==0 or items[0]!=parents.size or scratch.size<10=>fail System.invalid;
+        do Controls.reserve(tree,base+1,parent,slots+1)?;
+        do Overlays.shield(edit tree,edit frame,b,false)?;
+        do Widgets.panel(edit frame,b,9,s.border,s.control)?;
+        v=TreeView.View(c.first,c.row,c.focus,0);
+        content=Layout.Box(inside.x,inside.y,inside.width-gutter,inside.height);
+        result=TreeView.draw(edit tree,edit frame,edit scratch,base+1,parent,0,content,s,parents,expanded,rows[0..n],levels,names,items,slots,v,title)?;
+        when gutter!=0 {
+            bar=_track(content);
+            do Bars.scrollBarArea(edit frame,bar,inside,s,n,slots,c.first,true)?;
+        }
+        result;
+    }
+}

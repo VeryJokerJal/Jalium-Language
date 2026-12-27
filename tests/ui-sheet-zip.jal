@@ -1,0 +1,27 @@
+use Std.UI.SheetZip as Z;
+use Std.System;
+buffer dst[1024];
+buffer output[128];
+buffer work[768]:u32;
+main noalloc = {
+    Z.crc("123456789")!=0xcbf43926=>1;
+    a=Z.add(edit dst,0,"a.xml","标题")?;
+    b=Z.add(edit dst,a,"b.xml","BB\x00CC")?;
+    end=Z.finish(edit dst,b)?;
+    dir=Z.directory(dst[0..end])?;
+    dir.count!=2 or dir.offset!=b=>2;
+    first=Z.member(dst,dir,dir.offset)?;
+    second=Z.member(dst,dir,first.after)?;
+    second.after!=dir.end or dst[first.start..first.end]!="a.xml" or dst[second.start..second.end]!="b.xml"=>6;
+    file=Z.memberEntry(dst,dir,first.after)?;
+    invalid=Z.member(dst,dir,dir.end) catch e=>Z.Member(0,0,e,0);
+    invalid.after!=System.invalid=>7;
+    entry=Z.find(dst,dir,"b.xml")?;
+    file.offset!=entry.offset or file.crc!=entry.crc=>8;
+    entry.length!=5 or Z.readInto(edit output,edit work,dst,entry)?!=5 or output[0..5]!="BB\x00CC"=>3;
+    Z.find(dst,dir,"c.xml")?.offset!=0=>4;
+    dst[entry.offset]->48;
+    bad=Z.readInto(edit output,edit work,dst,entry) catch e=>e;
+    bad!=System.invalid=>5;
+    0;
+}

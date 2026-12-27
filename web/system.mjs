@@ -9,10 +9,95 @@ export function createSystem(memory, options = {}) {
   const directory = readable && typeof files.entries === "function"
   const flushable = writable && typeof files.flush === "function"
   const publishable = writable && typeof files.publish === "function"
-  const caps = (publishable ? 2048 : 0) | (writable ? 128 : 0) | (seekable ? 256 : 0) | (directory ? 512 : 0) |
+  const inspectable = readable && typeof files.info === "function"
+  const resizable = writable && typeof files.setLength === "function"
+  const caps = (resizable ? 8192 : 0) | (inspectable ? 4096 : 0) |
+    (publishable ? 2048 : 0) | (writable ? 128 : 0) | (seekable ? 256 : 0) | (directory ? 512 : 0) |
     (flushable ? 1024 : 0) | (readable ? 1 : 0) | (ticks ? 2 : 0) | (now ? 4 : 0) |
     (wait ? 8 : 0) | (args ? 16 : 0) | (environment ? 32 : 0) | (waitInput ? 64 : 0)
   const slots = Array.from({length:64}, (_, i) => ({tag:192+i, live:false}))
+  // External blocks do not grow WebAssembly.Memory. Dropping a block
+  // removes every host reference to its backing store, even on cancellation.
+  // A caller embedding Wasm may set a smaller, per-instance policy.
+  const {heapBytes=Infinity,heapBlocks=Infinity}=options
+  const blocks=new Map()
+  let free=0, next=1, serial=0, used=0, live=0, selection=0
+  function heap(op,cmd,start,end) {
+    const index=selection
+    selection=0
+    const buf=memory()
+    if(start>end||end>buf.byteLength)return -8
+    const len=end-start
+    if(op===34||op===35){
+      const item=blocks.get(index)
+      if(!item||!item.data)return -3
+      const data=item.data
+      if(cmd>data.length||len>data.length-cmd)return -8
+      const view=new Uint8Array(buf,start,len)
+      if(op===34)view.set(data.subarray(cmd,cmd+len))
+      else data.set(view,cmd)
+      return 0
+    }
+    if(len!==32)return -8
+    const args=new DataView(buf,start,32)
+    const get=at=>args.getUint32(at,true)
+    const put=(at,n)=>args.setUint32(at,n,true)
+    if(op===33&&cmd===0){
+      put(0,used);put(4,Math.floor(used/4294967296));put(8,live)
+      return 0
+    }
+    const id=get(0),generation=get(4),off=get(8),n=get(12),value=get(16)
+    if(op===32&&cmd===1){
+      if(n>0x7fffffff||serial>=0xffffffff||live>=heapBlocks||used+n>heapBytes)return -9
+      const slot=free||next
+      const data=new Uint8Array(n)
+      const following=free?blocks.get(free).next:0
+      blocks.set(slot,{data,generation:serial+1})
+      if(!free)++next
+      free=following
+      used+=n;live++
+      put(0,slot);put(4,++serial)
+      return 0
+    }
+    const item=blocks.get(id)
+    if(!item||!item.data||item.generation!==generation)return -3
+    const data=item.data, old=data.length
+    if(op===32){
+      if(cmd!==2)return -8
+      if(n>0x7fffffff||used-old+n>heapBytes)return -9
+      if(n!==old){
+        const bytes=new Uint8Array(n)
+        bytes.set(data.subarray(0,Math.min(n,old)))
+        item.data=bytes
+        used+=n-old
+      }
+      return 0
+    }
+    if(cmd===1){put(28,old);return 0}
+    if(cmd===2){
+      item.data=null
+      item.next=free
+      free=id
+      used-=old
+      if(!--live){blocks.clear();free=0;next=1}
+      return 0
+    }
+    if(off>old||n>old-off)return -8
+    if(cmd===3){selection=id;return 0}
+    if((cmd===4||cmd===5)&&n!==1||(cmd===6||cmd===7)&&n!==4)return -8
+    if(cmd===4)put(28,data[off])
+    else if(cmd===5)data[off]=value
+    else if(cmd===6)put(28,new DataView(data.buffer).getUint32(off,true))
+    else if(cmd===7)new DataView(data.buffer).setUint32(off,value,true)
+    else if(cmd===8)data.fill(value,off,off+n)
+    else if(cmd===9){
+      const dest=blocks.get(value),to=get(24)
+      if(!dest||!dest.data||dest.generation!==get(20))return -3
+      if(to>dest.data.length||n>dest.data.length-to)return -8
+      dest.data.set(data.subarray(off,off+n),to)
+    }else return -8
+    return 0
+  }
   let disposed = false
   function close(s) {
     const value = s.value
@@ -23,6 +108,8 @@ export function createSystem(memory, options = {}) {
   }
   function dispose() {
     disposed = true
+    blocks.clear()
+    live=used=selection=0
     for (const s of slots) if (s.live) {
       try { close(s) } catch {} // Best effort on trap, exit or cancellation.
     }
@@ -34,6 +121,10 @@ export function createSystem(memory, options = {}) {
     if (op === 19) return a === 0 ? caps : a === 1 ? platform : 3
     if (disposed || (signal && signal.aborted)) { dispose(); return -6 }
     try {
+      if(op>=32&&op<=35){
+        try{return heap(op,a,b,c)}
+        catch(error){if(error instanceof RangeError)return -9;throw error}
+      }
       if (op === 20 || op === 21) {
         const clock = op === 20 ? ticks : now
         if (!clock) return -1
@@ -52,7 +143,7 @@ export function createSystem(memory, options = {}) {
         if (op === 25) return result === 0 || result === 1 ? result : -7
         return result === undefined ? 0 : -7
       }
-      if (op < 16 || op > 30) return -1
+      if (op < 16 || op > 31) return -1
       if ((op <= 18 || op >= 26) && !readable) return -1
       if (op !== 18 && op !== 27 && op !== 28 && (b > c || c > memory().byteLength)) return -8
       if (op === 23 || op === 24) {
@@ -92,6 +183,36 @@ export function createSystem(memory, options = {}) {
       if (!s || !s.live || s.tag !== a) return -3
       if (op === 18) return close(s)
       if ((s.mode === 3) !== (op === 29)) return -8
+      if (op === 31) {
+        if (c-b !== 16) return -8
+        const input = new DataView(memory().slice(b,c))
+        const command = input.getUint32(0,true)
+        if (command === 0) {
+          if (!inspectable) return -1
+          const {position,length} = files.info(s.value)
+          if (![position,length].every(n => Number.isSafeInteger(n) && n >= 0)) return -9
+          const out = new DataView(memory(),b,16)
+          for (const [offset,value] of [[0,position],[8,length]]) {
+            out.setUint32(offset,value,true)
+            out.setUint32(offset+4,Math.floor(value/4294967296),true)
+          }
+          return 0
+        }
+        if (command !== 1 && command !== 2) return -8
+        const hi = input.getUint32(12,true)
+        if (hi > 0x7fffffff) return -8
+        const offset = hi*4294967296 + input.getUint32(8,true)
+        if (!Number.isSafeInteger(offset)) return -9
+        if (command === 1) {
+          if (!s.mode) return -2
+          if (!resizable) return -1
+          files.setLength(s.value,offset)
+        } else {
+          if (!seekable) return -1
+          files.seek(s.value,offset)
+        }
+        return 0
+      }
       if (op === 27) {
         if (!seekable) return -1
         files.seek(s.value,c)

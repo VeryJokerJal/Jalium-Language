@@ -1,22 +1,25 @@
 use Std.IO.Directory;
-buffer page[8192];
+// The host must accept a byte slice with no alignment guarantee.
+buffer page[8193];
 buffer name[1024];
 main noalloc={
     dir=Directory.open(".")?;
     defer Directory.dispose(dir);
+    page[0] -> 0x5a;
     count [n=0] = {
-        used=Directory.readPage(dir,edit page)?;
+        used=Directory.readPage(dir,edit page[1..8193])?;
         used==0 => n;
         num [at=0,k=n] = {
             at==used => k;
-            item=Directory.entry(page[0..used],at)?;
-            len=Directory.nameInto(edit name,page[0..used],item)?;
+            item=Directory.entry(page[1..1+used],at)?;
+            len=Directory.nameInto(edit name,page[1..1+used],item)?;
             write name[0..len];
             write 10;
             next item.after,k+1;
         };
         next num;
     };
+    page[0]!=0x5a => 65;
     count==0 => 1;
     0;
 }

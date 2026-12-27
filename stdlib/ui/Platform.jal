@@ -1,0 +1,112 @@
+module UI.Platform {
+    use UI.Controls;
+    use UI.Window;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Layout;
+    use UI.Drawing;
+    use System;
+
+    // Low word of Window.Event.flags. The high word is reserved for
+    // pointer location on wheel events. A capability is not permission.
+    camera=128;
+    media=256;
+    notifications=512;
+    documents=1024;
+    tray=2048;
+    activeX=4096;
+    idle=0;
+    playing=1;
+    paused=2;
+    ended=3;
+    stopped=4;
+    opened=5;
+    activated=6;
+    cancelled=7;
+    denied=8;
+    failed=9;
+    unsupported=10;
+    waiting=11;
+    supported(flags,capability) noalloc = capability!=0 and (capability&8064)==capability and (flags&capability)==capability;
+    capability(role)? noalloc = {
+        role==Accessibility.camera=>camera;
+        role==Accessibility.media or role==Accessibility.playPause=>media;
+        role==Accessibility.notification=>notifications;
+        role==Accessibility.documentView=>documents;
+        role==Accessibility.tray=>tray;
+        role==Accessibility.stopPlayback=>media;
+        role==Accessibility.activeX=>activeX;
+        fail System.invalid;
+    }
+    result(e:Window.Event,base,previous)? noalloc = {
+        base==0 or base>65535 or previous>waiting=>fail System.invalid;
+        e.kind!=Window.serviceResult or e.x!=base=>previous;
+        e.y>waiting=>fail System.invalid;
+        e.y;
+    }
+    // Without a provider, emit a normal disabled button for all platforms.
+    // A frame or synthetic action can never grant resource access.
+    action(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,services,role,label:[u8],payload:[u8])? noalloc = {
+        cap=capability(role)?;
+        b.width<32 or b.height<28 or !Layout.valid(b)=>fail System.invalid;
+        (role!=Accessibility.documentView and role!=Accessibility.notification and role!=Accessibility.tray and payload.size!=0)=>fail System.invalid;
+        !supported(services,cap)=>Widgets.button(edit tree,edit frame,id,parent,flags|Accessibility.disabled,b,s,false,label,"")?;
+        do Controls.add(edit tree,id,parent,role,flags|Accessibility.centered,b)?;
+        state=Controls.flagsOf(tree,id)?;
+        (state&Accessibility.hidden)!=0=>0;
+        off=(state&Accessibility.disabled)!=0;
+        edge={off=>s.track;s.border;};ink={off=>s.secondary;s.text;};
+        do Widgets.panel(edit frame,b,9,edge,s.control)?;
+        Controls.emit(tree,edit frame,id,15,ink,label,payload)?;
+    }
+    // Surface ID is base+1. The host attaches only to this exact sibling.
+    // The application reserves the box and determines its stacking order.
+    surface(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,description:[u8])? noalloc = {
+        base==0 or base>=65535 or b.width<24 or b.height<24=>fail System.invalid;
+        do Widgets.label(edit tree,edit frame,base+1,parent,Accessibility.image,0,b,14,s.text,description)?;
+        (Controls.flagsOf(tree,base+1)?&Accessibility.hidden)!=0=>0;
+        Widgets.panel(edit frame,b,10,s.border,s.base)?;
+    }
+    cameraView(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,services,status,title:[u8],start:[u8],stopLabel:[u8])? noalloc = {
+        b.height<88=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,2)?;
+        area=Layout.Box(b.x,b.y,b.width,b.height-44);
+        bar=Layout.Box(b.x,b.y+b.height-36,b.width,36);
+        do surface(edit tree,edit frame,base,parent,area,s,title)?;
+        status==playing or status==waiting=>action(edit tree,edit frame,base,parent,0,bar,s,services,Accessibility.camera,stopLabel,"")?;
+        action(edit tree,edit frame,base,parent,0,bar,s,services,Accessibility.camera,start,"")?;
+    }
+    mediaElement(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,services,status,title:[u8],choose:[u8],play:[u8],pause:[u8],stopLabel:[u8])? noalloc = {
+        b.height<88 or b.width<128=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,4)?;
+        area=Layout.Box(b.x,b.y,b.width,b.height-44);
+        bar=Layout.Box(b.x,b.y+b.height-36,b.width,36);
+        do surface(edit tree,edit frame,base,parent,area,s,title)?;
+        ready=status==playing or status==paused or status==ended;
+        flags={ready=>0;Accessibility.disabled;};
+        do action(edit tree,edit frame,base,parent,0,Layout.row(bar,3,0,6)?,s,services,Accessibility.media,choose,"")?;
+        middle=Layout.row(bar,3,1,6)?;
+        when status==playing {do action(edit tree,edit frame,base+2,parent,flags,middle,s,services,Accessibility.playPause,pause,"")?;}
+        when status!=playing {do action(edit tree,edit frame,base+2,parent,flags,middle,s,services,Accessibility.playPause,play,"")?;}
+        action(edit tree,edit frame,base+3,parent,flags,Layout.row(bar,3,2,6)?,s,services,Accessibility.stopPlayback,stopLabel,"")?;
+    }
+    webView(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,services,local:[u8],title:[u8],open:[u8])? noalloc = {
+        b.height<88 or local.size==0=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,2)?;
+        area=Layout.Box(b.x,b.y,b.width,b.height-44);
+        bar=Layout.Box(b.x,b.y+b.height-36,b.width,36);
+        do surface(edit tree,edit frame,base,parent,area,s,title)?;
+        action(edit tree,edit frame,base,parent,0,bar,s,services,Accessibility.documentView,open,local)?;
+    }
+    // The CLSID is bound by the Windows packager. Scene packets carry
+    // only a user action and a sibling surface. Never accept a path or ID.
+    activeXHost(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,services,status,title:[u8],open:[u8],release:[u8])? noalloc = {
+        b.height<88 or b.width<32 or status>waiting=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,2)?;
+        area=Layout.Box(b.x,b.y,b.width,b.height-44);
+        bar=Layout.Box(b.x,b.y+b.height-36,b.width,36);
+        do surface(edit tree,edit frame,base,parent,area,s,title)?;
+        status==opened=>action(edit tree,edit frame,base,parent,0,bar,s,services,Accessibility.activeX,release,"")?;
+        action(edit tree,edit frame,base,parent,0,bar,s,services,Accessibility.activeX,open,"")?;
+    }
+}

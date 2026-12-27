@@ -1,0 +1,296 @@
+module UI.SheetReader {
+    use UI.SheetXml;
+    use UI.SheetZip;
+    use UI.SheetInflate;
+    use UI.SheetStyles;
+    use UI.Delimited;
+    use UI.GridState;
+    use Memory;
+    use Text;
+    use System;
+    use Convert;
+    words=16;
+    scratchWords=2816;
+    status=0;
+    offset=1;
+    source=2;
+    rows=3;
+    columns=4;
+    separator=5;
+    length=6;
+    sharedBytes=7;
+    macDates=8;
+    strings=9;
+    sheetIndex=10;
+    endRow=11;
+    active=1;
+    done=2;
+    cancelled=3;
+    unpackStrings=4;
+    indexStrings=5;
+    unpackSheet=6;
+    scanSheet=7;
+    _utf=12;
+    _columnIndex=13;
+    _packageBytes=14;
+    _zip(edit dst:[u8],edit scratch:[u32],src:[u8],dir:SheetZip.Directory,name:[u8],optional:bool)? noalloc = {
+        part=SheetZip.find(src,dir,name)?;
+        part.offset==0 and optional=>0;
+        n=SheetZip.readInto(edit dst,edit scratch,src,part)?;
+        !Text.validateUtf8(dst[0..n])=>fail System.invalid;
+        n;
+    }
+    _book(edit job:[u32],edit path:[u8],xml:[u8],sheet)? noalloc = {
+        result [pos=0,n=0] = {
+            tag=SheetXml.token(xml,pos)?;
+            tag.stop==0=>fail System.invalid;
+            when !tag.closing and SheetXml.isTag(xml,tag,"workbookPr") {
+                a=SheetXml.attribute(xml,tag,"date1904")?;
+                value=xml[a.start..a.end];
+                when value=="1" or value=="true" {job[macDates]->1;}
+            }
+            !tag.closing and SheetXml.isTag(xml,tag,"sheet")=>{
+                n!=sheet=>next tag.end,n+1;
+                id=SheetXml.attribute(xml,tag,"id")?;
+                id.start==id.end=>fail System.invalid;
+                Memory.copy(edit path,xml[id.start..id.end])?;
+            }
+            next tag.end,n;
+        };
+        result;
+    }
+    _relationship(edit path:[u8],xml:[u8],n)? noalloc = {
+        result [pos=0] = {
+            tag=SheetXml.token(xml,pos)?;
+            tag.stop==0=>fail System.invalid;
+            tag.closing or !SheetXml.isTag(xml,tag,"Relationship")=>next tag.end;
+            id=SheetXml.attribute(xml,tag,"Id")?;
+            xml[id.start..id.end]!=path[0..n]=>next tag.end;
+            ref=SheetXml.attribute(xml,tag,"Target")?;
+            mode=SheetXml.attribute(xml,tag,"TargetMode")?;
+            xml[mode.start..mode.end]=="External" or ref.start==ref.end=>fail System.invalid;
+            xml[ref.start]==47=>Memory.copy(edit path,xml[ref.start+1..ref.end])?;
+            do Memory.copy(edit path,"xl/")?;
+            size=Memory.copy(edit path[3..path.size],xml[ref.start..ref.end])?;
+            size+3;
+        };
+        result;
+    }
+    _column(ref:[u8],fallback)? noalloc [i=0,c=0] = {
+        i==ref.size or ref[i]<65 or ref[i]>90=>{c==0=>fallback;c;}
+        c>16384=>fail System.invalid;
+        next i+1,c*26+ref[i]-64;
+    }
+    _position(xml:[u8],tag:SheetXml.Tag,fallback)? noalloc = {
+        ref=SheetXml.attribute(xml,tag,"r")?;
+        n=_column(xml[ref.start..ref.end],fallback)?;
+        n==0 or n>128=>fail System.exhausted;
+        n;
+    }
+    _save(edit scratch:[u32],part:SheetZip.Entry,at) noalloc = {
+        scratch[at]->part.offset;scratch[at+1]->part.packed;scratch[at+2]->part.length;
+        scratch[at+3]->part.method;scratch[at+4]->part.crc;
+        0;
+    }
+    _entry(scratch:[u32],at) noalloc = SheetZip.Entry(scratch[at],scratch[at+1],scratch[at+2],scratch[at+3],scratch[at+4]);
+    // Resolve the workbook, relationships and styles. Expansion of both
+    // large payloads is deferred to prepare so the host can cancel.
+    open(edit job:[u32],edit scratch:[u32],edit xml:[u8],edit cell:[u8],src:[u8],sheet,sep)? noalloc = {
+        job.size<words or scratch.size<scratchWords or cell.size<256 or !Delimited.valid(sep)=>fail System.invalid;
+        each i<words {job[i]->0;}
+        dir=SheetZip.directory(src)?;
+        book=_zip(edit xml,edit scratch,src,dir,"xl/workbook.xml",false)?;
+        id=_book(edit job,edit cell,xml[0..book],sheet)?;
+        rels=_zip(edit xml,edit scratch,src,dir,"xl/_rels/workbook.xml.rels",false)?;
+        name=_relationship(edit cell,xml[0..rels],id)?;
+        styles=_zip(edit xml,edit scratch,src,dir,"xl/styles.xml",true)?;
+        do SheetStyles.parse(edit scratch,xml[0..styles])?;
+        table=SheetZip.find(src,dir,"xl/sharedStrings.xml")?;
+        body=SheetZip.find(src,dir,cell[0..name])?;
+        body.offset==0 or body.length==0=>fail System.invalid;
+        body.length>xml.size=>fail System.exhausted;
+        do _save(edit scratch,table,SheetInflate.metadata);
+        do _save(edit scratch,body,SheetInflate.metadata+5);
+        do SheetZip.beginRead(edit scratch)?;
+        stage={table.offset==0=>unpackSheet;unpackStrings;};
+        job[status]->stage;job[length]->body.length;job[sharedBytes]->table.length;
+        job[sheetIndex]->sheet;job[separator]->sep;job[_packageBytes]->src.size;
+        stage;
+    }
+    _unpack(edit job:[u32],edit scratch:[u32],edit dst:[u8],src:[u8],entry,limit)? noalloc = {
+        part=_entry(scratch,entry);
+        first=scratch[SheetInflate.produced];
+        finished=SheetZip.readStep(edit dst,edit scratch,src,part,limit)?;
+        end=scratch[SheetInflate.produced];
+        state:=job[_utf];
+        each i in first..end {nextState=Text.decode(state,dst[i])?;state->nextState;}
+        finished and state>0x10ffff=>fail System.invalid;
+        job[_utf]->state;job[source]->end;
+        finished;
+    }
+    // The byte budget is rounded up to the end of the current XML tag.
+    _scan(edit job:[u32],edit lookup:[u32],xml:[u8],limit,table:bool)? noalloc = {
+        first=job[source];first>xml.size=>fail System.invalid;
+        end [pos=first] = {
+            pos==xml.size or pos-first>=limit=>pos;
+            tag=SheetXml.token(xml,pos)?;
+            tag.stop==0=>xml.size;
+            when !tag.closing and table and SheetXml.isTag(xml,tag,"si") {
+                n=job[strings];n>=lookup.size=>fail System.exhausted;
+                lookup[n]->tag.start;job[strings]->n+1;
+            }
+            when !tag.closing and !table {
+                when SheetXml.isTag(xml,tag,"row") {job[_columnIndex]->0;}
+                when SheetXml.isTag(xml,tag,"c") {
+                    c=_position(xml,tag,job[_columnIndex]+1)?;
+                    job[_columnIndex]->c;
+                    when c>job[columns] {job[columns]->c;}
+                }
+            }
+            next tag.end;
+        };
+        job[source]->end;
+        end==xml.size;
+    }
+    prepare(edit job:[u32],edit scratch:[u32],edit lookup:[u32],edit xml:[u8],edit shared:[u8],src:[u8],limit)? noalloc = {
+        job.size<words or scratch.size<scratchWords or limit==0=>fail System.invalid;
+        stage=job[status];
+        stage==active or stage==done or stage==cancelled=>stage;
+        job[_packageBytes]!=src.size or job[length]>xml.size=>fail System.invalid;
+        job[sharedBytes]>shared.size=>fail System.exhausted;
+        bytes=job[sharedBytes];size=job[length];
+        ready={
+            stage==unpackStrings=>_unpack(edit job,edit scratch,edit shared,src,SheetInflate.metadata,limit)?;
+            stage==indexStrings=>_scan(edit job,edit lookup,shared[0..bytes],limit,true)?;
+            stage==unpackSheet=>_unpack(edit job,edit scratch,edit xml,src,SheetInflate.metadata+5,limit)?;
+            stage==scanSheet=>_scan(edit job,edit lookup,xml[0..size],limit,false)?;
+            fail System.invalid;
+        };
+        !ready=>stage;
+        phase={stage==scanSheet=>active;stage+1;};
+        when phase==unpackSheet {do SheetZip.beginRead(edit scratch)?;}
+        job[status]->phase;job[source]->0;job[_utf]->0;
+        phase;
+    }
+    progress(job:[u32]) noalloc = {
+        job.size<words=>0;
+        stage=job[status];stage==done=>1000;
+        stage==0 or stage==cancelled or stage>scanSheet=>0;
+        shared=i64.cast(job[sharedBytes]);size=i64.cast(job[length]);
+        total=shared*2+size*3;
+        total==0=>0;
+        base={stage==unpackStrings=>i64(0);stage==indexStrings=>shared;stage==unpackSheet=>shared*2;
+            stage==scanSheet=>shared*2+size;shared*2+size*2;};
+        u32.cast((base+i64.cast(job[source]))*1000/total);
+    }
+    begin(edit job:[u32],edit scratch:[u32],edit lookup:[u32],edit xml:[u8],edit shared:[u8],edit cell:[u8],src:[u8],sheet,sep)? noalloc = {
+        do open(edit job,edit scratch,edit xml,edit cell,src,sheet,sep)?;
+        bytes [again=0] = {
+            prepare(edit job,edit scratch,edit lookup,edit xml,edit shared,src,0xffffffff)?==active=>job[length];
+            next again;
+        };
+        bytes;
+    }
+    _shared(edit cell:[u8],lookup:[u32],xml:[u8],n,index)? noalloc = {
+        index>=n or index>=lookup.size=>fail System.invalid;
+        item=SheetXml.token(xml,lookup[index])?;
+        item.empty=>0;
+        range=SheetXml.content(edit cell,xml,item.end,"si")?;
+        range.start;
+    }
+    _value(edit dst:[u8],edit cell:[u8],scratch:[u32],lookup:[u32],job:[u32],xml:[u8],shared:[u8],t:SheetXml.Tag,offset)? noalloc = {
+        t.empty=>Text.Range(offset,t.end);
+        kind=SheetXml.attribute(xml,t,"t")?;
+        type=xml[kind.start..kind.end];
+        value=SheetXml.content(edit cell,xml,t.end,"c")?;
+        n=value.start;
+        n==0=>Text.Range(offset,value.end);
+        style=SheetXml.attribute(xml,t,"s")?;
+        when (type=="" or type=="n") and style.end!=style.start {
+            id=Convert.parseU32(xml[style.start..style.end])?;
+            id>=SheetStyles.maximum=>fail System.exhausted;
+            format=scratch[SheetStyles.base+id];
+            when format!=SheetStyles.number {
+                len=SheetStyles.format(edit dst[offset..dst.size],cell[0..n],format,job[macDates]!=0)?;
+                true=>Text.Range(offset+len,value.end);
+            }
+        }
+        when type=="s" {
+            index=Convert.parseU32(cell[0..n])?;
+            len=_shared(edit cell,lookup,shared,job[strings],index)?;
+            at=Delimited.emit(edit dst,offset,cell[0..len],job[separator],false,true)?;
+            true=>Text.Range(at,value.end);
+        }
+        size={type=="d" and n==19 and cell[10]==84 and cell[16]==58=>16;n;};
+        when type=="d" and size==16 {cell[10]->32;}
+        end=Delimited.emit(edit dst,offset,cell[0..size],job[separator],false,true)?;
+        Text.Range(end,value.end);
+    }
+    _pad(edit dst:[u8],offset,count,sep)? noalloc = {
+        offset>dst.size or count>dst.size-offset=>fail System.exhausted;
+        each i<count {dst[offset+i]->sep;}
+        offset+count;
+    }
+    _row(edit dst:[u8],edit cell:[u8],scratch:[u32],lookup:[u32],job:[u32],xml:[u8],shared:[u8],offset,first:SheetXml.Tag)? noalloc = {
+        cols=job[columns];sep=job[separator];
+        result [at=first.end,p=offset,j=0] = {
+            t=SheetXml.token(xml,at)?;
+            when first.empty or t.closing and SheetXml.isTag(xml,t,"row") {
+                pad={j==0 and cols!=0=>cols-1;cols-j;};
+                pos=_pad(edit dst,p,pad,sep)?;
+                stop={first.empty=>first.end;t.end;};
+                true=>Text.Range(pos,stop);
+            }
+            t.stop==0=>fail System.truncated;
+            t.closing or !SheetXml.isTag(xml,t,"c")=>next t.end,p,j;
+            c=_position(xml,t,j+1)?;
+            c<=j or c>cols=>fail System.invalid;
+            spaces={j==0=>c-1;c-j;};
+            pos=_pad(edit dst,p,spaces,sep)?;
+            range=_value(edit dst,edit cell,scratch,lookup,job,xml,shared,t,pos)?;
+            next range.end,range.start,c;
+        };
+        result;
+    }
+    _next(edit job:[u32],edit dst:[u8],edit cell:[u8],scratch:[u32],lookup:[u32],xml:[u8],shared:[u8])? noalloc = {
+        t [at=job[source]] = {
+            tag=SheetXml.token(xml,at)?;
+            tag.stop==0 or !tag.closing and SheetXml.isTag(xml,tag,"row")=>tag;
+            next tag.end;
+        };
+        when t.stop==0 {job[status]->done;job[source]->xml.size;true=>done;}
+        ref=SheetXml.attribute(xml,t,"r")?;
+        row=job[rows]+1;
+        num={ref.start==ref.end=>row;Convert.parseU32(xml[ref.start..ref.end])?;};
+        num<row or num>1048576=>fail System.invalid;
+        start={row==1=>job[offset];SheetXml.append(edit dst,job[offset],"\r\n")?;};
+        when num>row {
+            pad={job[columns]==0=>0;job[columns]-1;};
+            pos=_pad(edit dst,start,pad,job[separator])?;
+            job[offset]->pos;job[rows]->row;job[source]->t.start;job[endRow]->num;
+            true=>active;
+        }
+        recordData=_row(edit dst,edit cell,scratch,lookup,job,xml,shared,start,t)?;
+        job[offset]->recordData.start;job[rows]->row;job[source]->recordData.end;job[endRow]->num;
+        active;
+    }
+    cancel(edit job:[u32]) noalloc = {
+        job.size<words or job[status]!=active and (job[status]<unpackStrings or job[status]>scanSheet)=>false;
+        job[status]->cancelled;
+        true;
+    }
+    step(edit job:[u32],edit dst:[u8],edit cell:[u8],scratch:[u32],lookup:[u32],xml:[u8],shared:[u8],limit)? noalloc = {
+        job.size<words or scratch.size<scratchWords or job[length]>xml.size or job[sharedBytes]>shared.size or limit==0=>fail System.invalid;
+        job[status]!=active=>job[status];
+        len=job[length];bytes=job[sharedBytes];
+        each i<limit {
+            _next(edit job,edit dst,edit cell,scratch,lookup,xml[0..len],shared[0..bytes])?==done=>done;
+        }
+        active;
+    }
+    workbook(edit dst:[u8],edit job:[u32],edit scratch:[u32],edit lookup:[u32],edit xml:[u8],edit shared:[u8],edit cell:[u8],src:[u8],sheet,sep)? noalloc = {
+        do begin(edit job,edit scratch,edit lookup,edit xml,edit shared,edit cell,src,sheet,sep)?;
+        step(edit job,edit dst,edit cell,scratch,lookup,xml,shared,1048577)?!=done=>fail System.exhausted;
+        job[offset];
+    }
+}

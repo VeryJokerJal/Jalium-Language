@@ -1,0 +1,250 @@
+module UI.GridSource {
+    use UI.GridState;
+    use UI.GridRules;
+    use UI.GridEvents;
+    use UI.DataGrid;
+    use UI.Workspace;
+    use Text;
+    use System;
+
+    _clearReferences(edit s:[u32],r) noalloc = {
+        when s[GridState.current]==r {s[GridState.current]->GridState.none;}
+        when s[GridState.anchor]==r {s[GridState.anchor]->GridState.none;}
+        when s[GridState.pointerRow]==r {do GridState._clearHover(edit s);}
+        when s[GridState.editRow]==r {
+            // A forced source removal closes the same edit scopes as a
+            // normal discard. Notify while the old key is still bound.
+            edited=s[GridState.editColumn];rowEdit=(s[GridState.editFlags]&3)!=0;
+            do GridState.post(edit s,GridEvents.cellEditEnded,r,edited,0);
+            when rowEdit {do GridState.post(edit s,GridEvents.rowEditEnded,r,GridState.none,0);}
+            s[GridState.editRow]->GridState.none;s[GridState.editColumn]->GridState.none;s[GridState.editMode]->0;s[GridState.editError]->0;s[GridState.editKey]->0;
+            s[GridState.editToken]->GridState._bump(s[GridState.editToken]);
+            s[GridState.overlay]->0;s[GridState.focusPart]->0;s[GridState.pendingFocus]->2;s[GridState.repeatDelay]->0;
+            s[GridState.editableReason]->0;s[GridState.editFlags]->0;s[GridState.abortCode]->0;
+        }
+        when s[GridState.expandedKey]==GridState.keyOf(s,r) {s[GridState.expandedKey]->0;}
+        when s[GridState.firstError]==r {s[GridState.firstError]->GridState.none;s[GridState.firstErrorColumn]->GridState.none;}
+        when s[GridState.markerRow]==r {s[GridState.markerRow]->GridState.none;}
+        0;
+    }
+    _release(edit s:[u32],r) noalloc = {
+        p=GridState.row(s,r);
+        when s[p]!=0 {
+            do _clearReferences(edit s,r);
+            selected=s[GridState.selectionCount];
+            marked=(s[p+GridState.rSelected0]|s[p+GridState.rSelected1]|s[p+GridState.rSelected2]|s[p+GridState.rSelected3])!=0;
+            when marked {do GridState.post(edit s,GridEvents.selectionChanging,r,GridState.none,selected);}
+            each i<4 {
+                bits:=s[p+GridState.rSelected0+i];
+                each j<32 {
+                    when (bits&1)!=0 and s[GridState.selectionCount]!=0 {s[GridState.selectionCount]->s[GridState.selectionCount]-1;}
+                    bits->bits>>1;
+                }
+            }
+            when marked {
+                left=s[GridState.selectionCount];s[GridState.selectionEpoch]->GridState._bump(s[GridState.selectionEpoch]);
+                do GridState.post(edit s,GridEvents.selectionChanged,r,GridState.none,left);
+            }
+            do GridState.post(edit s,GridEvents.rowRemoved,r,GridState.none,0);
+            do GridState._forget(edit s,r);
+            s[GridState.errorCount]->s[GridState.errorCount]-GridState._min(s[GridState.errorCount],s[p+GridState.rErrorCount]);
+        }
+        each j<GridState.rowWords {s[p+j]->0;}
+        a=GridState.mask(s,r,0);
+        each c<s[GridState.columns] {s[a+c]->0;}
+        0;
+    }
+    _total(s:[u32],n) noalloc = {
+        s[GridState.pageMode]<GridState.remotePages=>n;
+        total=s[GridState.totalRows];old=s[GridState.rowCount];
+        total==GridState.none or total<old or n>GridState.none-(total-old)=>GridState.none;
+        total-old+n;
+    }
+    _rebuild(edit s:[u32],n) noalloc = {
+        do GridState.recycle(edit s);
+        do GridState.dissolve(edit s);
+        a=GridState.source(s);b=GridState.result(s);v=GridState.view(s);
+        each i<n {
+            r=s[a+i];p=GridState.row(s,r);
+            s[b+i]->r;s[v+i]->r;
+            s[p+GridState.rSourceIndex]->i;s[p+GridState.rViewIndex]->i;
+            s[p+GridState.rGroupLevel]->0;s[p+GridState.rGroupId]->0;
+        }
+        total=_total(s,n);
+        do GridState._cancelRequest(edit s);
+        s[GridState.rowCount]->n;s[GridState.matched]->n;s[GridState.visible]->n;
+        s[GridState.loaded]->n;s[GridState.totalRows]->total;
+        s[GridState.scopeFirst]->0;s[GridState.scopeEnd]->n;
+        when s[GridState.firstError]==GridState.none and s[GridState.errorCount]!=0 {do GridRules.nextError(edit s);}
+        when s[GridState.errorCount]==0 {s[GridState.errorMessage]->0;}
+        s[GridState.modelEpoch]->GridState._bump(s[GridState.modelEpoch]);s[GridState.viewEpoch]->GridState._bump(s[GridState.viewEpoch]);
+        s[GridState.layoutDirty]->1;
+        n;
+    }
+    _repair(edit s:[u32],wasRow,wasAnchor,position) noalloc = {
+        n=s[GridState.visible];
+        replacement={n==0=>GridState.none;GridState.item(s,GridState._min(position,n-1));};
+        when wasRow!=GridState.none and s[GridState.current]==GridState.none {
+            prior=s[GridState.column];s[GridState.current]->replacement;
+            when n==0 {s[GridState.column]->GridState.none;}
+            col=s[GridState.column];
+            do GridState.post(edit s,GridEvents.currentItemChanged,replacement,col,wasRow);
+            do GridState.post(edit s,GridEvents.currentCellChanged,replacement,col,prior);
+        }
+        when wasAnchor!=GridState.none and s[GridState.anchor]==GridState.none {s[GridState.anchor]->s[GridState.current];s[GridState.anchorColumn]->s[GridState.column];}
+        0;
+    }
+    _empty(edit cells:[u8],offset,len) noalloc = {
+        each j<len {cells[offset+j]->0;}
+        0;
+    }
+    _free(s:[u32],start) noalloc = {
+        each i in start..s[GridState.capacity] {s[GridState.row(s,i)]==0=>i;}
+        GridState.none;
+    }
+    _autoKey(edit s:[u32]) noalloc = {
+        k [id=s[GridState.nextKey]] = {GridState.find(s,id)==GridState.none=>id;next GridState._bump(id);};
+        s[GridState.nextKey]->GridState._bump(k);
+        k;
+    }
+    insert(edit s:[u32],edit cells:[u8],pos,key,copyFrom)? noalloc = {
+        !GridState.dataFits(s,cells) or pos>s[GridState.rowCount] or copyFrom!=GridState.none and !GridState.live(s,copyFrom)=>fail System.invalid;
+        s[GridState.rowCount]>=s[GridState.capacity]=>fail System.exhausted;
+        key!=0 and GridState.find(s,key)!=GridState.none=>fail System.exists;
+        id={key==0=>_autoKey(edit s);key;};
+        r=_free(s,0);r==GridState.none=>fail System.exhausted;
+        do GridState._register(edit s,r,id)?;
+        width=s[GridState.columns]*s[GridState.stride];dst=(r+1)*width;
+        when copyFrom==GridState.none {do _empty(edit cells,dst,width);}
+        when copyFrom!=GridState.none {each j<width {cells[dst+j]->cells[(copyFrom+1)*width+j];}}
+        a=GridState.source(s);n=s[GridState.rowCount];
+        each i<n-pos {s[a+n-i]->s[a+n-i-1];}
+        s[a+pos]->r;
+        do _rebuild(edit s,n+1);
+        do GridState.post(edit s,GridEvents.rowAdded,r,GridState.none,pos);
+        r;
+    }
+    erase(edit s:[u32],edit cells:[u8],r)? noalloc = {
+        !GridState.dataFits(s,cells) or !GridState.live(s,r)=>fail System.invalid;
+        before=s[GridState.current];anchor=s[GridState.anchor];p=GridState.row(s,r);
+        i=s[p+GridState.rSourceIndex];n=s[GridState.rowCount];base=GridState.source(s);
+        i>=n or s[base+i]!=r=>fail System.invalid;
+        do GridState.recycle(edit s);
+        do _release(edit s,r);
+        width=s[GridState.columns]*s[GridState.stride];
+        do _empty(edit cells,(r+1)*width,width);
+        each j in i..n-1 {s[base+j]->s[base+j+1];}
+        do _rebuild(edit s,n-1);
+        do _repair(edit s,before,anchor,i);
+        n-1;
+    }
+    // Drop position is a gap in the original sequence. A disjoint selection
+    // moves as one block in its original relative order.
+    move(edit s:[u32],slots:[u32],before)? noalloc = {
+        !GridState.ready(s) or before>s[GridState.rowCount] or slots.size>s[GridState.rowCount]=>fail System.invalid;
+        slots.size==0=>false;
+        n=s[GridState.rowCount];a=GridState.source(s);temp=GridState.result(s);
+        each i<n {s[GridState.row(s,s[a+i])+GridState.rStamp]->0;}
+        each r in slots {
+            !GridState.live(s,r)=>fail System.invalid;
+            p=GridState.row(s,r);s[p+GridState.rStamp]!=0=>fail System.invalid;
+            s[p+GridState.rStamp]->1;
+        }
+        x:=0;target:=0;
+        each i<n {
+            r=s[a+i];
+            when s[GridState.row(s,r)+GridState.rStamp]!=0 {s[temp+x]->r;x->x+1;}
+            when s[GridState.row(s,r)+GridState.rStamp]==0 and i<before {target->target+1;}
+        }
+        right:=n;
+        each j<n-before {
+            r=s[a+n-j-1];
+            when s[GridState.row(s,r)+GridState.rStamp]==0 {right->right-1;s[a+right]->r;}
+        }
+        left:=0;
+        each j<before {
+            r=s[a+j];
+            when s[GridState.row(s,r)+GridState.rStamp]==0 {s[a+left]->r;left->left+1;}
+        }
+        each j<slots.size {s[a+target+j]->s[temp+j];}
+        do _rebuild(edit s,n);
+        do GridState.post(edit s,GridEvents.rowMoved,slots[0],target,slots.size);
+        true;
+    }
+    _probe(keys:[u32],map:[u32],key) noalloc = {
+        map.size==0=>GridState.none;
+        at=((key*%2654435769)^(key>>16))%map.size;
+        each i<map.size {
+            p=(at+i)%map.size;
+            map[p]==0 or keys[map[p]-1]==key=>p;
+        }
+        GridState.none;
+    }
+    _validate(edit scratch:[u32],s:[u32],keys:[u32],data:[u8],append:bool)? noalloc = {
+        n=keys.size;stride=s[GridState.stride];
+        start={append=>s[GridState.rowCount];0;};
+        n>s[GridState.capacity]-start or scratch.size<n*2=>fail System.exhausted;
+        data.size!=n*s[GridState.columns]*stride=>fail System.invalid;
+        each i<n*2 {scratch[i]->0;}
+        each i,k in keys {
+            k==0=>fail System.invalid;
+            slot=_probe(keys,scratch[0..n*2],k);
+            slot==GridState.none or scratch[slot]!=0 or append and GridState.find(s,k)!=GridState.none=>fail System.exists;
+            scratch[slot]->i+1;
+        }
+        each i<n*s[GridState.columns] {
+            p=i*stride;length=data[p];
+            length>=stride or !Text.validateUtf8(data[p+1..p+1+length])=>fail System.invalid;
+            each j<length {data[p+1+j]==0=>fail System.invalid;}
+        }
+        n;
+    }
+    _snapshot(edit s:[u32],edit cells:[u8],r,src:[u8],fresh:bool) noalloc = {
+        bytes=s[GridState.stride];
+        each c<s[GridState.columns] {
+            origin=c*bytes;dst=GridState.at(s,r,c);
+            n=src[origin];
+            when fresh or n!=cells[dst] or src[origin+1..origin+n+1]!=cells[dst+1..dst+n+1] {
+                each j<n+1 {cells[dst+j]->src[origin+j];}
+                when !fresh {do GridState.invalidate(edit s,r,c);}
+            }
+        }
+        0;
+    }
+    // Validate all lengths, keys and UTF-8 before any visible mutation.
+    // Incoming records omit the header. Existing keys retain their physical
+    // slot, selection, editor, detail state and column mappings.
+    replace(edit s:[u32],edit cells:[u8],edit scratch:[u32],keys:[u32],records:[u8],append:bool)? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        n=_validate(edit scratch,s,keys,records,append)?;
+        count=s[GridState.rowCount];a=GridState.source(s);
+        current=s[GridState.current];anchor=s[GridState.anchor];pos=GridState.position(s,current);
+        when !append {
+            do GridState.recycle(edit s);
+            each i<count {
+                r=s[a+i];key=GridState.keyOf(s,r);
+                p=_probe(keys,scratch[0..n*2],key);
+                when p==GridState.none or scratch[p]==0 {do _release(edit s,r);}
+            }
+        }
+        start={append=>count;0;};
+        span=s[GridState.columns]*s[GridState.stride];
+        free:=0;
+        each i,k in keys {
+            existing=GridState.find(s,k);
+            fresh=existing==GridState.none;
+            slot={fresh=>_free(s,free);existing;};
+            when fresh {
+                free->slot+1;
+                do GridState._register(edit s,slot,k)?;
+                do GridState.post(edit s,GridEvents.rowAdded,slot,GridState.none,start+i);
+            }
+            s[a+start+i]->slot;
+            do _snapshot(edit s,edit cells,slot,records[i*span..i*span+span],fresh);
+        }
+        len=_rebuild(edit s,start+n);
+        do _repair(edit s,current,anchor,pos);
+        do GridState.post(edit s,GridEvents.itemsSourceChanged,GridState.none,GridState.none,len);
+        len;
+    }
+}

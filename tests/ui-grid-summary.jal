@@ -1,0 +1,70 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridSelection as A;
+use Std.UI.GridSummary as S;
+use Std.UI.GridPaging as P;
+use Std.UI.GridSort as Q;
+use Std.UI.GridGroups as H;
+buffer grid[1600]:u32;
+buffer cells[704];
+buffer scratch[24]:u32;
+buffer ranks[40]:u32;
+buffer groups[280]:u32;
+buffer project[10]:i128;
+buffer stack[128]:i128;
+buffer code[256];
+buffer stats[10]:i128;
+buffer out[64];
+calc(a:S.Region,c)? noalloc = S.calculate(edit stats,edit stack,edit code,edit scratch,grid,cells,a,c,2,project)?;
+// A non-additive owner reducer uses the same region and physical slots
+// as the built-in functions, even when rows in the group are collapsed.
+extent(a:S.Region,c)? noalloc = {
+    low:=i128(0);high:=i128(0);seen:=0;
+    each i in a.start..a.end {
+        r=S.slot(grid,a,c,i);
+        when r!=G.none {
+            v=project[r];
+            when seen==0 or v<low {low->v;}
+            when seen==0 or v>high {high->v;}
+            seen->seen+1;
+        }
+    }
+    stats[S.custom]->high-low;
+    S.format(edit out,stats,grid,cells,c,S.custom,2,"F2")?;
+}
+main noalloc = {
+    do G.init(edit grid,DataGrid.Table(10,4,16,5),6)?;
+    do DataGrid.load(edit cells,16,4,"项目\t成本\t日期\t启用\nA\t4.5\t2025-1-1\t1\nB\t-2\t2026-2-1\t0\nA\t4.50\t2024-9-1\t1\nA\t45e-1\t2024-3-1\t0\nB\t\t2026-2-2\t0\nA\t7\t2025-2-2\t1")?;
+    do G.configure(edit grid,1,G.Column(G.number,G.enabledColumn,G.fixed,120,60,240))?;
+    each i<6 {project[i]->i128.cast(i)*100;}
+    calc(S.all(grid),1)?!=6 or stats[S.sum]!=1850 or stats[S.average]!=370 or stats[S.numericCount]!=5=>1;
+    stats[S.minimum]!= -200 or stats[S.maximum]!=700 or stats[S.distinct]!=3 or stats[S.custom]!=1500=>2;
+    n=S.format(edit out,stats,grid,cells,1,S.average,2,"F2")?;
+    out[0..n]!="3.70"=>3;
+    do calc(S.all(grid),0)?;
+    stats[S.distinct]!=2 or stats[S.numericCount]!=0=>4;
+    m=S.format(edit out,stats,grid,cells,0,S.maximum,2,"F2")?;
+    out[0..m]!="B"=>5;
+    do A.choose(edit grid,0,1,0)?;
+    do A.choose(edit grid,1,1,2)?;
+    calc(S.selection(grid),1)?!=2 or stats[S.sum]!=250 or stats[S.average]!=125=>6;
+    do P.configure(edit grid,P.local,3,0,0)?;
+    calc(S.page(grid),1)?!=3 or stats[S.sum]!=700=>7;
+    do P.configure(edit grid,P.continuous,5,0,0)?;
+    do G.setFlags(edit grid,4,G.none,G.hidden)?;
+    do Q.group(edit grid,0,1,Q.value)?;
+    do Q.apply(edit grid,edit scratch,cells,ranks,false)?;
+    calc(S.filtered(grid),1)?!=5=>8;
+    do H.build(edit grid,edit groups,cells,ranks,true)?;
+    range=S.group(grid,groups,1)?;
+    calc(range,1)?!=4 or stats[S.sum]!=2050 or stats[S.average]!=513=>9;
+    do H.expand(edit grid,edit groups,1,false,false)?;
+    calc(range,1)?!=4 or stats[S.sum]!=2050=>10;
+    size=extent(range,1)?;
+    out[0..size]!="5.00"=>11;
+    selected=extent(S.selection(grid),1)?;
+    out[0..selected]!="1.00"=>12;
+    0;
+}

@@ -15,14 +15,16 @@ static void installFrame(GtkWindow* window){
     gtk_widget_set_hexpand(caption,TRUE);
     gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(caption),[](GtkDrawingArea* area,cairo_t* cr,int width,int height,void* data){
         auto title=gtk_window_get_title(GTK_WINDOW(data));
+        auto context=gtk_widget_get_pango_context(GTK_WIDGET(area));
+        if(pango_context_get_round_glyph_positions(context))pango_context_set_round_glyph_positions(context,FALSE);
         auto text=gtk_widget_create_pango_layout(GTK_WIDGET(area),title?title:"Jalium");
         pango_layout_set_width(text,std::max(1,width-24)*PANGO_SCALE);
         pango_layout_set_ellipsize(text,PANGO_ELLIPSIZE_END);
-        int h;pango_layout_get_pixel_size(text,nullptr,&h);
+        int h;pango_layout_get_size(text,nullptr,&h);
         GdkRGBA color;
         foreground(area,&color);
         gdk_cairo_set_source_rgba(cr,&color);
-        cairo_move_to(cr,12,(height-h)/2);
+        cairo_move_to(cr,12,(height-double(h)/PANGO_SCALE)*.5);
         pango_cairo_show_layout(cr,text);g_object_unref(text);
     },window,nullptr);
     g_signal_connect_swapped(window,"notify::title",G_CALLBACK(gtk_widget_queue_draw),caption);
@@ -36,7 +38,7 @@ static void installFrame(GtkWindow* window){
         gtk_drawing_area_set_draw_func(GTK_DRAWING_AREA(icon),[](GtkDrawingArea* area,cairo_t* cr,int w,int h,void* data){
             GdkRGBA color;
             foreground(area,&color);
-            gdk_cairo_set_source_rgba(cr,&color);cairo_translate(cr,w/2+.5,h/2+.5);
+            gdk_cairo_set_source_rgba(cr,&color);cairo_translate(cr,w*.5,h*.5);
             cairo_set_line_width(cr,1.3);
             switch(GPOINTER_TO_INT(data)){
                 case 0:cairo_move_to(cr,-5,0);cairo_line_to(cr,5,0);break;

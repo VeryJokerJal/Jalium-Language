@@ -1,0 +1,233 @@
+module UI.GridRules {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.GridValues;
+    use UI.GridPattern;
+    use UI.Workspace;
+    use UI.Calendar;
+    use Text;
+    use Memory;
+    use System;
+
+    ok=0;
+    required=1;
+    notNumber=2;
+    notBoolean=3;
+    notDate=4;
+    notTime=5;
+    notDateTime=6;
+    notChoice=7;
+    below=8;
+    above=9;
+    tooShort=10;
+    tooLong=11;
+    wrongFormat=12;
+    duplicate=13;
+    dependent=14;
+    custom=15;
+    readOnly=16;
+    conflict=17;
+    invalidText=18;
+    source=19;
+    cancelled=20;
+    badRange=21;
+    insufficient=22;
+    missing=23;
+    incompatible=24;
+    equal=1;
+    notEqual=2;
+    less=3;
+    atMost=4;
+    greater=5;
+    atLeast=6;
+    header=16;
+    stride=1040;
+    minimum=16;
+    maximum=272;
+    pattern=528;
+    choices=784;
+    record Rule(minChars,maxChars,peer,relation,options);
+    words(s:[u32]) noalloc = s[GridState.columns]*stride;
+    configure(edit config:[u8],c,o:Rule)? noalloc = {
+        c>=config.size/stride or o.maxChars>255 or o.minChars>255 or o.maxChars!=0 and o.minChars>o.maxChars
+          or o.relation>atLeast or o.relation!=0 and (o.peer>=128 or o.peer==c)=>fail System.invalid;
+        p=c*stride;
+        config[p]->o.minChars;config[p+1]->o.maxChars;config[p+2:le32]->o.peer;config[p+6]->o.relation;config[p+8:le32]->o.options;
+        p;
+    }
+    set(edit config:[u8],c,field,text:[u8])? noalloc = {
+        c>=config.size/stride or field!=minimum and field!=maximum and field!=pattern and field!=choices=>fail System.invalid;
+        p=c*stride+field;
+        Workspace.editCell(edit config[p..p+256],256,0,text)?;
+    }
+    _checkText(value:[u8],stride) noalloc = {
+        value.size>=stride=>tooLong;
+        !Text.validateUtf8(value)=>invalidText;
+        each ch in value {ch==0=>invalidText;}
+        ok;
+    }
+    _contains(options:[u8],value:[u8],flags) noalloc = {
+        n=options.size;
+        hit [i=0] = {
+            end [j=i] = {j==n or options[j]==10 or options[j]==9=>j;next j+1;};
+            GridValues.text(options[i..end],value,flags&GridPattern.sensitive)==1=>true;
+            end>=n=>false;
+            next end+1;
+        };
+        hit;
+    }
+    _type(kind,value:[u8]) noalloc = {
+        GridValues.numeric(kind) and GridValues.decimal(value).sign==3=>notNumber;
+        (kind==GridState.check or kind==GridState.toggle) and GridValues.boolean(value)==GridState.none=>notBoolean;
+        kind==GridState.date and (GridValues._split(value)!=value.size or GridValues.date(value)==GridState.none)=>notDate;
+        kind==GridState.time and (GridValues._split(value)!=value.size or GridValues.time(value)==GridState.none)=>notTime;
+        kind==GridState.dateTime and (GridValues.date(value)==GridState.none or GridValues.time(value)==GridState.none)=>notDateTime;
+        ok;
+    }
+    _range(config:[u8],base,kind,value:[u8]) noalloc = {
+        a=base+minimum;b=base+maximum;
+        config[a]!=0 and GridValues.compare(value,config[a+1..a+1+config[a]],kind,0)==0=>below;
+        config[b]!=0 and GridValues.compare(value,config[b+1..b+1+config[b]],kind,0)==2=>above;
+        ok;
+    }
+    _check(edit engine:[u32],s:[u32],config:[u8],flags,c,value:[u8])? noalloc = {
+        basic=_checkText(value,s[GridState.stride]);basic!=ok=>basic;
+        kind=GridState.kindOf(s,c);
+        value.size==0=>{(flags&GridState.required)!=0=>required;ok;}
+        typed=_type(kind,value);typed!=ok=>typed;
+        c>=config.size/stride=>ok;
+        p=c*stride;
+        low=config[p];high=config[p+1];
+        when low!=0 or high!=0 {
+            length=Text.length(value)?;
+            length<low=>tooShort;
+            high!=0 and length>high=>tooLong;
+        }
+        range=_range(config,p,kind,value);range!=ok=>range;
+        flags2=config[p+8:le32];
+        options=p+choices;
+        kind==GridState.choice and (flags&GridState.editableChoice)==0 and config[options]!=0
+            and !_contains(config[options+1..options+1+config[options]],value,flags2)=>notChoice;
+        at=p+pattern;
+        when config[at]!=0 {
+            hit=GridPattern.search(edit engine,value,config[at+1..at+1+config[at]],GridPattern.regex|GridPattern.exact|(flags2&GridPattern.sensitive),0)?;
+            hit.start==GridState.none=>wrongFormat;
+        }
+        ok;
+    }
+    check(edit engine:[u32],s:[u32],config:[u8],r,c,value:[u8])? noalloc = {
+        !GridState.live(s,r) or c>=s[GridState.columns]=>missing;
+        _check(edit engine,s,config,GridState.access(s,r,c),c,value)?;
+    }
+    // Validate an incoming row before it has a physical slot or a row key.
+    incoming(edit engine:[u32],s:[u32],config:[u8],c,value:[u8])? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns]=>missing;
+        _check(edit engine,s,config,s[GridState.tableFlags]|s[GridState.col(c)+GridState.cFlags],c,value)?;
+    }
+    peer(config:[u8],c) noalloc = {
+        c>=config.size/stride=>GridState.none;
+        p=c*stride;config[p+6]==0=>GridState.none;
+        config[p+2:le32];
+    }
+    compare(config:[u8],c,type,value:[u8],other:[u8]) noalloc = {
+        value.size==0 or other.size==0 or c>=config.size/stride=>ok;
+        mode=config[c*stride+6];
+        v=GridValues.compare(value,other,type,0);
+        mode==equal and v!=1 or mode==notEqual and v==1 or mode==less and v!=0 or mode==atMost and v==2
+            or mode==greater and v!=2 or mode==atLeast and v==0=>dependent;
+        ok;
+    }
+    // The original error code belongs to the data provider. The cell stores
+    // the small presentation category, so the provider can use any u32.
+    error(s:[u32],r,c) noalloc = {
+        !GridState.live(s,r) or c>=s[GridState.columns]=>0;
+        s[GridState.mask(s,r,c)]>>16&255;
+    }
+    nextError(edit s:[u32]) noalloc = {
+        s[GridState.firstError]->GridState.none;s[GridState.firstErrorColumn]->GridState.none;
+        s[GridState.errorCount]==0=>GridState.none;
+        each i<s[GridState.rowCount] {
+            r=s[GridState.source(s)+i];p=GridState.row(s,r);
+            when s[p+GridState.rErrorCount]!=0 {
+                each c<s[GridState.columns] {
+                    when error(s,r,c)!=ok {
+                        s[GridState.firstError]->r;s[GridState.firstErrorColumn]->c;
+                        true=>r;
+                    }
+                }
+            }
+        }
+        GridState.none;
+    }
+    mark(edit s:[u32],r,c,reason) noalloc = {
+        !GridState.live(s,r) or c>=s[GridState.columns]=>missing;
+        p=GridState.row(s,r);a=GridState.mask(s,r,c);
+        old=error(s,r,c);
+        category={reason>255=>source;reason;};
+        when old==0 and category!=0 {
+            s[p+GridState.rErrorCount]->s[p+GridState.rErrorCount]+1;
+            s[GridState.errorCount]->s[GridState.errorCount]+1;
+        }
+        when old!=0 and category==0 {
+            s[p+GridState.rErrorCount]->s[p+GridState.rErrorCount]-1;
+            s[GridState.errorCount]->s[GridState.errorCount]-1;
+        }
+        bit={category==0=>0;GridState.error;};
+        s[a]->(s[a]&0xff00ffdf)|(category<<16)|bit;
+        when category!=0 {
+            s[GridState.errorMessage]->reason;
+            when s[GridState.firstError]==GridState.none {s[GridState.firstError]->r;s[GridState.firstErrorColumn]->c;}
+            do GridState.post(edit s,GridEvents.validationFailed,r,c,reason);
+        }
+        when category==0 and s[GridState.firstError]==r and s[GridState.firstErrorColumn]==c {do nextError(edit s);}
+        when s[GridState.errorCount]==0 {s[GridState.errorMessage]->0;}
+        category;
+    }
+    // Canonical storage is independent of date padding and boolean labels.
+    convert(edit dst:[u8],kind,value:[u8])? noalloc = {
+        value.size==0=>0;
+        when kind==GridState.check or kind==GridState.toggle {
+            v=GridValues.boolean(value);
+            v==GridState.none=>fail notBoolean;
+            dst.size==0=>fail System.exhausted;
+            dst[0]->48+v;true=>1;
+        }
+        kind==GridState.date=>Calendar.formatDate(edit dst,GridValues.date(value))?;
+        kind==GridState.time=>Calendar.formatTime(edit dst,GridValues.time(value))?;
+        when kind==GridState.dateTime {
+            dst.size<16=>fail System.exhausted;
+            do Calendar.formatDate(edit dst,GridValues.date(value))?;
+            dst[10]->32;
+            do Calendar.formatTime(edit dst[11..16],GridValues.time(value))?;
+            true=>16;
+        }
+        Memory.copy(edit dst,value)?;
+    }
+    message(edit dst:[u8],reason)? noalloc = {
+        reason==ok=>0;
+        reason==required=>Memory.copy(edit dst,"此项为必填项")?;
+        reason==notNumber=>Memory.copy(edit dst,"请输入有效数字")?;
+        reason==notBoolean=>Memory.copy(edit dst,"请输入是或否")?;
+        reason==notDate=>Memory.copy(edit dst,"请输入有效日期，例如 2026-12-26")?;
+        reason==notTime=>Memory.copy(edit dst,"请输入有效时间，例如 14:30")?;
+        reason==notDateTime=>Memory.copy(edit dst,"日期或时间无效")?;
+        reason==notChoice=>Memory.copy(edit dst,"请从列表中选择")?;
+        reason==below=>Memory.copy(edit dst,"数值低于允许范围")?;
+        reason==above=>Memory.copy(edit dst,"数值超过允许范围")?;
+        reason==tooShort=>Memory.copy(edit dst,"内容过短")?;
+        reason==tooLong=>Memory.copy(edit dst,"内容过长")?;
+        reason==badRange=>Memory.copy(edit dst,"下限不能大于上限")?;
+        reason==wrongFormat=>Memory.copy(edit dst,"请检查输入格式")?;
+        reason==incompatible=>Memory.copy(edit dst,"数据类型或格式不匹配")?;
+        reason==invalidText=>Memory.copy(edit dst,"输入包含无效字符")?;
+        reason==duplicate=>Memory.copy(edit dst,"此值已存在")?;
+        reason==dependent=>Memory.copy(edit dst,"与关联列的值冲突")?;
+        reason==readOnly=>Memory.copy(edit dst,"此处只读")?;
+        reason==conflict=>Memory.copy(edit dst,"数据已更新，请重新编辑")?;
+        reason==missing=>Memory.copy(edit dst,"目标记录不存在")?;
+        reason==source or reason>255=>Memory.copy(edit dst,"保存失败，请检查后重试")?;
+        reason==insufficient=>Memory.copy(edit dst,"暂存空间不足")?;
+        reason==cancelled=>Memory.copy(edit dst,"已取消")?;
+        Memory.copy(edit dst,"内容不符合要求")?;
+    }
+}

@@ -1,0 +1,98 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridFiles as F;
+use Std.UI.GridClipboard as C;
+use Std.UI.GridPaging as P;
+use Std.UI.GridBinding as J;
+use Std.UI.GridRules as R;
+use Std.UI.GridSelection as A;
+use Std.UI.GridSort as Q;
+use Std.UI.GridColumns as X;
+buffer s[1632]:u32;
+buffer cells[1248];
+buffer data[1152];
+buffer paths[1024];
+buffer ctx[160];
+buffer work[1040];
+buffer tmp[40]:u32;
+buffer keys[12]:u32;
+buffer order[4]:u32;
+buffer out[2048];
+options(scope,flags) noalloc=C.Options(scope,44,flags);
+chunk(token,scope,flags,n,limit)? noalloc=F.exportRows(edit s,edit out,edit ctx,cells,order[0..n],work[0..0],options(scope,flags),F.csv,token,limit)?;
+save(scope,flags,n)? noalloc = {
+    id=F.beginExport(edit s,options(scope,flags))?;
+    end [i=0] = {
+        i>24=>fail System.invalid;
+        status=chunk(id,scope,flags,n,1)?;
+        status==F.complete=>s[G.inspectColumn];
+        status!=F.writing or F.result(s).done!=i+1=>fail System.invalid;
+        next i+1;
+    };
+    end;
+}
+parse(src:[u8],limit)? noalloc = {
+    t=F.beginJson(edit s,edit ctx,src)?;
+    F.readJson(edit s,edit data,edit keys,edit ctx,edit work,src,paths,"",t,limit)?;
+}
+bad(src:[u8]) noalloc = {
+    state=parse(src,16) catch e=>F.failed;
+    state==F.failed;
+}
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(12,4,24,2),6)?;
+    do DataGrid.load(edit cells,24,4,"name\tqty\tdue\tdone\nA\t1\ta\t1\nB\t2\tb\t1\nC\t3\tc\t1\nD\t4\td\t0\nE\t5\te\t0\nF\t6\tf\t1")?;
+    do A.choose(edit s,1,1,0)?;
+    do A.choose(edit s,4,2,2)?;
+    sel=C.selected|C.headers;
+    n=save(A.allData,sel,0)?;
+    out[0..n]!="qty,due\r\n2,\r\n,e" or F.result(s).total!=12=>1;
+    id=F.beginExport(edit s,options(A.allData,sel))?;
+    chunk(id,A.allData,sel,0,2)?!=F.writing or F.result(s).done!=2 or s[G.inspectColumn]!=0=>2;
+    !F.cancel(edit s,id) or chunk(id,A.allData,sel,0,4)?!=F.cancelled=>3;
+    stale=F.beginExport(edit s,options(A.allData,sel))?;
+    do chunk(stale,A.allData,sel,0,6)?;
+    do A.choose(edit s,0,0,0)?;
+    chunk(stale,A.allData,sel,0,4)?!=F.failed or F.result(s).reason!=R.conflict=>4;
+    before=F.beginExport(edit s,options(A.allData,0))?;
+    do chunk(before,A.allData,0,0,2)?;
+    do X.show(edit s,2,false)?;
+    chunk(before,A.allData,0,0,4)?!=F.failed or F.result(s).reason!=R.conflict=>5;
+    all=save(A.allData,C.headers|C.hidden,0)?;
+    out[0..all]!="name,qty,done,due\r\nA,1,1,a\r\nB,2,1,b\r\nC,3,1,c\r\nD,4,0,d\r\nE,5,0,e\r\nF,6,1,f"=>6;
+    do G.setFlags(edit s,1,G.none,G.hidden)?;
+    do P.configure(edit s,P.local,2,0,0)?;
+    do Q.apply(edit s,edit tmp,cells,order[0..0],true)?;
+    do P.navigate(edit s,P.nextPage)?;
+    page=save(A.currentPage,C.headers|C.rowNumbers,0)?;
+    out[0..page]!="#,name,qty,done\r\n3,D,4,0\r\n4,E,5,0"=>7;
+    order[0]->2;order[1]->0;
+    found=save(A.filtered,C.headers,2)?;
+    out[0..found]!="due,name\r\na,A\r\nc,C\r\nd,D\r\ne,E\r\nf,F"=>8;
+    changed=F.beginExport(edit s,options(A.allData,0))?;
+    do chunk(changed,A.allData,0,0,2)?;
+    chunk(changed,A.filtered,0,0,2)?!=F.failed=>9;
+    moved=F.beginExport(edit s,options(A.currentPage,0))?;
+    do chunk(moved,A.currentPage,0,0,1)?;
+    do P.navigate(edit s,P.first)?;
+    chunk(moved,A.currentPage,0,0,1)?!=F.failed=>10;
+    do J.setPath(edit paths,0,"name")?;do J.setPath(edit paths,1,"qty")?;
+    do J.setPath(edit paths,2,"due")?;do J.setPath(edit paths,3,"done")?;
+    do G.configure(edit s,1,G.Column(G.number,G.enabledColumn,G.fixed,120,40,220))?;
+    do G.configure(edit s,2,G.Column(G.date,G.enabledColumn,G.fixed,120,40,220))?;
+    do G.configure(edit s,3,G.Column(G.check,G.enabledColumn,G.fixed,120,40,220))?;
+    raw="[{\"name\":\"x\",\"due\":\"2024-2-9\",\"done\":\"是\"},{\"qty\":\"oops\"}]";
+    parse(raw,1)?!=F.reading or F.result(s).row!=1 or data[49..59]!="2024-02-09" or data[73]!=49=>11;
+    token=F.result(s).token;
+    F.readJson(edit s,edit data,edit keys,edit ctx,edit work,raw,paths,"",token,1)?!=F.failed=>12;
+    F.result(s).row!=1 or F.result(s).column!=1 or F.result(s).reason!=R.notNumber=>13;
+    !bad("[,{}]") or !bad("[{},]") or !bad("[{}{}]") or !bad("[{}]x") or !bad("[{}")=>14;
+    !bad("[{\"x\":4,}]") or !bad("[{\"x\":true \"y\":0}]") or !bad("[{\"x\":[1,]}]")=>15;
+    parse("[ ]\r\n",1)?!=F.complete or F.result(s).row!=0=>16;
+    parse("[{},{}]",1)?!=F.reading=>17;
+    cancel=F.result(s).token;
+    !F.cancel(edit s,cancel) or F.result(s).status!=F.cancelled=>18;
+    0;
+}

@@ -1,0 +1,89 @@
+module UI.GridDates {
+    use UI.GridState;
+    use UI.GridValues;
+    use UI.GridFilter;
+    use System;
+
+    // The first n options are the distinct values from GridFilter.values.
+    // The second half is scratch for the current path, ordered by date.
+    // A parent records whether it has any checked and unchecked leaves.
+    keyMask=0x3fffffff;
+    off=0x40000000;
+    on=0x80000000;
+    state(item) noalloc = {
+        (item&on)==0=>0;
+        (item&off)==0=>1;
+        2;
+    }
+    _key(s:[u32],cells:[u8],c,entry,depth,branch)? noalloc = {
+        r=entry&0x7fffffff;
+        !GridState.live(s,r)=>fail System.invalid;
+        p=GridState.at(s,r,c);n=cells[p];
+        n>=s[GridState.stride]=>fail System.invalid;
+        d=GridValues.date(cells[p+1..p+1+n]);
+        d==GridState.none=>0;
+        depth==0=>d/10000;
+        depth==1 and d/10000==branch=>d/100;
+        depth==2 and d/100==branch=>d;
+        0;
+    }
+    // A date tree can only represent valid dates. Leave blank and malformed
+    // cells available through the flat list and the empty predicate.
+    prepare(edit options:[u32],s:[u32],cells:[u8],c,n)? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns] or n>options.size=>fail System.invalid;
+        each i<n {
+            entry=options[i];
+            when _key(s,cells,c,entry,0,0)?==0 {options[i]->entry&0x7fffffff;}
+        }
+        n;
+    }
+    _sift(edit a:[u32],start,n) noalloc [i=start] = {
+        left=i*2+1;left>=n=>0;
+        child={left+1<n and (a[left+1]&keyMask)>(a[left]&keyMask)=>left+1;left;};
+        (a[child]&keyMask)<=(a[i]&keyMask)=>0;
+        x=a[i];a[i]->a[child];a[child]->x;
+        next child;
+    }
+    _sort(edit a:[u32],n) noalloc = {
+        n<2=>n;
+        each i<n/2 {do _sift(edit a,n/2-1-i,n);}
+        each j<n-1 {
+            last=n-1-j;v=a[0];a[0]->a[last];a[last]->v;
+            do _sift(edit a,0,last);
+        }
+        n;
+    }
+    level(edit options:[u32],s:[u32],cells:[u8],c,n,depth,branch)? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns] or n>options.size/2 or depth>2=>fail System.invalid;
+        found:=0;
+        each i<n {
+            v=options[i];key=_key(s,cells,c,v,depth,branch)?;
+            when key!=0 {
+                mark={(v&on)!=0=>on;off;};
+                options[n+found]->key|mark;found->found+1;
+            }
+        }
+        do _sort(edit options[n..n+found],found);
+        groups:=0;
+        each i<found {
+            v=options[n+i];
+            same=groups!=0 and (options[n+groups-1]&keyMask)==(v&keyMask);
+            when same {options[n+groups-1]->options[n+groups-1]|v;}
+            when !same {options[n+groups]->v;groups->groups+1;}
+        }
+        groups;
+    }
+    // key=0 addresses the current branch. Date-time rows on the same day
+    // remain separate leaves, including when only some were preselected.
+    select(edit options:[u32],s:[u32],cells:[u8],c,n,depth,branch,key,action)? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns] or n>options.size/2 or depth>2 or action>GridFilter.inverse=>fail System.invalid;
+        each i<n {
+            v=options[i];k=_key(s,cells,c,v,depth,branch)?;
+            when k!=0 and (k==key or key==0) {
+                mark={action==GridFilter.all or action==GridFilter.inverse and (v&on)==0=>on;0;};
+                options[i]->(v&0x7fffffff)|mark;
+            }
+        }
+        level(edit options,s,cells,c,n,depth,branch)?;
+    }
+}

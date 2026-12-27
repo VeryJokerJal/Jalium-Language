@@ -1,0 +1,283 @@
+module UI.GridBinding {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.Workspace;
+    use Serialization.Json;
+    use Convert;
+    use Text;
+    use Memory;
+    use System;
+
+    // UTF-8 dotted paths, decimal indices for arrays. Backslash escapes
+    // literal dots and backslashes in dictionary keys. One optional path
+    // per column, independent of the caption, order or cell width.
+    pathBytes=256;
+    contextBytes=160;
+    workBytes=1040;
+    setPath(edit paths:[u8],column,path:[u8])? noalloc =
+        Workspace.editCell(edit paths,pathBytes,column,path)?;
+    column(s:[u32],paths:[u8],path:[u8]) noalloc = {
+        path.size==0 or paths.size<s[GridState.columns]*pathBytes=>GridState.none;
+        each c<s[GridState.columns] {
+            p=c*pathBytes;
+            paths[p]==path.size and paths[p+1..p+1+path.size]==path=>c;
+        }
+        GridState.none;
+    }
+    _start(edit json:[u8],edit work:[u8],src:[u8],offset)? noalloc = {
+        work.size<workBytes=>fail System.exhausted;
+        token=Json.readToken(edit json,src,offset)?;
+        token.kind!=123 and token.kind!=91=>fail System.invalid;
+        work[0]->0;work[256]->1;work[257]->0;work[258]->token.kind;work[259:le32]->0;
+        token.end;
+    }
+    // The first 256 bytes hold the current flattened path, then a stack
+    // of container types, prefix lengths and array counters, then a key.
+    _component(edit json:[u8],edit work:[u8],src:[u8],t:Json.Token)? noalloc = {
+        d=work[256];p=257+(d-1)*8;
+        prefix=work[p];
+        index=work[p+2:le32];
+        obj=work[p+1]==123;
+        obj and t.kind!=34=>fail System.invalid;
+        n={obj=>Json.unquoteInto(edit json,edit work[776..1032],src[t.start..t.end])?;
+            Convert.formatInto(edit work[776..1032],index)?;};
+        pos:=prefix+1;
+        when prefix>0 {
+            pos>=256=>fail System.exhausted;
+            work[pos]->46;pos->pos+1;
+        }
+        when n==0 {
+            pos+2>256=>fail System.exhausted;
+            work[pos]->92;work[pos+1]->101;pos->pos+2;
+        }
+        each i<n {
+            b=work[776+i];
+            b==0=>fail System.invalid;
+            when b==46 or b==92 {
+                pos>=256=>fail System.exhausted;
+                work[pos]->92;pos->pos+1;
+            }
+            pos>=256=>fail System.exhausted;
+            work[pos]->b;pos->pos+1;
+        }
+        work[0]->pos-1;work[p+2:le32]->index+1;
+        !obj=>t;
+        colon=Json.readToken(edit json,src,t.end)?;
+        colon.kind!=58=>fail System.invalid;
+        Json.readToken(edit json,src,colon.end)?;
+    }
+    _leaf(edit json:[u8],edit work:[u8],src:[u8],offset)? noalloc [at=offset] = {
+        token=Json.readToken(edit json,src,at)?;
+        token.kind==44=>next token.end;
+        depth=work[256];
+        when token.kind==93 or token.kind==125 {
+            depth==1=>Json.Token(0,token.start,token.end);
+            work[256]->depth-1;
+        }
+        token.kind==93 or token.kind==125=>next token.end;
+        v=_component(edit json,edit work,src,token)?;
+        v.kind!=91 and v.kind!=123=>v;
+        depth>=64=>fail System.exhausted;
+        p=257+8*depth;work[p]->work[0];work[p+1]->v.kind;work[p+2:le32]->0;
+        work[256]->depth+1;
+        next v.end;
+    }
+    _unused(s:[u32],paths:[u8]) noalloc = {
+        each c<s[GridState.columns] {s[GridState.col(c)+GridState.cAutomatic]!=0 and paths[c*pathBytes]==0=>c;}
+        GridState.none;
+    }
+    _auto(edit s:[u32],edit cells:[u8],edit paths:[u8],name:[u8],kind)? noalloc = {
+        column(s,paths,name)!=GridState.none=>0;
+        c=_unused(s,paths);
+        c==GridState.none=>0;
+        p=GridState.col(c);stride=s[GridState.stride];
+        type={kind==48=>GridState.number;kind==116 or kind==102=>GridState.check;GridState.text;};
+        do GridState.post(edit s,GridEvents.autoGeneratingColumn,GridState.none,c,type);
+        do setPath(edit paths,c,name)?;
+        short [j=GridState._min(stride-1,name.size)] = {j==0 or j==name.size or (name[j]&192)!=128=>j;next j-1;};
+        do Workspace.editCell(edit cells,stride,c,name[0..short])?;
+        s[p+GridState.cKind]->type;
+        s[p+GridState.cFlags]->s[p+GridState.cFlags]&(GridState.none-GridState.hidden);
+        1;
+    }
+    // Include newly discovered fields across heterogeneous records, up
+    // to the schema capacity. Predefined columns always retain their type.
+    discover(edit s:[u32],edit cells:[u8],edit paths:[u8],edit json:[u8],edit work:[u8],src:[u8])? noalloc = {
+        !GridState.dataFits(s,cells) or paths.size<s[GridState.columns]*pathBytes=>fail System.invalid;
+        do Json.validate(edit json,src)?;
+        open=Json.readToken(edit json,src,0)?;open.kind!=91=>fail System.invalid;
+        added:=0;
+        end [offset=open.end] = {
+            entry=Json.readToken(edit json,src,offset)?;
+            entry.kind==93=>entry.end;
+            entry.kind==44=>next entry.end;
+            begin=_start(edit json,edit work,src,offset)?;
+            stop [pos=begin] = {
+                t=_leaf(edit json,edit work,src,pos)?;
+                t.kind==0=>t.end;
+                count=_auto(edit s,edit cells,edit paths,work[1..1+work[0]],t.kind)?;
+                added->added+count;
+                next t.end;
+            };
+            next stop;
+        };
+        each c<s[GridState.columns] {
+            p=GridState.col(c);
+            when s[p+GridState.cAutomatic]!=0 and paths[c*pathBytes]==0 {s[p+GridState.cFlags]->s[p+GridState.cFlags]|GridState.hidden;}
+        }
+        do GridState.reindex(edit s)?;
+        do GridState.post(edit s,GridEvents.autoGeneratedColumns,GridState.none,GridState.none,added);
+        added;
+    }
+    _value(edit json:[u8],edit dst:[u8],value:[u8],kind)? noalloc = {
+        kind==110=>0;
+        kind==34=>Json.unquoteInto(edit json,edit dst,value)?;
+        when kind==116 or kind==102 {
+            dst.size==0=>fail System.exhausted;
+            digit={kind==116=>49;48;};
+            dst[0]->digit;
+            true=>1;
+        }
+        Memory.copy(edit dst,value)?;
+    }
+    _id(value:[u8],kind)? noalloc = {
+        kind==48=>Convert.parseU32(value)?;
+        kind!=34 or value.size==0=>fail System.invalid;
+        code:=2166136261;
+        each b in value {code->(code^b)*%16777619;}
+        code==0=>1;
+        code;
+    }
+    // A property notification refers to the stable item key, independent
+    // of the current sort, group, filter or page. Read-only and one-way
+    // bindings still accept source changes without producing edit history.
+    notify(edit s:[u32],edit cells:[u8],paths:[u8],key,path:[u8],value:[u8])? noalloc = {
+        !GridState.dataFits(s,cells) or paths.size<s[GridState.columns]*pathBytes=>fail System.invalid;
+        r=GridState.find(s,key);r==GridState.none=>false;
+        changed:=false;
+        each c<s[GridState.columns] {
+            p=c*pathBytes;
+            when path.size!=0 and paths[p]==path.size and paths[p+1..p+1+path.size]==path {
+                when GridState.put(edit s,edit cells,r,c,value)? {changed->true;}
+            }
+        }
+        changed;
+    }
+    // Project a flat dictionary as key/value rows. Decode JSON escapes
+    // before computing identities so spelling and order are immaterial.
+    pairs(edit data:[u8],edit keys:[u32],edit json:[u8],edit work:[u8],s:[u32],src:[u8],keyColumn,valueColumn)? noalloc = {
+        !GridState.ready(s) or keyColumn>=s[GridState.columns] or valueColumn>=s[GridState.columns] or keyColumn==valueColumn=>fail System.invalid;
+        work.size<256=>fail System.exhausted;
+        do Json.validate(edit json,src)?;
+        open=Json.readToken(edit json,src,0)?;open.kind!=123=>fail System.invalid;
+        stride=s[GridState.stride];width=s[GridState.columns]*stride;
+        count [at=open.end,i=0] = {
+            k=Json.readToken(edit json,src,at)?;
+            k.kind==125=>i;
+            k.kind==44=>next k.end,i;
+            k.kind!=34=>fail System.invalid;
+            i>=keys.size or i>=data.size/width=>fail System.exhausted;
+            sep=Json.readToken(edit json,src,k.end)?;
+            t=Json.readToken(edit json,src,sep.end)?;
+            t.kind==91 or t.kind==123=>fail System.invalid;
+            each c<s[GridState.columns] {data[i*width+c*stride]->0;}
+            m=Json.unquoteInto(edit json,edit work[0..256],src[k.start..k.end])?;
+            id=_id(work[0..m],34)?;
+            do Workspace.editCell(edit data,stride,i*s[GridState.columns]+keyColumn,work[0..m])?;
+            n=_value(edit json,edit work[0..256],src[t.start..t.end],t.kind)?;
+            do Workspace.editCell(edit data,stride,i*s[GridState.columns]+valueColumn,work[0..n])?;
+            keys[i]->id;
+            next t.end,i+1;
+        };
+        count;
+    }
+    _record(edit data:[u8],edit json:[u8],edit work:[u8],s:[u32],paths:[u8],src:[u8],idPath:[u8],start,defaultId)? noalloc = {
+        work.size<workBytes=>fail System.exhausted;
+        stride=s[GridState.stride];
+        token=Json.readToken(edit json,src,start)?;
+        when token.kind!=123 and token.kind!=91 {
+            // A single-column list needs no path. In a mixed list the
+            // explicit $ column receives scalar items.
+            col={s[GridState.columns]==1=>0;column(s,paths,"$");};
+            col==GridState.none or idPath.size!=0 and idPath!="$"=>fail System.invalid;
+            size=_value(edit json,edit work[0..256],src[token.start..token.end],token.kind)?;
+            key={idPath.size==0=>defaultId;_id(work[0..size],token.kind)?;};
+            key==0=>fail System.invalid;
+            each c<s[GridState.columns] {data[c*stride]->0;}
+            do Workspace.editCell(edit data,stride,col,work[0..size])?;
+            work[1032:le32]->key;
+            true=>token.end;
+        }
+        begin=_start(edit json,edit work,src,start)?;
+        each c<s[GridState.columns] {data[c*stride]->0;}
+        id:={idPath.size==0=>defaultId;0;};
+        end [pos=begin] = {
+            t=_leaf(edit json,edit work,src,pos)?;
+            t.kind==0=>t.end;
+            n=work[0];c=column(s,paths,work[1..1+n]);
+            needId=idPath.size!=0 and work[1..1+n]==idPath;
+            when c!=GridState.none or needId {
+                size=_value(edit json,edit work[776..1032],src[t.start..t.end],t.kind)?;
+                when c!=GridState.none {do Workspace.editCell(edit data,stride,c,work[776..776+size])?;}
+                when needId {
+                    value=_id(work[776..776+size],t.kind)?;
+                    id->value;
+                }
+            }
+            next t.end;
+        };
+        id==0=>fail System.invalid;
+        work[1032:le32]->id;
+        end;
+    }
+    // Staging buffers can be submitted atomically via GridSource.replace
+    // or GridPaging.resolve. No live rows are touched on a parse failure.
+    project(edit data:[u8],edit keys:[u32],edit json:[u8],edit work:[u8],s:[u32],paths:[u8],src:[u8],idPath:[u8])? noalloc = {
+        !GridState.ready(s) or paths.size<s[GridState.columns]*pathBytes=>fail System.invalid;
+        do Json.validate(edit json,src)?;
+        open=Json.readToken(edit json,src,0)?;open.kind!=91=>fail System.invalid;
+        width=s[GridState.columns]*s[GridState.stride];
+        count [offset=open.end,i=0] = {
+            token=Json.readToken(edit json,src,offset)?;
+            token.kind==93=>i;
+            token.kind==44=>next token.end,i;
+            i>=keys.size or i>=data.size/width=>fail System.exhausted;
+            stop=_record(edit data[i*width..i*width+width],edit json,edit work,s,paths,src,idPath,offset,i+1)?;
+            keys[i]->work[1032:le32];
+            next stop,i+1;
+        };
+        count;
+    }
+    _write(edit dst:[u8],edit json:[u8],kind,type,value:[u8])? noalloc = {
+        kind==34 or kind==110 and type!=GridState.number and type!=GridState.check and type!=GridState.toggle=>Json.quoteInto(edit dst,value)?;
+        value.size==0=>Memory.copy(edit dst,"null")?;
+        when kind==48 or kind==110 and type==GridState.number {
+            do Json.validate(edit json,value)?;
+            t=Json.readToken(edit json,value,0)?;
+            t.kind!=48=>fail System.invalid;
+            true=>Memory.copy(edit dst,value)?;
+        }
+        value=="1" or value=="true"=>Memory.copy(edit dst,"true")?;
+        value=="0" or value=="false"=>Memory.copy(edit dst,"false")?;
+        fail System.invalid;
+    }
+    // Replace just the selected token. Unknown fields, key order, escapes,
+    // number spelling and whitespace outside it survive the round trip.
+    patch(edit dst:[u8],edit json:[u8],edit work:[u8],s:[u32],paths:[u8],obj:[u8],c,value:[u8])? noalloc = {
+        !GridState.ready(s) or paths.size<s[GridState.columns]*pathBytes or c>=s[GridState.columns] or (s[GridState.col(c)+GridState.cFlags]&(GridState.readOnly|GridState.oneWay|GridState.disabled))!=0=>fail System.invalid;
+        do Json.validate(edit json,obj)?;
+        start=_start(edit json,edit work,obj,0)?;
+        t [at=start] = {
+            v=_leaf(edit json,edit work,obj,at)?;
+            v.kind==0=>fail System.invalid;
+            column(s,paths,work[1..1+work[0]])==c=>v;
+            next v.end;
+        };
+        tail=obj.size-t.end;
+        t.start+tail>dst.size=>fail System.exhausted;
+        n=_write(edit dst[t.start..dst.size-tail],edit json,t.kind,GridState.kindOf(s,c),value)?;
+        do Memory.copy(edit dst[0..t.start],obj[0..t.start])?;
+        do Memory.copy(edit dst[t.start+n..dst.size],obj[t.end..obj.size])?;
+        t.start+n+tail;
+    }
+}

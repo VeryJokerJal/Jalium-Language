@@ -1,0 +1,254 @@
+use Std.UI.View as UI;
+use Std.UI.Window as E;
+use Std.UI.Motion as M;
+use Std.UI.Widgets as W;
+use Std.UI.Theme;
+use Std.UI.Accessibility as A;
+use Std.UI.Commands as Cmd;
+use Std.UI.Choices;
+use Std.UI.Layout as L;
+use Std.UI.Animation as T;
+use Std.Convert;
+
+buffer clock[12]:u32;
+buffer ids[3]:u32;
+buffer menu[10]:u32;
+buffer modes[3]:u32;
+buffer hold[2]:u32;
+buffer shape[10]:u32;
+buffer digits[32];
+labels="15 秒\n30 秒\n60 秒";
+duration=0;
+elapsed=1;
+running=2;
+rounds=3;
+cycle=4;
+forward=5;
+palette=6;
+opened=7;
+focus=8;
+request=9;
+preset=10;
+
+min(a,b) noalloc = {a<b=>a;b;}
+setTimer(id) noalloc = {
+    seconds={id==20=>15;id==21=>30;60;};
+    clock[duration]->seconds*1000;clock[elapsed]->0;
+    clock[running]->0;clock[rounds]->0;clock[preset]->id;
+    0;
+}
+init()? noalloc = {
+    each i<3 {ids[i]->20+i;}
+    do Choices.filter(edit menu,labels,"")?;
+    setTimer(21);
+}
+advance(ms) noalloc = {
+    t=clock[elapsed]+min(ms,3600000);
+    n=clock[duration];
+    t<n=>{clock[elapsed]->t;0;}
+    count=t/n;
+    target={clock[cycle]==0=>1;clock[cycle]==1=>0;3;};
+    when target>0 and clock[rounds]+count>=target {
+        clock[elapsed]->n;clock[running]->0;clock[rounds]->clock[rounds]+1;
+        when clock[rounds]<target {clock[rounds]->target;}
+        true=>0;
+    }
+    clock[rounds]->min(clock[rounds]+count,99999);
+    clock[elapsed]->t%n;
+    0;
+}
+focusOn(id) noalloc = {
+    clock[focus]->id;clock[request]->id;
+    0;
+}
+flags(id) noalloc = {id==clock[request]=>A.focus;0;}
+input(e:E.Event)? noalloc = {
+    clock[request]->0;
+    when e.kind==E.focusIn {clock[focus]->e.x;}
+    when e.kind==E.focusOut and clock[focus]==e.x {clock[focus]->0;}
+    when e.kind==E.tick and clock[running]!=0 {do advance(e.x);}
+    when e.kind==E.suspended or e.kind==E.cancelled {hold[0]->0;}
+    when e.kind==E.suspended {clock[running]->0;}
+    when clock[opened]!=0 {
+        res=UI.commandsInput(60,modes,0,clock[focus],40,e)?;
+        when res.index!=Cmd.none {do setTimer(20+res.index);}
+        when res.close!=0 {clock[opened]->0;}
+        when res.focus!=0 {do focusOn(res.focus);}
+        true=>0;
+    }
+    when UI.clicked(e,2) {
+        mode={Theme.isDark(clock[palette],e.flags)=>Theme.light;Theme.dark;};
+        clock[palette]->mode;
+    }
+    when UI.clicked(e,40) {do setTimer(clock[preset]);}
+    when UI.clicked(e,41) {
+        clock[opened]->1;
+        hold[0]->0;
+        true=>focusOn(61+clock[preset]-20);
+    }
+    when UI.clicked(e,23) {nextValue=W.nextCheck(clock[cycle],true)?;clock[cycle]->nextValue;}
+    when UI.clicked(e,24) {clock[forward]->1-clock[forward];}
+    when UI.clicked(e,50) and clock[running]==0 {
+        when clock[elapsed]>=clock[duration] {clock[elapsed]->0;clock[rounds]->0;}
+        clock[running]->1;
+        do focusOn(51);
+    }
+    when UI.clicked(e,51) and clock[running]==1 {clock[running]->0;do focusOn(50);}
+    when clock[running]==0 {
+        picked=UI.radioGroup(ids,clock[preset],21,clock[focus],e)?;
+        when picked!=0 and picked!=clock[preset] {
+            do setTimer(picked);
+            do focusOn(picked);
+        }
+    }
+    steps=UI.repeat(edit hold,30,e,M.holdDelay(),M.holdInterval())?;
+    when steps!=0 {
+        clock[duration]->min(3599000,clock[duration]+5000);
+        when clock[duration]==3599000 {hold[0]->0;}
+    }
+    0;
+}
+durationText() noalloc = {
+    shown={clock[forward]!=0=>clock[elapsed]/1000;(clock[duration]-clock[elapsed]+999)/1000;};
+    digits[0]->48+shown/600;digits[1]->48+shown/60%10;digits[2]->58;
+    digits[3]->48+shown%60/10;digits[4]->48+shown%10;
+    5;
+}
+readout(b:L.Box,large:bool,s:W.Style)? noalloc = {
+    x=b.x;y=b.y;w=b.width;h=b.height;
+    center=x+w/2;
+    busy=clock[running]!=0;
+    done=clock[elapsed]==clock[duration];
+    pos=clock[elapsed]*1000/clock[duration];
+    tint=T.color(s.control,s.accent,58)?;
+    do UI.rounded(x,y,w,h,min(h/2,20),tint)?;
+    size=min(min(w-24,h-22),316);
+    ring=large and size>=168;
+    r={ring=>size;0;};
+    left=center-r/2;top=y+(h-r)/2;
+    when ring {
+        do UI.sector(left,top,r,r,0,4000,93,s.track,false)?;
+        when pos>0 {do UI.sector(left,top,r,r,0,pos*4,93,s.accent,false)?;}
+    }
+    when !ring {
+        do UI.rounded(x+14,y+h-10,w-28,4,2,s.track)?;
+        width=(w-28)*pos/1000;
+        when width>0 {do UI.rounded(x+14,y+h-10,width,4,min(2,width/2),s.accent)?;}
+    }
+    cy=y+h/2;
+    fs={ring=>min(64,r/5);h>=118=>42;h>=70=>32;24;};
+    stacked=ring or h>=110;
+    digit={stacked=>L.Box(x,cy-fs*2/3-2,w,fs*4/3+4);L.Box(center-4,y+2,w/2-6,h-14);};
+    caption={stacked=>L.Box(center-70,digit.y-24,140,24);L.Box(x+8,y+2,w/2-10,h-14);};
+    n=durationText();
+    do UI.labelIn(10,0,A.heading,A.bold|A.centered,digit,fs,s.text,digits[0..n])?;
+    when busy {do UI.labelIn(11,0,A.status,A.centered,caption,14,s.accent,"计时中")?;}
+    when !busy and done {do UI.labelIn(11,0,A.status,A.centered,caption,14,s.accent,"本轮完成")?;}
+    when !busy and !done and clock[elapsed]==0 {do UI.labelIn(11,0,A.status,A.centered,caption,14,s.secondary,"准备就绪")?;}
+    when !busy and !done and clock[elapsed]!=0 {do UI.labelIn(11,0,A.status,A.centered,caption,14,s.secondary,"已暂停")?;}
+    when stacked {
+        k=Convert.formatInto(edit digits,clock[rounds])?;
+        z=digit.y+digit.height;
+        do UI.labelIn(12,0,A.label,0,L.Box(center-41,z,48,24),13,s.secondary,"已完成")?;
+        do UI.labelIn(13,0,A.label,0,L.Box(center+7,z,48,24),14,s.text,digits[0..k])?;
+    }
+    0;
+}
+choose(b:L.Box)? noalloc = {
+    off={clock[running]!=0=>A.disabled;0;};
+    item=clock[preset];
+    do UI.radioButtonIn(20,0,A.leadingMark|off|flags(20),UI.row(b,3,0)?,item==20,"15 秒")?;
+    do UI.radioButtonIn(21,0,A.leadingMark|off|flags(21),UI.row(b,3,1)?,item==21,"30 秒")?;
+    do UI.radioButtonIn(22,0,A.leadingMark|off|flags(22),UI.row(b,3,2)?,item==22,"60 秒")?;
+    0;
+}
+mode(b:L.Box)? noalloc = {
+    left=L.Box(b.x,b.y,b.width/2-6,b.height);
+    t=clock[cycle];
+    when t==0 {do UI.triCheckBoxIn(23,0,A.leadingMark,left,t,"单轮")?;}
+    when t==1 {do UI.triCheckBoxIn(23,0,A.leadingMark,left,t,"持续循环")?;}
+    when t==2 {do UI.triCheckBoxIn(23,0,A.leadingMark,left,t,"循环三轮")?;}
+    UI.toggleButton(24,L.Box(b.x+b.width/2+6,b.y,b.width/2-6,b.height),clock[forward]!=0,"正向计时")?;
+}
+runBar(b:L.Box,s:W.Style)? noalloc = {
+    w=b.width*3/5;h=b.height;
+    shape[0]->0;shape[1]->0;shape[2]->w-15;shape[3]->0;
+    shape[4]->w;shape[5]->h/2;shape[6]->w-15;shape[7]->h;
+    shape[8]->0;shape[9]->h;
+    start=L.Box(b.x,b.y,w,h);
+    pause=L.Box(b.x+w+10,b.y,b.width-w-10,h);
+    busy=clock[running]!=0;
+    colors=W.ButtonColors(s.accent,0,0,0,0,s.track);
+    soft=W.ButtonColors(s.control,s.track,s.border,s.accent,0,s.track);
+    when busy {do UI.pathButton(50,start,colors,shape,true,true,"计时中","")?;}
+    when !busy and (clock[elapsed]==0 or clock[elapsed]>=clock[duration]) {
+        do UI.pathButtonIn(50,0,flags(50),start,colors,shape,true,false,"开始","")?;
+    }
+    when !busy and clock[elapsed]>0 and clock[elapsed]<clock[duration] {
+        do UI.pathButtonIn(50,0,flags(50),start,colors,shape,true,false,"继续","")?;
+    }
+    f={busy=>flags(51);A.disabled;};
+    UI.colorButtonIn(51,0,f,pause,soft,h/2,false,false,"暂停","")?;
+}
+settings(b:L.Box,s:W.Style)? noalloc = {
+    x=b.x;y=b.y;w=b.width;
+    roomy=b.height>=300;
+    h={roomy=>42;36;};
+    gap={roomy=>18;8;};
+    heading={roomy=>32;0;};
+    base=y+heading;
+    when roomy {
+        do UI.labelIn(5,0,A.label,A.bold,L.Box(x,y,w,24),15,s.text,"每轮时长")?;
+        do UI.rect(x,y+heading+h+gap+h+gap/2,w,1,s.border)?;
+    }
+    do choose(L.Box(x,base,w,h))?;
+    do mode(L.Box(x,base+h+gap,w,h))?;
+    line=base+2*(h+gap)+heading;
+    split=w*54/100;
+    when roomy {
+        do UI.labelIn(6,0,A.label,0,L.Box(x,line-30,w,24),13,s.secondary,"长按加时，每次增加 5 秒")?;
+    }
+    limit={clock[duration]==3599000=>A.disabled;0;};
+    do UI.repeatButtonIn(30,0,limit,L.Box(x,line,split,h),hold[0]==1,"加 5 秒","加 5 秒")?;
+    do UI.splitButtonIn(40,0,flags(40),L.Box(x+split+8,line,w-split-8,h),"重置","选择时长",clock[opened]!=0)?;
+    do runBar(L.Box(x,y+b.height-h,w,h),s)?;
+    when clock[opened]!=0 {
+        popup=L.Box(x+w-165,line-119,165,112);
+        do UI.shield(popup,false)?;
+        do UI.menu(60,popup,labels,menu,modes,0,clock[request],"选择时长")?;
+    }
+    0;
+}
+paint(e:E.Event)? noalloc = {
+    when e.state==0 {do init()?;}
+    e.width<280 or e.height<306=>{do UI.begin(e)?;UI.present()?;}
+    do input(e)?;
+    s=UI.styled(W.miniStyle(clock[palette],e.flags)?,1)?;
+    wide=e.width>=716 and e.height>=384;
+    w={wide=>min(e.width-48,850);min(e.width-24,458);};
+    height={wide=>min(e.height-32,440);min(e.height-20,644);};
+    x=(e.width-w)/2;y=(e.height-height)/2;
+    top={height>=352=>52;40;};
+    do UI.labelIn(1,0,A.heading,A.bold,L.Box(x,y,w-92,34),22,s.text,"间歇计时")?;
+    theme=L.Box(x+w-84,y,84,34);
+    when Theme.isDark(clock[palette],e.flags) {do UI.button(2,theme,"浅色")?;}
+    when !Theme.isDark(clock[palette],e.flags) {do UI.button(2,theme,"深色")?;}
+    h=height-top;
+    controls={h>=492 or wide and h>=320=>300;168;};
+    z=y+top;
+    width={wide=>w/2-16;w;};
+    d={wide=>h;h-controls-12;};
+    do readout(L.Box(x,z,width,d),d>=190,s)?;
+    pos={wide=>z+(h-controls)/2;z+h-controls;};
+    do settings(L.Box(x+w-width,pos,width,controls),s)?;
+    when clock[running]!=0 {do UI.inputClock()?;}
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do E.allowCompact();
+    do paint(e)?;
+    next 1;
+}

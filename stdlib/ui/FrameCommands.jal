@@ -1,0 +1,32 @@
+module UI.FrameCommands {
+    use System;
+    // The animator, inspector and overlay pass all walk the same stream.
+    _end(frame:[u8],at,end)? noalloc = {
+        end-at<32 => fail System.invalid;
+        op=frame[at:le32];r=frame[at+28:le32];
+        op==1 or op==2 or op==3 or op==8 or op==10 or op==11 or op==12 or op==13 or op==14 or op==15 or op==16 or op==17 or op==20 or op==22 => at+32;
+        op==19 and frame[at+20:le32]>=3 and frame[at+20:le32]<=128=>at+32+4*frame[at+20:le32];
+        op==4 and frame[at+12:le32]<=4096 => at+32+frame[at+12:le32];
+        // Op 21 keeps the field's name and value separate from the hint.
+        op==21 and end-at>=64 and frame[at+24]==5 and r<=4096 and frame[at+36:le32]<=4096=>{
+            tail=at+40+r+frame[at+36:le32];
+            tail>end-24=>fail System.invalid;
+            format=frame[tail+20:le32];
+            format>>16>4096 or (format&0xf800)!=0=>fail System.invalid;
+            extra={(format&1024)!=0=>8;0;};
+            tail+24+extra+(format>>16);
+        }
+        (op==6 or op==18) and end-at>=40 and r<=4096 and frame[at+36:le32]<=4096 => {op==18=>at+48+r+frame[at+36:le32];at+40+r+frame[at+36:le32];}
+        op==7 and end-at>=120 and frame[at+108:le32]<=4 => at+120+frame[at+108:le32]*20;
+        op==9 and frame[at+20:le32]<=256 and frame[at+24:le32]<=32 => at+32+frame[at+20:le32]*frame[at+24:le32]*8;
+        fail System.invalid;
+    }
+    _next(frame:[u8],at)? noalloc = {
+        frame.size<16 or frame[4:le32]!=le"JUI1" or at<16=>fail System.invalid;
+        end=frame[0:le32];
+        end>frame.size or end>262144 or at>=end=>fail System.invalid;
+        stop=_end(frame,at,end)?;
+        stop>end=>fail System.invalid;
+        stop;
+    }
+}

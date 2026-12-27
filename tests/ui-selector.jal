@@ -1,0 +1,109 @@
+use Std.UI.Choices as Q;
+use Std.UI.TreeSelector as S;
+use Std.UI.TreeView as T;
+use Std.UI.Input as I;
+use Std.UI.Widgets as W;
+use Std.UI.Controls as C;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Window;
+use Std.UI.Accessibility as A;
+use Std.System;
+buffer parents[6]:u32;
+buffer expanded[6]:u32;
+buffer levels[6]:u32;
+buffer rows[6]:u32;
+buffer items[19]:u32;
+buffer scratch[12];
+buffer tree[181]:u32;
+buffer scene[32768];
+buffer grab[1]:u32;
+labels="产品\n海报\n网页\n研发\n界面\n后端";
+
+draw(c:S.Cursor,flags)? noalloc = {
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit scene,1,0xffffffff)?;
+    s=W.miniStyle(1,0)?;
+    do S.anchor(edit tree,edit scene,10,0,flags,L.Box(8,10,224,36),s,labels,items,c,"目录")?;
+    do W.button(edit tree,edit scene,21,0,0,L.Box(12,80,135,36),s,false,"被覆盖的按钮","")?;
+    S.popup(edit tree,edit scene,edit scratch,edit rows,edit levels,10,0,L.Box(0,0,240,228),s,parents,expanded,labels,items,4,c,"目录")?;
+}
+send(c:S.Cursor,kind,x,y,target)? noalloc =
+    S.update(tree,edit expanded,edit rows,edit levels,edit grab,10,parents,4,c,Window.Event(kind,240,228,x,y,1000,0,1),target)?;
+captureFocus(prior:S.Cursor)? noalloc = {
+    // A row can lose keyboard focus to another control during capture.
+    // The pointer is still held, so the track keeps the same repeat zone.
+    holding=grab[0];
+    do Window._observe(Window.focusOut,12,0,0,0);
+    moved=send(prior,Window.focusOut,12,0,12)?;
+    moved.first!=1 or moved.opened==0 or grab[0]!=holding=>24;
+    do Window._observe(Window.focusOut,0,0,0,0);
+    lost=send(moved,Window.focusOut,0,0,0)?;
+    lost.first!=1 or grab[0]!=0=>23;
+    do Window._observe(Window.tick,420,0,0,0);
+    stopped=send(lost,Window.tick,420,0,0)?;
+    stopped.first!=1 or grab[0]!=0=>25;
+    0;
+}
+main noalloc = {
+    do Q.filter(edit items,labels,"")?;
+    parents[1] -> 1;parents[2] -> 1;
+    parents[4] -> 4;parents[5] -> 4;
+    expanded[0] -> 1;
+    a=S.closed(T.none);
+    draw(a,0)?!=0 or !C.accepts(tree,21)?=>1;
+    b=send(a,Window.action,10,0,10)?;
+    b.opened!=1 or b.focus!=12 or draw(b,0)?!=4 or C.accepts(tree,21)?=>2;
+    c=send(b,Window.action,15,0,15)?;
+    c.first!=1 or c.focus!=14 or c.row!=3 or draw(c,0)?!=4 or rows[4]!=4=>3;
+    d=send(c,Window.keyDown,I.downKey,0,c.focus)?;
+    d.selected!=T.none or d.focus!=15 or draw(d,0)?!=4=>4;
+    e=send(d,Window.action,15,0,d.focus)?;
+    e.selected!=4 or e.changed!=1 or e.opened!=0 or e.focus!=10 or draw(e,0)?!=0=>5;
+    expanded[3] -> 0;
+    f=send(e,Window.keyDown,I.downKey,0,10)?;
+    expanded[3]!=1 or f.row!=4 or f.first!=1 or draw(f,0)?!=4=>6;
+    g=send(f,Window.keyDown,I.escape,0,15)?;
+    g.selected!=4 or g.changed!=0 or g.focus!=10 or draw(g,0)?!=0=>7;
+    h=send(g,Window.action,10,0,10)?;
+    draw(h,0)?!=4=>8;
+    j=send(h,Window.pointerDown,220,90,15)?;
+    grab[0]==0=>9;
+    k=send(j,Window.pointerMove,220,176,15)?;
+    k.first!=2 or draw(k,0)?!=4=>10;
+    l=send(k,Window.cancelled,0,0,15)?;
+    l.opened!=0 or l.selected!=4 or grab[0]!=0=>11;
+    draw(l,A.disabled)?!=0=>12;
+    off=send(l,Window.action,10,0,10)?;
+    off.opened!=0 or off.selected!=4=>13;
+    draw(off,0)?!=0=>14;
+    m=send(off,Window.action,10,0,10)?;
+    draw(m,0)?!=4=>15;
+    n=send(m,Window.pointerDown,10,220,15)?;
+    n.opened!=0 or n.focus!=0 or n.selected!=4=>16;
+    I.reveal(5,5,6,4)?!=2=>17;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit scene,1,0xffffffff)?;
+    invalid=S.anchor(edit tree,edit scene,10,0,0,L.Box(8,10,224,36),W.miniStyle(1,0)?,labels,items,S.closed(7),"目录") catch err=>err;
+    invalid!=System.invalid or tree[0]!=0=>18;
+    // The popup uses a sixteen-DIP hit track, including both end arrows.
+    p=S.Cursor(0,0,4,1,0,0);
+    do draw(p,0)?;
+    box=C.bounds(tree,11)?;
+    x=box.x+box.width+8;y=box.y+box.height-6;
+    do Window._observe(11,x,y,0,0);
+    q=send(p,Window.pointerDown,x,y,12)?;
+    q.first!=1 or q.opened==0 or grab[0]<=65535=>19;
+    do draw(q,0)?;
+    do Window._observe(17,420,0,0,0);
+    after=send(q,Window.tick,420,0,12)?;
+    after.first!=2 or grab[0]!=0 or after.selected!=4=>20;
+    do draw(after,0)?;
+    do Window._observe(12,x,y,0,0);
+    released=send(after,Window.pointerUp,x,y,12)?;
+    released.first!=2 or released.opened==0=>21;
+    do Window._observe(11,x,box.y+6,0,0);
+    prior=send(released,Window.pointerDown,x,box.y+6,12)?;
+    prior.first!=1 or grab[0]==0=>22;
+    captureFocus(prior)?;
+}

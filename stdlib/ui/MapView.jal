@@ -1,0 +1,197 @@
+module UI.MapView {
+    use UI.Layout;
+    use UI.Surfaces;
+    use UI.Window;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Drawing;
+    use System;
+
+    // Normalized local map coordinates, 0..65535 in each dimension. The
+    // data provider chooses the geographic projection and distance units.
+    record Camera(x,y,zoom);
+    record Point(x,y);
+    record Pixel(x,y,visible);
+    record Segment(x,y,u,v,visible);
+    record Scale(width,units);
+    _min(a,b) noalloc = {a<b=>a;b;}
+    _max(a,b) noalloc = {a>b=>a;b;}
+    _sub(a,b) noalloc = {a>b=>a-b;0;}
+    _dist(a,b) noalloc = {a>b=>a-b;b-a;}
+    _valid(b:Layout.Box) noalloc = b.width>=2 and b.width<=4096 and b.height>=2 and b.height<=4096 and b.x<=65536-b.width and b.y<=65536-b.height;
+    camera(x,y,zoom)? noalloc = {
+        view=Surfaces.view(x,y,zoom)?;
+        Camera(view.x+view.span/2,view.y+view.span/2,zoom);
+    }
+    _pixel(b:Layout.Box,view:Surfaces.View,x,y) noalloc = {
+        x<view.x or x-view.x>view.span or y<view.y or y-view.y>view.span=>Pixel(0,0,0);
+        dx=((x-view.x)*(b.width-1)+view.span/2)/view.span;
+        dy=((y-view.y)*(b.height-1)+view.span/2)/view.span;
+        Pixel(b.x+dx,b.y+dy,1);
+    }
+    project(b:Layout.Box,c:Camera,x,y)? noalloc = {
+        !_valid(b) or x>65535 or y>65535=>fail System.invalid;
+        _pixel(b,Surfaces.view(c.x,c.y,c.zoom)?,x,y);
+    }
+    locate(b:Layout.Box,c:Camera,x,y)? noalloc = {
+        !_valid(b)=>fail System.invalid;
+        v=Surfaces.view(c.x,c.y,c.zoom)?;
+        u=Surfaces.coordinate(x,b.x,b.width-1,v.x,v.span)?;
+        w=Surfaces.coordinate(y,b.y,b.height-1,v.y,v.span)?;
+        Point(u,w);
+    }
+    // Preserve the world point under the zoom anchor, up to clamping.
+    zoomAt(b:Layout.Box,c:Camera,x,y,zoom)? noalloc = {
+        zoom>8=>fail System.invalid;
+        p=locate(b,c,x,y)?;
+        span=65535>>zoom;
+        u=Surfaces.coordinate(x,b.x,b.width-1,0,span)?;
+        v=Surfaces.coordinate(y,b.y,b.height-1,0,span)?;
+        camera(_min(65535,_sub(p.x,u)+span/2),_min(65535,_sub(p.y,v)+span/2),zoom)?;
+    }
+    _shift(start,from,to) noalloc = {
+        from>=to=>_min(65535,start+(from-to));
+        _sub(start,to-from);
+    }
+    // Six words remember the initial camera and contact. Drag deltas
+    // are absolute from pointer-down, so equal moves never accumulate drift.
+    update(edit capture:[u32],b:Layout.Box,c:Camera,e:Window.Event,keys:bool,wheel:bool)? noalloc = {
+        capture.size<6 or !_valid(b) or capture[0]>1=>fail System.invalid;
+        current=camera(c.x,c.y,c.zoom)?;
+        when e.kind==Window.pointerDown {
+            capture[0] -> 0;
+            !Layout.contains(b,e.x,e.y)=>current;
+            capture[0] -> 1;capture[1] -> e.x;capture[2] -> e.y;
+            capture[3] -> current.x;capture[4] -> current.y;capture[5] -> current.zoom;
+            true=>current;
+        }
+        when capture[0]!=0 {
+            original=camera(capture[3],capture[4],capture[5])?;
+            e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or e.kind==Window.keyDown and e.x==27=>{
+                capture[0] -> 0;
+                original;
+            }
+            e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>current;
+            a=locate(b,original,capture[1],capture[2])?;
+            z=locate(b,original,e.x,e.y)?;
+            when e.kind==Window.pointerUp {capture[0] -> 0;}
+            true=>camera(_shift(original.x,a.x,z.x),_shift(original.y,a.y,z.y),original.zoom)?;
+        }
+        key=keys and e.kind==Window.keyDown;
+        turn=wheel and e.kind==Window.scroll and e.y!=0;
+        turn or key and (e.x==187 or e.x==189 or e.x==107 or e.x==109)=>{
+            closer={turn=>e.y>=0x80000000;e.x==187 or e.x==107;};
+            level={closer=>_min(current.zoom+1,8);_sub(current.zoom,1);};
+            camera(current.x,current.y,level)?;
+        }
+        !key=>current;
+        amount=(65535>>current.zoom)/8;
+        e.x==36=>camera(32768,32768,0)?;
+        e.x==37=>camera(_sub(current.x,amount),current.y,current.zoom)?;
+        e.x==39=>camera(_min(65535,current.x+amount),current.y,current.zoom)?;
+        e.x==38=>camera(current.x,_sub(current.y,amount),current.zoom)?;
+        e.x==40=>camera(current.x,_min(65535,current.y+amount),current.zoom)?;
+        current;
+    }
+    // Intersect in world space before projecting. A segment with both
+    // endpoints outside may still cross the whole viewport.
+    _interpolate(a,b,x,u,p) noalloc = {
+        x==u or p==x=>a;
+        part=_dist(a,b)*_dist(x,p)/_dist(x,u);
+        b>=a=>a+part;
+        a-part;
+    }
+    _axis(x,y,u,v,low,high)? noalloc = {
+        _max(x,u)<low or _min(x,u)>high=>Segment(0,0,0,0,0);
+        x==u=>Segment(x,y,u,v,1);
+        first=Layout.constrain(x,low,high)?;
+        last=Layout.constrain(u,low,high)?;
+        // Always interpolate from the same end to avoid rounding drift on reversal.
+        x<=u=>Segment(first,_interpolate(y,v,x,u,first),last,_interpolate(y,v,x,u,last),1);
+        Segment(first,_interpolate(v,y,u,x,first),last,_interpolate(v,y,u,x,last),1);
+    }
+    segment(b:Layout.Box,c:Camera,x,y,u,v)? noalloc = {
+        !_valid(b) or (x|y|u|v)>65535=>fail System.invalid;
+        view=Surfaces.view(c.x,c.y,c.zoom)?;
+        a=_axis(x,y,u,v,view.x,view.x+view.span)?;
+        a.visible==0=>a;
+        d=_axis(a.y,a.x,a.v,a.u,view.y,view.y+view.span)?;
+        d.visible==0=>d;
+        start=_pixel(b,view,d.y,d.x);
+        end=_pixel(b,view,d.v,d.u);
+        Segment(start.x,start.y,end.x,end.y,1);
+    }
+    route(edit frame:[u8],b:Layout.Box,c:Camera,points:[u32],weight,color)? noalloc = {
+        points.size<4 or points.size%2!=0 or !_valid(b) or weight==0 or weight>12=>fail System.invalid;
+        do Surfaces.view(c.x,c.y,c.zoom)?;
+        each p in points {p>65535=>fail System.invalid;}
+        do Drawing.clip(edit frame,b.x,b.y,b.width,b.height)?;
+        count:=0;
+        each i<points.size/2-1 {
+            k=i*2;
+            line=segment(b,c,points[k],points[k+1],points[k+2],points[k+3])?;
+            when line.visible!=0 {
+                small=_dist(line.u,line.x)<=128 and _dist(line.v,line.y)<=128;
+                when small {do Drawing.roundLine(edit frame,line.x,line.y,line.u,line.v,weight,color)?;}
+                when !small {do Drawing.smoothLine(edit frame,line.x,line.y,line.u,line.v,weight,color)?;}
+                count -> count+1;
+            }
+        }
+        do Drawing.restore(edit frame)?;
+        count;
+    }
+    none=0xffffffff;
+    hit(b:Layout.Box,c:Camera,points:[u32],x,y,radius)? noalloc = {
+        !_valid(b) or points.size%2!=0 or radius>4096=>fail System.invalid;
+        view=Surfaces.view(c.x,c.y,c.zoom)?;
+        !Layout.contains(b,x,y)=>none;
+        best:=none;distance:=radius*radius;
+        each i<points.size/2 {
+            px=points[2*i];py=points[2*i+1];
+            (px|py)>65535=>fail System.invalid;
+            p=_pixel(b,view,px,py);
+            when p.visible!=0 {
+                dx=_dist(x,p.x);dy=_dist(y,p.y);
+                d=dx*dx+dy*dy;
+                when d<=distance {distance -> d;best -> i;}
+            }
+        }
+        best;
+    }
+    markers(edit frame:[u8],b:Layout.Box,c:Camera,points:[u32],selected,radius,ink,accent)? noalloc = {
+        !_valid(b) or points.size%2!=0 or radius==0 or radius>64 or selected!=none and selected>=points.size/2=>fail System.invalid;
+        view=Surfaces.view(c.x,c.y,c.zoom)?;
+        each p in points {p>65535=>fail System.invalid;}
+        do Drawing.clip(edit frame,b.x,b.y,b.width,b.height)?;
+        count:=0;
+        each i<points.size/2 {
+            p=_pixel(b,view,points[2*i],points[2*i+1]);
+            when p.visible!=0 {
+                r={i==selected=>radius+2;radius;};
+                color={i==selected=>accent;ink;};
+                do Drawing.rounded(edit frame,_sub(p.x,r),_sub(p.y,r),r*2,r*2,r,color)?;
+                count -> count+1;
+            }
+        }
+        do Drawing.restore(edit frame)?;
+        count;
+    }
+    // Select a 1, 2 or 5 times a power of ten scale, in provider units.
+    scale(b:Layout.Box,c:Camera,available)? noalloc = {
+        !_valid(b) or available==0 or available>=b.width=>fail System.invalid;
+        v=Surfaces.view(c.x,c.y,c.zoom)?;
+        limit=_max(1,available*v.span/(b.width-1));
+        power [p=1] = {p>limit/10=>p;next p*10;};
+        n={limit>=power*5=>power*5;limit>=power*2=>power*2;power;};
+        pixels=_max(1,(n*(b.width-1)+v.span/2)/v.span);
+        pixels>available=>Scale(0,0);
+        Scale(pixels,n);
+    }
+    handle(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,title:[u8])? noalloc = {
+        !_valid(b) or title.size==0=>fail System.invalid;
+        do Controls.add(edit tree,id,parent,Accessibility.button,(flags&69)|Accessibility.dragHandle,b)?;
+        (Controls.flagsOf(tree,id)?&Accessibility.hidden)!=0=>0;
+        Controls.emit(tree,edit frame,id,14,s.text," ",title)?;
+    }
+}

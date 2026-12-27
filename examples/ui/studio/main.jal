@@ -1,0 +1,299 @@
+use Std.UI.View as UI;
+// An offline scheduling sheet. All input, calendar, color and choice
+// behaviors come from Std.UI. The example only owns the application model.
+use Std.UI.Window;
+use Std.UI.Input as I;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Theme;
+use Std.UI.Calendar as K;
+use Std.UI.ColorPicker as P;
+use Std.UI.Fields as F;
+use Std.UI.Choices as Q;
+use Std.UI.Overlays as O;
+use Std.Memory;
+use Std.Convert;
+
+buffer state[32]:u32;
+buffer focus[6]:u32;
+buffer capture[1]:u32;
+buffer scratch[4096];
+buffer commit[4096];
+buffer draft[128];
+buffer secret[512];
+buffer query[192];
+buffer locations[40]:u32;
+buffer results[40]:u32;
+rooms="云杉厅 · 3F\n海棠厅 · 5F\n青竹厅 · 5F\n白桦厅 · 6F\n橡树厅 · 8F";
+teams="产品设计\n交互设计\n视觉设计\n研发团队\n客户体验\n品牌市场\nDesign Lab";
+pick(flag:bool,a,b) noalloc = {flag=>a;b;}
+min(a,b) noalloc = {a<b=>a;b;}
+max(a,b) noalloc = {a>b=>a;b;}
+currentColor() noalloc = P.Color(state[4],state[5],state[6],state[7]);
+currentChoice(i) noalloc = Q.Cursor(state[i],state[i+1],state[i+2],state[i+3],state[i+4],0);
+saveChoice(i,c:Q.Cursor) noalloc = {
+    state[i] -> c.first;state[i+1] -> c.active;state[i+2] -> c.selected;
+    state[i+3] -> c.opened;state[i+4] -> c.focus;0;
+}
+reset()? noalloc = {
+    each i<state.size {state[i] -> 0;}
+    do I.init(edit focus)?;
+    state[1] -> 20261223;state[2] -> 870;state[3] -> 8;
+    state[4] -> 167;state[5] -> 810;state[6] -> 720;state[7] -> 255;
+    draft[0] -> 56;state[8] -> 1;
+    do Memory.fill(edit secret,0)?;
+    do Q.filter(edit locations,rooms,"")?;
+    do Q.filter(edit results,teams,"")?;
+    do saveChoice(10,Q.cursor(locations,0,3,false)?);
+    do saveChoice(15,Q.cursor(results,Q.none,3,false)?);
+    state[20] -> 0;
+    0;
+}
+typed(e:Window.Event)? noalloc = {
+    n=Window.readText(e,edit commit)?;
+    when e.x==221 and n<=draft.size {
+        len=F.replace(edit draft,commit[0..n])?;
+        state[8] -> len;
+    }
+    when e.x==230 {
+        count=F.passwordEditAt(edit secret,state[9],commit[0..n],Window.editTail(e)) catch err=>state[9];
+        state[9] -> count;
+        do Memory.fill(edit commit,0)?;
+    }
+    when e.x==210 and n<=query.size {
+        len=F.replace(edit query,commit[0..n])?;
+        state[20] -> len;
+        do Q.filter(edit results,teams,query[0..len])?;
+        do saveChoice(15,Q.cursor(results,Q.none,3,true)?);
+    }
+    0;
+}
+update(e:Window.Event,wide:bool)? noalloc = {
+    e.state==0 => reset()?;
+    id=UI.route(edit focus,e,pick(state[24]==1,400,0))?;
+    state[25] -> 0;
+    when state[24]!=0 {
+        dialog=UI.respond(400,O.Dialog(1,7,0,0),e,false)?;
+        when dialog.result==O.accepted {
+            mode=state[0];page=state[21];
+            do reset()?;
+            state[0] -> mode;state[21] -> page;
+        }
+        state[24] -> dialog.open;
+        state[25] -> dialog.focus;
+        true=>0;
+    }
+    when e.kind==Window.changed and id!=0 {do typed(e)?;}
+    when e.kind==Window.action {
+        when id==3 {night=Theme.isDark(state[0],e.flags);state[0] -> pick(night,1,2);}
+        when id>=4 and id<=6 {state[21] -> id-4;}
+        when id==7 {
+            dialog=UI.show(400,7)?;
+            state[24] -> dialog.open;
+            state[25] -> dialog.focus;
+            true=>0;
+        }
+    }
+    when e.kind==Window.resized and wide and state[21]==1 {state[21] -> 0;}
+    when e.kind==Window.keyDown and e.y==0 and focus[0]>=4 and focus[0]<=6 and (e.x==I.left or e.x==I.right) {
+        delta=pick(wide,2,1);
+        page=(focus[0]-4+pick(e.x==I.left,3-delta,delta))%3;
+        target=pick(wide,pick(focus[0]==4,2,0),page);
+        state[21] -> target;
+        state[22] -> target+4;
+    }
+    when e.kind!=Window.keyDown {state[22] -> 0;}
+    selected=UI.pickDate(100,state[1],20240101,20321231,e,focus[0])?;
+    state[23] -> pick(e.kind==Window.keyDown and selected!=state[1],A.focus,0);
+    state[1] -> selected;
+    time=UI.pickTime(150,state[2],5,e,focus[0])?;
+    state[2] -> time;
+    a=UI.choicesInput(locations,200,3,currentChoice(10),e,focus[0],true)?;
+    do saveChoice(10,a);
+    v=UI.choicesInput(results,210,3,currentChoice(15),e,focus[0],true)?;
+    do saveChoice(15,v);
+    when v.changed!=0 {
+        item=Q.item(results,v.active,teams.size)?;
+        n=F.replace(edit query,teams[item.first..item.end])?;
+        state[20] -> n;
+    }
+    when e.kind==Window.focusIn and e.x==210 and state[20]==0 {state[18] -> 1;}
+    number=UI.spin(220,F.Range(1,64,1),state[3],draft[0..state[8]],e,focus[0])?;
+    when number.status==F.accepted or number.status==F.reverted {
+        state[3] -> number.value;
+        n=Convert.formatInto(edit draft,number.value)?;
+        state[8] -> n;
+    }
+    color=UI.colorPickerInput(edit capture,300,currentColor(),e,focus[0])?;
+    state[4] -> color.hue;state[5] -> color.saturation;state[6] -> color.value;state[7] -> color.alpha;
+    0;
+}
+label(id,b:L.Box,pt,ink,title:[u8])? noalloc =
+    UI.labelIn(id,1,A.label,A.bold,b,pt,ink,title)?;
+sheet(b:L.Box,s:W.Style)? noalloc = {
+    paper={s.base==0xff0e141e=>0xff171f2b;s.base==0xfff1f5f9=>0xffffffff;s.control;};
+    do UI.panel(b,16,s.border,paper)?;
+    L.inset(b,pick(b.width<320,10,16))?;
+}
+tabs(b:L.Box,s:W.Style,wide:bool)? noalloc = {
+    count=pick(wide,2,3);
+    do UI.labelIn(8,1,A.group,A.tabList,b,14,s.text,"安排选项")?;
+    do UI.rounded(b.x,b.y,b.width,b.height,11,s.track)?;
+    area=L.inset(b,3)?;
+    each i<count {
+        page=pick(wide and i==1,2,i);
+        dest=L.row(area,count,i,3)?;
+        f=pick(state[21]==page,A.selected|A.bold,0)|pick(state[22]==4+page,A.focus,0)|A.centered;
+        when page==0 and wide {do UI.selectionRowIn(4,8,A.tab,f,dest,0,"详细设置")?;}
+        when page==0 and !wide {do UI.selectionRowIn(4,8,A.tab,f,dest,0,"日期")?;}
+        when page==1 {do UI.selectionRowIn(5,8,A.tab,f,dest,0,"详情")?;}
+        when page==2 and dest.width<62 {do UI.selectionRowIn(6,8,A.tab,f,dest,0,"颜色")?;}
+        when page==2 and dest.width>=62 {do UI.selectionRowIn(6,8,A.tab,f,dest,0,"标记色")?;}
+    }
+    0;
+}
+calendar(b:L.Box,s:W.Style)? noalloc = {
+    compact=b.height<292 and b.width>=366;
+    footer=pick(b.height<254,46,60);
+    cal={compact=>L.Box(b.x,b.y,b.width-182,b.height);L.Box(b.x,b.y,b.width,b.height-footer);};
+    do UI.datePickerIn(edit scratch,100,1,state[23],cal,state[1],20240101,
+        20321231,"会议日期")?;
+    time={compact=>L.Box(b.x+b.width-172,b.y+b.height/2,172,36);L.Box(b.x+6,b.y+b.height-44,b.width-12,36);};
+    when compact {do label(99,L.Box(time.x,time.y-36,172,24),14,s.secondary,"开始时间")?;}
+    when !compact and footer==60 {do UI.rect(b.x+8,time.y-12,b.width-16,1,s.track)?;}
+    do UI.timePickerIn(edit scratch,150,1,0,time,state[2],"开始时间")?;
+    0;
+}
+editor(b:L.Box,screen:L.Box,s:W.Style)? noalloc = {
+    compact=b.height<282;
+    strip=pick(b.height>=348,60,0);
+    fields=L.Box(b.x,b.y,b.width,b.height-strip);
+    cols=pick(compact,2,1);
+    rows=4/cols;
+    each i<4 {
+        cell=L.grid(fields,cols,rows,i,10)?;
+        gap=min(14,(cell.height-58)/3);
+        title=L.Box(cell.x,cell.y+gap,cell.width,20);
+        box=L.Box(cell.x,cell.y+gap+23,cell.width,min(42,cell.height-23-gap));
+        when i==0 {
+            do label(190,title,14,s.secondary,"会议室")?;
+            do UI.comboBoxIn(200,1,0,box,rooms,locations,3,currentChoice(10),
+                "选择会议室")?;
+        }
+        when i==1 {
+            do label(191,title,14,s.secondary,"团队")?;
+            do UI.autoCompleteBoxIn(210,1,0,box,currentChoice(15),"搜索团队",
+                query[0..state[20]])?;
+            when state[20]==0 and focus[0]!=210 {do UI.hintIn(2110,1,210,"搜索团队名称")?;}
+        }
+        when i==2 {
+            probe=F.number(draft[0..state[8]],state[3],F.Range(1,64,1))?;
+            when probe.status==F.rejected {do label(192,title,14,0xffdb5252,"请输入 1 至 64 人")?;}
+            when probe.status!=F.rejected {do label(192,title,14,s.secondary,"参会人数")?;}
+            do UI.numberBoxIn(220,1,0,box,F.Range(1,64,1),state[3],"参会人数",
+                draft[0..state[8]])?;
+        }
+        when i==3 {
+            do label(193,title,14,s.secondary,"入会口令")?;
+            do UI.passwordBoxIn(edit scratch,230,1,0,box,"入会口令",
+                secret[0..state[9]])?;
+            when state[9]==0 and focus[0]!=230 {do UI.hintIn(231,1,230,"可选")?;}
+        }
+    }
+    when strip!=0 {
+        yy=b.y+b.height-48;
+        wash=s.accent&0xffffff|0x15000000;
+        do UI.rounded(b.x,yy,b.width,48,10,wash)?;
+        do UI.rounded(b.x+12,yy+12,4,24,2,P.argb(currentColor())?)?;
+        do K.formatDate(edit scratch,state[1])?;
+        scratch[10] -> 32;scratch[11] -> 32;
+        do K.formatTime(edit scratch[12..17],state[2])?;
+        do label(240,L.Box(b.x+24,yy,b.width-90,48),14,s.text,scratch[0..17])?;
+        do UI.buttonIn(7,1,pick(state[25]==7,A.focus,0),
+            L.Box(b.x+b.width-60,yy+8,52,32),false,"重置","")?;
+    }
+    do UI.flyoutIn(200,1,screen,rooms,locations,3,currentChoice(10),"会议室",
+        "没有会议室")?;
+    do UI.flyoutIn(210,1,screen,teams,results,3,currentChoice(15),"匹配的团队",
+        "没有匹配的团队")?;
+    0;
+}
+colors(b:L.Box,s:W.Style)? noalloc = {
+    swatch=P.argb(currentColor())?;
+    short=b.height<282 and b.width>=346;
+    plane={short=>L.Box(b.x,b.y,b.width-150,b.height);L.Box(b.x,b.y+54,b.width,b.height-54);};
+    title={short=>L.Box(b.x+b.width-144,b.y+20,140,28);L.Box(b.x+10,b.y+4,b.width-20,28);};
+    do label(290,title,16,s.text,"标记色")?;
+    n=P.formatHex(edit scratch,swatch,true)?;
+    readout={short=>L.Box(title.x,title.y+32,140,32);L.Box(b.x+b.width-114,title.y,108,28);};
+    do UI.labelIn(291,1,A.status,A.centered,readout,15,s.secondary,
+        scratch[0..n])?;
+    do UI.colorPickerIn(edit scratch,300,1,0,plane,currentColor(),"标记色")?;
+    0;
+}
+paint(e:Window.Event)? noalloc = {
+    wide=e.width>=680 and e.height>=480;
+    narrow=e.width<520;
+    short=e.height<432;
+    do update(e,wide)?;
+    s=W.miniStyle(state[0],e.flags)?;
+    dark=Theme.isDark(state[0],e.flags);
+    do UI.styled(s,1)?;
+    screen=L.Box(0,0,e.width,e.height);
+    do UI.label(1,A.group,screen,14,s.text,"会议安排 · Jalium UI Mini")?;
+    w=min(e.width-pick(narrow or short,20,48),940);
+    x=(e.width-w)/2;
+    top={narrow or short=>4;e.height>612=>18+(e.height-612)/2;18;};
+    tiny=narrow and e.height<360;
+    when tiny {
+        do UI.toggleButtonIn(3,1,0,L.Box(x+w-48,top,48,40),dark,"深色")?;
+        do UI.buttonIn(7,1,pick(state[25]==7,A.focus,0),
+            L.Box(x+w-102,top,48,40),false,"重置","")?;
+    }
+    when !tiny {
+        ink=P.argb(currentColor())?;
+        do UI.rounded(x,top+8,24,24,7,ink)?;
+        do UI.rounded(x+5,top+15,14,2,1,0xffffffff)?;
+        do UI.rounded(x+5,top+20,9,2,1,0xffffffff)?;
+        do UI.labelIn(2,1,A.heading,A.bold,L.Box(x+32,top,110,40),
+            pick(narrow or short,17,20),s.text,"会议安排")?;
+        do UI.toggleSwitchIn(3,1,0,L.Box(x+w-98,top+1,98,38),dark,"深色")?;
+    }
+    tw=pick(wide,230,min(248,max(248,w)-248));
+    bar={tiny=>L.Box(x,top,w-108,40);narrow=>L.Box(x,top+48,w,40);L.Box(x+(w-tw)/2,top,tw,40);};
+    do tabs(bar,s,wide)?;
+    y=bar.y+bar.height+pick(short,6,14);
+    h=min(518,e.height-y-pick(short,6,14));
+    height=h;
+    area=L.Box(x,y,w,height);
+    when wide {
+        left=sheet(L.row(area,2,0,18)?,s)?;
+        right=sheet(L.row(area,2,1,18)?,s)?;
+        do calendar(left,s)?;
+        when state[21]==2 {do colors(right,s)?;}
+        when state[21]!=2 {do editor(right,screen,s)?;}
+    }
+    when !wide {
+        cell={short=>area;sheet(area,s)?;};
+        when state[21]==0 {do calendar(cell,s)?;}
+        when state[21]==1 {do editor(cell,screen,s)?;}
+        when state[21]==2 {do colors(cell,s)?;}
+    }
+    when state[24]!=0 {
+        dialog=O.Dialog(state[24],7,state[25],0);
+        bounds=O.center(screen,min(352,e.width-24),158)?;
+        do UI.contentDialogIn(400,1,screen,bounds,dialog,"重置会议安排？",
+            "日期、团队和口令将恢复初始值。","重置","取消")?;
+    }
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    e.kind==0=>0;
+    e.kind==Window.closing=>{do Memory.fill(edit secret,0)?;0;}
+    do Window.allowCompact();
+    do paint(e)?;
+    next 1;
+}

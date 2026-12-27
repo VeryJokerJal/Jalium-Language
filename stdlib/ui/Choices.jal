@@ -1,0 +1,359 @@
+module UI.Choices {
+    use UI.Window;
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Input;
+    use UI.Bars;
+    use UI.Motion;
+    use UI.Overlays;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use UI.Drawing;
+    use UI.Components;
+    use Text;
+    use System;
+
+    // An index holds a count followed by (begin, end, original row).
+    // Selections survive filtering. Only visible slots consume control IDs.
+    none = 0xffffffff;
+    record Item(first,end,index);
+    record Cursor(first,active,selected,opened,focus,changed);
+    _fold(c) noalloc = {c>=65 and c<=90=>c+32;c;}
+    matches(label:[u8],query:[u8]) noalloc = {
+        query.size==0 => true;
+        query.size>label.size => false;
+        each i<label.size-query.size+1 {
+            matched [j=0] = {
+                j==query.size => true;
+                _fold(label[i+j])!=_fold(query[j]) => false;
+                next j+1;
+            };
+            matched => true;
+        }
+        false;
+    }
+    _scan(edit rows:[u32],labels:[u8],query:[u8],save:bool)? noalloc = {
+        n:=0; start:=0; index:=0;
+        each i<labels.size+1 {
+            i<labels.size and labels[i]==0 => fail System.invalid;
+            when i==labels.size or labels[i]==10 {
+                i==start and i==labels.size => n;
+                end={i>start and labels[i-1]==13=>i-1;i;};
+                end==start or end-start>4096 => fail System.invalid;
+                when matches(labels[start..end],query) {
+                    when save {
+                        rows[1+n*3] -> start;
+                        rows[2+n*3] -> end;
+                        rows[3+n*3] -> index;
+                    }
+                    n -> n+1;
+                }
+                start -> i+1;index -> index+1;
+            }
+        }
+        n;
+    }
+    filter(edit rows:[u32],labels:[u8],query:[u8])? noalloc = {
+        !Text.validateUtf8(labels) or !Text.validateUtf8(query) => fail System.invalid;
+        n=_scan(edit rows,labels,query,false)?;
+        rows.size==0 or n>(rows.size-1)/3 => fail System.exhausted;
+        do _scan(edit rows,labels,query,true)?;
+        rows[0] -> n;
+        n;
+    }
+    count(rows:[u32])? noalloc = {
+        rows.size==0 or rows[0]>(rows.size-1)/3 => fail System.invalid;
+        rows[0];
+    }
+    item(rows:[u32],pos,bytes)? noalloc = {
+        pos>=count(rows)? => fail System.invalid;
+        at=pos*3+1;
+        start=rows[at];end=rows[at+1];
+        start>=end or end>bytes or end-start>4096 => fail System.invalid;
+        Item(start,end,rows[at+2]);
+    }
+    // The filter preserves model order, so lookup does not walk all rows.
+    position(rows:[u32],index)? noalloc [lo=0,hi=count(rows)?] = {
+        lo>=hi => none;
+        mid=lo+(hi-lo)/2;
+        value=rows[mid*3+3];
+        value==index => mid;
+        value<index => next mid+1,hi;
+        next lo,mid;
+    }
+    cursor(rows:[u32],selected,visible,opened:bool)? noalloc = {
+        visible==0 or visible>510 => fail System.invalid;
+        n=count(rows)?;
+        pos=position(rows,selected)?;
+        active={pos==none=>0;pos;};
+        first={n==0=>0;Input.reveal(0,active,n,visible)?;};
+        open={opened=>1;0;};
+        Cursor(first,active,selected,open,0,0);
+    }
+    _check(base,n,visible,c:Cursor)? noalloc = {
+        visible==0 or visible>510 or base==0 or base>65534-visible or c.opened>1 => fail System.invalid;
+        n==0 and (c.active!=0 or c.first!=0) or n>0 and (c.active>=n or c.first>=n) => fail System.invalid;
+        n<=visible and c.first!=0 or n>visible and c.first>n-visible => fail System.invalid;
+        0;
+    }
+    cursorClosed(rows:[u32],selected,visible,focus)? noalloc = {
+        v=cursor(rows,selected,visible,false)?;
+        Cursor(v.first,v.active,v.selected,0,focus,0);
+    }
+    _choose(rows:[u32],c:Cursor,base,pos,combo:bool)? noalloc = {
+        pos>=count(rows)? => fail System.invalid;
+        id=rows[pos*3+3];
+        focus={combo=>base;base+2+(pos-c.first);};
+        open={combo=>0;1;};
+        Cursor(c.first,pos,id,open,focus,1);
+    }
+    _track(b:Layout.Box) noalloc = Layout.Box(b.x+b.width-19,b.y+4,18,b.height-8);
+    _at(c:Cursor,start,visible)? noalloc = {
+        hot=Layout.constrain(c.active,start,start+visible-1)?;
+        Cursor(start,hot,c.selected,c.opened,0,0);
+    }
+    // A standalone list uses base+1 as parent and base+2.. as option IDs.
+    // A combo or completion field also uses base as its anchor.
+    update(tree:[u32],rows:[u32],base,visible,c:Cursor,e:Window.Event,focused,combo:bool)? noalloc = {
+        n=count(rows)?;
+        do _check(base,n,visible,c)?;
+        root={combo=>base;base+1;};
+        off=!Controls.enabled(tree,root)?;
+        same=Cursor(c.first,c.active,c.selected,c.opened,0,0);
+        off or combo and (e.kind==Window.suspended or e.kind==Window.cancelled) => Cursor(c.first,c.active,c.selected,0,0,0);
+        key=e.kind==Window.keyDown and e.y==0;
+        anchored=focused==base and combo;
+        inList=focused>=base+2 and focused-base-2<visible and Controls.accepts(tree,focused)?;
+        clicked=e.kind==Window.action and Controls.accepts(tree,e.x)?;
+        when c.opened!=0 and n>visible and Controls.enabled(tree,base+1)? {
+            b=Controls.bounds(tree,base+1)?;
+            when b.width>=88 and b.height>=32 {
+                start=Bars.scrollList(base+1,e,_track(b),n,visible,c.first,true,1)?;
+                start!=c.first=>_at(c,start,visible)?;
+                e.kind==Window.pointerDown and Layout.contains(_track(b),e.x,e.y)=>same;
+            }
+        }
+        when combo {
+            clicked and e.x==base and c.opened==1 => cursorClosed(rows,c.selected,visible,base)?;
+            clicked and e.x==base => {
+                target={n==0=>base;c.active<c.first or c.active-c.first>=visible=>base+2;base+2+(c.active-c.first);};
+                Cursor(c.first,c.active,c.selected,1,target,0);
+            }
+            c.opened!=0 and key and e.x==Input.escape => cursorClosed(rows,c.selected,visible,base)?;
+            c.opened!=0 and (e.kind==Window.pointerDown or clicked or e.kind==Window.focusIn) => {
+                when e.kind==Window.pointerDown {
+                    !Layout.contains(Controls.bounds(tree,base)?,e.x,e.y) and !Layout.contains(Controls.bounds(tree,base+1)?,e.x,e.y) => cursorClosed(rows,c.selected,visible,0)?;
+                    true => same;
+                }
+                e.x!=base and (e.x<base+2 or e.x-base-2>=visible) => cursorClosed(rows,c.selected,visible,0)?;
+                clicked and e.x>=base+2 and e.x-base-2<visible and e.x-base-2<n-c.first => _choose(rows,c,base,c.first+(e.x-base-2),combo)?;
+                same;
+            }
+        }
+        !combo and clicked and e.x>=base+2 and e.x-base-2<visible and e.x-base-2<n-c.first => _choose(rows,c,base,c.first+(e.x-base-2),combo)?;
+        n==0 => same;
+        first={c.first>n-1=>n-1;c.first;};
+        when e.kind==Window.scroll and c.opened!=0 and n>visible {
+            bounds=Controls.bounds(tree,base+1)?;
+            column=Window.scrollColumn(e);
+            column!=0 and (column-1<bounds.x or column-1>=bounds.x+bounds.width) => same;
+            column==0 and !anchored and !inList => same;
+            delta={e.y>0x7fffffff=>0-%e.y;e.y;};
+            step=(delta+31)/32;
+            edge=n-visible;
+            start={e.y>0x7fffffff and step>=first=>0;e.y>0x7fffffff=>first-step;
+                first>=edge or step>=edge-first=>edge;first+step;};
+            true => _at(c,start,visible)?;
+        }
+        !key or !anchored and !inList => same;
+        e.x==Input.enter and anchored and c.opened!=0 => _choose(rows,c,base,c.active,combo)?;
+        !Input.forward(e.x) and !Input.backward(e.x) => same;
+        index={inList and focused-base-2<n-c.first=>c.first+(focused-base-2);c.active;};
+        pos={c.opened==0 and (e.x==Input.downKey or e.x==Input.upKey)=>index;Input.travel(index,n,visible,e.x)?;};
+        start=Input.reveal(c.first,pos,n,visible)?;
+        focus={anchored=>base;base+2+(pos-start);};
+        Cursor(start,pos,c.selected,1,focus,0);
+    }
+    // One word per source row. Filtered-out rows keep their marks. Validate
+    // every touched model index before changing the caller's selection.
+    selectedCount(marks:[u32]) noalloc = {
+        n:=0;
+        each mark in marks {when mark!=0 {n -> n+1;}}
+        n;
+    }
+    selectRange(edit marks:[u32],rows:[u32],a,b,keep:bool,on:bool)? noalloc = {
+        n=count(rows)?;
+        a>=n or b>=n=>fail System.invalid;
+        low={a<b=>a;b;};
+        high={a<b=>b;a;};
+        start={keep=>low;0;};
+        limit={keep=>high+1;n;};
+        each i in start..limit {rows[i*3+3]>=marks.size=>fail System.exhausted;}
+        changed:=0;
+        each i in start..limit {
+            model=rows[i*3+3];
+            value={on and i>=low and i<=high=>1;0;};
+            when marks[model]!=value {marks[model] -> value;changed -> changed+1;}
+        }
+        changed;
+    }
+    // In a multi-select Cursor, selected holds the anchor's model ID.
+    // Simple mode toggles on each tap. Extended mode adds Ctrl and Shift
+    // selection and separates focus-only movement from range expansion.
+    updateMany(tree:[u32],edit marks:[u32],rows:[u32],base,visible,c:Cursor,e:Window.Event,focused,extended:bool)? noalloc = {
+        n=count(rows)?;
+        do _check(base,n,visible,c)?;
+        same=Cursor(c.first,c.active,c.selected,c.opened,0,0);
+        n==0 or !Controls.enabled(tree,base+1)?=>same;
+        inside=focused>=base+2 and focused-base-2<visible and Controls.accepts(tree,focused)? and Controls.belongsTo(tree,focused,base+1)?;
+        command=(e.y&(Input.control|Input.meta))!=0;
+        range=(e.y&Input.shift)!=0;
+        key=e.kind==Window.keyDown and inside and (e.y&Input.alt)==0;
+        when key and e.x==65 and command {
+            changed=selectRange(edit marks,rows,0,n-1,true,!range)?;
+            true=>Cursor(c.first,c.active,c.selected,c.opened,0,changed);
+        }
+        move=key and (Input.forward(e.x) or Input.backward(e.x));
+        when e.kind==Window.keyDown and !move {true=>same;}
+        event={move=>Window.Event(e.kind,e.width,e.height,e.x,0,e.scale,e.flags,e.state);e;};
+        v=update(tree,rows,base,visible,c,event,focused,false)?;
+        !move and v.changed==0=>v;
+        move and !range and (command or !extended)=>v;
+        model=rows[v.active*3+3];
+        model>=marks.size=>fail System.exhausted;
+        when range {
+            pos=position(rows,c.selected)?;
+            start={pos==none=>c.active;pos;};
+            changed=selectRange(edit marks,rows,start,v.active,command or !extended,true)?;
+            true=>Cursor(v.first,v.active,rows[start*3+3],1,v.focus,changed);
+        }
+        single=extended and !command;
+        on=single or marks[model]==0;
+        changed=selectRange(edit marks,rows,v.active,v.active,!single,on)?;
+        Cursor(v.first,v.active,model,1,v.focus,changed);
+    }
+    _listBox(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,labels:[u8],rows:[u32],visible,c:Cursor,title:[u8],empty:[u8],marks:[u32],multi:bool)? noalloc = {
+        n=count(rows)?;
+        do _check(base,n,visible,c)?;
+        b.width<64 or b.height<visible*24+8 => fail System.invalid;
+        total={n-c.first<visible=>n-c.first;visible;};
+        slots={total==0=>1;total;};
+        do Controls.reserve(tree,base+1,parent,slots+1)?;
+        multiple={multi=>Accessibility.multiple;0;};
+        when multi {
+            each i<total {rows[3*(c.first+i)+3]>=marks.size=>fail System.exhausted;}
+        }
+        do Controls.add(edit tree,base+1,parent,Accessibility.group,flags|Accessibility.listBox|multiple,b)?;
+        f=Controls.flagsOf(tree,base+1)?;
+        (f&Accessibility.hidden)!=0 => 0;
+        do Widgets.panel(edit frame,b,10,s.border,s.control)?;
+        do Controls.emit(tree,edit frame,base+1,14,s.text,title,"")?;
+        scroll=n>visible and b.width>=88 and b.height<=65535;
+        inner={tree.size>=Controls.layoutWords=>Controls.setBoxModel(edit tree,base+1,Layout.uniform(0),Layout.uniform(1),Layout.uniform(3))?;
+            Layout.inset(b,4)?;};
+        area={scroll=>Layout.Box(inner.x,inner.y,inner.width-19,inner.height);inner;};
+        when scroll {
+            rail=_track(b);
+            viewport=Controls.visibleBox(tree,base+1)?;
+            trackClip=Layout.intersect(rail,viewport)?;
+            t=Bars.thumb(rail,n,visible,c.first,true)?;
+            do Bars._thumbView(edit frame,rail,t,trackClip,viewport,s,s.secondary,true,(f&Accessibility.disabled)==0,true,Bars._fraction(rail,t,n,visible,c.first,true),0)?;
+        }
+        total==0 => Widgets.label(edit tree,edit frame,base+2,base+1,Accessibility.status,Accessibility.centered,area,14,s.secondary,empty)?;
+        each i<total {
+            value=item(rows,c.first+i,labels.size)?;
+            row=Layout.column(area,visible,i,0)?;
+            id=base+2+i;
+            selected={multi=>marks[value.index]!=0;value.index==c.selected;};
+            select={selected=>Accessibility.selected|Accessibility.bold;0;};
+            focus={id==c.focus=>Accessibility.focus;0;};
+            hot=c.active==c.first+i;
+            when (hot and !multi) or select!=0 {
+                alpha={hot or multi=>0x24000000;0x12000000;};
+                do Drawing.rounded(edit frame,row.x,row.y+1,row.width,row.height-2,7,s.accent&0xffffff|alpha)?;
+            }
+            color={(f&Accessibility.disabled)!=0=>s.secondary;select!=0 or hot and !multi=>s.accent;s.text;};
+            active={hot=>Accessibility.activeOption;0;};
+            when multi and selected {
+                mark={row.height>=32=>20;row.height-12;};
+                do Drawing.rounded(edit frame,row.x+3,row.y+(row.height-mark)/2,3,mark,1,color)?;
+            }
+            do Controls.add(edit tree,id,base+1,Accessibility.item,select|focus|Accessibility.padded|active,row)?;
+            do Controls.emit(tree,edit frame,id,14,color,labels[value.first..value.end],"")?;
+        }
+        total;
+    }
+    listBox(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,labels:[u8],rows:[u32],visible,c:Cursor,title:[u8],empty:[u8])? noalloc = {
+        _listBox(edit tree,edit frame,base,parent,flags,b,s,labels,rows,visible,c,title,empty,rows[0..0],false)?;
+    }
+    multiListBox(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,labels:[u8],rows:[u32],marks:[u32],visible,c:Cursor,title:[u8],empty:[u8])? noalloc = {
+        _listBox(edit tree,edit frame,base,parent,flags,b,s,labels,rows,visible,c,title,empty,marks,true)?;
+    }
+    pickerButton(edit tree:[u32],edit frame:[u8],base,parent,flags,anchor:Layout.Box,s:Widgets.Style,labels:[u8],rows:[u32],visible,c:Cursor,placeholder:[u8],hierarchy:bool)? noalloc = {
+        do _check(base,count(rows)?,visible,c)?;
+        anchor.width<64 or anchor.height<32 => fail System.invalid;
+        pos=position(rows,c.selected)?;
+        focus={c.focus==base=>Accessibility.focus;0;};
+        mode={hierarchy=>Accessibility.treeButton;Accessibility.comboButton;};
+        do Controls.add(edit tree,base,parent,Accessibility.button,(flags&103)|focus|mode,anchor)?;
+        f=Controls.flagsOf(tree,base)?;
+        (f&Accessibility.hidden)!=0 => 0;
+        motion=Motion.sampleIn(edit frame,base,anchor,Controls.visibleBox(tree,base)?,(f&Accessibility.disabled)!=0,c.opened)?;
+        moved=Motion.project(edit frame,anchor,motion)?;
+        edge={c.opened==1=>s.accent;s.border;};
+        do Widgets.panel(edit frame,anchor,9,edge,s.control)?;
+        when tree.size>=Controls.layoutWords and anchor.width>=46 {
+            do Controls.setBoxModel(edit tree,base,Layout.uniform(0),Layout.uniform(1),Layout.Thickness(41,0,3,0))?;
+        }
+        arrow={c.opened==1=>Widgets.up;Widgets.down;};
+        foreground={pos==none=>s.secondary;s.text;};
+        arrowInk={motion.fade==0=>s.secondary;foreground;};
+        do Controls._feedback(edit frame,anchor,motion,9,s.accent,base,foreground)?;
+        do Widgets.icon(edit frame,Layout.Box(anchor.x+9,anchor.y,24,anchor.height),arrow,arrowInk)?;
+        do Motion.finish(edit frame,moved)?;
+        pos==none => Controls.emit(tree,edit frame,base,14,s.secondary,placeholder,"")?;
+        value=item(rows,pos,labels.size)?;
+        Controls.emit(tree,edit frame,base,14,s.text,labels[value.first..value.end],"")?;
+    }
+    comboBox(edit tree:[u32],edit frame:[u8],base,parent,flags,anchor:Layout.Box,s:Widgets.Style,labels:[u8],rows:[u32],visible,c:Cursor,placeholder:[u8])? noalloc = {
+        pickerButton(edit tree,edit frame,base,parent,flags,anchor,s,labels,rows,visible,c,placeholder,false)?;
+    }
+    _room(anchor:Layout.Box,screen:Layout.Box)? noalloc = {
+        !Layout.valid(anchor) or !Layout.valid(screen) or anchor.width>screen.width=>fail System.invalid;
+        above=Layout.constrain(anchor.y,screen.y,screen.y+screen.height)?-screen.y;
+        below=screen.y+screen.height-Layout.constrain(anchor.y+anchor.height,screen.y,screen.y+screen.height)?;
+        above>below=>above;
+        below;
+    }
+    // Use the same result for cursor, update and draw on a constrained
+    // viewport. Zero means the anchor needs a separate selection view.
+    popupRows(anchor:Layout.Box,screen:Layout.Box,preferred)? noalloc = {
+        preferred==0 or preferred>510=>fail System.invalid;
+        room=_room(anchor,screen)?;
+        room<32=>0;
+        Layout.constrain((room-8)/24,1,preferred)?;
+    }
+    popupBounds(anchor:Layout.Box,screen:Layout.Box,slots)? noalloc = {
+        slots==0 or slots>510=>fail System.invalid;
+        room=_room(anchor,screen)?;
+        room<slots*24+8=>fail System.exhausted;
+        height=Layout.constrain(slots*36+8,slots*24+8,room)?;
+        Components.popup(anchor,screen,anchor.width,height)?;
+    }
+    // Draw the flyout last. Reserve space above the anchor if it cannot fit
+    // below. Editable hosts retain the IME session on the anchor.
+    flyout(edit tree:[u32],edit frame:[u8],base,parent,screen:Layout.Box,s:Widgets.Style,labels:[u8],rows:[u32],visible,c:Cursor,title:[u8],empty:[u8])? noalloc = {
+        c.opened==0 or !Controls.enabled(tree,base)? => 0;
+        do _check(base,count(rows)?,visible,c)?;
+        anchor=Controls.bounds(tree,base)?;
+        total=count(rows)?;
+        slots=Layout.constrain(total,1,visible)?;
+        b=popupBounds(anchor,screen,slots)?;
+        do Overlays.shield(edit tree,edit frame,b,false)?;
+        listBox(edit tree,edit frame,base,parent,0,b,s,labels,rows,slots,c,title,empty)?;
+    }
+    autoCompleteBox(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,c:Cursor,title:[u8],query:[u8])? noalloc = {
+        focus={c.focus==base=>Accessibility.focus;0;};
+        Widgets.textBox(edit tree,edit frame,base,parent,flags|focus|Accessibility.suggestions,b,s,title,query)?;
+    }
+}

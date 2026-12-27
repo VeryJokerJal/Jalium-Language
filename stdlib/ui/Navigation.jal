@@ -1,0 +1,168 @@
+module UI.Navigation {
+    use UI.Layout;
+    use UI.Widgets;
+    use UI.Controls;
+    use UI.Drawing;
+    use UI.Window;
+    use UI.Animation;
+    use UI.Input;
+    use UI.Choices;
+    use UI.Accessibility;
+    use UI.Workspace;
+    use System;
+
+    page = 0;
+    disabled = 1;
+    header = 2;
+    separator = 3;
+    record Selection(index,focus,changed);
+    // Per-entry modes let headers and separators stay outside focus order.
+    // Both horizontal tabs and vertical navigation use stable model IDs.
+    move(modes:[u32],index,key,vertical:bool)? noalloc = {
+        n=modes.size;
+        index>=n or modes[index]!=page or n>511=>fail System.invalid;
+        backward={vertical=>key==Input.upKey;key==Input.left;};
+        forward={vertical=>key==Input.downKey;key==Input.right;};
+        !backward and !forward and key!=Input.home and key!=Input.endKey=>index;
+        each i<n {
+            pos={key==Input.home=>i;key==Input.endKey=>n-1-i;backward=>(index+n-1-i)%n;(index+i+1)%n;};
+            modes[pos]==page=>pos;
+        }
+        index;
+    }
+    update(tree:[u32],base,modes:[u32],index,focused,vertical:bool,e:Window.Event)? noalloc = {
+        n=modes.size;
+        base==0 or base>65535 or n>65535-base or index>=n or modes[index]!=page => fail System.invalid;
+        stay=Selection(index,0,0);
+        !Controls.enabled(tree,base)? => stay;
+        e.kind==Window.action and e.x>base and e.x-base<=n and Controls.accepts(tree,e.x)?=>{
+            dest=e.x-base-1;
+            modes[dest]!=page or dest==index=>stay;
+            Selection(dest,0,1);
+        }
+        e.kind!=Window.keyDown or e.y!=0 or focused<=base or focused-base>n or !Controls.accepts(tree,focused)?=>stay;
+        dest=move(modes,focused-base-1,e.x,vertical)?;
+        dest==focused-base-1 or !Controls.accepts(tree,base+1+dest)?=>stay;
+        change={dest==index=>0;1;};
+        Selection(dest,base+1+dest,change);
+    }
+    _item(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,mode,selected:bool,focus:bool,vertical:bool,title:[u8])? noalloc = {
+        mode>separator or b.width<36 or b.height<24=>fail System.invalid;
+        mode==separator=>Drawing.rect(edit frame,b.x+8,b.y+b.height/2,b.width-16,1,s.border)?;
+        mode==header=>Widgets.label(edit tree,edit frame,id,parent,Accessibility.heading,Accessibility.bold,Layout.Box(b.x+12,b.y,b.width-16,b.height),13,s.secondary,title)?;
+        state={selected=>Accessibility.selected|Accessibility.bold;mode==disabled=>Accessibility.disabled;0;};
+        request={focus=>Accessibility.focus;0;};
+        role={vertical=>Accessibility.item;Accessibility.tab;};
+        align={vertical=>Accessibility.padded;Accessibility.centered;};
+        do Controls.add(edit tree,id,parent,role,state|request|align,b)?;
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0=>0;
+        muted=(f&Accessibility.disabled)!=0;
+        ink={muted=>s.secondary;selected=>s.accent;s.text;};
+        when selected {
+            wash={muted=>s.track;(s.accent&0xffffff)|0x22000000;};
+            do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,8,wash)?;
+            when vertical {do Drawing.rounded(edit frame,b.x+2,b.y+(b.height-16)/2,3,16,1,ink)?;}
+            when !vertical {do Drawing.rounded(edit frame,b.x+b.width/4,b.y+b.height-3,b.width/2,3,1,ink)?;}
+        }
+        Controls.emit(tree,edit frame,id,14,ink,title,"")?;
+    }
+    // rows is the index returned by Choices.filter. A single group encloses
+    // the complete strip including the accent and every item's hit rectangle.
+    strip(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8],rows:[u32],modes:[u32],index,focus,vertical:bool,title:[u8])? noalloc = {
+        n=Choices.count(rows)?;
+        n!=modes.size or index>=n or modes[index]!=page or n>511=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,n+1)?;
+        group={vertical=>Accessibility.listBox;Accessibility.tabList;};
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,group,b,14,s.text,title)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        each i<n {
+            label=Choices.item(rows,i,labels.size)?;
+            box={vertical=>Layout.column(b,n,i,3)?;Layout.row(b,n,i,3)?;};
+            do _item(edit tree,edit frame,base+1+i,base,box,s,modes[i],i==index,focus==base+1+i,vertical,labels[label.first..label.end])?;
+        }
+        n;
+    }
+    // A journal starts with [position, count]. One result slot per page
+    // supports returning a value from a child page, including zero.
+    record Return(pageId,result);
+    open(edit journal:[u32],pageId)? noalloc = Workspace.visit(edit journal,pageId)?;
+    back(edit journal:[u32],result)? noalloc = {
+        journal.size<3 or journal[0]==0=>fail System.missing;
+        Return(Workspace.navigate(edit journal,true)?,result);
+    }
+    forward(edit journal:[u32])? noalloc = {
+        journal.size<3 or journal[0]>=journal[1] or journal[1]>journal.size-2=>fail System.invalid;
+        journal[0]+1==journal[1]=>fail System.missing;
+        Workspace.navigate(edit journal,false)?;
+    }
+    // Return the content bounds at this stage of a page change. The caller
+    // draws its child normally in that rectangle and retains input identity.
+    transition(edit frame:[u8],b:Layout.Box,track:[u32],back:bool)? noalloc = {
+        !Layout.valid(b) or b.width<24 or b.height<24=>fail System.invalid;
+        p=Animation.progress(track,Animation.easeOut)?;
+        when track[4]==Animation.playing {do Animation.request(edit frame)?;}
+        dx=Animation.mix(12,0,p)?;
+        back=>Layout.Box(b.x,b.y,b.width-dx,b.height);
+        Layout.Box(b.x+dx,b.y,b.width-dx,b.height);
+    }
+    expander(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,expanded:bool,title:[u8])? noalloc = {
+        f={expanded=>Accessibility.expanded;0;};
+        Widgets.selectionRow(edit tree,edit frame,id,parent,Accessibility.branch,(flags&223)|f|Accessibility.bold,b,s,0,title)?;
+    }
+    expand(tree:[u32],id,opened:bool,focused,e:Window.Event)? noalloc = {
+        !Controls.accepts(tree,id)?=>opened;
+        e.kind==Window.action and e.x==id=>!opened;
+        e.kind!=Window.keyDown or focused!=id=>opened;
+        e.x==Input.right=>true;
+        e.x==Input.left=>false;
+        opened;
+    }
+    // One trailing swipe action. Revert on cancel, ignore vertical scrolling,
+    // and settle at half width. Bind an ordinary button to the revealed slot.
+    swipe(edit drag:[u32],e:Window.Event,b:Layout.Box,width,offset)? noalloc = {
+        drag.size<4 or width<24 or width>b.width or width>65535 or offset>width=>fail System.invalid;
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.closing or e.kind==Window.keyDown and e.x==Input.escape {
+            drag[0] -> 0;
+            true=>0;
+        }
+        when e.kind==Window.pointerDown {
+            drag[0] -> 0;
+            !Layout.contains(b,e.x,e.y)=>0;
+            e.x-b.x>=b.width-offset=>offset;
+            drag[0] -> 1;drag[1] -> e.x;drag[2] -> e.y;drag[3] -> offset;
+        }
+        drag[0]==0 or e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>offset;
+        dx={e.x>drag[1]=>e.x-drag[1];drag[1]-e.x;};
+        dy={e.y>drag[2]=>e.y-drag[2];drag[2]-e.y;};
+        when drag[0]==1 and dy>dx and dy>5 {drag[0] -> 0;true=>drag[3];}
+        when dx>=6 {drag[0] -> 2;}
+        start=drag[3];
+        start>width=>fail System.invalid;
+        x={drag[0]!=2=>start;e.x<drag[1] and dx>width-start=>width;e.x<drag[1]=>start+dx;dx>start=>0;start-dx;};
+        when e.kind==Window.pointerUp {
+            drag[0] -> 0;
+            x*2>=width=>width;
+            true=>0;
+        }
+        x;
+    }
+    swipeAction(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,offset,title:[u8])? noalloc = {
+        offset>b.width or b.height<24=>fail System.invalid;
+        when offset>=24 {do Widgets.button(edit tree,edit frame,id,parent,0,Layout.split(b,b.width-offset,0,true)?,s,true,title,"")?;}
+        Layout.split(b,b.width-offset,0,false)?;
+    }
+    // A returning child can be ephemeral or kept in forward history.
+    // For the ephemeral case, remove only that entry, preserving the
+    // remainder if a caller navigated back before returning a result.
+    finish(edit journal:[u32],result,removeFromJournal:bool)? noalloc = {
+        target=back(edit journal,result)?;
+        when removeFromJournal {
+            nextIndex=journal[0]+1;
+            each i in nextIndex..journal[1]-1 {journal[2+i] -> journal[3+i];}
+            journal[journal[1]+1] -> 0;
+            journal[1] -> journal[1]-1;
+        }
+        target;
+    }
+}

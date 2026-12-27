@@ -1,0 +1,157 @@
+use Std.UI.Sliders as S;
+use Std.UI.Widgets as W;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Controls as C;
+use Std.UI.Accessibility as A;
+use Std.UI.Window as E;
+use Std.UI.Input as I;
+
+buffer model[18]:i64;
+buffer tree[601]:u32;
+buffer frame[16384];
+buffer scratch[512];
+buffer ticks[5]:i64;
+event(k,x,y) noalloc = E.Event(k,440,400,x,y,1000,0,0);
+box() noalloc = L.Box(20,50,224,50);
+build(vertical:bool)? noalloc = {
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0)?;
+    b={vertical=>L.Box(160,20,50,224);box();};
+    do C.add(edit tree,10,0,A.group,0,b)?;
+    do C.add(edit tree,11,10,A.button,A.dragHandle,b)?;
+    C.add(edit tree,12,10,A.button,A.dragHandle,b)?;
+}
+input(flags,k,x,y,focus)? noalloc =
+    S.sliderInput(tree,edit model,10,S.options(flags,2),ticks[0..0],event(k,x,y),focus)?;
+single()? noalloc = {
+    do build(false)?;
+    do S.configure(edit model,i64(-100),i64(100),i64(5),i64(30),i64(0))?;
+    do input(S.defer,11,62,70,0)?;
+    model[4]!=0 or S.lower(model)?!= -70=>1;
+    do input(S.defer,16,173,220,0)?;
+    S.lower(model)?!=41 or model[4]!=0=>2;
+    input(S.defer,12,192,115,0)?!=S.committed or model[4]!=60=>3;
+    do input(S.stepTrack,11,52,70,0)?;
+    model[4]!=55 or model[8]!=0=>4;
+    do input(S.pageTrack,11,231,70,0)?;
+    model[4]!=85=>5;
+    do input(S.discrete,11,135,70,0)?;
+    model[4]!=5=>6;
+    input(0,10,I.escape,0,0)?!=S.cancelled or model[4]!=85=>7;
+    do input(0,10,I.home,0,11)?;
+    model[4]!= -100=>8;
+    do input(0,10,I.pageUp,0,11)?;
+    model[4]!= -70=>9;
+    do input(S.reverse,14,0,0-%4,11)?;
+    model[4]!= -75=>10;
+    do build(true)?;
+    do input(S.vertical,11,190,32,11)?;
+    model[4]!=100=>11;
+    do input(S.vertical,12,18,232,11)?;
+    model[4]!= -100=>12;
+    do input(S.vertical|S.reverse,11,190,32,11)?;
+    model[4]!= -100=>13;
+    do input(S.vertical|S.reverse,12,320,172,11)?;
+    model[4]!=40=>14;
+    0;
+}
+interval()? noalloc = {
+    do build(false)?;
+    do S.configureRange(edit model,i64(0),i64(200),i64(1),i64(20),i64(40),i64(100),i64(10),i64(110))?;
+    do input(0,11,76,68,0)?;
+    model[4]!=40=>15;
+    do input(0,16,195,30,0)?;
+    model[4]!=90 or model[5]!=100=>16;
+    do input(0,12,0,0,0)?;
+    model[4]!=0=>17;
+    do input(0,11,82,70,0)?;
+    do input(0,16,160,70,0)?;
+    model[4]!=78 or model[5]!=178=>18;
+    do input(0,12,362,70,0)?;
+    model[4]!=100 or model[5]!=200=>19;
+    do S.setValues(edit model,i64(40),i64(100))?;
+    do input(S.swap,11,72,72,0)?;
+    do input(S.swap,16,168,72,0)?;
+    model[4]!=100 or model[5]!=136 or model[8]!=2=>20;
+    do input(S.swap,16,112,72,0)?;
+    model[4]!=80 or model[5]!=100 or model[8]!=1=>21;
+    do input(S.swap,13,0,0,0)?;
+    model[4]!=40 or model[5]!=100 or model[8]!=0=>22;
+    do input(S.push,11,72,72,0)?;
+    do input(S.push,12,162,72,0)?;
+    model[4]!=130 or model[5]!=140=>23;
+    do S.resizeRange(edit model,i64(0),i64(55))?;
+    model[4]!=45 or model[5]!=55 or model[8]!=0 or model[7]!=55=>24;
+    do S.configureRange(edit model,i64(0),i64(200),i64(1),i64(20),i64(90),i64(90),i64(0),i64(200))?;
+    do input(0,11,122,72,0)?;
+    model[8]!=4=>25;
+    do input(0,12,80,72,0)?;
+    model[4]!=48 or model[5]!=90=>26;
+    do S.setValues(edit model,i64(90),i64(90))?;
+    do input(0,11,122,72,0)?;
+    do input(0,12,146,72,0)?;
+    model[4]!=90 or model[5]!=114=>27;
+    0;
+}
+render()? noalloc = {
+    s=W.miniStyle(1,0)?;
+    o=S.Options(S.labels|S.persistentTips|S.divisions,2,6,8,1,0xff208655,0xff004a84,0xff105743);
+    do S.configureRange(edit model,i64(0),i64(200),i64(1),i64(20),i64(40),i64(145),i64(0),i64(200))?;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0)?;
+    screen=L.Box(0,0,320,210);
+    do S.valueSlider(edit tree,edit frame,edit scratch,10,0,0,box(),screen,s,model,o,ticks,"温度")?;
+    !C.accepts(tree,11)? or !C.accepts(tree,12)? or C.find(tree,13)?==0 or C.find(tree,14)?==0=>30;
+    do S.setValues(edit model,i64(100),i64(101))?;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0)?;
+    do S.valueSlider(edit tree,edit frame,edit scratch,10,0,0,box(),screen,s,model,o,ticks,"温度")?;
+    C.find(tree,13)?==0 or C.find(tree,14)?!=0=>31;
+    a=S.tipPosition(screen,L.Box(0,0,24,24),90,false)?;
+    z=S.tipPosition(screen,L.Box(296,186,24,24),90,true)?;
+    a.x!=0 or a.y<24 or z.x>=296 or z.y+z.height>210=>32;
+    n=S.format(edit scratch,i64(-4),2)?;
+    scratch[0..n]!="-0.04"=>33;
+    0;
+}
+// A pointer snap radius must not pull a key step back toward the
+// previous mark. Coarse displays and fractional steps are common here.
+digital()? noalloc = {
+    do build(false)?;
+    each i<5 {ticks[i]->i64.cast(i)*50;}
+    do S.configure(edit model,i64(0),i64(200),i64(1),i64(20),i64(0))?;
+    o=S.options(S.discrete|S.snap,2);
+    each i<200 {
+        do S.sliderInput(tree,edit model,10,o,ticks,event(10,I.right,0),11)?;
+        model[4]!=i64.cast(i+1)=>34;
+    }
+    each i<200 {
+        do S.sliderInput(tree,edit model,10,o,ticks,event(14,0,1),11)?;
+        model[4]!=i64.cast(199-i)=>35;
+    }
+    do S.configureRange(edit model,i64(0),i64(200),i64(1),i64(20),i64(49),i64(150),i64(1),i64(200))?;
+    rev=S.options(S.snap|S.reverse,2);
+    each i<6 {
+        do S.sliderInput(tree,edit model,10,rev,ticks,event(10,I.left,0),11)?;
+        do S.sliderInput(tree,edit model,10,rev,ticks,event(10,I.right,0),12)?;
+    }
+    model[4]!=55 or model[5]!=144=>36;
+    do S.sliderInput(tree,edit model,10,rev,ticks,event(10,I.pageUp,0),12)?;
+    model[5]!=124=>37;
+    0;
+}
+main noalloc = {
+    d=digital()?;d!=0=>d;
+    a=single()?;a!=0=>a;
+    b=interval()?;b!=0=>b;
+    each i<5 {ticks[i]->i64.cast(i)*50;}
+    do S.configure(edit model,i64(0),i64(200),i64(1),i64(20),i64(0))?;
+    do S.sliderInput(tree,edit model,10,S.options(S.snap,2),ticks,event(11,136,70),0)?;
+    model[4]!=100=>28;
+    do input(0,13,0,0,0)?;
+    do S.configure(edit model,i64(-4000000000000000000),i64(4000000000000000000),i64(1),i64(60),i64(0))?;
+    do input(0,11,182,72,0)?;
+    model[4]!=i64(2000000000000000000)=>29;
+    render()?;
+}

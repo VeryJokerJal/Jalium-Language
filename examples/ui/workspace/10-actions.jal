@@ -1,0 +1,182 @@
+theme(e:Window.Event) noalloc = {
+    night=Theme.isDark(state[mode],e.flags);
+    state[mode] -> pick(night,1,2);
+    0;
+}
+saveDraft()? noalloc = {
+    n=state[edited];
+    col=state[column];
+    when col==0 and (n==0 or n>72 or Text.length(draft[0..n])?>12) {
+        state[message] -> 1;
+        true=>0;
+    }
+    when col==1 {
+        hoursValue=Convert.parseU32(draft[0..n]) catch err=>0;
+        when hoursValue==0 or hoursValue>99 {state[message] -> 2;true=>0;}
+    }
+    do Grid.set(edit cells,table(),state[selected],col,kinds[col],draft[0..n])?;
+    state[message] -> 3;
+    do filter(false)?;
+    1;
+}
+changeGroup(e:Window.Event,wide:bool)? noalloc = {
+    size=state[treeSize];
+    v=T.View(0,state[group],0,0);
+    nextView=UI.treeViewInput(edit expanded,100,groups,visible[0..size],5,v,e,
+        focus[0])?;
+    nextView.changed==0=>0;
+    when nextView.changed==2 {
+        n=T.flatten(edit visible,edit levels,groups,expanded)?;
+        state[treeSize] -> n;
+    }
+    state[group] -> nextView.row;
+    state[target] -> nextView.focus;
+    state[message] -> 0;
+    when !wide and nextView.changed==1 and e.kind==Window.action {state[page] -> 0;state[target] -> 11;}
+    do filter(true)?;
+    1;
+}
+gridEvent(e:Window.Event)? noalloc = {
+    v=UI.dataGridInput(200,table(),rows[0..state[count]],kinds,view(),e,
+        focus[0],state[editing]!=0)?;
+    v.action==Grid.sortColumn=>{
+        key=v.column+1;
+        previous=state[order];
+        state[order] -> pick(previous==key,key|Grid.descending,key);
+        state[first] -> 0;state[selected] -> Grid.none;state[message] -> 0;
+        sortRows()?;
+    }
+    v.action==Grid.idle=>{state[first] -> v.first;0;}
+    state[first] -> v.first;state[selected] -> v.row;
+    state[column] -> v.column;state[target] -> v.focus;
+    state[message] -> 0;
+    when v.action==Grid.editText {
+        n=Grid.readInto(edit draft,cells,table(),v.row,v.column)?;
+        state[edited] -> n;state[editing] -> v.focus;
+    }
+    when v.action==Grid.toggle {
+        do Grid.flip(edit cells,table(),v.row,v.column)?;
+        do filter(false)?;
+        when state[pending]!=0 {state[target] -> 40;}
+    }
+    0;
+}
+previousPage()? noalloc = {
+    when state[page]==1 and state[sheet]!=0 {state[sheet] -> state[sheet]-1;}
+    when state[page]==0 {
+        start=state[first];h=state[capacity];
+        top={start>=h=>start-h;0;};
+        state[first] -> top;state[selected] -> Grid.none;
+    }
+    0;
+}
+nextPage()? noalloc = {
+    when state[page]==1 and state[hasNext]!=0 {state[sheet] -> state[sheet]+1;}
+    when state[page]==0 and state[count]>state[capacity] {
+        state[first] -> min(state[count]-state[capacity],state[first]+state[capacity]);
+        state[selected] -> Grid.none;
+    }
+    0;
+}
+dispatch(e:Window.Event,b:L.Box,wide:bool)? noalloc = {
+    e.state==0=>initialize()?;
+    id=UI.route(edit focus,e,pick(state[confirm]!=0,500,0))?;
+    state[target] -> 0;
+    when e.kind==Window.resized {
+        capture[0] -> 0;
+        state[menuOpen] -> 0;
+        state[sheet] -> 0;
+        when wide and state[page]==2 {state[page] -> 0;}
+    }
+    when state[confirm]!=0 {
+        dialog=UI.respond(500,O.Dialog(1,4,0,0),e,false)?;
+        when dialog.result==O.accepted {
+            current=state[mode];
+            do initialize()?;
+            state[mode] -> current;
+        }
+        state[confirm] -> dialog.open;state[target] -> dialog.focus;
+        true=>0;
+    }
+    when state[menuOpen]!=0 {
+        result=UI.commandsInput(400,commands,0,focus[0],4,e)?;
+        when result.close!=0 {state[menuOpen] -> 0;}
+        state[target] -> result.focus;
+        when result.index==0 {
+            state[query] -> 0;state[pending] -> 0;state[group] -> 0;
+            state[order] -> 0;state[page] -> 0;state[message] -> 0;
+            do filter(true)?;
+        }
+        when result.index==1 {do theme(e);}
+        when result.index==2 {state[confirm] -> 1;state[target] -> 504;}
+        true=>0;
+    }
+    when e.kind==Window.changed and id!=0 {
+        n=Window.readText(e,edit commit)?;
+        when id==40 {
+            do Fields.replace(edit text,commit[0..n])?;
+            state[query] -> n;state[message] -> 0;
+            do filter(true)?;
+        }
+        when id==state[editing] {
+            do Fields.replace(edit draft,commit[0..n])?;
+            state[edited] -> n;state[message] -> 0;
+        }
+        true=>0;
+    }
+    action=e.kind==Window.action;
+    key=e.kind==Window.keyDown;
+    when state[editing]!=0 {
+        editor=state[editing];
+        when key and e.x==I.escape or action and id==56 {
+            state[editing] -> 0;state[target] -> editor;state[message] -> 0;
+            true=>0;
+        }
+        when key and e.x==I.enter or action and id==55 {
+            saved=saveDraft()?;
+            state[target] -> editor;
+            true=>saved;
+        }
+        when action and id!=editor {
+            when saveDraft()?==0 {state[target] -> editor;true=>0;}
+            // Sort and filter can have changed the row under a pending click.
+            id>=200 and id<300=>0;
+        }
+        state[editing]!=0=>0;
+    }
+    when action {
+        id==3=>theme(e);
+        id==4=>{state[menuOpen] -> 1;state[target] -> 401;0;}
+        id==41=>{state[pending] -> state[pending]^1;state[message] -> 0;filter(true)?;}
+        id==42=>{state[query] -> 0;state[target] -> 40;filter(true)?;}
+        id==52=>previousPage()?;
+        id==53=>nextPage()?;
+        when id>=600 and state[page]==1 {
+            link=MD.target(links[0..state[linkCount]*3],id)?;
+            when notes[link.first..link.end]=="#tasks" {state[page] -> 0;state[target] -> 11;}
+            true=>0;
+        }
+    }
+    n={wide=>2;3;};
+    nav=UI.navigationInput(10,modes[0..n],min(state[page],n-1),focus[0],
+        false,e)?;
+    nav.changed!=0=>{
+        state[page] -> nav.index;state[target] -> nav.focus;
+        state[message] -> 0;0;
+    }
+    when wide {
+        x=Split.resize(edit capture,e,b,state[divider],16,176,374,false,focus[0]==20,12)?;
+        state[divider] -> x;
+    }
+    when wide or state[page]==2 {
+        changeGroup(e,wide)?!=0=>0;
+    }
+    when state[page]==1 and e.kind==Window.scroll and e.y!=0 {
+        x=Window.scrollColumn(e);
+        wide and x!=0 and x<=b.x+state[divider]+16=>0;
+        e.y>0x7fffffff=>previousPage()?;
+        true=>nextPage()?;
+    }
+    state[page]==0=>gridEvent(e)?;
+    0;
+}

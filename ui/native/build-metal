@@ -9,5 +9,10 @@ case "$cpu" in
 esac
 out=${1:-bin/ui/macos-$arch}
 mkdir -p "$out"
-xcrun clang++ -arch "$cpu" -mmacosx-version-min=12 -std=c++17 -O2 -fobjc-arc -framework Metal -framework Cocoa -framework QuartzCore ui/native/metal.mm -o "$out/metal"
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+node tools/ui-render.mjs "macos-$arch" "$tmp"
+xcrun clang++ -arch "$cpu" -mmacosx-version-min=12 -std=c++17 -O2 -fno-lto -I"$tmp" -c "$tmp/ui-jal.cpp" -o "$tmp/ui-jal.o"
+xcrun clang++ -arch "$cpu" -mmacosx-version-min=12 -std=c++17 -O2 -I"$tmp" -c ui/native/bindings.cpp -o "$tmp/bindings.o"
+xcrun clang++ -I"$tmp" "$tmp/ui-jal.o" "$tmp/bindings.o" -arch "$cpu" -mmacosx-version-min=12 -std=c++17 -O2 -fobjc-arc -framework Metal -framework Cocoa -framework QuartzCore -framework UniformTypeIdentifiers ui/native/metal.mm -o "$out/metal"
 cp ui/shaders/bay.metal ui/shaders/materials.inc "$out/"

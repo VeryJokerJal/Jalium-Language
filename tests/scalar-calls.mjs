@@ -119,7 +119,7 @@ function buffered(src,n) {
          "each i<count { x:=data[i];"+body+"}next "+read+";}"
 }
 
-function runner(t,image) {
+function runner(t,image,large=false) {
   if(t==="wasm32"){
     const code = new WebAssembly.Module(image)
     return input=>{
@@ -137,7 +137,7 @@ function runner(t,image) {
       return [status,Buffer.from(out)]
     }
   }
-  const run=machine(t,Buffer.from(image))
+  const run=machine(t,Buffer.from(image),{large})
   return input=>{
     const {status,stdout}=run(input,{maxSteps:4000000})
     return [status,stdout]
@@ -286,7 +286,10 @@ export async function verifyScalarCalls({all,directCompile,selfWasm,nativeCompil
   const errors=invalidChains(directCompile)
   const stream=program()
   const stdlib=readFileSync(new URL("../stdlib/Std.jalpkg",import.meta.url))
-  const imports=["use Std;","use Std.Math;","use Std.IO.Console;","use Std.Net.Http;"]
+  const imports=["use Std;","use Std.Math;","use Std.IO.Console;","use Std.Net.Http;",
+    "use Std.IO.Stream;","use Std.Memory.Heap;"]
+  const grow="use Std.Memory.Heap;"+stream.replace("x:=b;",
+    "item=Heap.allocate(1)?;do Heap.put(item,0,b)?;x:=Heap.get(item,0)?;do Heap.free(item)?;")
   const service="use Std.System;finish()=System.platform();"+stream.replace("b==256=>0;","b==256=>finish();")
   const touched="use Std.Math;buffer side[12];"+stream.replace("x:=b;","side[2]->b;x:=b;")
     .replace("print x;",'write "result ";print x;write side[2];')
@@ -463,18 +466,22 @@ export async function verifyScalarCalls({all,directCompile,selfWasm,nativeCompil
       const live=directCompile(prefix+service,t,{release,stdlib})
       const input=bytes.subarray(0,3)
       const expected=Buffer.from(Array.from(input,n=>series(n)+"\n").join(""))
+      const growing=directCompile(prefix+grow,t,{release,stdlib})
       if(t==="wasm32") {
-        let pos=0
-        const out=[]
-        const status=runSystem(new WebAssembly.Module(live),{read:()=>input[pos++]??256,write:b=>out.push(b)})
-        assert.equal(status,4)
-        assert(Buffer.from(out).equals(expected))
-        ++checks
+        for(const [code,result] of [[live,4],[growing,0]]) {
+          let pos=0
+          const out=[]
+          const status=runSystem(new WebAssembly.Module(code),{read:()=>input[pos++]??256,write:b=>out.push(b)})
+          assert.equal(status,result)
+          assert(Buffer.from(out).equals(expected))
+          ++checks
+        }
       }else {
         const os=t.startsWith("windows")?3:t.startsWith("linux")?2:1
         check(runner(t,live),input,[os,expected],label+" live system call")
+        check(runner(t,growing,true),input,[0,expected],label+" live growable package storage")
       }
-      builds+=2
+      builds+=3
       // Every batch is computed from the bytes actually received.
       // Include short reads, final partial blocks, a one-byte sender,
       // changing decimal widths and the fallback for small ranges.
@@ -605,7 +612,7 @@ export async function verifyScalarCalls({all,directCompile,selfWasm,nativeCompil
         // Insert, change and drop library state without changing the
         // code of main. A live service must undo the compact form.
         const clean=Buffer.from(directCompile(pad+stream,t))
-        for(const src of [...imports.map(use=>use+stream),service,"use Std;"+block,stream]) {
+        for(const src of [...imports.map(use=>use+stream),grow,service,"use Std;"+block,stream]) {
           const result=await session.edit(pad.length,last.length,src)
           const image=Buffer.from(result.bytes)
           assert(image.equals(directCompile(pad+src,t,{stdlib})),t+" stale imported program")

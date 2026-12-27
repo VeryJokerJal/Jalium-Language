@@ -1,11 +1,11 @@
 module UI.Surfaces {
     use UI.Layout;
     use UI.Drawing;
-    use UI.Presenters;
+    use UI.Components;
+    use UI.Shapes;
     use UI.Panels;
     use System;
     use Text;
-    use Memory;
     // Map coordinates are local unsigned world units, projected by the data
     // provider. The viewport is a square world box, with pan and zoom.
     record View(x,y,span);
@@ -43,7 +43,15 @@ module UI.Surfaces {
         stride=width*height;
         pixels.size%stride!=0 or index>=pixels.size/stride => fail System.invalid;
         region=Panels.fit(b,width,height,stretch)?;
-        Presenters.bitmap(edit dst,region,width,pixels[index*stride..(index+1)*stride])?;
+        Components.bitmap(edit dst,region,width,pixels[index*stride..(index+1)*stride])?;
+    }
+    // Expose an accessible name and the fitted picture bounds alongside
+    // in-memory video. The frame index may come from Components.frameAt.
+    videoSurface(edit tree:[u32],edit dst:[u8],id,parent,b:Layout.Box,pixels:[u32],width,height,index,stretch:bool,title:[u8])? noalloc = {
+        width==0 or height==0 or width>4096 or height>4096 or title.size==0=>fail System.invalid;
+        stride=width*height;
+        pixels.size%stride!=0 or index>=pixels.size/stride=>fail System.invalid;
+        Shapes.image(edit tree,edit dst,id,parent,b,pixels[index*stride..(index+1)*stride],width,stretch,title)?;
     }
     // Render text from a local fragment. Tags are inert and no script, network
     // resource or host callback can be executed by this reader.
@@ -68,24 +76,5 @@ module UI.Surfaces {
         }
         tag!=0=>fail System.invalid;
         at;
-    }
-    // Substitute an item value into a caller-defined template, no managed runtime.
-    itemText(edit dst:[u8],pattern:[u8],item:[u8])? noalloc = {
-        !Text.validateUtf8(pattern) or !Text.validateUtf8(item)=>fail System.invalid;
-        pos:=0;used:=0;
-        each i<pattern.size {
-            when i==pos {
-                when i+2<=pattern.size and pattern[i..i+2]=="{}" {
-                    item.size>dst.size-used=>fail System.exhausted;
-                    do Memory.copy(edit dst[used..dst.size],item)?;
-                    pos -> i+2;used -> used+item.size;
-                }
-                when pos==i {
-                    used==dst.size=>fail System.exhausted;
-                    dst[used] -> pattern[i];used -> used+1;pos -> i+1;
-                }
-            }
-        }
-        used;
     }
 }

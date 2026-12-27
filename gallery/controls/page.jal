@@ -1,0 +1,105 @@
+// The preference applies to this window, including other examples. Keep
+// the selector outside the text's measured box and the sample's stepper.
+textRenderingPreview(b:L.Box,s:W.Style)? noalloc = {
+    mode=Window.textRenderingMode();
+    showLabel=b.width>=390;
+    track=center(L.Box(b.x,b.y+b.height-40,b.width,40),pick(showLabel,386,254),40);
+    offset=pick(showLabel,132,0);
+    when showLabel {do label(943,L.Box(track.x,track.y,offset,40),14,s.secondary,"窗口文字抗锯齿")?;}
+    group=L.Box(track.x+offset,track.y,track.width-offset,40);
+    do segmentTrack(group)?;
+    inner=L.inset(group,3)?;
+    small=(inner.width-90)/2;
+    do gallerySegment(944,L.Box(inner.x,inner.y,small,34),s,mode==Window.textAuto,"自动")?;
+    do gallerySegment(945,L.Box(inner.x+small,inner.y,small,34),s,mode==Window.textGrayscale,"灰度")?;
+    do gallerySegment(946,L.Box(inner.x+2*small,inner.y,inner.width-2*small,34),s,mode==Window.textClearType,"ClearType")?;
+    renderType(L.Box(b.x,b.y,b.width,b.height-46),s)?;
+}
+galleryPreview(b:L.Box,s:W.Style)? noalloc = {
+    isType("TextBlock") and b.width>=202 and b.height>=132 and System.platform()==System.windows=>textRenderingPreview(b,s)?;
+    isType("PrintPage")=>paperDemo(b,s)?;
+    isType("QRCodeView")=>qrDemo(b,s)?;
+    passiveDemo()=>dividerDemo(b,s)?;
+    renderType(b,s)?;
+}
+// The category precedes the API name. Long names get the full line before
+// the view switcher moves to its own row on compact windows.
+galleryTitle(b:L.Box,s:W.Style,short:bool,stack:bool)? noalloc = {
+    idx=indexState[4];
+    tabWidth=pick(stack,b.width,min(306,b.width/2));
+    tw=b.width-pick(short or stack,0,tabWidth+16);
+    cy=b.y+pick(stack and !short,35,b.height/2);
+    size={short=>19;stack=>26;b.height<96=>29;36;};
+    pt=min(size,max(11,tw*10/(6*lengths[idx])));
+    when !short {
+        y=cy-pick(b.height>=96 and !stack,34,29);
+        do catalogueMark(idx,b.x+1,y+11,s.secondary,s.base)?;
+        labelW=categoryText(L.Box(b.x+25,y,92,22),s)?;
+        dx=b.x+labelW+38;
+        do stroke(dx+3,y+5,dx-1,y+17,1,s.border)?;
+        do levelText(L.Box(dx+10,y,58,22),s)?;
+        do galleryTabs(L.Box(b.x+b.width-tabWidth,pick(stack,b.y+71,cy-22),tabWidth,44),s)?;
+    }
+    height=pick(short,b.height,pick(pt>30,48,38));
+    ty=pick(short,b.y,cy-6);
+    UI.fitLabelIn(9,catalogueParent(),A.heading,A.bold,L.Box(b.x,ty,tw,height),pt,s.text,names[offsets[idx]..offsets[idx]+lengths[idx]])?;
+}
+galleryGuide(b:L.Box,s:W.Style)? noalloc = {
+    cy=b.y+b.height/2+4;
+    roomy=b.width>=540;
+    when roomy {
+        x=b.x+4;
+        do node(940,A.heading,A.bold,L.Box(x,cy-25,94,24),15,s.text,"动手试试","")?;
+    }
+    do controlHint(L.Box(b.x+4,cy-pick(roomy,1,15),b.width-160,28),s)?;
+    link=L.Box(b.x+b.width-146,cy-20,146,40);
+    do UI.addIn(941,catalogueParent(),A.button,A.centered|A.bold|A.leadingIcon,link)?;
+    do UI.setBoxModel(941,L.uniform(0),L.uniform(1),L.Thickness(25,0,0,0))?;
+    face=catalogueButtonFace(941,10,panelColor(),s.accent,dividerColor())?;
+    when face.id!=0 {
+        x=link.x+17;
+        do stroke(x+5,cy-5,x,cy,2,face.foreground)?;
+        do stroke(x,cy,x+5,cy+5,2,face.foreground)?;
+        do stroke(x+12,cy-5,x+17,cy,2,face.foreground)?;
+        do stroke(x+17,cy,x+12,cy+5,2,face.foreground)?;
+    }
+    UI.endButtonFace(face,14,"查看 JAL 代码","")?;
+}
+galleryPanel(slot:L.Box,margin:L.Thickness,body:L.Box,s:W.Style,short:bool,stack:bool,titleH,guide,flags)? noalloc = {
+    b=UI.arrangeBoxIn(60006,1,A.group,0,slot,margin,L.uniform(0),L.uniform(0))?;
+    do UI.emit(60006,14,s.text,"控件示例","")?;
+    do catalogueSection(60007,60006,L.Box(b.x,b.y,b.width,titleH),"标题与视图切换")?;
+    do galleryTitle(L.Box(b.x,b.y,b.width,titleH),s,short,stack)?;
+    canvas=L.Box(b.x,b.y+titleH,b.width,b.height-titleH-guide);
+    // Buttons animate into the strip's padding. Only the content box sets their hit targets.
+    above=pick(short,8,16);
+    below=pick(short,8,18);
+    stripH=above+36+below;
+    strip=L.Box(canvas.x,canvas.y+canvas.height-stripH,canvas.width,stripH);
+    when hub[1]!=0 or short {do galleryPanelFrame(canvas)?;}
+    when hub[1]==0 and !short {
+        do gallerySplitPanel(canvas,strip.y-canvas.y,dividerColor(),panelColor(),chromeColor())?;
+    }
+    side=body.x-canvas.x;
+    top=body.y-canvas.y;
+    when hub[1]!=0 {
+        do catalogueSection(60011,60006,canvas,"源码阅读器")?;
+        inner=UI.setBoxModel(60011,L.uniform(0),L.uniform(1),L.Thickness(side-1,top-1,side-1,11))?;
+        do codePanel(inner,s,flags)?;
+    }
+    when hub[1]==0 {
+        do catalogueSection(60008,60006,canvas,"预览画布")?;
+        inner=UI.setBoxModel(60008,L.uniform(0),L.uniform(1),L.Thickness(side-1,top-1,side-1,below-1))?;
+        do galleryPreview(L.Box(inner.x,inner.y,inner.width,body.height),s)?;
+        do catalogueSection(60009,60008,strip,"示例操作")?;
+        bar=UI.setBoxModel(60009,L.uniform(0),L.uniform(0),L.Thickness(side,above,side,below))?;
+        do footer(bar,s)?;
+        when passiveDemo() {do demoTools(bar,s)?;}
+        when guide>0 {
+            notes=L.Box(b.x,canvas.y+canvas.height,b.width,guide);
+            do catalogueSection(60010,60006,notes,"操作说明")?;
+            do galleryGuide(notes,s)?;
+        }
+    }
+    0;
+}

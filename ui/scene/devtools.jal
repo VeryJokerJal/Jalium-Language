@@ -1,0 +1,143 @@
+
+    // Debug extension of Std.UI.View. The first word remains the open-frame
+    // flag. Remaining words belong to this window, not to the application.
+    _dw=1;_dh=2;_chosen=4;_treeOffset=5;_total=6;_treeHeight=7;
+    _events=8;_logOffset=9;_focusId=10;_askFocus=12;
+    _pickX=13;_pickY=14;_reveal=15;_hotX=16;_hotY=17;_down=18;
+    _size=19;_rootId=29;_started=31;
+    // The event ring occupies 60..383. Rows below use 1-based indices into
+    // the last completed Controls table. Zero is the invisible forest root.
+    _split=20;_preferred=21;_selectedNode=22;_order=23;_queryLength=24;
+    _propOffset=25;_propHeight=26;_drag=27;_grab=28;_filterChanged=30;
+    _treeTop=136;_logTop=100;_rowStep=30;_propStep=27;_propTop=32;
+    _modelRows=33;_hoverId=34;_debugSearch=62011;
+    // The tree and log are mutually exclusive. The property pane can
+    // continue scrolling independently while the pointer crosses the split.
+    _treeMotion=35;_propMotion=47;
+    _commands=400;_kids=913;_sibling=1426;_depth=1939;_visible=2452;_match=2965;
+    // Two bitsets keyed by the application's 16-bit ID. Expansion survives
+    // reordering, scrolling, changes to the selected control and resize.
+    _opened=3478;_known=5526;
+    _debugBase=62000;
+    _dmin(a,b) noalloc = {a<b=>a;b;};
+    _dmax(a,b) noalloc = {a>b=>a;b;};
+    _dflag(on:bool,bit) noalloc = {on=>bit;0;};
+    _scrollLimit(total,rows) noalloc = {total<=rows=>0;total-rows;};
+    _scrollByKey(key,first,rows,total) noalloc = {
+        end=_scrollLimit(total,rows);
+        key==36=>0;
+        key==35=>end;
+        step={key==38 or key==40=>16;rows;};
+        key==33 or key==38=>first-_dmin(first,step);
+        _dmin(end,first+step);
+    }
+    _dstr(at,s:[u8])? noalloc = {
+        n=Memory.copy(edit _debugText[at..4096],s)?;
+        at+n;
+    }
+    _dnum(at,v)? noalloc = {
+        n=Convert.formatInto(edit _debugText[at..4096],v)?;
+        at+n;
+    }
+    _dms(at,v)? noalloc = {
+        p=_dnum(at,v/1000)?;
+        _debugText[p]->46;_debugText[p+1]->48+v/100%10;_debugText[p+2]->48+v/10%10;
+        _dstr(p+3," ms")?;
+    }
+    _drole(at,r)? noalloc = {
+        r==1=>_dstr(at,"容器")?;r==2=>_dstr(at,"文本")?;r==3=>_dstr(at,"按钮")?;
+        r==4=>_dstr(at,"开关")?;r==5=>_dstr(at,"输入框")?;r==6=>_dstr(at,"标题")?;
+        r==7=>_dstr(at,"状态")?;r==8=>_dstr(at,"图像")?;r==9=>_dstr(at,"页签")?;
+        r==10=>_dstr(at,"列表项")?;r==11=>_dstr(at,"树节点")?;r==12=>_dstr(at,"菜单项")?;
+        r==13=>_dstr(at,"对话框")?;r==14=>_dstr(at,"打开")?;r==15=>_dstr(at,"保存")?;
+        r==16=>_dstr(at,"相机")?;r==17=>_dstr(at,"播放器")?;r==18=>_dstr(at,"通知")?;
+        r==19=>_dstr(at,"文档")?;r==20=>_dstr(at,"托盘")?;r==21=>_dstr(at,"播放")?;
+        r==22=>_dstr(at,"停止")?;_dstr(at,"ActiveX")?;
+    }
+    _devent(kind)? noalloc = {
+        kind==6=>_dstr(0,"触发操作")?;kind==7=>_dstr(0,"内容变更")?;
+        kind==8=>_dstr(0,"获得焦点")?;kind==9=>_dstr(0,"失去焦点")?;
+        kind==10=>_dstr(0,"键盘输入")?;kind==11=>_dstr(0,"指针按下")?;
+        kind==12=>_dstr(0,"指针释放")?;kind==13=>_dstr(0,"取消操作")?;
+        kind==14=>_dstr(0,"滚动")?;kind==15=>_dstr(0,"调整布局")?;
+        kind==16=>_dstr(0,"移动指针")?;kind==18=>_dstr(0,"挂起")?;
+        kind==19=>_dstr(0,"恢复")?;kind==20=>_dstr(0,"打开文档")?;
+        kind==21=>_dstr(0,"文档结果")?;kind==22=>_dstr(0,"服务结果")?;
+        kind==23=>_dstr(0,"请求关闭")?;
+        _dstr(0,"激活窗口")?;
+    }
+
+
+    // Separate command and accessibility buffers keep the application's
+    // previous tree available for hit testing and deferred input dispatch.
+    _debugLabel(id,b:Layout.Box,size,color,text:[u8])? noalloc =
+        Widgets.label(edit _toolNodes,edit _toolBytes,id,62000,Accessibility.label,0,b,size,color,text)?;
+    _debugLine(id,b:Layout.Box,len,color)? noalloc =
+        _debugLabel(id,b,13,color,_debugText[0..len])?;
+    _dButton(id,parent,flags,b:Layout.Box,title:[u8])? noalloc = {
+        s=style();
+        disabled=(flags&Accessibility.disabled)!=0;
+        x=_viewOpen[_hotX];y=_viewOpen[_hotY];
+        hot=!disabled and x>=b.x and y>=b.y and x<b.x+b.width and y<b.y+b.height;
+        down=hot and _viewOpen[_down]!=0;
+        fill={down=>s.accent;hot or disabled=>s.track;s.control;};
+        edge={disabled=>s.track;hot=>s.accent;s.border;};
+        ink={disabled=>s.secondary;down=>s.onAccent;s.text;};
+        do Widgets.panel(edit _toolBytes,b,7,edge,fill)?;
+        do Controls.add(edit _toolNodes,id,parent,Accessibility.button,flags|Accessibility.centered,b)?;
+        Controls.emit(_toolNodes,edit _toolBytes,id,14,ink,title,"")?;
+    }
+    _hudMetric(id,x,w,label:[u8],us,ink)? noalloc = {
+        do _debugLabel(id,Layout.Box(x,42,w,18),12,ink,label)?;
+        len=_dms(0,us)?;
+        _debugLine(id+3,Layout.Box(x,61,w,20),len,style().text)?;
+    }
+    _debugHud(w,h)? noalloc = {
+        a=Memory._event(13);b=Memory._event(14);
+        native=(a>>31)!=0;
+        // Read the current application palette even on a HUD-only refresh.
+        // An explicit in-app theme can differ from the system preference.
+        s=style();
+        dark=(s.control>>8&255)<128;
+        contrast=s.border==s.track;
+        do Widgets.panel(edit _toolBytes,Layout.Box(0,0,w,h),6,s.border,s.control)?;
+        fps=_dnum(0,(a>>16)&32767)?;
+        len=_dstr(fps," FPS")?;
+        do Widgets.label(edit _toolNodes,edit _toolBytes,62080,62000,Accessibility.status,Accessibility.bold,
+            Layout.Box(12,6,110,28),18,s.text,_debugText[0..len])?;
+        name={native=>_dstr(0,"Direct3D 12")?;_dstr(0,"Wasm")?;};
+        n=_dnum(_dstr(name,"    ")?,_viewNodes[0])?;
+        end=_dstr(n," 节点")?;
+        do _debugLine(62081,Layout.Box(w-160,9,154,23),end,s.secondary)?;
+        layout=a&65535;render=b&65535;present=b>>16;
+        layoutInk={contrast=>s.text;dark=>0xff83c5fa;0xff165c94;};
+        renderInk={contrast=>s.text;dark=>0xff8fdac0;0xff11634f;};
+        presentInk={contrast=>s.text;dark=>0xffefb879;0xff864708;};
+        sum=_dmax(1,layout+render+present);
+        span=w-24;
+        x1=span*layout/sum;x2=span*(layout+render)/sum;
+        when x1>0 {do Drawing.rect(edit _toolBytes,12,36,x1,3,layoutInk)?;}
+        when x2>x1 {do Drawing.rect(edit _toolBytes,12+x1,36,x2-x1,3,renderInk)?;}
+        lastInk={present>0=>presentInk;s.track;};
+        when span>x2 {do Drawing.rect(edit _toolBytes,12+x2,36,span-x2,3,lastInk)?;}
+        col=span/3;
+        do _hudMetric(62083,12,col,"布局",layout,layoutInk)?;
+        do _hudMetric(62084,12+col,col,"绘制",render,renderInk)?;
+        do _hudMetric(62085,12+col*2,col,"提交",present,presentInk)?;
+        do Drawing.rect(edit _toolBytes,12,86,span,1,s.track)?;
+        aw=_dnum(0,_viewOpen[_dw])?;
+        ah=_dnum(_dstr(aw," × ")?,_viewOpen[_dh])?;
+        size=_dnum(_dstr(ah," DIP      帧大小 ")?,(_viewOpen[_size]+512)/1024)?;
+        total=_dstr(size," KiB")?;
+        _debugLine(62082,Layout.Box(12,90,span,22),total,s.secondary)?;
+    }
+
+    _debugTab(id,x,y,wide:bool,active:bool,title:[u8])? noalloc = {
+        s=style();
+        w={wide=>82;62;};
+        ink={active=>s.text;s.secondary;};
+        when active {do Drawing.rounded(edit _toolBytes,x+6,y+40,w-12,3,1,s.accent)?;}
+        flags=Accessibility.centered|_dflag(active,Accessibility.bold|Accessibility.selected);
+        do Controls.add(edit _toolNodes,id,62009,Accessibility.tab,flags,Layout.Box(x,y,w,34))?;
+        Controls.emit(_toolNodes,edit _toolBytes,id,14,ink,title,"")?;
+    }

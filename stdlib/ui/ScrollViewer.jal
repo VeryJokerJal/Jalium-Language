@@ -1,0 +1,340 @@
+module UI.ScrollViewer {
+    use UI.Layout;
+    use UI.Bars;
+    use UI.Motion;
+    use UI.Animation;
+    use UI.Input;
+    use UI.Window;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Controls;
+    use UI.Accessibility;
+    use System;
+
+    // Virtualize by logical row. Item IDs are assigned only to [first,end).
+    record View(first,end,offset,extent,columns,stride);
+    view(count,columns,itemHeight,gap,height,offset)? noalloc = {
+        columns==0 or columns>65535 or itemHeight==0 or itemHeight>65535 or gap>65535 or height==0 => fail System.invalid;
+        rows={count==0=>0;(count-1)/columns+1;};
+        stride=itemHeight+gap;
+        rows>0xffffffff/stride => fail System.exhausted;
+        extent={rows==0=>0;rows*stride-gap;};
+        last={extent<=height=>0;extent-height;};
+        start={offset>last=>last;offset;};
+        bottom={height>=extent=>extent;start+height;};
+        line=start/stride;
+        skip={start%stride>=itemHeight=>1;0;};
+        first={(line+skip)>=rows=>count;(line+skip)*columns;};
+        stop={bottom==0=>0;(bottom-1)/stride+1;};
+        end={stop>=rows=>count;stop*columns;};
+        View(first,end,start,extent,columns,stride);
+    }
+    // The returned rectangle is the visible fragment of the row. A partially
+    // clipped item cannot take a hit outside the viewport.
+    cell(v:View,b:Layout.Box,index,hGap,vGap)? noalloc = {
+        v.columns==0 or v.stride<=vGap or index<v.first or index>=v.end or index/v.columns>0xffffffff/v.stride => fail System.invalid;
+        slot=Layout.row(b,v.columns,index%v.columns,hGap)?;
+        start=index/v.columns*v.stride;
+        length=v.stride-vGap;
+        start>0xffffffff-length or start+length<=v.offset => fail System.invalid;
+        top={start<v.offset=>0;start-v.offset;};
+        edge=Layout.constrain(start+length-v.offset,0,b.height)?;
+        top>=edge=>fail System.invalid;
+        Layout.Box(slot.x,b.y+top,slot.width,edge-top);
+    }
+    reveal(v:View,index,height,gap)? noalloc = {
+        v.columns==0 or height==0 or gap>=v.stride or index/v.columns>0xffffffff/v.stride => fail System.invalid;
+        y=index/v.columns*v.stride;h=v.stride-gap;
+        y>=v.extent or h>v.extent-y=>fail System.invalid;
+        v.extent<=height=>0;
+        y<v.offset or h>=height=>Layout.constrain(y,0,v.extent-height)?;
+        y+h-v.offset>height=>y+h-height;
+        Layout.constrain(v.offset,0,v.extent-height)?;
+    }
+    shift(offset,last,delta,back:bool) noalloc = {
+        p={offset>last=>last;offset;};
+        back=>{delta>p=>0;p-delta;}
+        delta>last-p=>last;
+        p+delta;
+    }
+    // A wheel event carries a signed DIP delta. Keyboard steps and page
+    // moves work with the same extent, including when no track is drawn.
+    update(e:Window.Event,b:Layout.Box,extent,offset,step,vertical:bool,focused:bool)? noalloc = {
+        page={vertical=>b.height;b.width;};
+        !Layout.valid(b) or page==0 or step==0=>fail System.invalid;
+        extent<=page=>0;
+        last=extent-page;
+        p=Layout.constrain(offset,0,last)?;
+        e.kind==Window.scroll=>{
+            column=Window.scrollColumn(e);
+            column!=0 and (column-1<b.x or column-1-b.x>=b.width)=>p;
+            raw={vertical=>e.y;e.x;};
+            back=raw>=0x80000000;
+            delta={back=>0-%raw;raw;};
+            shift(p,last,delta,back);
+        }
+        !focused or e.kind!=Window.keyDown=>p;
+        e.x==Input.home=>0;
+        e.x==Input.endKey=>last;
+        e.x==Input.pageUp or e.x==Input.pageDown=>shift(p,last,page,e.x==Input.pageUp);
+        vertical and (e.x==Input.upKey or e.x==Input.downKey)=>shift(p,last,step,e.x==Input.upKey);
+        !vertical and (e.x==Input.left or e.x==Input.right)=>shift(p,last,step,e.x==Input.left);
+        p;
+    }
+    // Touch pan state is independent of the thumb grab. Allow a tap until
+    // movement passes the threshold and lock to the requested axis.
+    pan(edit touch:[u32],e:Window.Event,b:Layout.Box,extent,offset,vertical:bool)? noalloc = {
+        touch.size<3 or !Layout.valid(b)=>fail System.invalid;
+        page={vertical=>b.height;b.width;};
+        last={extent>page=>extent-page;0;};
+        p=Layout.constrain(offset,0,last)?;
+        axis={vertical=>e.y;e.x;};
+        when e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or e.kind==Window.pointerDown or e.kind==Window.closing or last==0 {touch[0] -> 0;}
+        last==0=>0;
+        when e.kind==Window.pointerDown and Window.isTouch(e) and Layout.contains(b,e.x,e.y) {
+            touch[0] -> 1;touch[1] -> axis;touch[2] -> p;
+        }
+        touch[0]==0 or e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>p;
+        anchor=touch[1];
+        delta={anchor>axis=>anchor-axis;axis-anchor;};
+        moved=touch[0]==2 or delta>=6;
+        when moved {touch[0] -> 2;}
+        when e.kind==Window.pointerUp {touch[0] -> 0;}
+        !moved=>p;
+        shift(touch[2],last,delta,axis>anchor);
+    }
+    // A caller owns twelve words per axis. There is no process-wide
+    // timer or pointer capture. 'remaining' is a signed wheel or pan
+    // delta in u32 form, to be passed to the nearest scrolling ancestor.
+    record Travel(offset,remaining,handled:bool,dragging:bool,moving:bool);
+    _result(s:[u32],p,remainder,handled:bool) noalloc =
+        Travel(p,remainder,handled,s[0]==2,s[0]==3 or s[0]==4);
+    _abs(n) noalloc = {n>=0x80000000=>0-%n;n;}
+    _shift(p,last,d) noalloc = shift(p,last,_abs(d),d>=0x80000000);
+    _cancel(edit s:[u32],offset) noalloc = {
+        each i<12 {s[i]->0;}
+        s[8]->offset;
+        offset;
+    }
+    stopScroll(edit s:[u32],offset)? noalloc = {
+        s.size<12=>fail System.exhausted;
+        _cancel(edit s,offset);
+    }
+    // All input uses the same clamped target. A reversal starts at the
+    // current visible position, even halfway through a wheel transition.
+    scrollTo(edit s:[u32],p,last,target,duration)? noalloc = {
+        s.size<12 or duration>60000=>fail System.invalid;
+        a=Motion._min(p,last);b=Motion._min(target,last);
+        do _cancel(edit s,b);
+        when a==b or Motion.reduced() or duration==0 {true=>_result(s,b,0,a!=b);}
+        s[0]->4;s[9]->duration;s[10]->a;
+        _result(s,a,0,true);
+    }
+    // Wheel motion starts at full speed. New impulses extend the target
+    // immediately instead of waiting for a previous ease-in to finish.
+    _clock(edit s:[u32],p,last,ms)? noalloc = {
+        dt=Motion._min(60000,ms);
+        when s[0]==1 or s[0]==2 {
+            s[4]->Motion._min(10000,s[4]+dt);
+            when s[4]>115 {s[5]->0;}
+        }
+        when s[0]==4 {
+            s[8]->Motion._min(last,s[8]);
+            s[7]->Motion._min(s[9],s[7]+dt);
+            when Motion.reduced() or s[7]==s[9] {
+                s[0]->0;
+                true=>_result(s,s[8],0,true);
+            }
+            when s[11]!=0 {
+                phase=Animation._phase(s[7],s[9],0,Animation.outCubic);
+                value=Animation._blend(Motion._min(last,s[10]),s[8],phase);
+                // Translating an in-flight curve can clamp its endpoint.
+                // Never move back towards the old start at a boundary.
+                pos={s[8]>=p=>Motion._max(p,value);Motion._min(p,value);};
+                when pos==s[8] {s[0]->0;}
+                true=>_result(s,pos,0,true);
+            }
+            k=Animation.ease(s[7]*1000/s[9],Animation.outQuart)?;
+            at=Animation.mix(Motion._min(last,s[10]),s[8],k)?;
+            true=>_result(s,at,0,true);
+        }
+        s[0]!=3=>_result(s,p,0,false);
+        Motion.reduced() or dt>1000=>{do _cancel(edit s,p);_result(s,p,0,false);}
+        // Integrate in small bounded steps. Retain sub-DIP displacement
+        // so 120/144 Hz and fractional high-resolution wheel input agree.
+        pos:=p;
+        each i<(dt+7)/8 {
+            h=Motion._min(8,dt-8*i);
+            travel=s[5]*h+s[7];
+            delta=travel/1000;
+            s[7]->travel%1000;
+            at=shift(pos,last,delta,s[6]!=0);
+            s[5]->s[5]*160/(160+h);
+            when s[5]<35 or delta>Motion._diff(at,pos) or at==last and s[6]==0 or at==0 and s[6]!=0 {
+                do _cancel(edit s,at);
+                true=>_result(s,at,0,true);
+            }
+            pos->at;
+        }
+        _result(s,pos,0,true);
+    }
+    _panTime(edit s:[u32],e:Window.Event,p,last,axis,cross)? noalloc = {
+        dist=Motion._diff(axis,s[1]);side=Motion._diff(cross,s[2]);
+        when s[0]==1 {
+            when side>=6 and side>dist {
+                do _cancel(edit s,p);
+                true=>_result(s,p,0,false);
+            }
+            when dist<6 {
+                when e.kind==Window.pointerUp {do _cancel(edit s,p);}
+                true=>_result(s,p,0,false);
+            }
+            s[0]->2;
+        }
+        delta=s[1]-%axis;
+        at=_shift(p,last,delta);
+        time=Motion._max(8,s[4]);
+        backwards={axis>s[1]=>1;0;};
+        when dist!=0 {
+            sample=Motion._min(4800,Motion._min(65535,Motion._diff(at,p))*1000/time);
+            speed={s[5]==0 or backwards!=s[6]=>sample;(3*sample+s[5])/4;};
+            s[5]->speed;s[6]->backwards;
+            s[4]->0;s[1]->axis;s[2]->cross;
+        }
+        when e.kind==Window.pointerUp {
+            animate=s[5]>75 and s[4]<115 and !Motion.reduced() and (s[6]==1 and at!=0 or s[6]==0 and at<last);
+            s[0]->0;
+            when animate {s[0]->3;s[7]->0;}
+        }
+        _result(s,at,delta-%(at-%p),true);
+    }
+    _wheel(edit s:[u32],offset,last,delta,duration,respond:bool)? noalloc = {
+        s.size<12 or duration>60000=>fail System.invalid;
+        p=Motion._min(offset,last);
+        prior={s[0]==4=>Motion._min(s[8],last);p;};
+        aim=_shift(prior,last,delta);
+        remainder=delta-%(aim-%prior);
+        aim==prior=>_result(s,p,remainder,false);
+        // Present part of this packet on the input frame. Never advance
+        // the pending distance again when multiple packets arrive together.
+        lead={respond=>Motion._min(12,(Motion._diff(aim,prior)+10)/20);0;};
+        start=shift(p,last,lead,aim<p);
+        step=scrollTo(edit s,start,last,aim,duration)?;
+        when step.moving {s[11]->1;}
+        _result(s,step.offset,remainder,true);
+    }
+    wheel(edit s:[u32],offset,last,delta,duration)? noalloc =
+        _wheel(edit s,offset,last,delta,duration,false)?;
+    _opposite(s:[u32],p,d) noalloc = s[0]==4 and
+        (d>=0x80000000 and s[8]>p or d<0x80000000 and s[8]<p);
+    _wheelInput(edit s:[u32],e:Window.Event,p,last,d,duration)? noalloc = {
+        d==0=>_result(s,p,0,false);
+        // Reversals act on the visible content, never on an old target.
+        when s[0]!=4 or _opposite(s,p,d) {do _cancel(edit s,p);}
+        when duration==0 or (e.flags&Window.reducedMotion)!=0 or Motion.reduced() {
+            old={s[0]==4=>Motion._min(last,s[8]);p;};
+            end=_shift(old,last,d);
+            do _cancel(edit s,end);
+            true=>_result(s,end,d-%(end-%old),end!=old);
+        }
+        // A fraction of a detent can exceed the small-delta fallback
+        // after system scaling. Preserve that device hint at any speed.
+        !Window.isPreciseScroll(e) and _abs(d)>24=>_wheel(edit s,p,last,d,duration,true)?;
+        // Translate the visible position and any pending curve together.
+        // Only the unused part can bubble out of this view.
+        target={s[0]==4=>Motion._min(last,s[8]);p;};
+        aim=_shift(target,last,d);
+        consumed=aim-%target;
+        at=_shift(p,last,consumed);
+        when s[0]==4 {
+            s[10]->_shift(s[10],last,consumed);
+            s[8]->aim;
+            when aim==at {do _cancel(edit s,at);}
+        }
+        _result(s,at,d-%consumed,consumed!=0);
+    }
+    // Content displacement in DIPs. Fine wheel deltas are already a
+    // continuous gesture. For a coarse wheel, advance the visible offset
+    // on frame ticks, accumulating repeated turns against the same target.
+    contentMotion(edit s:[u32],e:Window.Event,offset,last)? noalloc = {
+        s.size<12=>fail System.exhausted;
+        p=Motion._min(offset,last);
+        last==0 or p!=offset=>_cancel(edit s,p);
+        e.kind==Window.tick=>_clock(edit s,p,last,e.x)?.offset;
+        e.kind!=Window.scroll or e.y==0=>p;
+        _wheelInput(edit s,e,p,last,e.y,160)?.offset;
+    }
+    scrollGesture(edit s:[u32],e:Window.Event,b:Layout.Box,extent,offset,step,vertical:bool,focused:bool,duration)? noalloc = {
+        s.size<12 or step==0 or duration>60000 or !Layout.valid(b)=>fail System.invalid;
+        page={vertical=>b.height;b.width;};
+        page==0=>fail System.invalid;
+        last={extent<=page=>0;extent-page;};
+        p=Motion._min(offset,last);
+        raw={vertical=>e.y;e.x;};
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.closing
+            or Window._captureBlur(e.kind,e.x) or last==0 or offset>last {
+            do _cancel(edit s,p);
+            left={e.kind==Window.scroll=>raw;0;};
+            true=>_result(s,p,left,false);
+        }
+        e.kind==Window.tick=>_clock(edit s,p,last,e.x)?;
+        other={vertical=>e.x;e.y;};
+        when e.kind==Window.pointerDown {
+            do _cancel(edit s,p);
+            when Window.isTouch(e) and Layout.contains(b,e.x,e.y) {
+                s[0]->1;s[1]->raw;s[2]->other;s[3]->p;
+            }
+            true=>_result(s,p,0,false);
+        }
+        (s[0]==1 or s[0]==2) and (e.kind==Window.pointerMove or e.kind==Window.pointerUp)=>_panTime(edit s,e,p,last,raw,other)?;
+        when e.kind==Window.scroll {
+            x=Window.scrollColumn(e);
+            x!=0 and (x-1<b.x or x-1>=b.x+b.width)=>_result(s,p,raw,false);
+            true=>_wheelInput(edit s,e,p,last,raw,duration)?;
+        }
+        when focused and e.kind==Window.keyDown {
+            old={s[0]==4=>Motion._min(last,s[8]);p;};
+            target=update(e,b,extent,old,step,vertical,true)?;
+            target!=old=>scrollTo(edit s,p,last,target,duration)?;
+        }
+        _result(s,p,0,false);
+    }
+    scrollClock(edit frame:[u8],s:[u32])? noalloc = {
+        s.size<12=>fail System.exhausted;
+        // Sample the hold interval even if no visual transition is active.
+        // After 115 ms without movement a release must not fling the view.
+        (s[0]==1 or s[0]==2) and s[4]<=115 and !Motion.reduced()=>Motion.inputClock(edit frame)?;
+        s[0]==3 or s[0]==4=>Animation.request(edit frame)?;
+        0;
+    }
+    // An explicit viewport also supports virtualized content drawn after
+    // its scrollbar. Keep the semantic owner separate from the hover area.
+    scrollTrackArea(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,viewport:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool,title:[u8],owner)? noalloc = {
+        owner>65535 or owner==id or !Layout.valid(viewport)=>fail System.invalid;
+        cross={vertical=>b.width;b.height;};
+        cross<6 or page==0 or title.size==0=>fail System.invalid;
+        Bars.mode()==Bars.hidden=>0;
+        when page>=extent {
+            Bars.mode()!=Bars.always=>0;
+            parent!=0 and (Controls.flagsOf(tree,parent)?&Accessibility.hidden)!=0=>0;
+            area={parent==0=>b;Layout.intersect(b,Controls.visibleBox(tree,parent)?)?;};
+            true=>Bars._thumbView(edit frame,b,b,area,area,s,s.border,vertical,false,false,0,0)?;
+        }
+        t=Bars.thumb(b,extent,page,Motion._min(offset,extent-page),vertical)?;
+        do Controls.add(edit tree,id,parent,Accessibility.button,(flags&69)|Accessibility.dragHandle,b)?;
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0=>0;
+        area=Controls.visibleBox(tree,id)?;
+        ink={(f&Accessibility.disabled)!=0=>s.border;(f&Accessibility.focus)!=0=>s.accent;s.secondary;};
+        visible={parent==0=>viewport;Layout.intersect(viewport,Controls.visibleBox(tree,parent)?)?;};
+        do Bars._thumbView(edit frame,b,t,area,visible,s,ink,vertical,(f&Accessibility.disabled)==0,true,Bars._fraction(b,t,extent,page,offset,vertical),id)?;
+        Controls.emitScroll(tree,edit frame,id,s.text,title,extent-page,Motion._min(offset,extent-page),vertical,owner)?;
+    }
+    scrollTrackFor(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool,title:[u8],owner)? noalloc = {
+        viewport={owner!=0 and Controls.find(tree,owner)?!=0=>Controls.visibleBox(tree,owner)?;
+            parent!=0=>Controls.visibleBox(tree,parent)?;b;};
+        scrollTrackArea(edit tree,edit frame,id,parent,flags,b,viewport,s,extent,page,offset,vertical,title,owner)?;
+    }
+    track(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool,title:[u8])? noalloc =
+        scrollTrackFor(edit tree,edit frame,id,parent,flags,b,s,extent,page,offset,vertical,title,parent)?;
+}

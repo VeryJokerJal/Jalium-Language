@@ -1,0 +1,208 @@
+use Std.UI.Motion as Motion;
+// Input vectors are owned by the window. Chart changes survive focus and theme updates.
+initSeries() noalloc = {
+    plotData[0] -> 32;plotData[1] -> 49;plotData[2] -> 41;plotData[3] -> 72;
+    plotData[4] -> 56;plotData[5] -> 64;plotData[6] -> 90;
+    plotData[7] -> 17;plotData[8] -> 24;plotData[9] -> 22;plotData[10] -> 37;
+    plotData[11] -> 29;plotData[12] -> 45;plotData[13] -> 51;
+    colorData[0] -> 0xff217854; colorData[1] -> 0xff68cda3;
+    colorData[2] -> 0xffedb552; colorData[3] -> 0xff6277c4;
+    colorData[4] -> 0xffe87f72; colorData[5] -> 0xff86b6cf;
+    colorData[6] -> 0xff9759a4; colorData[7] -> 0xff445551;
+    0;
+}
+// Pair labels with their swatch, independently of the window theme.
+swatchText(i) noalloc = pick(i==0 or i>=6,0xffffffff,0xff000000);
+graphBox(b:L.Box) noalloc = {
+    !isType("LineChart")=>L.Box(b.x+38,b.y+34,b.width-47,b.height-62);
+    top=pick(b.height>=268 and b.width>=510,86,pick(b.height>=218,54,32));
+    L.Box(b.x+34,b.y+top,b.width-50,b.height-top-28);
+}
+plotCurve(b:L.Box,kind,start,selected,ink,paper)? noalloc = {
+    smooth=isType("LineChart");
+    when start==7 {do Motion.chartKey(2+indexState[4]*2)?;}
+    UI.curve(b,kind,plotData[start..start+7],100,selected,ink,paper,
+        smooth,smooth and start==7)?;
+}
+// Data colours are independent of the action/selection colour. A circle
+// and a square identify the series even when their colours are indistinct.
+seriesBlue(s:W.Style) noalloc = pick(s.base<0xff888888,0xff80caff,0xff155ca3);
+seriesOrange(s:W.Style) noalloc = pick(s.base<0xff888888,0xffffac72,0xff9e4108);
+seriesKey(b:L.Box,which,ink,s:W.Style,title:[u8])? noalloc = {
+    tall=b.height>40;
+    wide=b.width>=120;
+    x=b.x;y=b.y+pick(tall,10,b.height/2);
+    dx=pick(wide,31,15);
+    when wide {do rect(x,y-1,22,2,ink)?;}
+    mx=x+pick(wide,11,5);
+    corner=pick(which==0,5,1);
+    do UI.rounded(mx-5,y-5,10,10,corner,ink)?;
+    do UI.rounded(mx-3,y-3,6,6,pick(which==0,3,1),s.control)?;
+    do label(pick(which==0,110,114),L.Box(x+dx,y-10,47,20),14,s.secondary,title)?;
+    n=Convert.formatInto(edit digits,plotData[which*7+options[1]])?;
+    box={tall=>L.Box(x,b.y+20,b.width,42);L.Box(x+dx+46,b.y,b.width-dx-46,b.height);};
+    node(113+2*which,A.status,A.bold|pick(tall,0,A.centered),box,pick(tall,34,pick(wide,21,16)),pick(tall,s.text,ink),digits[0..n],title)?;
+}
+lineLegend(b:L.Box,s:W.Style,ink,other)? noalloc = {
+    w=b.width;
+    wide=w>=424;
+    tall=b.height>=268 and w>=510;
+    box=pick(wide,124,98);
+    gap=pick(wide,38,12);
+    h={tall=>62;b.height>=218=>34;24;};
+    do seriesKey(L.Box(b.x,b.y,box,h),0,ink,s,"系列 A")?;
+    do seriesKey(L.Box(b.x+box+gap,b.y,box,h),1,other,s,"系列 B")?;
+    when wide {do rect(b.x+box+gap/2,b.y+5,1,h-10,s.track)?;}
+    when w>=320 {
+        x=b.x+w-106;
+        y=b.y+pick(tall,2,0);
+        th=pick(tall,28,h);
+        do label(112,L.Box(x,y,54,th),14,s.secondary,"数据点")?;
+        do num(111,L.Box(x+52,y,22,th),16,s.text,options[1]+1)?;
+        do caption(116,L.Box(x+75,y,31,th),14,s.secondary,"/ 7")?;
+        when tall {
+            do UI.rounded(x,y+38,105,4,2,s.track)?;
+            do UI.rounded(x,y+38,(options[1]+1)*15,4,2,s.accent)?;
+        }
+    }
+    0;
+}
+chart(b:L.Box,s:W.Style)? noalloc = {
+    // Two slots per example so replacing a page never adopts its series.
+    when !isType("ChartLegend") {do Motion.chartKey(1+indexState[4]*2)?;}
+    isType("ChartPlotView")=> {
+        do UI.plotGrid(b,5,8,s.track)?;
+        plotCurve(b,P.line,0,options[1],s.accent,s.control)?;
+    }
+    isType("SparklinePlotView")=> {
+        do plotCurve(center(b,b.width,56),P.sparkline,0,options[1],s.accent,s.control)?;
+        num(113,L.Box(b.x,b.y+b.height-32,b.width,32),16,s.accent,plotData[options[1]])?;
+    }
+    g=graphBox(b);
+    current=options[1];
+    lineChart=isType("LineChart");
+    ink=seriesBlue(s);
+    other=seriesOrange(s);
+    when lineChart {do lineLegend(b,s,ink,other)?;}
+    when !lineChart {
+        do label(110,L.Box(b.x,b.y,44,24),14,s.secondary,"数据点")?;
+        do num(111,L.Box(b.x+48,b.y,28,24),16,s.text,current+1)?;
+        do label(112,L.Box(b.x+b.width-88,b.y,44,24),14,s.secondary,"数值")?;
+        do num(113,L.Box(b.x+b.width-44,b.y,44,24),17,ink,plotData[current])?;
+    }
+    when isType("PieChart") or isType("GaugeChart") {
+        size=min(b.width,b.height-30);
+        cell=center(L.Box(b.x,b.y+30,b.width,b.height-30),size,size);
+        when isType("PieChart") {do UI.ring(cell,plotData[0..7],colorData[0..7],44)?;}
+        when isType("GaugeChart") {
+            scratch[0] -> plotData[current];scratch[1] -> 100-plotData[current];
+            scratch[2] -> ink;scratch[3] -> s.track;
+            do UI.ring(cell,scratch[0..2],scratch[2..4],82)?;
+        }
+        do num(114,center(cell,66,32),21,s.text,plotData[current])?;
+    }
+    isType("PieChart") or isType("GaugeChart") => 0;
+    panel=L.Box(b.x,b.y+34,b.width,b.height-38);
+    isType("TreeMap") => UI.treeMap(panel,plotData[0..7],colorData[0..7])?;
+    isType("Heatmap") => {
+        each i<35 {scratch[i] -> (plotData[i%7]+i*13)%101;}
+        UI.heatmap(panel,scratch[0..35],7,100,s.base,ink)?;
+    }
+    isType("ChartLegend") => {
+        each i<7 {
+            cell=L.grid(panel,2,4,i,4)?;
+            do dot(cell.x+12,cell.y+cell.height/2,6,colorData[i])?;
+            do num(125+i,cell,15,s.text,plotData[i])?;
+        }
+        0;
+    }
+    spark=isType("Sparkline") or isType("SparklinePlotView");
+    spark => plotCurve(panel,P.sparkline,0,current,ink,s.control)?;
+    marginY=pick(lineChart,6,0);
+    gy=g.y+marginY;gh=g.height-2*marginY;
+    when !lineChart {do UI.plotGrid(g,4,6,s.track)?;}
+    when lineChart {
+        each i<5 {do rect(g.x+6,gy+gh*i/4,g.width-12,1,s.track)?;}
+        px=g.x+6+(g.width-12)*current/6;
+        each k<gh/9 {do rect(px,gy+9*k,1,5,s.secondary)?;}
+    }
+    each i<5 {do num(120+i,L.Box(b.x,gy+gh*i/4-10,30,20),12,s.secondary,100-25*i)?;}
+    each i<7 {
+        cx=g.x+6+(g.width-12)*i/6;
+        cy=gy+gh+18;
+        active=lineChart and current==i;
+        when active {do dot(cx,cy,11,s.accent)?;}
+        do num(130+i,L.Box(cx-11,cy-11,22,22),13,pick(active,s.onAccent,s.secondary),i+1)?;
+    }
+    isType("BarChart") => UI.series(g,P.bars,plotData[0..7],100,current,ink,other)?;
+    isType("ScatterPlot") => UI.series(g,P.scatter,plotData[0..14],100,current,ink,s.control)?;
+    isType("CandlestickChart") => {
+        each i<7 {
+            o=plotData[i];c=plotData[(i+1)%7];
+            scratch[i*4] -> o;scratch[i*4+1] -> max(o,c)+6;
+            scratch[i*4+2] -> min(o,c)*8/10;scratch[i*4+3] -> c;
+        }
+        UI.candles(g,scratch[0..28],110,ink,0xffcb564c)?;
+    }
+    isType("GanttChart") => {
+        each i<7 {scratch[i*2] -> i*8;scratch[i*2+1] -> i*8+plotData[i]/2+5;}
+        UI.gantt(g,scratch[0..14],110,ink,other)?;
+    }
+    do plotCurve(g,pick(lineChart,P.line,P.area),0,current,ink,s.control)?;
+    do plotCurve(g,P.line,7,pick(lineChart,current,9),other,s.control)?;
+    when isType("ChartTooltip") {
+        px=g.x+g.width*current/6;
+        py=g.y+g.height*(100-plotData[current])/100;
+        tip=U.popup(L.Box(px,py,1,6),g,72,32)?;
+        do pill(tip,10,s.accent)?;
+        do num(147,tip,16,s.onAccent,plotData[current])?;
+    }
+    0;
+}
+network(b:L.Box,s:W.Style)? noalloc = {
+    isType("GeographicHeatmap") or isType("GeographicHeatmapView") => {
+        each i<70 {scratch[i] -> (plotData[i%7]*13+options[2]+i*11)%101;}
+        UI.heatmap(b,scratch[0..70],10,100,0xffa8d9ce,0xffb24638)?;
+    }
+    isType("MiniMap") or isType("MiniMapSurface") or isType("MapScaleBar") => {
+        do UI.plotGrid(b,5,8,s.track)?;
+        do pill(L.Box(b.x,b.y+(b.height-48)*options[2]/100,b.width,48),5,s.track)?;
+        each j<17 {
+            do rect(b.x+4,b.y+4+j*(b.height-8)/17,20+(j*41)%min(b.width-30,128),3,s.border)?;
+        }
+        isType("MiniMapSurface")=>0;
+        do rect(b.x+b.width-80,b.y+b.height-7,70,2,s.text)?;
+        num(140,L.Box(b.x+b.width-80,b.y+b.height-34,70,22),14,s.text,options[2]*10)?;
+    }
+    isType("Viewport3D") => {
+        each i<8 {
+            scratch[3*i] -> 300+(i&1)*1400;
+            scratch[3*i+1] -> 300+((i>>1)&1)*1400;
+            scratch[3*i+2] -> 300+((i>>2)&1)*1400;
+            a=i*2;
+            scratch[24+a] -> i;scratch[25+a] -> (i&4)+((i%4)^pick(i%4==0 or i%4==3,1,2));
+        }
+        each i<4 {scratch[40+i*2] -> i;scratch[41+i*2] -> i+4;}
+        size=min(388,min(b.width,b.height));
+        UI.viewport3D(center(b,size,size),scratch[0..24],scratch[24..48],
+            options[2]*3,s.accent)?;
+    }
+    isType("SankeyDiagram") => {
+        scratch[0] -> 0;scratch[1] -> 0;scratch[2] -> 12+options[2];
+        scratch[3] -> 0;scratch[4] -> 1;scratch[5] -> 112-options[2];
+        scratch[6] -> 1;scratch[7] -> 1;scratch[8] -> 30+options[1]*10;
+        scratch[9] -> 1;scratch[10] -> 2;scratch[11] -> 76-options[1]*10;
+        scratch[12] -> s.accent;scratch[13] -> 0xff7288d5;scratch[14] -> s.accent;
+        scratch[15] -> 0xff7295de;scratch[16] -> 0xffd99b56;
+        UI.sankey(edit model[512..576],b,2,3,scratch[0..12],
+            scratch[12..17],s.secondary)?;
+    }
+    scratch[0] -> 0;scratch[1] -> 500;scratch[2] -> 500;scratch[3] -> 30;
+    scratch[4] -> 500;scratch[5] -> 970;scratch[6] -> 1000;scratch[7] -> options[2]*10;
+    scratch[8] -> 0;scratch[9] -> 1;scratch[10] -> 0;scratch[11] -> 2;
+    scratch[12] -> 1;scratch[13] -> 3;scratch[14] -> 2;scratch[15] -> 3;
+    isType("NetworkGraph")=>UI.network(b,scratch[0..8],scratch[8..16],12,options[1]%4)?;
+    do UI.graph(b,scratch[0..8],scratch[8..16],options[1]%4,
+        !isType("NetworkGraph"),s.accent,s.border)?;
+    0;
+}

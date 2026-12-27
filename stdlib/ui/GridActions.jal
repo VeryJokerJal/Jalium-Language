@@ -1,0 +1,43 @@
+module UI.GridActions {
+    use UI.GridState;
+    use UI.Layout;
+    // Cell content is a tab- or newline-delimited list of captions. Both
+    // hit testing and painting use these exact partitions after clipping.
+    menu=0x10000;
+    first=256;
+    record Part(start,end);
+    part(value:[u8],index) noalloc [start=0,i=0] = {
+        start>=value.size=>Part(value.size,value.size);
+        stop [at=start]={at==value.size or value[at]==9 or value[at]==10=>at;next at+1;};
+        i==index=>Part(start,stop);
+        next stop+1,i+1;
+    }
+    count(value:[u8]) noalloc = {
+        n:=0;
+        each i<value.size {when i==0 or value[i-1]==10 or value[i-1]==9 {n->n+1;}}
+        n;
+    }
+    shown(width,n) noalloc = {
+        n==0=>0;
+        n==1=>1;
+        width<82=>0;
+        GridState._min(GridState._min(n,3),(width-32)/50);
+    }
+    bounds(b:Layout.Box,n,index) noalloc = {
+        visible=shown(b.width,n);
+        right={n<=1 or visible==0=>b.width;b.width-32;};
+        index==visible and n>1=>{visible==0=>b;Layout.Box(b.x+right,b.y,32,b.height);}
+        index>=visible=>Layout.Box(0,0,0,0);
+        left=right*index/visible;
+        Layout.Box(b.x+left,b.y,right*(index+1)/visible-left,b.height);
+    }
+    hit(b:Layout.Box,n,x) noalloc = {
+        n==0 or x<b.x or x>=b.x+b.width=>GridState.none;
+        visible=shown(b.width,n);
+        each i<visible {
+            z=bounds(b,n,i);
+            x<z.x+z.width=>i;
+        }
+        menu+n;
+    }
+}

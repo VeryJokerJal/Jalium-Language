@@ -1,0 +1,296 @@
+module UI.GridColumns {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.RichText;
+    use Text;
+    use System;
+
+    resizeSingle=0;
+    resizeLinked=1;
+    freezeLocked=0;
+    freezeByPosition=1;
+    start=0;
+    center=1;
+    end=2;
+    top=0;
+    middle=1;
+    bottom=2;
+    record Appearance(horizontal,vertical,padding,font,foreground,background,border);
+    record Templates(display,editor,format,validate);
+    appearance(edit s:[u32],c,style:Appearance)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns] or style.horizontal>2 or style.vertical>2 or style.padding>128 or style.font<6 or style.font>128=>fail System.invalid;
+        p=GridState.col(c);
+        s[p+GridState.cAlignment]->style.horizontal|(style.vertical<<2);s[p+GridState.cPadding]->style.padding;
+        s[p+GridState.cFont]->style.font;s[p+GridState.cForeground]->style.foreground;s[p+GridState.cBackground]->style.background;s[p+GridState.cBorder]->style.border;
+        s[GridState.layoutDirty]->1;s[GridState.formatEpoch]->GridState._bump(s[GridState.formatEpoch]);
+        c;
+    }
+    templates(edit s:[u32],c,t:Templates)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns]=>fail System.invalid;
+        p=GridState.col(c);
+        s[p+GridState.cTemplateId]->t.display;s[p+GridState.cEditorId]->t.editor;
+        s[p+GridState.cFormatter]->t.format;s[p+GridState.cValidator]->t.validate;
+        s[GridState.formatEpoch]->GridState._bump(s[GridState.formatEpoch]);
+        c;
+    }
+    _extent(value:[u8],font,bold:bool)? noalloc = {
+        style={bold=>RichText.bold;0;};
+        result [at=0,width=0] = {
+            at>=value.size=>width;
+            run=RichText.measure(value[at..value.size],font,style,65535)?;
+            next at+run.end+1,GridState._max(width,run.width);
+        };
+        result;
+    }
+    measure(edit s:[u32],cells:[u8],c,first,count,reset:bool)? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns] or first>s[GridState.matched]=>fail System.invalid;
+        p=GridState.col(c);stride=s[GridState.stride];offset=c*stride;font=s[p+GridState.cFont];padding=s[p+GridState.cPadding]*2;
+        cells[offset]>=stride=>fail System.invalid;
+        head=_extent(cells[offset+1..offset+1+cells[offset]],font,true)?;
+        marks={(s[p+GridState.cFlags]&GridState.sortable)!=0=>18;0;};
+        menu={(s[p+GridState.cFlags]&GridState.filterable)!=0=>24;0;};
+        kind=s[p+GridState.cKind];
+        base={kind==GridState.check or kind==GridState.selection or kind==GridState.expander=>24;kind==GridState.toggle=>42;
+            kind==GridState.rating=>104;kind==GridState.actions=>96;kind==GridState.slider or kind==GridState.progress=>112;kind==GridState.image=>48;0;};
+        extra={kind==GridState.choice or kind==GridState.date or kind==GridState.time or kind==GridState.dateTime=>24;kind==GridState.button=>18;0;};
+        width:=base;
+        total=GridState._min(s[GridState.matched]-first,count);
+        a=GridState.result(s);
+        each i<total {
+            r=s[a+first+i];v=GridState.at(s,r,c);n=cells[v];
+            n>=stride=>fail System.invalid;
+            measured=_extent(cells[v+1..v+1+n],font,false)?;
+            needed=GridState._max(width,measured+extra);width->needed;
+        }
+        s[p+GridState.cHeaderWidth]->head+marks+menu+padding;
+        previous={reset=>0;s[p+GridState.cCellWidth];};
+        s[p+GridState.cCellWidth]->GridState._max(previous,width+padding);
+        s[GridState.layoutDirty]->1;
+        GridState._max(s[p+GridState.cHeaderWidth],s[p+GridState.cCellWidth]);
+    }
+    autoFit(edit s:[u32],cells:[u8],c)? noalloc = {
+        !GridState.dataFits(s,cells) or c!=GridState.none and c>=s[GridState.columns]=>fail System.invalid;
+        count:=0;rows=s[GridState.matched];
+        each i<s[GridState.columns] {
+            p=GridState.col(i);
+            when (i==c or c==GridState.none) and (s[p+GridState.cFlags]&(GridState.resizable|GridState.hidden))==GridState.resizable {
+                do GridState.post(edit s,GridEvents.columnWidthChanging,GridState.none,i,GridState.auto);
+                w=measure(edit s,cells,i,0,rows,true)?;
+                s[p+GridState.cSizing]->GridState.auto;
+                width=GridState._clamp(w,s[p+GridState.cMinimum],s[p+GridState.cMaximum]);
+                s[p+GridState.cActual]->width;
+                do GridState.post(edit s,GridEvents.columnWidthChanged,GridState.none,i,width);
+                count->count+1;
+            }
+        }
+        count;
+    }
+    _width(s:[u32],p,ratio:i64) noalloc = {
+        mode=s[p+GridState.cSizing];a=s[p+GridState.cHeaderWidth];b=s[p+GridState.cCellWidth];value=s[p+GridState.cDesired];
+        weight={mode==GridState.fill=>1;value;};
+        basis={mode==GridState.fixed=>value;mode==GridState.toHeader=>a;mode==GridState.toCells=>b;
+            mode==GridState.auto and a+b==0=>value;mode==GridState.auto=>GridState._max(a,b);
+            u32.cast(i64.cast(weight)*ratio/4194304);};
+        GridState._clamp(basis,s[p+GridState.cMinimum],s[p+GridState.cMaximum]);
+    }
+    _weight(s:[u32],p) noalloc={s[p+GridState.cSizing]==GridState.fill=>1;s[p+GridState.cDesired];}
+    // The last unit before the next flexible column grows. Equal
+    // thresholds are resolved in display order in the final pass.
+    _threshold(s:[u32],ratio:i64) noalloc = {
+        limit:=i64(16385)*4194304;
+        each i<s[GridState.shown] {
+            p=GridState.col(GridState.nextColumn(s,i));
+            when s[p+GridState.cSizing]>=GridState.star {
+                w=_width(s,p,ratio);
+                when w<s[p+GridState.cMaximum] {
+                    weight=_weight(s,p);
+                    edge=(i64.cast(w+1)*4194304-1)/i64.cast(weight);
+                    when edge<limit {limit->edge;}
+                }
+            }
+        }
+        limit;
+    }
+    // Start with the proportional solution, then recompute it excluding
+    // saturated columns. Keep a shrinking bracket for overlapping min/max
+    // constraints and for equal thresholds that straddle the last pixel.
+    _factor(s:[u32],target,weight)? noalloc = {
+        initial=i64.cast(target)*4194304/i64.cast(weight);
+        result [low=i64(0),high=i64(16385)*4194304,ratio=initial,pass=0] = {
+            total:=0;pinned:=0;active:=0;
+            each i<s[GridState.shown] {
+                p=GridState.col(GridState.nextColumn(s,i));
+                when s[p+GridState.cSizing]>=GridState.star {
+                    size=_weight(s,p);
+                    raw=u32.cast(i64.cast(size)*ratio/4194304);
+                    width=GridState._clamp(raw,s[p+GridState.cMinimum],s[p+GridState.cMaximum]);
+                    total->total+width;
+                    when raw==width {active->active+size;}
+                    when raw!=width {pinned->pinned+width;}
+                }
+            }
+            total==target=>ratio;
+            total+1==target=>_threshold(s,ratio);
+            a={total<target=>ratio;low;};
+            z={total>target=>ratio;high;};
+            a+1>=z=>a;
+            when pass<3 and active!=0 and pinned<target {
+                trial=i64.cast(target-pinned)*4194304/i64.cast(active);
+                trial>a and trial<z=>next a,z,trial,pass+1;
+            }
+            next a,z,(a+z)/2,pass+1;
+        };
+        result;
+    }
+    distribute(edit s:[u32],available)? noalloc = {
+        !GridState.ready(s) or available>0x7fffffff=>fail System.invalid;
+        fixed:=0;minimum:=0;maximum:=0;weights:=0;
+        each i<s[GridState.shown] {
+            p=GridState.col(GridState.nextColumn(s,i));
+            when s[p+GridState.cSizing]<GridState.star {
+                w=_width(s,p,i64(0));s[p+GridState.cActual]->w;fixed->fixed+w;
+            }
+            when s[p+GridState.cSizing]>=GridState.star {
+                minimum->minimum+s[p+GridState.cMinimum];maximum->maximum+s[p+GridState.cMaximum];
+                weight=_weight(s,p);weights->weights+weight;
+            }
+        }
+        target=GridState._clamp(available-GridState._min(fixed,available),minimum,maximum);
+        ratio={target==minimum=>i64(0);target==maximum=>i64(16384)*4194304;_factor(s,target,weights)?;};
+        used:=0;
+        when weights!=0 {
+            each i<s[GridState.shown] {
+                p=GridState.col(GridState.nextColumn(s,i));
+                when s[p+GridState.cSizing]>=GridState.star {
+                    w=_width(s,p,ratio);
+                    s[p+GridState.cActual]->w;used->used+w;
+                }
+            }
+        }
+        extra:=target-used;x:=0;
+        each i<s[GridState.shown] {
+            p=GridState.col(GridState.nextColumn(s,i));w=s[p+GridState.cActual];
+            increment=extra!=0 and s[p+GridState.cSizing]>=GridState.star and _width(s,p,ratio+1)>w;
+            width={increment=>w+1;w;};
+            when increment {extra->extra-1;}
+            s[p+GridState.cActual]->width;s[p+GridState.cLeft]->x;
+            x->x+width;
+        }
+        when x!=s[GridState.contentWidth] {s[GridState.layoutDirty]->1;}
+        s[GridState.contentWidth]->x;
+        x;
+    }
+    _fixed(edit s:[u32],c,width) noalloc = {
+        p=GridState.col(c);
+        s[p+GridState.cActual]->width;s[p+GridState.cDesired]->width;s[p+GridState.cSizing]->GridState.fixed;
+        s[GridState.layoutDirty]->1;
+        width;
+    }
+    // Shared by the divider guide, preflight requests and the actual commit.
+    sizeFor(s:[u32],c,requested,linked:bool)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns]=>fail System.invalid;
+        p=GridState.col(c);i=GridState.columnPosition(s,c);
+        i==GridState.none or (s[p+GridState.cFlags]&GridState.resizable)==0=>fail System.invalid;
+        w=GridState._clamp(requested,s[p+GridState.cMinimum],s[p+GridState.cMaximum]);
+        !linked=>w;
+        right=GridState.nextColumn(s,i+1);
+        right==GridState.none or (s[GridState.col(right)+GridState.cFlags]&GridState.resizable)==0=>w;
+        q=GridState.col(right);
+        sum=s[p+GridState.cActual]+s[q+GridState.cActual];
+        low=GridState._max(s[p+GridState.cMinimum],sum-GridState._min(sum,s[q+GridState.cMaximum]));
+        high=GridState._min(s[p+GridState.cMaximum],sum-GridState._min(sum,s[q+GridState.cMinimum]));
+        low>high=>fail System.invalid;
+        GridState._clamp(w,low,high);
+    }
+    resize(edit s:[u32],c,requested,linked:bool)? noalloc = {
+        w=sizeFor(s,c,requested,linked)?;
+        right=GridState.nextColumn(s,GridState.columnPosition(s,c)+1);
+        do GridState.post(edit s,GridEvents.columnWidthChanging,GridState.none,c,w);
+        when linked and right!=GridState.none and (s[GridState.col(right)+GridState.cFlags]&GridState.resizable)!=0 {
+            other=s[GridState.col(c)+GridState.cActual]+s[GridState.col(right)+GridState.cActual]-w;
+            do _fixed(edit s,right,other);
+            do _fixed(edit s,c,w);
+            do GridState.post(edit s,GridEvents.columnWidthChanged,GridState.none,c,w);
+            do GridState.post(edit s,GridEvents.columnWidthChanged,GridState.none,right,other);
+            true=>w;
+        }
+        do _fixed(edit s,c,w);
+        do GridState.post(edit s,GridEvents.columnWidthChanged,GridState.none,c,w);
+        w;
+    }
+    _rank(s:[u32],c) noalloc = {
+        each i<s[GridState.columns] {s[GridState.col(i)+GridState.cExtra]==c=>i;}
+        GridState.none;
+    }
+    mayMove(s:[u32],c,to) noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns] or to>=s[GridState.shown] or (s[GridState.col(c)+GridState.cFlags]&GridState.movable)==0=>false;
+        i=GridState.columnPosition(s,c);
+        i==GridState.none=>false;
+        s[GridState.freezePolicy]==freezeByPosition or GridState.partition(i,s[GridState.shown],s[GridState.frozenLeft],s[GridState.frozenRight])==GridState.partition(to,s[GridState.shown],s[GridState.frozenLeft],s[GridState.frozenRight]);
+    }
+    move(edit s:[u32],c,to)? noalloc = {
+        !mayMove(s,c,to)=>fail System.invalid;
+        a=_rank(s,c);b=_rank(s,GridState.nextColumn(s,to));
+        a==b=>false;
+        a==GridState.none or b==GridState.none=>fail System.invalid;
+        do GridState.post(edit s,GridEvents.columnReordering,GridState.none,c,to);
+        when a<b {each i in a..b {s[GridState.col(i)+GridState.cExtra]->s[GridState.col(i+1)+GridState.cExtra];}}
+        when a>b {each i<a-b {s[GridState.col(a-i)+GridState.cExtra]->s[GridState.col(a-i-1)+GridState.cExtra];}}
+        s[GridState.col(b)+GridState.cExtra]->c;
+        do GridState.reindex(edit s)?;
+        do GridState.post(edit s,GridEvents.columnReordered,GridState.none,c,to);
+        true;
+    }
+    show(edit s:[u32],c,visible:bool)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns]=>fail System.invalid;
+        p=GridState.col(c);
+        flags=s[p+GridState.cFlags];
+        visible==((flags&GridState.hidden)==0)=>false;
+        s[p+GridState.cFlags]->flags^GridState.hidden;
+        do GridState.reindex(edit s)?;
+        do GridState.post(edit s,GridEvents.layoutChanged,GridState.none,c,flags);
+        true;
+    }
+    layoutWords(s:[u32]) noalloc = 10+5*s[GridState.columns];
+    save(edit dst:[u32],s:[u32])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        n=layoutWords(s);dst.size<n=>fail System.exhausted;
+        dst[0]->0x47524c31;dst[1]->s[GridState.columns];dst[2]->s[GridState.frozenLeft];dst[3]->s[GridState.frozenRight];
+        dst[4]->s[GridState.frozenTop];dst[5]->s[GridState.frozenBottom];dst[6]->s[GridState.gutter];dst[7]->s[GridState.headerHeight];
+        dst[8]->s[GridState.rowHeight];dst[9]->s[GridState.freezePolicy];
+        each i<s[GridState.columns] {
+            c=s[GridState.col(i)+GridState.cExtra];p=GridState.col(c);a=10+5*i;
+            dst[a]->s[p+GridState.cStableId];dst[a+1]->s[p+GridState.cSizing];dst[a+2]->s[p+GridState.cDesired];
+            dst[a+3]->s[p+GridState.cFlags]&GridState.hidden;dst[a+4]->s[p+GridState.cAlignment];
+        }
+        n;
+    }
+    _byId(s:[u32],id) noalloc = {
+        each i<s[GridState.columns] {s[GridState.col(i)+GridState.cStableId]==id=>i;}
+        GridState.none;
+    }
+    restore(edit s:[u32],saved:[u32])? noalloc = {
+        !GridState.ready(s) or saved.size<layoutWords(s) or saved[0]!=0x47524c31 or saved[1]!=s[GridState.columns]=>fail System.invalid;
+        n=s[GridState.columns];rows=s[GridState.capacity];
+        saved[2]>n or saved[3]>n-saved[2] or saved[4]>rows or saved[5]>rows-saved[4] or saved[6]>4096 or saved[7]>4096
+            or saved[8]<s[GridState.minHeight] or saved[8]>s[GridState.maxHeight] or saved[9]>1=>fail System.invalid;
+        each i<n {
+            a=10+5*i;id=saved[a];mode=saved[a+1];v=saved[a+2];
+            id==0 or _byId(s,id)==GridState.none or mode>GridState.fill or v>16384 or mode==GridState.star and v==0 or saved[a+3]!=0 and saved[a+3]!=GridState.hidden
+                or (saved[a+4]&3)>2 or (saved[a+4]>>2)>2=>fail System.invalid;
+            each j<i {saved[10+5*j]==id=>fail System.invalid;}
+        }
+        s[GridState.frozenLeft]->saved[2];s[GridState.frozenRight]->saved[3];s[GridState.frozenTop]->saved[4];s[GridState.frozenBottom]->saved[5];
+        s[GridState.gutter]->saved[6];s[GridState.headerHeight]->saved[7];s[GridState.rowHeight]->saved[8];s[GridState.freezePolicy]->saved[9];
+        each i<n {
+            a=10+5*i;c=_byId(s,saved[a]);p=GridState.col(c);
+            s[GridState.col(i)+GridState.cExtra]->c;
+            s[p+GridState.cSizing]->saved[a+1];s[p+GridState.cDesired]->saved[a+2];
+            s[p+GridState.cFlags]->(s[p+GridState.cFlags]&(GridState.none-GridState.hidden))|saved[a+3];
+            s[p+GridState.cAlignment]->saved[a+4];
+        }
+        do GridState.reindex(edit s)?;
+        do GridState.post(edit s,GridEvents.layoutChanged,GridState.none,GridState.none,n);
+        n;
+    }
+}

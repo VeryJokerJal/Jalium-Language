@@ -1,0 +1,180 @@
+use Std.UI.View as UI;
+use Std.UI.Window as E;
+use Std.UI.ChartView as G;
+use Std.UI.Charts;
+use Std.UI.Motion as M;
+use Std.UI.Plots as P;
+use Std.UI.Animation as T;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Choices as Q;
+use Std.Convert;
+buffer actual[228]:u32;
+buffer plan[228]:u32;
+buffer ids[7]:u32;
+buffer costs[7]:i64;
+buffer line[7]:i64;
+buffer stats[7]:u32;
+buffer selected[7]:u32;
+buffer rows[48]:u32;
+buffer labels[18]:u32;
+buffer ink[2]:u32;
+buffer scratch[12]:u32;
+buffer state[12]:u32;
+buffer digits[80];
+min(a,b) noalloc = {a<b=>a;b;}
+max(a,b) noalloc = {a>b=>a;b;}
+init()? noalloc = {
+    state[0]->6;state[1]->3;
+    each i<7 {ids[i]->i+1;}
+    costs[0]->12;costs[1]->28;costs[2]-> -14;costs[3]->45;costs[4]->23;costs[5]-> -8;costs[6]->18;
+    each i<7 {line[i]->15;}
+    do G.reset(edit actual)?;
+    G.reset(edit plan)?;
+}
+swap(i,j) noalloc = {
+    key=ids[i];ids[i]->ids[j];ids[j]->key;
+    value=costs[i];costs[i]->costs[j];costs[j]->value;
+    0;
+}
+sort(count) noalloc = {
+    each i<count {
+        each j in i+1..count {
+            when state[3]!=0 and costs[j]>costs[i] or state[3]==0 and ids[j]<ids[i] {do swap(i,j);}
+        }
+    }
+    0;
+}
+seriesInput(e:E.Event)? noalloc = {
+    when e.kind==E.focusIn {state[2]->e.x;}
+    when e.kind==E.focusOut and state[2]==e.x {state[2]->0;}
+    n=state[0];
+    changed=UI.toggleSeries(10,2,state[1],e)?;
+    state[1]->changed;
+    when UI.clicked(e,2) {state[3]->state[3]^1;do sort(n);}
+    when UI.clicked(e,3) and n<7 {
+        state[0]->n+1;
+        do sort(n+1);
+    }
+    when UI.clicked(e,4) and n>0 {state[0]->n-1;}
+    when UI.clicked(e,5) {do G.resetView(edit actual)?;}
+    when UI.clicked(e,6) {state[4]->state[4]^1;}
+    when UI.clicked(e,7) or UI.clicked(e,8) {
+        marks=G.selection(actual,edit selected)?;
+        each i<n {
+            marked:=marks==0;
+            each j<marks {when ids[i]==selected[j] {marked->true;}}
+            when marked {
+                amount={e.x==7=>i64(10);i64(-10);};
+                val=costs[i]+amount;
+                v={val>120=>i64(120);val< -120=>i64(-120);val;};
+                costs[i]->v;
+            }
+        }
+        when state[3]!=0 {do sort(n);}
+    }
+    do UI.chartInput(edit actual,ids[0..state[0]],40,state[2],true,e)?;
+    do G.linkCamera(edit plan,actual)?;
+    count=state[0];
+    low:=i64(-20);high:=i64(60);
+    each i<count {
+        when costs[i]<low {low->(costs[i]-19)/20*20;}
+        when costs[i]>high {high->(costs[i]+19)/20*20;}
+    }
+    do G.sync(edit actual,ids[0..count],costs[0..count],low,high,(changed&1)!=0,G.Timing(400,0,25,T.outCubic),M.elapsed())?;
+    do G.sync(edit plan,ids[0..count],line[0..count],low,high,(changed&2)!=0,G.Timing(400,95,25,T.outCubic),M.elapsed())?;
+    0;
+}
+label(id,b:L.Box,color,title:[u8])? noalloc = UI.label(id,A.label,b,14,color,title)?;
+graph(box:L.Box,s:W.Style)? noalloc = {
+    n=state[0];
+    names="周一\n周二\n周三\n周四\n周五\n周六\n周日";
+    kinds="实际结余\n每日目标";
+    do Q.filter(edit labels,kinds,"")?;
+    do Q.filter(edit rows,names,"")?;
+    ink[0]->s.accent;ink[1]->0xffcd7a3c;
+    bar=L.Box(box.x,box.y,min(252,box.width),30);
+    do UI.legend(10,bar,kinds,labels,ink,state[1])?;
+    over=UI.hotLegend(10,2)?;
+    plot=L.Box(box.x,box.y+42,box.width,box.height-42);
+    steps={plot.height>=200=>4;2;};
+    g=UI.chartAxes(edit digits,20,plot,actual,steps)?;
+    kind={state[4]==0=>P.bars;P.area;};
+    do UI.chartSeries(edit actual,ids[0..n],g,kind,ink[0],0xff348ac2,over==11)?;
+    do UI.chartSeries(edit plan,ids[0..n],g,P.line,ink[1],ink[1],over==10)?;
+    do UI.chartCategories(30,g,actual,ids[0..n],names,rows)?;
+    when n==0 or state[1]==0 {
+        do UI.labelIn(42,0,A.status,A.centered,g,15,s.text,"暂无可见数据")?;
+    }
+    do UI.chartCursor(40,g,"收支图，点击选择，拖动平移，滚轮缩放，Home 复位")?;
+    when (state[1]&1)!=0 {do UI.chartTip(edit digits,edit actual,41,g)?;}
+    when state[1]==2 {do UI.chartTip(edit digits,edit plan,41,g)?;}
+    0;
+}
+summary(b:L.Box,s:W.Style)? noalloc = {
+    n=state[0];
+    total:=0;
+    each i<7 {
+        v={i>=n or costs[i]<=0=>0;u32.cast(costs[i]);};
+        stats[i]->v;
+        when i<n and costs[i]>=15 {total->total+1;}
+    }
+    h=(b.height-42)/2;
+    do label(70,L.Box(b.x,b.y,b.width,24),s.text,"目标达成率")?;
+    do UI.gauge(edit scratch,edit digits,71,L.Box(b.x,b.y+24,b.width,h-10),total,max(n,1),"目标达成率")?;
+    do label(73,L.Box(b.x,b.y+h+16,b.width,24),s.text,"每日正结余")?;
+    UI.radar(L.Box(b.x,b.y+h+48,b.width,h-6),stats,120,4,0xffffffff,s.accent,s.border)?;
+}
+paint(e:E.Event)? noalloc = {
+    when e.state==0 {do init()?;}
+    when e.width<280 or e.height<306 {do UI.begin(e)?;true=>UI.present()?;}
+    do seriesInput(e)?;
+    s=UI.begin(e)?;
+    w=min(990,e.width-24);x=(e.width-w)/2;
+    top={e.height>=602=>38;8;};
+    h=min(510,e.height-top-68);
+    wide=w>=712 and h>=330;
+    mainWidth={wide=>w-224;w;};
+    tiny=h<306;
+    do UI.label(1,A.group,L.Box(0,0,e.width,e.height),14,s.text,"收支试算")?;
+    do UI.labelIn(9,0,A.heading,A.bold,L.Box(x,top,w-118,36),23,s.text,"收支试算")?;
+    do UI.button(5,L.Box(x+w-106,top,106,36),"恢复视图")?;
+    outer=L.Box(x,top+48,mainWidth,h);
+    do UI.panel(outer,14,s.border,s.control)?;
+    b=L.inset(outer,12)?;
+    when wide {
+        side=L.Box(x+w-206,outer.y,206,h);
+        do UI.panel(side,14,s.border,s.control)?;
+        do summary(L.inset(side,16)?,s)?;
+    }
+    compact=b.width<460;
+    split=compact and !tiny;
+    height={tiny=>38;split=>98;64;};
+    do graph(L.Box(b.x,b.y,b.width,b.height-height),s)?;
+    bottom=b.y+b.height;
+    y=bottom-height+4;
+    cols={split=>3;tiny and compact=>3;6;};
+    buttons=L.Box(b.x,y,b.width,32);
+    do UI.toggleButton(2,UI.row(buttons,cols,0)?,state[3]!=0,"排序")?;
+    do UI.button(3,UI.row(buttons,cols,1)?,"加一天")?;
+    do UI.button(4,UI.row(buttons,cols,2)?,"减一天")?;
+    when cols==6 or split {
+        lineY={split=>y+38;y;};
+        start={split=>0;3;};
+        right=L.Box(b.x,lineY,b.width,32);
+        do UI.toggleButton(6,UI.row(right,cols,start)?,state[4]!=0,"面积图")?;
+        do UI.button(7,UI.row(right,cols,start+1)?,"＋10 元")?;
+        do UI.button(8,UI.row(right,cols,start+2)?,"－10 元")?;
+    }
+    when !tiny and !compact {do label(50,L.Box(b.x,bottom-21,b.width,22),s.secondary,"点击可多选，拖动平移，滚轮缩放。未选中时调整全部日期。")?;}
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do E.allowCompact();
+    do paint(e)?;
+    next 1;
+}

@@ -1,0 +1,91 @@
+// All scroll offsets, extents and viewport sizes are in DIPs. Only the
+// virtualized rows convert the offset to an item index.
+directoryTrack=23;
+listRail=260;
+lastStart(total,visible) noalloc = max(total,visible)-visible;
+wheelOffset(offset,limit,delta) noalloc = {
+    back=delta>=0x80000000;
+    SV.shift(offset,limit,pick(back,0-%delta,delta),back);
+}
+contentStep=16;
+contentOffset(slot,e:Window.Event,offset,limit)? noalloc = {
+    at=scrollSlot(slot)+1;
+    SV.contentMotion(edit indexState[at..at+12],e,offset,limit)?;
+}
+contentClock(slot)? noalloc = {
+    at=scrollSlot(slot)+1;
+    UI.scrollClock(indexState[at..at+12])?;
+}
+trackPixels(slot,id,e:Window.Event,extent,height,offset,wheel:bool,focus)? noalloc = {
+    at=scrollSlot(slot);
+    limit=lastStart(extent,height);
+    p=min(offset,limit);
+    when height==0 or extent<=height {
+        do resetScroll(slot);
+        true=>p;
+    }
+    e.kind==Window.scroll and !wheel=>p;
+    e.kind==Window.scroll or e.kind==Window.tick and indexState[at+1]!=0=>
+        contentOffset(slot,e,p,limit)?;
+    // The thumb follows the pointer immediately. Never let a pending
+    // wheel target pull it back after a drag or keyboard navigation.
+    when e.kind==Window.pointerDown or e.kind==Window.cancelled or e.kind==Window.resized
+        or e.kind==Window.suspended or e.kind==Window.keyDown or e.kind==Window.action or e.kind==Window.changed {
+        indexState[at+1] -> 0;
+    }
+    // Hiding the scrollbar does not disable the content viewport.
+    when UI.find(id)?==0 {indexState[at] -> 0;true=>p;}
+    UI.trackInput(edit indexState[at..at+1],id,e,extent,height,p,contentStep,true,focus)?;
+}
+// Resize around the item at the top of the viewport, including the
+// intra-row inset. A user at the end should keep seeing the final item.
+reflowView(count,columns,stride,gap,height,offset,oldColumns,oldStride,oldHeight)? noalloc = {
+    when offset!=0 and oldHeight!=0 and oldColumns!=0 and oldStride>gap and
+        (oldHeight!=height or oldColumns!=columns or oldStride!=stride) {
+        old=SV.view(count,oldColumns,oldStride-gap,gap,oldHeight,offset)?;
+        anchorItem=old.offset/oldStride*oldColumns;
+        at=anchorItem/columns*stride+min(old.offset%oldStride,stride-1);
+        end=old.extent>oldHeight and old.offset==old.extent-oldHeight;
+        true=>SV.view(count,columns,stride-gap,gap,height,pick(end,0xffffffff,at))?;
+    }
+    SV.view(count,columns,stride-gap,gap,height,offset)?;
+}
+directoryStride(h) noalloc = max(40,(h+18)/19);
+// IDs 30..49 include both partially visible rows on a tall window.
+directoryView(count,height,offset)? noalloc = {
+    stride=directoryStride(height);
+    SV.view(count,1,stride-3,3,max(1,height),offset)?;
+}
+directoryHeight(h,heading:bool) noalloc = h-pick(heading,87,51);
+rowBox(view:SV.View,area:L.Box,i,hGap,vGap)? noalloc = {
+    col=L.row(area,view.columns,i%view.columns,hGap)?;
+    L.Box(col.x,area.y+i/view.columns*view.stride-view.offset,col.width,view.stride-vGap);
+}
+wholeRow(b:L.Box,area:L.Box) noalloc = b.y>=area.y and b.y+b.height<=area.y+area.height;
+
+// Keep the last painted viewport with its rail for input on the next frame.
+listArea(b:L.Box,view:SV.View,parent)? noalloc = {
+    model[67] -> view.extent;
+    model[68] -> b.height;
+    model[69] -> view.columns;model[70] -> view.stride;
+    options[11] -> view.offset;
+    options[23] -> view.first;
+    view.extent<=b.height=>b;
+    track=L.Box(b.x+b.width-16,b.y,16,b.height);
+    do contentClock(3)?;
+    do UI.scrollTrackAreaIn(listRail,parent,0,track,b,view.extent,b.height,view.offset,true,"列表滚动条",parent)?;
+    L.Box(b.x,b.y,b.width-21,b.height);
+}
+listInput(e:Window.Event)? noalloc = {
+    options[11] -> trackPixels(3,listRail,e,model[67],model[68],options[11],true,indexState[7])?;
+    0;
+}
+listCell(id,role,flags,cell:L.Box,area:L.Box,s:W.Style,selected:bool,title:[u8])? noalloc = {
+    when selected {
+        do UI.clip(area.x,area.y,area.width,area.height)?;
+        do pill(cell,7,s.accent)?;
+        do UI.restore()?;
+    }
+    UI.clippedRowIn(id,catalogueParent(),role,flags|A.centered|pick(selected,A.selected,0),cell,
+        area,14,pick(selected,s.onAccent,s.text),title,"")?;
+}

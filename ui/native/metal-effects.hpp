@@ -21,7 +21,7 @@ struct MetalEffects {
             }
             timer.ready("Metal");
         }
-        if(plan.jobs.empty())return pixels!=nil;
+        if(!plan.pending)return pixels!=nil;
         NSUInteger length=plan.args.size()*4;
         if(!args||args.length<length)args=[device newBufferWithLength:length options:MTLResourceStorageModeShared];
         if(!pixels||pixels.length<plan.storageBytes()||pixels.length>plan.storageBytes()*2ull)
@@ -29,22 +29,22 @@ struct MetalEffects {
                     options:readback?MTLResourceStorageModeShared:MTLResourceStorageModePrivate];
         if(!pixels||!args)return false;
         memcpy(args.contents,plan.args.data(),length);
-        for(auto offset:plan.jobs){
+        return plan.encode([&](ui::U offset,ui::U nx,ui::U ny){
             auto encoder=[cmd computeCommandEncoder];
             if(!encoder)return false;
             [encoder setComputePipelineState:kernel];
             [encoder setBuffer:args offset:0 atIndex:0];
             [encoder setBuffer:pixels offset:0 atIndex:1];
             [encoder setBytes:&offset length:4 atIndex:2];
-            [encoder dispatchThreadgroups:MTLSizeMake((plan.args[offset+2]+7)/8,(plan.args[offset+3]+7)/8,1)
+            [encoder dispatchThreadgroups:MTLSizeMake(nx,ny,1)
                  threadsPerThreadgroup:MTLSizeMake(8,8,1)];
             [encoder endEncoding];
-        }
-        return true;
+            return true;
+        });
     }
     bool draw(ui::Scene& scene,id<MTLCommandBuffer> cmd,NSString* folder,id<MTLTexture> target){
         auto& plan=scene.plan;
-        if(!plan.build(*scene.recording,scene.atlas.data(),true)||!encode(cmd,folder,plan,false))return false;
+        if(!encode(cmd,folder,plan,false))return false;
         auto blit=[cmd blitCommandEncoder];
         if(!blit)return false;
         [blit copyFromBuffer:pixels sourceOffset:plan.resultOffset() sourceBytesPerRow:plan.pitch*4

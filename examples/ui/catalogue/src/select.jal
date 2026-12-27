@@ -1,0 +1,200 @@
+reviewTeams="交互设计\n图形渲染\n移动研发\n工具开发\n质量验证\n文档与本地化\n运营设计\n设计系统\n视觉设计";
+teamView(b:L.Box)? noalloc = SV.view(Items.count(plotData)?,1,38,2,b.height-46,options[11])?;
+listUpdate(e:Window.Event,b:L.Box)? noalloc = {
+    model[422] -> 0;
+    when e.kind==Window.changed and e.x==270 {
+        do Items.filter(edit plotData,reviewTeams,value[0..indexState[10]])?;
+        model[420] -> 0;
+        options[11] -> 0;
+    }
+    when e.kind==Window.action and e.x==271 {model[423] -> model[423]^1;}
+    // Selection and range extension still use the framework's item cursor.
+    // The viewport owns wheel and thumb input independently of selection.
+    e.kind!=Window.keyDown and e.kind!=Window.action=>0;
+    view=teamView(b)?;
+    view.end==view.first=>0;
+    active=min(Items.count(plotData)?-1,model[420]);
+    c=Items.Cursor(view.first,active,model[421],1,0,0);
+    ctrl=model[423]==1;
+    nextView=UI.updateMany(edit model[400..409],plotData,276,view.end-view.first,c,
+        e,indexState[7],ctrl)?;
+    model[420] -> nextView.active;
+    model[421] -> nextView.selected;
+    when nextView.focus!=0 {
+        options[11] -> SV.reveal(view,nextView.active,b.height-46,2)?;
+        shown=teamView(b)?;
+        model[422] -> 278+nextView.active-shown.first;
+    }
+    0;
+}
+multiList(b:L.Box,s:W.Style)? noalloc = {
+    view=teamView(b)?;
+    right=b.x+b.width;
+    mode=max(72,min(96,b.width/3));
+    do field(270,L.Box(b.x,b.y,b.width-mode-68,32),s,"筛选团队")?;
+    when indexState[10]==0 and indexState[7]!=270 {do UI.hintIn(273,catalogueParent(),270,"筛选…")?;}
+    do UI.toggleButtonIn(271,catalogueParent(),0,L.Box(right-mode,b.y,mode,32),
+        model[423]!=0,"Ctrl 多选")?;
+    n=Memory.copy(edit digits,"已选 ")?;
+    m=Convert.formatInto(edit digits[n..64],Items.selectedCount(model[400..409]))?;
+    do caption(272,L.Box(right-mode-68,b.y,68,32),14,s.secondary,digits[0..n+m])?;
+    body=L.Box(b.x,b.y+38,b.width,b.height-38);
+    do UI.panel(body,10,s.border,s.control)?;
+    do UI.addIn(277,catalogueParent(),A.group,A.listBox|A.multiple,body)?;
+    do UI.emit(277,14,s.text,"团队","")?;
+    inner=UI.setBoxModel(277,L.uniform(0),L.uniform(1),L.uniform(3))?;
+    area=listArea(inner,view,277)?;
+    view.end==view.first=>UI.labelIn(278,277,A.status,A.centered,area,14,s.secondary,"没有匹配的团队")?;
+    each i<view.end-view.first {
+        pos=view.first+i;
+        team=Items.item(plotData,pos,reviewTeams.size)?;
+        row=rowBox(view,area,pos,0,2)?;
+        on=model[400+team.index]!=0;
+        flags=A.padded|pick(on,A.selected|A.bold,0)|pick(278+i==model[422],A.focus,0)|pick(model[420]==pos,A.activeOption,0);
+        when on {
+            do UI.clip(area.x,area.y,area.width,area.height)?;
+            do pill(row,7,s.track)?;
+            do pill(L.Box(row.x+3,row.y+9,3,20),1,s.accent)?;
+            do UI.restore()?;
+        }
+        do UI.clippedRowIn(278+i,277,A.item,flags,row,area,14,pick(on,s.accent,s.text),
+            reviewTeams[team.first..team.end],"")?;
+    }
+    0;
+}
+treeChoice() noalloc = isType("TreeSelector") or isType("TreeSelectorItem") or isType("TreeSelectorSelectionItem");
+listGroup() noalloc = isType("List") or isType("ListItem") or isType("GroupedList") or isType("ListBoxItem");
+grouped() noalloc = isType("GroupedList");
+selectionAction(id)? noalloc = {
+    when id==200 {model[0] -> model[0]^1;}
+    when id==201 {model[1] -> model[1]^1;}
+    when id==202 {model[2] -> 0;}
+    when id==203 and model[12]<12 {model[0] -> 0;model[12] -> model[12]+1;options[11] -> model[12]*38;}
+    when id==204 and model[12]>0 {model[0] -> 0;model[12] -> model[12]-1;model[2] -> model[2]&((1<<model[12])-1);}
+    when id>=210 and id<222 {
+        bit=1<<(id-210);
+        when isType("ListBoxItem") or isType("ComboBoxItem") {model[2] -> 0;}
+        model[2] -> model[2]^bit;
+    }
+    0;
+}
+selector(b:L.Box,s:W.Style)? noalloc = {
+    h=min(42,b.height/5);
+    header=L.Box(b.x,b.y,b.width-62,h);
+    do UI.treeItemIn(200,catalogueParent(),header,0,false,model[0]==0,"选择模块")?;
+    do button(202,L.Box(b.x+b.width-58,b.y,58,h),s,false,"清空")?;
+    when model[0]==0 {
+        each i<3 {
+            cell=L.Box(b.x+12,b.y+(i+1)*h,b.width-12,h);
+            active=(model[2]&(1<<i))!=0;
+            when i==0 {do item(210,cell,s,active,"Std.UI")?;}
+            when i==1 {do item(211,cell,s,active,"Std.Text")?;}
+            when i==2 {do item(212,cell,s,active,"Std.Math")?;}
+        }
+    }
+    strip=L.Box(b.x,b.y+b.height-h,b.width,h);
+    when (model[2]&1)!=0 {do button(215,L.row(strip,3,0,3)?,s,false,"UI ×")?;}
+    when (model[2]&2)!=0 {do button(216,L.row(strip,3,1,3)?,s,false,"Text ×")?;}
+    when (model[2]&4)!=0 {do button(217,L.row(strip,3,2,3)?,s,false,"Math ×")?;}
+    0;
+}
+itemList(b:L.Box,s:W.Style)? noalloc = {
+    n=model[12];
+    line=L.Box(b.x,b.y,b.width,36);
+    when grouped() {do UI.treeItemIn(200,catalogueParent(),L.Box(b.x,b.y,b.width-104,36),0,false,
+        model[0]==0,"阅读清单")?;}
+    when !grouped() {do num(2200,L.Box(b.x,b.y,64,36),18,s.text,n)?;}
+    do UI.buttonIn(204,catalogueParent(),pick(n==0,A.disabled,0),
+        L.Box(b.x+b.width-92,b.y,42,36),false,"−","删除末项")?;
+    do UI.buttonIn(203,catalogueParent(),pick(n>=12,A.disabled,0),
+        L.Box(b.x+b.width-44,b.y,44,36),false,"+","添加项目")?;
+    model[67] -> 0;
+    grouped() and model[0]!=0=>0;
+    body=L.Box(b.x,b.y+42,b.width,b.height-42);
+    n==0=>caption(241,body,15,s.secondary,"清单为空")?;
+    view=SV.view(n,1,36,2,body.height,options[11])?;
+    area=listArea(body,view,catalogueParent())?;
+    each i<view.end-view.first {
+        pos=view.first+i;
+        row=rowBox(view,area,pos,0,2)?;
+        active=(model[2]&(1<<pos))!=0;
+        when isType("List") or isType("ListItem") {
+            m=Convert.formatInto(edit digits,pos+1)?;
+            do UI.clippedLabelIn(2250+i,catalogueParent(),A.centered,L.Box(row.x,row.y,22,row.height),
+                area,0,0,13,s.secondary,digits[0..m])?;
+        }
+        when grouped() {
+            fragment=SV.cell(view,area,pos,0,2)?;
+            do rect(fragment.x+5,fragment.y,2,fragment.height,s.track)?;
+        }
+        cell=L.Box(row.x+24,row.y,row.width-24,row.height);
+        digits[0] -> 'A'+pos;
+        len={pos==0=>Memory.copy(edit digits,"山海之间")?;pos==1=>Memory.copy(edit digits,"潮汐")?;
+            pos==2=>Memory.copy(edit digits,"归航")?;1;};
+        do listCell(210+pos,A.button,A.selectable|pick(active,A.bold,0),cell,area,s,active,digits[0..len])?;
+    }
+    0;
+}
+galleryMenu() noalloc = isType("RibbonGallery") or isType("RibbonGalleryCategory") or isType("RibbonGalleryItem");
+flyout() noalloc = isType("ContextMenu") or isType("Popup") or isType("MenuFlyoutSubItem") or isType("RibbonApplicationMenu") or isType("RibbonApplicationMenuItem") or isType("RibbonMenuButton") or isType("RibbonMenuItem") or isType("MenuFlyoutItem") or isType("MenuItem");
+applicationMenu() noalloc = isType("RibbonApplicationMenu") or isType("RibbonApplicationMenuItem");
+flyAction(id)? noalloc = {
+    when id==200 {options[12] -> options[12]^1;model[1] -> 0;}
+    when id==210 or id==211 {model[0] -> id-210;}
+    when id>=220 and id<=225 {model[2] -> model[0]*6+id-220;}
+    when id==231 {model[1] -> model[1]^1;}
+    when id==230 or id==232 or id==233 or id==234 {model[3] -> id;options[12] -> 0;}
+    0;
+}
+// Opaque, independently chosen swatches keep the number legible on both sets.
+ribbonSwatch(i) noalloc = {
+    i==0=>0xffa1d3bf;i==1=>0xffb3e9ce;i==2=>0xffffd897;
+    i==3=>0xffc4cbf0;i==4=>0xffffbaac;i==5=>0xffa7d8e9;
+    i==6=>0xff154934;i==7=>0xff236153;i==8=>0xff775219;
+    i==9=>0xff394c8d;i==10=>0xff8c3839;0xff35556a;
+}
+galleryView(b:L.Box,s:W.Style)? noalloc = {
+    bar=L.Box(b.x,b.y,b.width,34);
+    do UI.tabsIn(210,catalogueParent(),bar,"浅色\n深色",model[0])?;
+    tiles=L.Box(b.x,b.y+42,b.width,b.height-84);
+    each i<6 {
+        box=L.grid(tiles,3,2,i,5)?;
+        tint=ribbonSwatch(model[0]*6+i);
+        do pill(box,6,tint)?;
+        n=Convert.formatInto(edit digits,i+1)?;
+        on=model[2]==model[0]*6+i;
+        when on {do pill(center(box,24,24),12,s.control)?;}
+        do node(220+i,A.button,A.centered|A.selectable|pick(on,A.selected,0),box,13,pick(on,s.text,pick(model[0]==0,0xff061826,0xffffffff)),digits[0..n],"色样")?;
+    }
+    active=ribbonSwatch(model[2]);
+    pill(L.Box(b.x,b.y+b.height-34,b.width,34),7,active)?;
+}
+popupView(b:L.Box,s:W.Style)? noalloc = {
+    anchor=L.Box(b.x,b.y,b.width,34);
+    open=options[12]!=0;
+    when isType("Popup") {do pill(center(b,116,70),8,s.track)?;}
+    when applicationMenu() {do button(200,anchor,s,open,"文件")?;}
+    when !applicationMenu() and isType("ContextMenu") {do button(200,anchor,s,open,"打开上下文菜单")?;}
+    when !applicationMenu() and !isType("ContextMenu") {do button(200,anchor,s,open,"展开操作")?;}
+    !open => {
+        c=center(b,b.width,34);
+        model[3]==230=>caption(260,c,15,s.accent,"已新建")?;
+        model[3]==232=>caption(260,c,15,s.accent,"已关闭")?;
+        model[3]==233=>caption(260,c,15,s.accent,"已选择文本格式")?;
+        model[3]==234=>caption(260,c,15,s.accent,"已选择表格格式")?;
+        0;
+    }
+    above=L.Box(anchor.x,anchor.y,anchor.width,anchor.height+4);
+    box=U.popup(above,b,min(b.width,288),min(b.height-38,136))?;
+    do pill(box,8,s.base)?;
+    nested=model[1]==1;
+    width=pick(nested,box.width/2-3,box.width);
+    area=L.Box(box.x,box.y,width,box.height);
+    do UI.menuListIn(230,catalogueParent(),area,"新建\n导出 ›\n关闭")?;
+    when nested {
+        sub=L.Box(box.x+width+6,box.y,width,box.height);
+        do pill(sub,7,s.track)?;
+        do UI.menuListIn(233,catalogueParent(),sub,"文本\n表格")?;
+    }
+    0;
+}

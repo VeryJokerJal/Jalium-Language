@@ -1,0 +1,144 @@
+module UI.ColorPicker {
+    use UI.Window;
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use UI.Input;
+    use UI.Drawing;
+    use UI.Editing;
+    use UI.Graphics;
+    use Convert;
+    use System;
+
+    // Hue in degrees, saturation and value in thousandths, opacity in bytes.
+    record Color(hue,saturation,value,alpha);
+    _min(a,b) noalloc = {a<b=>a;b;}
+    _max(a,b) noalloc = {a>b=>a;b;}
+    argb(c:Color)? noalloc = {
+        c.hue>=360 or c.alpha>255 => fail System.invalid;
+        rgb=Graphics.hsv(c.hue,c.saturation,c.value)?;
+        (rgb&0xffffff)|(c.alpha<<24);
+    }
+    fromArgb(rgba)? noalloc = {
+        r=(rgba>>16)&255;g=(rgba>>8)&255;b=rgba&255;
+        high=_max(_max(r,g),b);low=_min(_min(r,g),b);
+        delta=high-low;
+        h={delta==0=>0;
+            high==r=>(360+60*(g+delta-b)/delta-60)%360;
+            high==g=>60+60*(b+delta-r)/delta;
+            180+60*(r+delta-g)/delta;};
+        sat={high==0=>0;(delta*1000+high/2)/high;};
+        Color(h,sat,(high*1000+127)/255,rgba>>24);
+    }
+    _digit(c)? noalloc = {
+        c>=48 and c<=57 => c-48;
+        f=c|32;
+        f>=97 and f<=102 => f-87;
+        fail System.invalid;
+    }
+    // CSS #RGB, #RGBA, #RRGGBB, #RRGGBBAA. Drawing uses ARGB.
+    parseHex(text:[u8])? noalloc = {
+        n=text.size;
+        n!=4 and n!=5 and n!=7 and n!=9 or text[0]!=35 => fail System.invalid;
+        short=n<7;
+        count={short=>n-1;(n-1)/2;};
+        value:=0;
+        each i<count {
+            byte={short=>_digit(text[1+i])?*17;_digit(text[1+i*2])?*16+_digit(text[2+i*2])?;};
+            value -> (value<<8)|byte;
+        }
+        count==3 => value|0xff000000;
+        (value>>8)|(value<<24);
+    }
+    formatHex(edit dst:[u8],color,alpha:bool)? noalloc = {
+        n={alpha=>9;7;};
+        dst.size<n => fail System.exhausted;
+        dst[0] -> 35;
+        each i<3 {do Editing.hexByte(edit dst[1+i*2..3+i*2],(color>>(16-8*i))&255)?;}
+        when alpha {do Editing.hexByte(edit dst[7..9],color>>24)?;}
+        n;
+    }
+    _area(b:Layout.Box)? noalloc = {
+        b.width<196 or b.width>4096 or b.height<164 or b.height>4096 or !Layout.valid(b) => fail System.invalid;
+        Layout.Box(b.x+8,b.y+8,b.width-16,b.height-96);
+    }
+    _ramp(b:Layout.Box) noalloc = Layout.Box(b.x+8,b.y+b.height-74,b.width-16,20);
+    _axis(p,origin,width,limit)? noalloc = (Layout.constrain(p,origin,origin+width-1)?-origin)*limit/(width-1);
+    _marker(edit dst:[u8],x,y,color)? noalloc = {
+        do Drawing.rounded(edit dst,x-8,y-8,16,16,8,0x99000000)?;
+        do Drawing.rounded(edit dst,x-7,y-7,14,14,7,0xffffffff)?;
+        Drawing.rounded(edit dst,x-5,y-5,10,10,5,color)?;
+    }
+    preview(edit dst:[u8],b:Layout.Box,color)? noalloc = {
+        b.width<12 or b.height<12 or b.width>4096 or b.height>4096 => fail System.invalid;
+        when color>>24!=255 {
+            each i<24 {
+                k=Layout.grid(b,6,4,i,0)?;
+                bg={(i+i/6)%2==0=>0xffb3becb;0xffeef2f6;};
+                do Drawing.rect(edit dst,k.x,k.y,k.width,k.height,bg)?;
+            }
+            true=>Drawing.rect(edit dst,b.x,b.y,b.width,b.height,color)?;
+        }
+        Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,6,color)?;
+    }
+    draw(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,c:Color,title:[u8])? noalloc = {
+        sv=_area(b)?;
+        hue=_ramp(b);
+        color=argb(c)?;
+        do Controls.reserve(tree,base,parent,5)?;
+        do formatHex(edit scratch,color,true)?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,flags,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0 => 0;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,scratch[0..9])?;
+        do Graphics.spectrum(edit frame,sv,c.hue)?;
+        do Graphics.ramp(edit frame,hue)?;
+        x=sv.x+(sv.width-1)*c.saturation/1000;
+        y=sv.y+(sv.height-1)*(1000-c.value)/1000;
+        do _marker(edit frame,x,y,color|0xff000000)?;
+        do _marker(edit frame,hue.x+(hue.width-1)*c.hue/359,hue.y+10,Graphics.hue(c.hue))?;
+        box=Layout.Box(b.x+8,b.y+b.height-40,32,32);
+        do preview(edit frame,box,color)?;
+        bar=Layout.Box(b.x+46,b.y+b.height-40,b.width-54,32);
+        names="HSVA";
+        each i<4 {
+            v={i==0=>c.hue;i==1=>c.saturation/10;i==2=>c.value/10;c.alpha;};
+            scratch[0] -> names[i];
+            n=Convert.formatInto(edit scratch[1..9],v)?;
+            do Widgets.button(edit tree,edit frame,base+1+i,base,0,Layout.row(bar,4,i,4)?,s,false,scratch[0..n+1],"")?;
+        }
+        color;
+    }
+    _adjust(c:Color,channel,back:bool,big:bool)? noalloc = {
+        factor={big=>10;1;};
+        angle={back=>360-3*factor;3*factor;};
+        channel==0 => Color((c.hue+angle)%360,c.saturation,c.value,c.alpha);
+        channel==1 => Color(c.hue,Editing.step(c.saturation,0,1000,10*factor,back)?,c.value,c.alpha);
+        channel==2 => Color(c.hue,c.saturation,Editing.step(c.value,0,1000,10*factor,back)?,c.alpha);
+        Color(c.hue,c.saturation,c.value,Editing.step(c.alpha,0,255,5*factor,back)?);
+    }
+    update(tree:[u32],edit capture:[u32],base,c:Color,e:Window.Event,focused)? noalloc = {
+        base==0 or base>65531 or capture.size==0 => fail System.invalid;
+        do argb(c)?;
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.pointerDown or e.kind==Window.closing {capture[0] -> 0;}
+        !Controls.enabled(tree,base)? => {capture[0] -> 0;c;}
+        key=e.kind==Window.keyDown and e.y==0 and (Input.forward(e.x) or Input.backward(e.x));
+        id={key=>focused;e.x;};
+        when (key or e.kind==Window.action) and id>base and id<=base+4 and Controls.accepts(tree,id)? {
+            back=key and (e.x==Input.left or e.x==Input.downKey or e.x==Input.pageDown or e.x==Input.home);
+            true=>_adjust(c,id-base-1,back,!key or e.x==Input.pageUp or e.x==Input.pageDown)?;
+        }
+        e.kind!=Window.pointerMove and e.kind!=Window.pointerDown and e.kind!=Window.pointerUp => c;
+        b=Controls.bounds(tree,base)?;
+        sv=_area(b)?;hue=_ramp(b);
+        when e.kind==Window.pointerDown and Layout.contains(Controls.visibleBox(tree,base)?,e.x,e.y) {
+            when Layout.contains(sv,e.x,e.y) {capture[0] -> 1;}
+            when Layout.contains(hue,e.x,e.y) {capture[0] -> 2;}
+        }
+        part=capture[0];
+        when e.kind==Window.pointerUp {capture[0] -> 0;}
+        part==1 => Color(c.hue,_axis(e.x,sv.x,sv.width,1000)?,1000-_axis(e.y,sv.y,sv.height,1000)?,c.alpha);
+        part==2 => Color(_axis(e.x,hue.x,hue.width,359)?,c.saturation,c.value,c.alpha);
+        c;
+    }
+}

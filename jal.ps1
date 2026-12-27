@@ -40,7 +40,7 @@ if ($Action -eq 'package') {
 if ($UI -and $Action -notin @('check','build')) { throw 'Use -UI with check or build' }
 if ($Action -eq 'run') {
     if ($Target -or $OutputPath) { throw 'Use run FILE_OR_PROJECT [-Release]' }
-    $node = (Get-Command node -CommandType Application -ErrorAction Stop).Source
+    $node = (Get-Command node -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $runner = Join-Path $PSScriptRoot 'web\run.mjs'
     $program = (Resolve-Path -LiteralPath $File).ProviderPath
     if ($Release) { & $node $runner $program '--release' '--' @ProgramArgs }
@@ -48,6 +48,13 @@ if ($Action -eq 'run') {
     exit $LASTEXITCODE
 }
 if (!$Target) { $Target = Get-JaliumWindowsTarget }
+if ($UI -and $Action -eq 'build') {
+    if (!$OutputPath) { throw 'Use build PROJECT -UI -o NEW_FILE' }
+    $options = @()
+    if ($Release) { $options += '--release' }
+    & node "$PSScriptRoot\tools\ui-scene.mjs" $File --target $Target -o $OutputPath @options
+    exit $LASTEXITCODE
+}
 if (![IO.File]::Exists($Seed)) { $Seed = Join-Path $Root 'bin\j0-self.exe' }
 $targets = @{ 'windows-x64'='w'; 'windows-arm64'='v'; 'macos-x64'='d'; 'macos-arm64'='m'; 'linux-x64'='l'; 'linux-arm64'='a'; 'wasm32'='b'; 'macos-system'='j' }
 if (!$targets.ContainsKey($Target)) { throw 'Unsupported target' }
@@ -60,7 +67,7 @@ if ($Action -eq 'check') { $tag = '?' }
 if ($Action -eq 'asm') { $Compiler = Join-Path $Root 'bootstrap\assembler.j0'; $tag = '' }
 $inputPath = (Resolve-Path -LiteralPath $File).ProviderPath
 if ($Action -ne 'asm' -and [IO.Directory]::Exists($inputPath)) {
-    $source = Get-JaliumProjectSource $inputPath
+    $source = Get-JaliumProjectSource $inputPath -UI:$UI
 } elseif ($Action -ne 'asm' -and $inputPath.EndsWith('.jalproj', [StringComparison]::Ordinal)) {
     $source = Get-JaliumManifestSource $inputPath
 } else {

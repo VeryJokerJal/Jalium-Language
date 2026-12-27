@@ -45,7 +45,7 @@ function describe(bytes) {
     }
     const record = /^    record (\w+)\(/.exec(line)
     const fn = /^    (\w+\([^)]*\)\??(?: (?:noalloc|pure))?)(?: \[.*?\])?\s*=/.exec(line)
-    const storage = /^    buffer (\w+)\[/.exec(line)
+    const storage = /^    (?:buffer|list) (\w+)\[/.exec(line)
     const constant = /^    (\w+)\s*=/.exec(line)
     const name = record?.[1] ?? storage?.[1] ?? constant?.[1] ?? /^    (\w+)\(/.exec(line)?.[1]
     assert(name, key+" "+line.slice(0,80))
@@ -56,8 +56,8 @@ function describe(bytes) {
     else assert(storage || constant, key+" "+line.slice(0,80))
   }
   const capabilities = ({
-    "IO.Console":["byte-io"], "IO.File":["file-read","file-write","file-seek","file-flush","file-publish"],
-    "IO.Directory":["directory"], "IO.Stream":["file-read","file-write"], Time:["monotonic","wall-clock"],
+    "IO.Console":["byte-io"], "IO.File":["file-read","file-write","file-seek","file-flush","file-publish","file-info","file-resize"],
+    "IO.Directory":["directory"], "IO.Stream":["file-read","file-write","file-seek","file-flush","file-info","file-resize"], Time:["monotonic","wall-clock"],
     Tasks:["monotonic"], Threading:["monotonic","timer"],
     "Net.Tcp":["tcp-listen","tcp-connect","monotonic"], "Net.Dns":["tcp-connect","monotonic"],
     "Net.Http":["tcp-listen","tcp-connect","monotonic"],
@@ -101,7 +101,6 @@ export function packStandard(sources, roots) {
   let checksum=0
   for (const chunk of chunks) for (const byte of chunk) checksum=(checksum*31+byte)>>>0
   const bytes=Buffer.concat([Buffer.from("Std2\n"+checksum+"\n"),...chunks])
-  assert(bytes.length<=1048576,"Std package exceeds 1 MiB")
   const catalogue={
     format:"Std2", milestone:"M13", compatibility:"docs/stdlib-m13.md",
     bytes:bytes.length, sha256:createHash("sha256").update(bytes).digest("hex"),

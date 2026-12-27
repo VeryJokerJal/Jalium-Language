@@ -1,0 +1,329 @@
+use Std.UI.View as UI;
+use Std.UI.Layout as L;
+use Std.UI.Window as E;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Motion as M;
+use Std.UI.SwipeAction as S;
+use Std.UI.SwipeItems as I;
+use Std.UI.SwipeSession as T;
+use Std.UI.Input as K;
+use Std.Convert;
+buffer active[16]:u32;
+buffer sessions[1024]:u32;
+buffer items[480]:u32;
+buffer lanes[256]:u32;
+buffer model[80]:u32;
+buffer titles[2048];
+buffer entry[4096];
+buffer digits[40];
+
+min(a,b) noalloc = {a<b=>a;b;}
+max(a,b) noalloc = {a>b=>a;b;}
+base(i) noalloc = 100+i*20;
+append(name:[u8])? noalloc = {
+    i=active[0];
+    i>=16 or name.size<1 or name.size>128=>false;
+    id=base(i);
+    do T.bind(edit sessions[i*64..i*64+64],i+1)?;
+    do I.put(edit items[i*30..i*30+30],0,I.Action(id,S.left,1,i,I.primary|I.allowFull|I.confirm|I.deferred,I.remove),I.size(72,84))?;
+    do I.put(edit items[i*30..i*30+30],1,I.Action(id+1,S.left,2,i,0,I.collapse),I.size(72,84))?;
+    do I.put(edit items[i*30..i*30+30],2,I.Action(id+2,S.right,3,i,I.primary|I.allowFull,I.collapse),I.size(80,84))?;
+    do I.configure(edit lanes[i*16..i*16+16],items[i*30..i*30+30],S.left,S.full,212)?;
+    do I.configure(edit lanes[i*16..i*16+16],items[i*30..i*30+30],S.right,S.execute,58)?;
+    each j,c in name {titles[i*128+j]->c;}
+    model[i*5]->name.size;active[0]->i+1;
+    true;
+}
+init()? noalloc = {
+    each i<16 {active[i]->0;}
+    each i<80 {model[i]->0;}
+    each i<1024 {sessions[i]->0;}
+    active[4]->S.parallax;
+    do append("核对设计稿中的间距")?;
+    do append("给测试机更新安装包")?;
+    do append("整理用户访谈记录")?;
+    do append("校对周五发布清单")?;
+    do append("确认下周演示时间")?;
+    model[6]->1;model[12]->1;
+    0;
+}
+count() noalloc = {
+    n:=0;
+    each i<active[0] {when sessions[i*64+36]!=T.absent {n->n+1;}}
+    n;
+}
+lastPage(page) noalloc = (max(1,count())-1)/page;
+tools(e:E.Event,page)? noalloc = {
+    when e.kind==E.focusIn {active[7]->e.x;}
+    when e.kind==E.focusOut and active[7]==e.x {active[7]->0;}
+    when e.kind==E.changed and e.x==2 {
+        n=E.readText(e,edit entry)?;
+        active[1]->n;active[8]->0;
+    }
+    when UI.clicked(e,3) or e.kind==E.keyDown and e.x==K.enter and active[7]==2 {
+        ok=append(entry[0..active[1]])?;
+        when ok {active[1]->0;active[8]->0;active[2]->lastPage(page);active[6]->active[0];}
+        when !ok {active[8]->1;}
+    }
+    when UI.clicked(e,5) and active[3]!=0 {
+        i=active[3]-1;
+        do T.undo(edit sessions[i*64..i*64+64],i+1,M.reduced())?;
+        active[3]->0;
+    }
+    when UI.clicked(e,6) {active[4]->(active[4]+1)%5;}
+    when UI.clicked(e,7) {active[5]->active[5]^1;}
+    when UI.clicked(e,8) and active[2]>0 {active[2]->active[2]-1;}
+    when UI.clicked(e,9) and active[2]<lastPage(page) {active[2]->active[2]+1;}
+    active[2]->min(active[2],lastPage(page));
+    0;
+}
+rowInput(edit t:[u32],a:[u32],l:[u32],e:E.Event,i,b:L.Box,visible:bool)? noalloc = {
+    id=base(i);key=i+1;
+    focused=active[7]==id+6 or active[7]==id+12 or active[7]==id+13;
+    current=T.job(t)?;
+    quiet=M.reduced();
+    when current.state==T.busy {
+        when UI.clicked(e,id+8) or e.kind==E.keyDown and e.x==K.escape {
+            do T.abort(edit t,current.token,quiet)?;
+            true=>0;
+        }
+        when e.kind==E.tick {model[i*5+3]->min(2400,model[i*5+3]+min(2400,e.x));}
+        when model[i*5+3]>=2400 or UI.clicked(e,id+9) {
+            do T.finish(edit t,current.token,0,quiet)?;
+            active[3]->key;
+        }
+        true=>0;
+    }
+    when current.state==T.confirming and (UI.clicked(e,id+8) or UI.clicked(e,id+9)) {
+        do T.answer(edit t,a,l,e.x==id+9,quiet)?;
+        model[i*5+3]->0;
+        true=>0;
+    }
+    when visible and (UI.clicked(e,id+6) or UI.clicked(e,id+12) or UI.clicked(e,id+13)) {
+        when t[0]==S.opened {do S.close(edit t,quiet)?;true=>0;}
+        do S.open(edit t,l,S.left,quiet)?;
+        true=>0;
+    }
+    when visible and UI.clicked(e,id+7) {model[i*5+2]->model[i*5+2]^1;}
+    when !visible and current.state==T.idle {
+        when t[0]!=S.closed {do S.close(edit t,true)?;}
+        true=>0;
+    }
+    child=visible and t[0]==S.closed and UI.swipeChild(e,id+12)?;
+    events=T.update(edit t,a,l,b,e,active[5]!=0,true,child,focused,S.gesture())?;
+    when (events&T.contextMenu)!=0 {
+        active[6]->key;
+        do S.open(edit t,l,S.left,quiet)?;
+    }
+    when (events&(T.tap|T.doubleTap))!=0 {active[6]->key;}
+    when (events&T.doubleTap)!=0 {model[i*5+2]->model[i*5+2]^1;}
+    when (events&T.longPress)!=0 {do S.open(edit t,l,S.left,quiet)?;}
+    when (events&T.invoked)!=0 {
+        op=T.job(t)?;
+        when op.command==2 {model[op.parameter*5+1]->model[op.parameter*5+1]^1;}
+        when op.command==3 {model[op.parameter*5+2]->model[op.parameter*5+2]^1;}
+        when op.command!=1 {do T.finish(edit t,op.token,0,quiet)?;}
+    }
+    0;
+}
+slot(b:L.Box,offset,step) noalloc = L.Box(b.x,b.y+offset,b.width,step-8);
+update(e:E.Event,b:L.Box,step,page)? noalloc = {
+    do tools(e,page)?;
+    pos:=0;index:=0;
+    each i<active[0] {
+        p=i*64;visible=index/page==active[2] and sessions[p+36]!=T.absent;
+        r=slot(b,pos,step);
+        when visible and (UI.clicked(e,base(i)+6) or e.kind==E.pointerDown and L.contains(r,e.x,e.y)) {
+            !T.group(edit sessions,i,false,M.reduced())?=>0;
+        }
+        do rowInput(edit sessions[p..p+64],items[i*30..i*30+30],lanes[i*16..i*16+16],e,i,r,visible)?;
+        when sessions[p+36]!=T.absent {
+            index->index+1;
+            when visible {
+                h=T.rowHeight(sessions[p..p+64],step)?;
+                pos->pos+h;
+            }
+        }
+    }
+    active[2]->min(active[2],lastPage(page));
+    0;
+}
+label(id,b:L.Box,pt,color,title:[u8])? noalloc = UI.label(id,A.label,b,pt,color,title)?;
+mark(b:L.Box,z:S.Layer,s:W.Style,i)? noalloc = {
+    id=base(i);
+    complete=model[i*5+2]!=0;
+    on=model[i*5+1]!=0;
+    first=b.x+12;
+    ink={complete=>s.secondary;s.text;};
+    h=b.height;
+    when b.width<68 or h<24 {true=>0;}
+    height={h>=54=>27;h;};
+    inset={b.width>=188=>48;0;};
+    top={h>=54=>b.y+(h-52)/2;b.y;};
+    do UI.swipeLabelIn(id+10,0,A.centered,L.Box(first,top,b.width-24-inset,height),z,16,ink,titles[i*128..i*128+model[i*5]])?;
+    when h>=54 {
+        line=L.Box(first,top+28,b.width-24-inset,22);
+        when complete {do UI.swipeLabelIn(id+11,0,A.centered,line,z,13,s.accent,"已完成")?;}
+        when !complete and on {do UI.swipeLabelIn(id+11,0,A.centered,line,z,13,W.errorInk(s),"重要")?;}
+        when !complete and !on {do UI.swipeLabelIn(id+11,0,A.centered,line,z,13,s.secondary,"待处理")?;}
+    }
+    0;
+}
+face(s:W.Style,color,glyph)? noalloc = {
+    fill={M.highContrast()=>s.accent;color;};
+    I.Face(fill,W.buttonInk(s,fill)?,0,0,s.track,0,9,3,14,A.bold,I.middle,I.above,glyph);
+}
+commands(t:[u32],itemsIn:[u32],l:[u32],b:L.Box,i,s:W.Style)? noalloc = {
+    id=base(i);
+    rtl=active[5]!=0;mode=active[4];
+    red=face(s,0xffad363a,W.close)?;
+    gold=face(s,0xff945514,W.plus)?;
+    green=face(s,0xff127761,W.check)?;
+    do UI.swipeCommand(id+3,itemsIn,0,t,l,b,rtl,mode,red,"删除",l[0..0],0)?;
+    when model[i*5+1]==0 {do UI.swipeCommand(id+4,itemsIn,1,t,l,b,rtl,mode,gold,"标记",l[0..0],0)?;}
+    when model[i*5+1]!=0 {do UI.swipeCommand(id+4,itemsIn,1,t,l,b,rtl,mode,gold,"取消标记",l[0..0],0)?;}
+    when model[i*5+2]==0 {do UI.swipeCommand(id+5,itemsIn,2,t,l,b,rtl,mode,green,"完成",l[0..0],0)?;}
+    when model[i*5+2]!=0 {do UI.swipeCommand(id+5,itemsIn,2,t,l,b,rtl,mode,green,"恢复",l[0..0],0)?;}
+    0;
+}
+review(b:L.Box,i,busy:bool,s:W.Style)? noalloc = {
+    id=base(i);
+    y=b.y+(b.height-34)/2;
+    end=b.x+b.width;
+    text=L.Box(b.x+10,b.y,b.width-154,b.height);
+    action=L.Box(end-76,y,68,34);
+    do UI.button(id+8,L.Box(end-140,y,58,34),"取消")?;
+    when busy {
+        do label(id+10,text,15,s.text,"即将删除")?;
+        do UI.primary(id+9,action,"立即")?;
+        n=(b.width-20)*(2400-model[i*5+3])/2400;
+        when n>0 {do UI.rect(b.x+10,b.y+b.height-6,n,2,W.errorInk(s))?;}
+        true=>0;
+    }
+    do label(id+10,text,15,s.text,"删除此项？")?;
+    UI.primary(id+9,action,"删除")?;
+}
+card(t:[u32],a:[u32],l:[u32],b:L.Box,i,s:W.Style)? noalloc = {
+    b.height<16=>0;
+    id=base(i);
+    busy=t[36]==T.busy;
+    prompt=t[36]==T.confirming;
+    edge={active[6]==i+1=>s.accent;s.border;};
+    when busy or prompt {
+        do UI.panel(b,12,edge,s.control)?;
+        true=>review(b,i,busy,s)?;
+    }
+    transition=t[36]==T.slidingIn or t[36]==T.slidingOut;
+    body=L.Box(b.x+38,b.y,b.width-38,b.height);
+    when transition {
+        length=b.width*(1000-t[46])/1000;
+        length<1=>0;
+        x={active[5]==0=>b.x;b.x+b.width-length;};
+        z=S.Layer(x,b.y,length,b.height,T.displacement(t,b,active[5]!=0)?,0);
+        do UI.beginSwipe(z)?;
+        do UI.panel(b,8,edge,s.control)?;
+        do UI.endSwipe()?;
+        true=>mark(body,z,s,i)?;
+    }
+    when t[0]==S.closed or t[0]==S.tracking {
+        do UI.swipeHandle(id+12,L.Box(b.x+44,b.y,b.width-92,b.height),titles[i*128..i*128+model[i*5]])?;
+    }
+    do commands(t,a,l,b,i,s)?;
+    z=UI.layer(t,b,active[5]!=0)?;
+    when t[0]==S.opened and z.width<330 and z.width>=48 {
+        true=>UI.button(id+13,S.view(z),"收起")?;
+    }
+    when z.width!=0 {
+        do UI.beginSwipe(z)?;
+        do UI.panel(b,min(12,b.height/2),edge,s.control)?;
+        moving=t[0]!=S.closed and (t[0]!=S.tracking or t[2]!=0);
+        when moving and b.height>=36 {
+            do UI.icon(L.Box(b.x+b.width-46,b.y+b.height/2-18,36,36),W.more,s.accent)?;
+            fill={model[i*5+2]!=0=>s.accent;s.control;};
+            box=L.Box(b.x+18,b.y+b.height/2-10,20,20);
+            do UI.panel(box,5,s.border,fill)?;
+            when model[i*5+2]!=0 {do UI.icon(box,W.check,s.onAccent)?;}
+        }
+        do UI.endSwipe()?;
+        when !moving {
+            do UI.iconButton(id+6,L.Box(b.x+b.width-46,b.y+b.height/2-18,36,36),W.more,"展开操作")?;
+            do UI.checkBox(id+7,L.Box(b.x+10,b.y+b.height/2-16,32,32),model[i*5+2]!=0," ")?;
+        }
+        do mark(body,z,s,i)?;
+    }
+    0;
+}
+styleButton(b:L.Box)? noalloc = {
+    active[4]==0=>UI.button(6,b,"固定")?;
+    active[4]==1=>UI.button(6,b,"跟随")?;
+    active[4]==2=>UI.button(6,b,"抽屉")?;
+    active[4]==3=>UI.button(6,b,"拉伸")?;
+    UI.button(6,b,"视差")?;
+}
+paint(e:E.Event)? noalloc = {
+    when e.state==0 {do init()?;}
+    when e.width<280 or e.height<306 {do UI.begin(e)?;true=>UI.present()?;}
+    w=min(730,e.width-24);x=(e.width-w)/2;
+    top={e.height>=670=>42;10;};
+    info=w>=446 and e.height>=446;
+    gap={info=>80;46;};
+    start=top+gap+52;
+    step={e.height>=605=>86;e.height>=430=>76;66;};
+    page=max(1,min(7,(e.height-start-62)/step));
+    b=L.Box(x,start,w,page*step);
+    do update(e,b,step,page)?;
+    s=UI.begin(e)?;
+    do UI.label(1,A.group,L.Box(0,0,e.width,e.height),14,s.text,"收件整理")?;
+    do UI.labelIn(10,0,A.heading,A.bold,L.Box(x,top,w-132,36),23,s.text,"收件整理")?;
+    do styleButton(L.Box(x+w-127,top,61,36))?;
+    do UI.toggleButton(7,L.Box(x+w-60,top,60,36),active[5]!=0,"RTL")?;
+    when info {
+        area=L.Box(x,top+40,w,24);
+        when active[5]==0 {do label(11,area,14,s.secondary,"左滑可标记或删除，右滑完成。按 Tab 选择操作，Esc 收起。")?;}
+        when active[5]!=0 {do label(11,area,14,s.secondary,"右滑可标记或删除，左滑完成。按 Tab 选择操作，Esc 收起。")?;}
+    }
+    do UI.textBox(2,L.Box(x,top+gap,w-80,38),"新待办内容",entry[0..active[1]])?;
+    when active[1]==0 and active[7]!=2 {do label(13,L.Box(x+12,top+gap,w-104,38),14,s.secondary,"输入一条待办")?;}
+    do UI.primary(3,L.Box(x+w-72,top+gap,72,38),"新增")?;
+    pos:=0;index:=0;
+    each i<active[0] {
+        p=i*64;
+        do UI.swipeClock(sessions[p..p+64])?;
+        when sessions[p+36]==T.busy {do UI.inputClock()?;}
+        when sessions[p+36]!=T.absent {
+            when index/page==active[2] {
+                h=T.rowHeight(sessions[p..p+64],step)?;
+                r=slot(b,pos,max(8,h));
+                do card(sessions[p..p+64],items[i*30..i*30+30],lanes[i*16..i*16+16],r,i,s)?;
+                pos->pos+h;
+            }
+            index->index+1;
+        }
+    }
+    when index==0 {do UI.status(20,L.Box(x,b.y,w,54),"已清空，可新增或撤销")?;}
+    y=b.y+min(page*step,max(step,pos))+4;
+    undo={active[3]==0=>A.disabled;0;};
+    do UI.buttonIn(5,0,undo,L.Box(x,y,80,34),false,"撤销删除","")?;
+    prev={active[2]==0=>A.disabled;0;};
+    nextPage={active[2]>=lastPage(page)=>A.disabled;0;};
+    do UI.iconButtonIn(8,0,prev,L.Box(x+w-76,y,34,34),W.left,"上一页")?;
+    do UI.iconButtonIn(9,0,nextPage,L.Box(x+w-34,y,34,34),W.right,"下一页")?;
+    line=L.Box(x+88,y,w-172,34);
+    when active[8]!=0 {do label(12,line,13,W.errorInk(s),"检查长度与容量")?;}
+    when active[8]==0 {
+        n=Convert.formatInto(edit digits,active[2]+1)?;
+        digits[n]->32;digits[n+1]->47;digits[n+2]->32;
+        m=Convert.formatInto(edit digits[n+3..40],lastPage(page)+1)?;
+        do UI.labelIn(12,0,A.status,A.centered,line,14,s.secondary,digits[0..n+3+m])?;
+    }
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do E.allowCompact();
+    do paint(e)?;
+    next 1;
+}

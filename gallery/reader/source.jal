@@ -1,0 +1,142 @@
+// Row starts and original source line numbers share the high words of hub.
+// Count a wide glyph as two cells. Never split a UTF-8 sequence.
+// Prefer a break after a delimiter or before a new token. Long literals can
+// still wrap at a scalar boundary. Indentation never changes the source bytes.
+rowEnd(a,n,cols) noalloc [p=a,used=0,best=a] = {
+    p>=n=>n;
+    ch=excerpt[p];
+    ch==10=>p+1;
+    ch>=128 and ch<192=>next p+1,used,best;
+    cells=pick(ch<128,1,2);
+    used+cells>cols=>pick(best-a>=cols/2,best,p);
+    style=excerpt[tokenBase+p];
+    beforeStyle=excerpt[tokenBase+max(p,1)-1];
+    split=style!=beforeStyle and style!='N' and style!='A';
+    preferred=ch==32 or ch==',' or ch==';' or ch=='(';
+    cut=pick(preferred,p+1,pick(split,p,best));
+    next p+1,used+cells,cut;
+}
+// Height and page changes do not affect the row index. prepareSyntax
+// invalidates it when the bytes change, even for equal-length programs.
+indexCode(n,cols) noalloc = {
+    hub[wrapColumns]==cols and hub[wrapFirst]==hub[9]=>hub[5];
+    line:=hub[9];
+    count [pos=0,j=0] = {
+        pos>=n=>j;
+        first=pos==0 or excerpt[max(pos,1)-1]==10;
+        edge=rowEnd(pos,n,cols-pick(first,0,2));
+        hub[64+j] -> pos;
+        hub[2064+j] -> line;
+        when excerpt[edge-1]==10 {line -> line+1;}
+        next edge,j+1;
+    };
+    hub[64+count] -> n;
+    hub[5] -> count;
+    hub[wrapColumns] -> cols;
+    hub[wrapFirst] -> hub[9];
+    count;
+}
+wrapCode(n,cols,height,lh) noalloc = {
+    // Anchor the top source byte across a reflow, retaining its pixel inset.
+    prior=max(1,hub[readerLineHeight]);
+    reflow=hub[wrapColumns]!=0 and (hub[wrapColumns]!=cols or prior!=lh);
+    bottom=hub[wrapColumns]!=0 and hub[2]!=0 and hub[2]==lastStart(hub[5]*prior,hub[6]);
+    anchor=hub[64+hub[2]/prior];
+    trim=min(lh-1,hub[2]%prior);
+    count=indexCode(n,cols);
+    hub[6] -> height;hub[readerLineHeight] -> lh;
+    when reflow {
+        each j<count {
+            when hub[64+j]<=anchor and hub[65+j]>anchor {hub[2] -> j*lh+trim;}
+        }
+    }
+    when bottom {hub[2] -> lastStart(count*lh,height);}
+    when hub[0]==0 and hub[17]!=0 {
+        focusLine=hub[15];
+        hub[18] -> focusLine;
+        each j<count {
+            when hub[2064+j]==focusLine and (j==0 or hub[2063+j]!=focusLine) {hub[2] -> j*lh;}
+        }
+        hub[17] -> 0;
+    }
+    when hub[0]==2 and hub[20]==0 and hub[revealEdit]!=0 {
+        line=changedLine(hub[3]);
+        each j<count {
+            when hub[2064+j]==line and (j==0 or hub[2063+j]!=line) {
+                hub[2] -> max(j*lh,height/3)-height/3;
+            }
+        }
+        hub[revealEdit] -> 0;
+    }
+    hub[2] -> min(hub[2],lastStart(count*lh,height));
+    0;
+}
+readerTrack=926;
+grammarTrack=1123;
+readerInput(e:Window.Event,keys:bool,wheel:bool)? noalloc = {
+    extent=hub[5]*hub[readerLineHeight];
+    start=trackPixels(1,readerTrack,e,extent,hub[6],hub[2],wheel,indexState[7])?;
+    hub[2] -> start;
+    limit=lastStart(extent,hub[6]);
+    when keys and e.kind==Window.keyDown and indexState[7]!=readerTrack and indexState[7]!=grammarTrack {
+        when e.x==33 or e.x==34 {hub[2] -> SV.shift(start,limit,hub[6],e.x==33);}
+        when e.x==35 {hub[2] -> limit;}
+        when e.x==36 {hub[2] -> 0;}
+        when hub[0]==0 and (e.x==38 or e.x==40) {hub[2] -> SV.shift(start,limit,contentStep,e.x==38);}
+    }
+    0;
+}
+codeReader(b:L.Box,s:W.Style,n)? noalloc = {
+    x=b.x;y=b.y;w=b.width;h=b.height;
+    small=w<440 or h<230;
+    height=h-12;
+    lh=max(pick(small,20,25),(height+48)/49);
+    pt=pick(small,13,15);
+    gutter=pick(small,44,62);
+    do prepareSyntax(n);
+    do wrapCode(n,(w-gutter-26)/pick(small,9,10),height,lh);
+    do UI.panel(b,12,codeRule(),codePaper())?;
+    do rect(x+gutter-9,y+7,1,h-14,codeRule())?;
+    view=SV.view(hub[5],1,lh,0,height,hub[2])?;
+    at=view.first;
+    count=view.end-at;
+    edge=pick(view.extent>height,25,6);
+    area=L.Box(x+1,y+6,w-edge-1,height);
+    // Expose the original bytes of the visible lines as a single readable passage.
+    // Line numbers and soft wrapping belong to the visual rows only.
+    begin=hub[64+at];
+    limit=hub[64+at+count];
+    owner=pick(limit>begin and limit-begin<=4096,925,1);
+    when view.extent>height {
+        do contentClock(1)?;
+        do UI.scrollTrackAreaIn(readerTrack,catalogueParent(),0,L.Box(x+w-21,area.y,18,height),area,view.extent,height,view.offset,true,"代码滚动条",owner)?;
+    }
+    when owner!=1 {
+        do node(owner,A.group,A.monospace,area,pt,codeInk(),"JAL 代码",excerpt[begin..limit])?;
+    }
+    each k<count {
+        i=at+k; a=hub[64+i];end=hub[65+i];
+        z=end-pick(excerpt[end-1]==10,1,0);
+        line=hub[2064+i];
+        ry=area.y+i*lh-view.offset;
+        first=i==0 or excerpt[max(a,1)-1]==10;
+        when first {
+            length=Convert.formatInto(edit digits,line)?;
+            do UI.clippedLabelIn(1000+k,owner,A.centered,L.Box(x+1,ry,gutter-11,lh),
+                area,0,0,12,lineNumberInk(),digits[0..length])?;
+        }
+        when z>a {
+            hit=hub[0]==0 and line==hub[18] or
+                hub[0]==2 and hub[20]==0 and hub[practiceMode]!=0 and line==changedLine(hub[3]);
+            when hit {
+                do UI.clip(area.x,area.y,area.width,area.height)?;
+                do rect(x+gutter-8,ry,w-edge-gutter+8,lh,codeLine())?;
+                do rect(x+gutter-10,ry,3,lh,s.accent)?;
+                do UI.restore()?;
+            }
+            pad=gutter+pick(first,0,2*pick(small,9,10));
+            do syntaxRow(1050+k,owner,L.Box(x+pad,ry,w-pad-edge,lh),area,pt,a,z)?;
+        }
+    }
+    0;
+}

@@ -1,0 +1,73 @@
+module UI.Delimited {
+    use System;
+    use Text;
+    // Shared CSV/TSV tokenization for viewport paste and incremental import.
+    record Field(start,end,after,length,quoted:bool,rowEnd:bool);
+    valid(sep) noalloc = sep==9 or sep>32 and sep<127 and sep!=34;
+    start(src:[u8]) noalloc = {src.size>=3 and src[0]==239 and src[1]==187 and src[2]==191=>3;0;}
+    field(src:[u8],at,sep)? noalloc = {
+        at>src.size or !valid(sep)=>fail System.invalid;
+        quoted=at<src.size and src[at]==34;
+        first={quoted=>at+1;at;};
+        end [p=first] = {
+            p==src.size=>{quoted=>fail System.invalid;p;}
+            ch=src[p];ch==0=>fail System.invalid;
+            quoted and ch==34 and p+1<src.size and src[p+1]==34=>next p+2;
+            quoted and ch==34 or !quoted and (ch==sep or ch==13 or ch==10)=>p;
+            ch==34=>fail System.invalid;
+            next p+1;
+        };
+        stop={quoted=>end+1;end;};
+        marker={stop==src.size=>10;src[stop];};
+        marker!=10 and marker!=13 and marker!=sep=>fail System.invalid;
+        after={stop==src.size=>stop;marker==13 and stop+1<src.size and src[stop+1]==10=>stop+2;stop+1;};
+        length [i=first,n=0] = {
+            i>=end=>n;
+            src[i]==34=>next i+2,n+1;
+            next i+1,n+1;
+        };
+        Field(first,end,after,length,quoted,marker!=sep);
+    }
+    readInto(edit dst:[u8],src:[u8],f:Field)? noalloc = {
+        f.end>src.size or f.start>f.end=>fail System.invalid;
+        n [i=f.start,p=0] = {
+            i>=f.end=>p;
+            p>=dst.size=>fail System.exhausted;
+            dst[p]->src[i];
+            src[i]==34=>next i+2,p+1;
+            next i+1,p+1;
+        };
+        !Text.validateUtf8(dst[0..n])=>fail System.invalid;
+        n;
+    }
+    formula(value:[u8]) noalloc = {
+        lead [i=0] = {i>=value.size or value[i]>32=>i;next i+1;};
+        lead>=value.size=>false;
+        ch=value[lead];
+        ch==61 or ch==43 or ch==45 or ch==64;
+    }
+    emit(edit dst:[u8],at,value:[u8],sep,safe:bool,save:bool)? noalloc = {
+        !Text.validateUtf8(value)=>fail System.invalid;
+        quote:=false;extra:=0;
+        each c in value {
+            c==0=>fail System.invalid;
+            when c==34 or c==10 or c==13 or c==sep {quote->true;}
+            when c==34 {extra->extra+1;}
+        }
+        guard=safe and formula(value);
+        pad={guard=>1;0;};marks={quote=>2;0;};
+        n=value.size+pad+marks+extra;
+        at>dst.size or n>dst.size-at=>fail System.exhausted;
+        when save {
+            pos:=at;
+            when quote {dst[pos]->34;pos->pos+1;}
+            when guard {dst[pos]->39;pos->pos+1;}
+            each c in value {
+                when c==34 {dst[pos]->34;pos->pos+1;}
+                dst[pos]->c;pos->pos+1;
+            }
+            when quote {dst[pos]->34;}
+        }
+        at+n;
+    }
+}

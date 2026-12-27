@@ -1,0 +1,389 @@
+module UI.GridEditor {
+    use UI.GridState;
+    use UI.GridActions;
+    use UI.GridEdit;
+    use UI.GridValues;
+    use UI.GridSelection;
+    use UI.GridLayout;
+    use UI.GridNavigation;
+    use UI.GridView;
+    use UI.GridPaint;
+    use UI.GridStyle;
+    use UI.GridInput;
+    use UI.GridRules;
+    use UI.GridHistory;
+    use UI.Feedback;
+    use UI.GridBatch;
+    use UI.Controls;
+    use UI.Window;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Animation;
+    use UI.Motion;
+    use UI.Input;
+    use UI.Calendar;
+    use UI.GridNumber;
+    use UI.DecimalModel;
+    use UI.NumberEditor;
+    use Convert;
+    use Memory;
+    use System;
+    // A popup is part of the active transaction. Focus may pass between
+    // the native field, its buttons and the picker without committing.
+    popup=1;
+    picker=544;
+    firstChoice=560;
+    // The host associates an editable combobox with its next control.
+    dropdown=3;
+    cancelButton=9;
+    acceptButton=4;
+    less=5;
+    more=6;
+    openButton=7;
+    notice=8;
+    timeBase=590;
+    record Part(start,end);
+    _choice(kind) noalloc=kind==GridState.choice or kind==GridState.date or kind==GridState.time or kind==GridState.dateTime;
+    _range(s:[u32],c) noalloc=GridState.kindOf(s,c)==GridState.number or GridState.kindOf(s,c)==GridState.slider or GridState.kindOf(s,c)==GridState.rating;
+    _part(value:[u8],index) noalloc=GridActions.part(value,index);
+    _options(config:[u8],c) noalloc = {
+        c>=config.size/GridRules.stride=>Part(0,0);
+        p=c*GridRules.stride+GridRules.choices;
+        Part(p+1,p+1+config[p]);
+    }
+    _count(value:[u8]) noalloc=GridActions.count(value);
+    _find(list:[u8],value:[u8]) noalloc = {
+        each i<_count(list) {p=_part(list,i);list[p.start..p.end]==value=>i;}
+        GridState.none;
+    }
+    _where(s:[u32],draft:[u8]) noalloc = {
+        at=s[GridState.stride]*s[GridState.editColumn];n=draft[at];
+        Part(at+1,at+1+GridState._min(n,s[GridState.stride]-1));
+    }
+    _date(s:[u32],draft:[u8]) noalloc = {
+        p=_where(s,draft);
+        v=GridValues.date(draft[p.start..p.end]);
+        v==GridState.none=>{s[GridState.pickerDate]!=0=>s[GridState.pickerDate];20000101;}
+        v;
+    }
+    _time(s:[u32],draft:[u8]) noalloc = {
+        p=_where(s,draft);v=GridValues.time(draft[p.start..p.end]);
+        v==GridState.none=>0;
+        v;
+    }
+    open(edit s:[u32],edit draft:[u8],cells:[u8],config:[u8],r,c,trigger)? noalloc = {
+        !GridState.editable(s,r,c) or s[GridState.editMode]!=0=>false;
+        when GridState.focusable(s,r,c) {
+            do GridSelection.focus(edit s,r,c,true)?;
+            when s[GridState.layoutDirty]==0 {do GridLayout.reveal(edit s,r,c)?;}
+        }
+        token=GridEdit.begin(edit s,edit draft,cells,r,c,GridEdit.cell,trigger)?;
+        token==0=>false;
+        kind=GridState.kindOf(s,c);
+        visible={_choice(kind) and trigger!=GridEdit.typing=>popup;0;};
+        s[GridState.overlay]->visible;s[GridState.focusPart]->0;s[GridState.repeatDelay]->0;
+        when kind==GridState.choice {
+            p=_where(s,draft);all=_options(config,c);
+            found=_find(config[all.start..all.end],draft[p.start..p.end]);
+            s[GridState.focusPart]->found;
+        }
+        true;
+    }
+    _close(edit s:[u32]) noalloc = {
+        s[GridState.overlay]->0;s[GridState.focusPart]->0;s[GridState.repeatDelay]->0;s[GridState.pendingFocus]->2;
+        0;
+    }
+    discard(edit s:[u32],edit cells:[u8],edit data:[u8],draft:[u8])? noalloc = {
+        !GridEdit.cancel(edit s,edit cells,edit data,draft,true)?=>false;
+        do _close(edit s);
+        true;
+    }
+    submit(edit s:[u32],edit cells:[u8],edit log:[u8],edit data:[u8],edit engine:[u32],draft:[u8],config:[u8])? noalloc = {
+        token=GridEdit.prepare(edit s,edit data,edit engine,cells,draft,config)?;
+        token==0 or !GridEdit.accept(edit s,edit cells,edit log,edit data,token)?=>false;
+        do _close(edit s);
+        true;
+    }
+    _write(edit s:[u32],edit draft:[u8],edit engine:[u32],config:[u8],v:[u8])? noalloc = {
+        c=s[GridState.editColumn];
+        code=GridEdit.input(edit s,edit draft,edit engine,config,c,v) catch err=>err;
+        when code!=0 {s[GridState.editError]->code;}
+        when GridState.kindOf(s,c)==GridState.choice {
+            all=_options(config,c);
+            match=_find(config[all.start..all.end],v);
+            s[GridState.focusPart]->match;
+        }
+        code;
+    }
+    readDraft(edit s:[u32],edit draft:[u8],edit engine:[u32],edit buf:[u8],config:[u8],e:Window.Event)? noalloc = {
+        n=Window.readText(e,edit buf)?;
+        _write(edit s,edit draft,edit engine,config,buf[0..n])?;
+    }
+    setValue(edit s:[u32],edit draft:[u8],edit engine:[u32],edit buf:[u8],config:[u8],cmd:GridInput.Command)? noalloc = {
+        s[GridState.editMode]!=GridEdit.editing or draft.size<GridEdit.bytes(s) or buf.size<32=>fail System.invalid;
+        r=s[GridState.editRow];c=s[GridState.editColumn];
+        cmd.row!=r or cmd.column!=c=>fail System.invalid;
+        k=GridState.kindOf(s,c);
+        when cmd.kind==GridNavigation.toggle and (k==GridState.check or k==GridState.toggle) {
+            p=_where(s,draft);value=GridValues.boolean(draft[p.start..p.end]);
+            tri=k==GridState.check and (GridState.access(s,r,c)&GridState.triState)!=0;
+            value==1 and tri=>_write(edit s,edit draft,edit engine,config,"")?;
+            value==1 or value==GridState.none and tri=>_write(edit s,edit draft,edit engine,config,"0")?;
+            true=>_write(edit s,edit draft,edit engine,config,"1")?;
+        }
+        when cmd.kind==GridInput.adjust and (k==GridState.slider or k==GridState.rating) {
+            n=Convert.formatInto(edit buf,GridPaint.valueAt(s,c,cmd.value))?;
+            true=>_write(edit s,edit draft,edit engine,config,buf[0..n])?;
+        }
+        fail System.invalid;
+    }
+    // Only one editor is active. Reuse its focus slot for partial wheel
+    // deltas and the repeat word for delay, count and pressed button.
+    _wheel(edit s:[u32],e:Window.Event) noalloc = {
+        mods=Window.scrollModifiers(e);
+        raw={e.y==0 and (mods&Input.shift)!=0=>e.x;e.y;};
+        sum=i64.cast(i32.fromBits(s[GridState.focusPart]))+i64.cast(i32.fromBits(raw));
+        back=sum>0;amount={back=>sum;i64(0)-sum;};
+        dir={back=>DecimalModel.decrease;DecimalModel.increase;};
+        unit=i64.cast(DecimalModel.options(0).wheelUnit);
+        remainder=u32.cast(amount%unit);
+        signed={back=>remainder;0-%remainder;};s[GridState.focusPart]->signed;
+        DecimalModel.Spin(dir,GridState._min(256,u32.cast(amount/unit)),NumberEditor._wheelKind(mods));
+    }
+    _gesture(nodes:[u32],edit s:[u32],base,e:Window.Event)? noalloc = {
+        hold=s[GridState.repeatDelay];button=hold>>24;
+        count=(hold>>16)&255;delay=hold&65535;
+        when Motion.contact()==1 {
+            s[GridState.repeatDelay]->0;
+            each i<2 {
+                id=base+less+i;
+                when NumberEditor._pressed(nodes,id)? {s[GridState.repeatDelay]->((less+i)<<24)|DecimalModel.options(0).delay;}
+            }
+        }
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.closing
+            or Motion.contact()==3 or e.kind==Window.changed {s[GridState.repeatDelay]->0;true=>DecimalModel.idle();}
+        when Motion.contact()==2 {
+            s[GridState.repeatDelay]->hold&0xffff0000;true=>DecimalModel.idle();
+        }
+        when e.kind==Window.action and (e.x==base+less or e.x==base+more) {
+            s[GridState.repeatDelay]->0;
+            button+base==e.x and count!=0 or !Controls.accepts(nodes,e.x)?=>DecimalModel.idle();
+            dir={e.x==base+more=>DecimalModel.increase;DecimalModel.decrease;};
+            true=>DecimalModel.Spin(dir,1,NumberEditor._wheelKind(e.y));
+        }
+        when e.kind==Window.tick and button!=0 and delay!=0 {
+            when !Controls.accepts(nodes,base+button)? {s[GridState.repeatDelay]->0;true=>DecimalModel.idle();}
+            !NumberEditor._pressed(nodes,base+button)?=>DecimalModel.idle();
+            when e.x<delay {s[GridState.repeatDelay]->hold-e.x;true=>DecimalModel.idle();}
+            n=GridState._min(255,count+1);
+            s[GridState.repeatDelay]->(button<<24)|(n<<16)|NumberEditor._cadence(DecimalModel.options(0).period,n);
+            dir={button==more=>DecimalModel.increase;DecimalModel.decrease;};
+            true=>DecimalModel.Spin(dir,1,DecimalModel.small);
+        }
+        e.kind==Window.scroll=>_wheel(edit s,e);
+        when e.kind==Window.keyDown {
+            s[GridState.repeatDelay]->0;
+            key=NumberEditor._key(e);
+            key.kind==DecimalModel.small and (e.y&Input.shift)!=0=>DecimalModel.Spin(key.direction,key.steps,DecimalModel.large);
+            true=>key;
+        }
+        DecimalModel.idle();
+    }
+    _dateText(edit out:[u8],k,key,time)? noalloc = {
+        k==GridState.time=>Calendar.formatTime(edit out,time)?;
+        n=Calendar.formatDate(edit out,key)?;
+        k==GridState.date=>n;
+        out.size<16=>fail System.exhausted;
+        out[10]->32;
+        do Calendar.formatTime(edit out[11..16],time)?;
+        16;
+    }
+    _pick(nodes:[u32],edit s:[u32],edit draft:[u8],edit engine:[u32],edit buf:[u8],config:[u8],base,k,e:Window.Event)? noalloc = {
+        day=_date(s,draft);minutes=_time(s,draft);active=Motion.focused();
+        focus={active!=base+2=>active;k==GridState.time=>base+timeBase+4;base+picker+10+day%100;};
+        nextDay={k==GridState.time=>day;Calendar.pickDate(nodes,base+picker,day,Calendar.firstDate,Calendar.lastDate,e,focus)?;};
+        nextTime={k==GridState.date=>minutes;Calendar.pickTime(nodes,base+timeBase,minutes,1,e,focus)?;};
+        when nextDay!=day or minutes!=nextTime or e.kind==Window.action and e.x>=base+picker+11 and e.x<=base+picker+41 {
+            size=_dateText(edit buf,k,nextDay,nextTime)?;
+            do _write(edit s,edit draft,edit engine,config,buf[0..size])?;
+            k==GridState.date and e.kind==Window.action and e.x>=base+picker+11 and e.x<=base+picker+41=>GridNavigation.commit;
+        }
+        0;
+    }
+    _choiceInput(edit s:[u32],edit draft:[u8],edit engine:[u32],config:[u8],base,e:Window.Event)? noalloc = {
+        opt=_options(config,s[GridState.editColumn]);n=_count(config[opt.start..opt.end]);
+        when e.kind==Window.keyDown and e.x==Input.enter and (n==0 or s[GridState.focusPart]==GridState.none) {true=>GridNavigation.commit;}
+        n==0=>0;
+        i=GridState._min(n-1,s[GridState.focusPart]);
+        when e.kind==Window.keyDown and (e.x==38 or e.x==40) or e.kind==Window.scroll and e.y!=0 {
+            back={e.kind==Window.scroll=>e.y>=0x80000000;e.x==38;};
+            nextChoice={s[GridState.focusPart]==GridState.none=>{back=>n-1;0;};back=>GridLayout._sub(i,1);GridState._min(n-1,i+1);};
+            s[GridState.focusPart]->nextChoice;
+            true=>0;
+        }
+        clicked=e.kind==Window.action and e.x>=base+firstChoice and e.x<base+firstChoice+8;
+        when clicked or e.kind==Window.keyDown and e.x==Input.enter {
+            index={clicked=>s[GridState.choiceStart]+e.x-base-firstChoice;i;};
+            index>=n=>0;
+            part=_part(config[opt.start..opt.end],index);
+            do _write(edit s,edit draft,edit engine,config,config[opt.start+part.start..opt.start+part.end])?;
+            true=>GridNavigation.commit;
+        }
+        0;
+    }
+    _inside(base,id) noalloc = id>=base+2 and id<=base+cancelButton or id>=base+picker and id<=base+timeBase+8;
+    gridEditorInput(tree:[u32],edit s:[u32],edit draft:[u8],edit engine:[u32],edit buf:[u8],edit stack:[i128],config:[u8],base,e:Window.Event,region:Layout.Box,blurPolicy)? noalloc = {
+        !GridState.ready(s) or s[GridState.editMode]!=GridEdit.editing=>0;
+        draft.size<GridEdit.bytes(s) or buf.size<256 or stack.size<128=>fail System.exhausted;
+        c=s[GridState.editColumn];k=GridState.kindOf(s,c);active=s[GridState.overlay]==popup;
+        when e.kind==Window.changed and e.x==base+2 {
+            do readDraft(edit s,edit draft,edit engine,edit buf,config,e)?;
+            true=>0;
+        }
+        when e.kind==Window.keyDown and e.x==Input.escape {
+            when active {s[GridState.overlay]->0;s[GridState.pendingFocus]->1;true=>0;}
+            true=>GridNavigation.dismiss;
+        }
+        when e.kind==Window.action {
+            e.x==base+cancelButton=>GridNavigation.dismiss;
+            e.x==base+acceptButton=>GridNavigation.commit;
+        }
+        when _choice(k) and (e.kind==Window.action and e.x==base+openButton or e.kind==Window.keyDown and e.x==40 and (!active or (e.y&Input.alt)!=0)) {
+            mode={active=>0;popup;};s[GridState.overlay]->mode;s[GridState.pendingFocus]->1;
+            true=>0;
+        }
+        outside=e.kind==Window.focusIn and !_inside(base,e.x) or e.kind==Window.suspended or e.kind==Window.pointerDown and !Layout.contains(region,e.x,e.y)
+            or e.kind==Window.action and !_inside(base,e.x);
+        when outside {
+            blurPolicy==GridEdit.cancelEdit=>GridNavigation.dismiss;
+            blurPolicy==GridEdit.commit=>GridNavigation.commit;
+            true=>0;
+        }
+        when active and k==GridState.choice {
+            when e.kind==Window.scroll or e.kind==Window.action or e.kind==Window.keyDown and (e.x==38 or e.x==40 or e.x==13) {
+                true=>_choiceInput(edit s,edit draft,edit engine,config,base,e)?;
+            }
+        }
+        when active and (k==GridState.date or k==GridState.time or k==GridState.dateTime) {
+            when e.kind==Window.action or e.kind==Window.keyDown and e.x>=33 and e.x<=40 {
+                true=>_pick(tree,edit s,edit draft,edit engine,edit buf,config,base,k,e)?;
+            }
+        }
+        when _range(s,c) {
+            change=_gesture(tree,edit s,base,e)?;
+            when change.steps!=0 {
+                p=_where(s,draft);raw=draft[p.start..p.end];
+                GridNumber.disabled(s,config,c,raw,change.direction==DecimalModel.increase)=>0;
+                n=GridNumber.spin(edit buf,edit stack,s,config,c,raw,change) catch err=>0;
+                when n!=0 {do _write(edit s,edit draft,edit engine,config,buf[0..n])?;}
+                when n==0 {s[GridState.editError]->GridRules.notNumber;}
+                when e.kind!=Window.tick {s[GridState.pendingFocus]->1;}
+                true=>0;
+            }
+        }
+        e.kind==Window.keyDown=>GridNavigation.intent(s,e.x,e.y);
+        0;
+    }
+    region(s:[u32],config:[u8],bounds:Layout.Box) noalloc = {
+        empty=Layout.Box(0,0,0,0);
+        s[GridState.editMode]<GridEdit.editing or !GridEdit.visible(s) or bounds.width<156 or bounds.height<40=>empty;
+        r=s[GridState.editRow];c=s[GridState.editColumn];k=GridState.kindOf(s,c);
+        box=GridPaint.screen(s,GridLayout.cellBox(s,r,c));
+        width={s[GridState.overlay]==popup=>296;_range(s,c)=>248;GridState._clamp(box.width,210,388);};
+        w=GridState._min(width,bounds.width);
+        options=_options(config,c);count=GridState._min(8,_count(config[options.start..options.end]));
+        content={s[GridState.overlay]!=popup=>0;k==GridState.choice=>count*32;k==GridState.time=>42;k==GridState.date=>244;k==GridState.dateTime=>288;0;};
+        err={s[GridState.editError]!=0 or s[GridState.editMode]==GridEdit.pending=>28;0;};
+        h=GridState._min(bounds.height,42+err+content);
+        x=GridState._clamp(box.x,bounds.x,bounds.x+bounds.width-w);
+        y=GridState._clamp(box.y,bounds.y,bounds.y+bounds.height-h);
+        Layout.Box(x,y,w,h);
+    }
+    _field(edit nodes:[u32],edit dst:[u8],s:[u32],draft:[u8],config:[u8],w:Widgets.Style,base,box:Layout.Box,title:[u8])? noalloc = {
+        c=s[GridState.editColumn];k=GridState.kindOf(s,c);
+        pending={s[GridState.editMode]!=GridEdit.editing=>Accessibility.disabled;0;};
+        width=box.width;extra={width>=212 and _range(s,c)=>54;_choice(k)=>28;0;};
+        h=32;x=box.x+5;y=box.y+5;
+        field=Layout.Box(x,y,width-66-extra,h);
+        focus={s[GridState.pendingFocus]==1=>Accessibility.focus;0;};
+        num={_range(s,c)=>Accessibility.numeric;0;};
+        full={num!=0 and s[GridState.editFlags]>>8!=GridEdit.typing=>Accessibility.selectOnFocus;0;};
+        combo={_choice(k)=>Accessibility.suggestions;0;};
+        p=_where(s,draft);end=x+field.width;
+        do Widgets.textBox(edit nodes,edit dst,base+2,base,pending|focus|num|full|combo,field,w,title,draft[p.start..p.end])?;
+        when extra==54 {
+            raw=draft[p.start..p.end];
+            down={GridNumber.disabled(s,config,c,raw,false)=>Accessibility.disabled;0;};
+            up={GridNumber.disabled(s,config,c,raw,true)=>Accessibility.disabled;0;};
+            do Widgets.iconButton(edit nodes,edit dst,base+less,base,pending|down,Layout.Box(end,y,27,h),w,Widgets.minus,"减小")?;
+            do Widgets.iconButton(edit nodes,edit dst,base+more,base,pending|up,Layout.Box(end+27,y,27,h),w,Widgets.plus,"增大")?;
+        }
+        when extra==28 {
+            arrow={s[GridState.overlay]==popup=>Widgets.up;Widgets.down;};
+            do Widgets.iconButton(edit nodes,edit dst,base+openButton,base,pending,Layout.Box(end,y,28,h),w,arrow,"切换选择器")?;
+        }
+        do Widgets.iconButton(edit nodes,edit dst,base+cancelButton,base,0,Layout.Box(end+extra,y,28,h),w,Widgets.close,"取消编辑")?;
+        do Widgets.iconButton(edit nodes,edit dst,base+acceptButton,base,pending,Layout.Box(end+extra+28,y,28,h),w,Widgets.check,"提交编辑")?;
+        0;
+    }
+    _choices(edit nodes:[u32],edit dst:[u8],edit s:[u32],config:[u8],w:Widgets.Style,base,b:Layout.Box)? noalloc = {
+        opt=_options(config,s[GridState.editColumn]);count=_count(config[opt.start..opt.end]);
+        n=GridState._min(GridState._min(8,count),b.height/32);
+        n==0=>0;
+        start={s[GridState.focusPart]==GridState.none=>0;GridState._min(count-n,GridLayout._sub(s[GridState.focusPart],n-1));};
+        s[GridState.choiceStart]->start;
+        do Controls.add(edit nodes,base+dropdown,base,Accessibility.group,Accessibility.listBox,b)?;
+        do Controls.emit(nodes,edit dst,base+dropdown,13,w.text,"可选值","")?;
+        each i<n {
+            part=_part(config[opt.start..opt.end],start+i);
+            flags={s[GridState.focusPart]==start+i=>Accessibility.selected|Accessibility.activeOption;0;};
+            when part.start<part.end {
+                field=GridPaint.inset(Layout.Box(b.x,b.y+i*32,b.width,32),4,4);
+                do Widgets.selectionRow(edit nodes,edit dst,base+firstChoice+i,base+dropdown,Accessibility.item,flags,field,w,0,config[opt.start+part.start..opt.start+part.end])?;
+            }
+        }
+        n;
+    }
+    _body(edit nodes:[u32],edit dst:[u8],edit s:[u32],edit buf:[u8],draft:[u8],config:[u8],w:Widgets.Style,base,b:Layout.Box)? noalloc = {
+        height=b.height;
+        c=s[GridState.editColumn];k=GridState.kindOf(s,c);
+        start:=42;
+        when height>=70 and (s[GridState.editError]!=0 or s[GridState.editMode]==GridEdit.pending) {
+            label=GridPaint.inset(Layout.Box(b.x,b.y+42,b.width,24),12,8);
+            when s[GridState.editError]!=0 {
+                n=GridEdit.errorText(edit buf,s,draft) catch why=>GridRules.message(edit buf,s[GridState.editError])?;
+                do Feedback.error(edit nodes,edit dst,base+notice,base,base+2,label,Widgets.errorInk(w),13,buf[0..n])?;
+            }
+            when s[GridState.editError]==0 {do Widgets.label(edit nodes,edit dst,base+notice,base,Accessibility.status,0,label,13,w.secondary,"正在提交…")?;}
+            start->70;
+        }
+        s[GridState.overlay]!=popup or height<=start=>0;
+        content=Layout.Box(b.x,b.y+start,b.width,height-start);
+        k==GridState.choice=>_choices(edit nodes,edit dst,edit s,config,w,base,content)?;
+        do Controls.add(edit nodes,base+dropdown,base,Accessibility.dialog,0,content)?;
+        do Controls.emit(nodes,edit dst,base+dropdown,14,w.text,"日期和时间","")?;
+        time=(k==GridState.time or k==GridState.dateTime) and content.height>=36 and b.width>=180;
+        tail={time=>40;0;};
+        when k!=GridState.time and content.height>=194+tail and b.width>=184 {
+            area=Layout.Box(content.x,content.y,b.width,content.height-tail);
+            do Calendar.datePicker(edit nodes,edit dst,edit buf,base+picker,base+dropdown,0,area,w,_date(s,draft),Calendar.firstDate,Calendar.lastDate,"选择日期")?;
+        }
+        when time {
+            clock=GridPaint.inset(Layout.Box(b.x,b.y+b.height-36,b.width,32),8,8);
+            do Calendar.timePicker(edit nodes,edit dst,edit buf,base+timeBase,base+dropdown,0,clock,w,_time(s,draft),"选择时间")?;
+        }
+        0;
+    }
+    gridEditor(edit tree:[u32],edit frame:[u8],edit s:[u32],edit buf:[u8],draft:[u8],config:[u8],base,b:Layout.Box,w:Widgets.Style,title:[u8])? noalloc = {
+        !GridEdit.visible(s) or b.width<156 or b.height<42=>0;
+        draft.size<GridEdit.bytes(s) or buf.size<128 or base>65535-GridView.span or !Layout.valid(b)=>fail System.invalid;
+        do Widgets.panel(edit frame,b,10,w.accent,w.control)?;
+        do _field(edit tree,edit frame,s,draft,config,w,base,b,title)?;
+        when (s[GridState.repeatDelay]&65535)!=0 {do Animation.request(edit frame)?;}
+        do _body(edit tree,edit frame,edit s,edit buf,draft,config,w,base,b)?;
+        s[GridState.pendingFocus]->0;
+        base+2;
+    }
+}

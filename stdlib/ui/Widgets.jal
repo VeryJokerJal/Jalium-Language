@@ -6,14 +6,12 @@ module UI.Widgets {
     use UI.Layout;
     use UI.Drawing;
     use UI.Theme;
+    use UI.TextBox;
+    use UI.Input;
+    use UI.Animation;
+    use UI.Motion;
 
     record Style(text,secondary,control,base,accent,onAccent,border,track);
-    style(mode,flags)? noalloc = {
-        p=Theme.resolve(mode,flags)?;
-        (flags&Window.contrast)!=0 => Style(p.text,p.secondary,p.control,p.base,p.accent,p.control,p.outline,p.outline);
-        Theme.isDark(mode,flags) => Style(p.text,p.secondary,p.control,p.base,0xff74e3a7,0xff062f20,0xff89958e,0xff57635e);
-        Style(p.text,p.secondary,p.control,0xfff3f6f4,0xff207245,0xffffffff,0xff78867f,0xffcddad3);
-    }
     _start(edit tree:[u32],edit frame:[u8],id,parent,role,flags,b:Layout.Box)? noalloc = {
         do Controls.add(edit tree,id,parent,role,flags,b)?;
         f=Controls.flagsOf(tree,id)?;
@@ -27,21 +25,204 @@ module UI.Widgets {
         Controls.emit(tree,edit frame,id,pt,color,name,value)?;
     }
     _panel(edit frame:[u8],b:Layout.Box,r,edge,fill)? noalloc = {
-        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,r,edge)?;
-        edge==fill => 0;
-        Drawing.rounded(edit frame,b.x+1,b.y+1,b.width-2,b.height-2,r-1,fill)?;
+        fill>>24==0=>Drawing.outline(edit frame,b.x,b.y,b.width,b.height,r,1,edge)?;
+        edge==fill=>Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,r,fill)?;
+        when fill>>24==255 {do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,r,edge)?;}
+        when fill>>24!=255 {do Drawing.outline(edit frame,b.x,b.y,b.width,b.height,r,1,edge)?;}
+        Drawing.rounded(edit frame,b.x+1,b.y+1,b.width-2,b.height-2,Motion._max(1,r)-1,fill)?;
+    }
+    // Zero state overrides inherit the current palette. Re-resolve each
+    // frame so a live theme change does not reset the input or animation.
+    record ButtonColors(normal,hover,pressed,highlight,checked,disabled);
+    _linear(n) noalloc = Theme._linear(n);
+    _luma(color) noalloc = Theme._luma(color);
+    _contrast(color,ink) noalloc = Theme._contrast(color,ink);
+    _base(fill,base)? noalloc = {
+        fill>>24==255=>fill;
+        Animation.color(base|0xff000000,fill|0xff000000,(fill>>24)*1000/255)?;
+    }
+    // sRGB interpolation in Theme can round a 4.493:1 pair up to 4.5.
+    // Use one extra tenth for palette candidates. Near the crossover
+    // black or white still provides at least 4.5:1.
+    _textThreshold=46;
+    buttonInk(s:Style,color)? noalloc = {
+        bg=_base(color,s.base)?;
+        a=_contrast(bg,s.text);b=_contrast(bg,s.onAccent);
+        a>=_textThreshold and a>=b=>s.text;
+        b>=_textThreshold=>s.onAccent;
+        _luma(bg)>11740=>0xff000000;
+        0xffffffff;
+    }
+    // Use a requested accent verbatim when it can also serve as text.
+    // Otherwise find the closest blend towards the existing text colour
+    // that meets 4.5:1 on both widget and scene surfaces.
+    _readable(s:Style,color) noalloc = _contrast(color,s.control)>=_textThreshold and _contrast(color,s.base)>=_textThreshold;
+    tint(s:Style,color)? noalloc = {
+        color==0=>s;
+        color>>24!=255=>fail System.invalid;
+        ink:=color;
+        when !_readable(s,color) {
+            low:=0;high:=1000;
+            each i<10 {
+                mid=(low+high)/2;
+                candidate=Animation.color(color,s.text,mid)?;
+                when _readable(s,candidate) {high->mid;}
+                when !_readable(s,candidate) {low->mid+1;}
+            }
+            value=Animation.color(color,s.text,high)?;
+            ink->value;
+        }
+        Style(s.text,s.secondary,s.control,s.base,ink,buttonInk(s,ink)?,s.border,s.track);
+    }
+    style(mode,flags)? noalloc = {
+        p=Theme.resolve(mode,flags)?;
+        (flags&Window.contrast)!=0 => Style(p.text,p.secondary,p.control,p.base,p.accent,p.control,p.outline,p.outline);
+        s={Theme.isDark(mode,flags)=>Style(p.text,p.secondary,p.control,p.base,0xff74e3a7,0xff062f20,0xff89958e,0xff57635e);
+            Style(p.text,p.secondary,p.control,0xfff3f6f4,0xff207245,0xffffffff,0xff78867f,0xffcddad3);};
+        tint(s,Theme.accent(mode,flags))?;
+    }
+    _secondaryInk(s:Style,fill)? noalloc = {
+        _contrast(_base(fill,s.base)?,s.secondary)>=_textThreshold=>s.secondary;
+        buttonInk(s,fill)?;
+    }
+    _movingClip(tree:[u32],edit frame:[u8],id,b:Layout.Box,v:Motion.State)? noalloc = {
+        Motion.reduced() or (v.hover|v.press)==0 and v.dx==8000 and v.dy==8000=>0;
+        parent=Controls.parentOf(tree,id)?;
+        clip={parent==0=>Layout.Box(0,0,65535,65535);Controls.visibleBox(tree,parent)?;};
+        do Drawing.restore(edit frame)?;
+        do Drawing.clip(edit frame,clip.x,clip.y,clip.width,clip.height)?;
+        Motion.project(edit frame,b,v)?;
+    }
+    record ButtonFace(id,background,foreground,transform);
+    // A selectable button previews its next state on contact. The owner
+    // may commit it before the wave ends. Neither the in-flight check
+    // colour nor the current text colour is the wave's destination.
+    _buttonLight(colors:ButtonColors,selected,flags,press:Motion.ButtonPress,wash)? noalloc = {
+        colors.highlight!=0=>colors.highlight;
+        to={(flags&Accessibility.selectable)!=0=>press.target;(flags&Accessibility.selected)/Accessibility.selected;};
+        target={colors.pressed!=0=>colors.pressed;to!=0=>selected;colors.normal;};
+        target>>24<32=>Theme._highlight(wash|0x57000000)?;
+        Theme._highlight(target)?;
+    }
+    _paintFace(tree:[u32],edit frame:[u8],id,b:Layout.Box,s:Style,colors:ButtonColors,corner,primary:bool,loading:bool,f,xy:[u32],text,border)? noalloc = {
+        off=(f&Accessibility.disabled)!=0;
+        on=(f&Accessibility.selected)!=0;
+        active=primary or on;
+        chosen={on=>1;0;};
+        v=Motion.sampleIn(edit frame,id,b,Controls.visibleBox(tree,id)?,off,chosen)?;
+        selected={colors.checked==0=>s.accent;colors.checked;};
+        fill={off and colors.disabled==0=>s.track;off=>colors.disabled;Animation.color(colors.normal,selected,v.check)?;};
+        ink={off=>_secondaryInk(s,fill)?;buttonInk(s,fill)?;};
+        base=_base(fill,s.base)?;
+        red=base>>16&255;green=base>>8&255;blue=base&255;
+        saturation=Motion._max(red,Motion._max(green,blue))-Motion._min(red,Motion._min(green,blue));
+        // Preserve contrast on middle tones. Near black or white there
+        // is no headroom in that direction, so move towards the ink.
+        lightness=_luma(base);
+        far=lightness<2200 or lightness>40000;
+        tint={lightness<2200=>0xffffffff;lightness>40000=>0xff000000;
+            lightness<_luma(ink)=>0xff000000;0xffffffff;};
+        hoverMix={far=>94-saturation/8;138-saturation/5;};
+        pressMix={far=>125-saturation/9;205-saturation/6;};
+        alpha=(fill>>24);
+        wash=Animation.color(s.accent,ink,260)?&0xffffff;
+        hover={colors.hover!=0=>colors.hover;alpha<32=>wash|0x2b000000;Animation.color(fill,tint,hoverMix)?;};
+        pressed={colors.pressed!=0=>colors.pressed;alpha<32=>wash|0x57000000;Animation.color(hover,tint,pressMix)?;};
+        rest=Animation.color(fill,hover,v.hover)?;
+        bg:=Animation.color(rest,pressed,v.press)?;
+        light:=0;
+        when v.fade!=0 {
+            press=Motion._buttonPress(id);
+            bright=_buttonLight(colors,selected,f,press,wash)?;
+            light->bright;
+            // Keep the original surface under the wave. A selection or
+            // hover transition must not repaint the whole face ahead of it.
+            initial=Animation.color(colors.normal,selected,press.initial)?;
+            when initial>>24>=32 {
+                // Only a separately configured pair assigns a different
+                // undercoat. A lone pressed colour is the wave's target.
+                field={colors.pressed!=0 and colors.highlight!=0=>Animation.color(initial,pressed,v.press)?;initial;};
+                under=Animation.color(rest,field,v.fade)?;
+                bg->under;
+            }
+        }
+        edge={border!=0=>border;off or active=>bg;Animation.color(s.border,s.accent,v.hover)?;};
+        visual=b;
+        moved=_movingClip(tree,edit frame,id,b,v)?;
+        radius=corner;
+        when xy.size!=0 {do Drawing.clipPolygon(edit frame,b.x,b.y,b.width,b.height,xy,false)?;}
+        when xy.size!=0 {do Drawing.rect(edit frame,visual.x,visual.y,visual.width,visual.height,bg)?;}
+        when xy.size==0 {do _panel(edit frame,visual,radius,edge,bg)?;}
+        backdrop=_base(bg,s.base)?;
+        fixed=text>>24==255 and _contrast(backdrop,text)>=_textThreshold;
+        when light!=0 and (fixed or bg>>24!=255) and colors.highlight==0 {
+            label={fixed=>text;buttonInk(s,backdrop)?;};
+            safe=Theme._fixedInkLight(backdrop,label,light)?;
+            light->safe;
+        }
+        foreground={off=>ink;fixed=>text;buttonInk(s,backdrop)?;};
+        when light!=0 {do Controls._bloomInk(edit frame,visual,v,radius,light,id,backdrop,foreground)?;}
+        when loading {
+            x=visual.x+visual.width/2;
+            phase=Motion.activity(edit frame,1050)?;
+            each j<3 {
+                t=(phase+1000-j*200)%1000;
+                dotAlpha={Motion.reduced()=>1000;350+Motion._min(t,1000-t)*650/500;};
+                dotTint=Animation.color(ink&0xffffff,ink,dotAlpha)?;
+                do Drawing.rounded(edit frame,x-7+5*j,visual.y+visual.height-6,3,3,1,dotTint)?;
+            }
+        }
+        when xy.size!=0 {do Drawing.restore(edit frame)?;}
+        ButtonFace(id,bg,foreground,moved);
+    }
+    // An arranged button owns the background and the transform for custom
+    // content. Draw icons between begin/end using the returned face colours.
+    beginButtonFace(tree:[u32],edit frame:[u8],id,s:Style,colors:ButtonColors,corner,text,border)? noalloc = {
+        Controls.roleOf(tree,id)?!=Accessibility.button=>fail System.invalid;
+        b=Controls.bounds(tree,id)?;
+        corner>b.width/2 or corner>b.height/2=>fail System.invalid;
+        f=Controls.flagsOf(tree,id)?;
+        c=Controls.visibleBox(tree,id)?;
+        (f&Accessibility.hidden)!=0 or c.width==0 or c.height==0=>ButtonFace(0,0,0,0);
+        do Drawing.clip(edit frame,c.x,c.y,c.width,c.height)?;
+        _paintFace(tree,edit frame,id,b,s,colors,corner,true,false,f,tree[0..0],text,border)?;
+    }
+    endButtonFace(tree:[u32],edit frame:[u8],face:ButtonFace,size,title:[u8],description:[u8])? noalloc = {
+        face.id==0=>0;
+        do Motion.finish(edit frame,face.transform)?;
+        _end(tree,edit frame,face.id,size,face.foreground,title,description)?;
+    }
+    _face(tree:[u32],edit frame:[u8],id,b:Layout.Box,s:Style,colors:ButtonColors,corner,primary:bool,loading:bool,title:[u8],description:[u8],f,xy:[u32])? noalloc = {
+        face=_paintFace(tree,edit frame,id,b,s,colors,corner,primary,loading,f,xy,0,0)?;
+        loading and description.size==0=>endButtonFace(tree,edit frame,face,Theme.metrics().buttonSize,title,"JAL:busy")?;
+        endButtonFace(tree,edit frame,face,Theme.metrics().buttonSize,title,description)?;
+    }
+    colorButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,colors:ButtonColors,corner,primary:bool,loading:bool,title:[u8],description:[u8])? noalloc = {
+        b.width<24 or b.height<24 or corner>b.width/2 or corner>b.height/2 => fail System.invalid;
+        extra={loading=>Accessibility.disabled;0;};
+        f=_start(edit tree,edit frame,id,parent,Accessibility.button,flags|extra|Accessibility.centered,b)?;
+        f==Accessibility.hidden => 0;
+        when tree.size>=Controls.layoutWords and (f&(Accessibility.disabled|Accessibility.selected))==0 and !primary {
+            pad=Controls.paddingOf(tree,id)?;
+            left={pad.left+2<=b.width=>pad.left;0;};
+            do Controls.setBoxModel(edit tree,id,Layout.uniform(0),Layout.uniform(1),Layout.Thickness(left,0,0,0))?;
+        }
+        _face(tree,edit frame,id,b,s,colors,corner,primary,loading,title,description,f,tree[0..0])?;
+    }
+    // Local vertex coordinates may form a convex or concave contour.
+    // Keep a stable semantic hit box even when its face moves.
+    pathButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,colors:ButtonColors,xy:[u32],primary:bool,loading:bool,title:[u8],description:[u8])? noalloc = {
+        b.width<24 or b.height<24 or xy.size<6 or xy.size>256 or xy.size%2!=0=>fail System.invalid;
+        each i<xy.size/2 {xy[i*2]>b.width or xy[i*2+1]>b.height=>fail System.invalid;}
+        extra={loading=>Accessibility.disabled;0;};
+        f=_start(edit tree,edit frame,id,parent,Accessibility.button,flags|extra|Accessibility.centered,b)?;
+        f==Accessibility.hidden => 0;
+        _face(tree,edit frame,id,b,s,colors,0,primary,loading,title,description,f,xy)?;
     }
     button(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,primary:bool,title:[u8],description:[u8])? noalloc = {
-        b.width<24 or b.height<24 => fail System.invalid;
-        f=_start(edit tree,edit frame,id,parent,Accessibility.button,flags|Accessibility.centered,b)?;
-        f==Accessibility.hidden => 0;
-        off=(f&Accessibility.disabled)!=0;
-        active=primary or (f&Accessibility.selected)!=0;
-        bg={off=>s.track;active=>s.accent;s.control;};
-        edge={off or active=>bg;s.border;};
-        ink={off=>s.secondary;active=>s.onAccent;s.text;};
-        do _panel(edit frame,b,10,edge,bg)?;
-        _end(tree,edit frame,id,15,ink,title,description)?;
+        base={primary=>s.accent;s.control;};
+        colors=ButtonColors(base,0,0,0,s.accent,s.track);
+        colorButton(edit tree,edit frame,id,parent,flags,b,s,colors,Theme.metrics().buttonRadius,primary,false,title,description)?;
     }
     segment(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,count,index,selected,title:[u8])? noalloc = {
         selected>=count => fail System.invalid;
@@ -49,43 +230,102 @@ module UI.Widgets {
         on={selected==index=>Accessibility.selected|Accessibility.bold;0;};
         button(edit tree,edit frame,id,parent,(flags&253)|Accessibility.selectable|on,cell,s,false,title,"")?;
     }
-    toggleSwitch(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,on:bool,title:[u8])? noalloc = {
+    // A property editor can display the current state while exposing the
+    // property name as the accessible label of the actual switch.
+    switchCaption(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,on:bool,title:[u8],description:[u8])? noalloc = {
         b.width<64 or b.height<32 => fail System.invalid;
         state={on=>Accessibility.selected;0;};
         f=_start(edit tree,edit frame,id,parent,Accessibility.button,(flags&253)|Accessibility.selectable|state,b)?;
         f==Accessibility.hidden => 0;
         off=(f&Accessibility.disabled)!=0;
-        edge={off=>s.track;on=>s.accent;s.border;};
-        thumb={off=>s.border;on=>s.onAccent;s.control;};
+        v=Motion.sampleIn(edit frame,id,b,Controls.visibleBox(tree,id)?,off,state/Accessibility.selected)?;
+        edge={off=>s.track;Animation.color(s.border,s.accent,v.check)?;};
+        thumb={off=>s.border;Animation.color(s.control,s.onAccent,v.check)?;};
         ink={off=>s.secondary;s.text;};
         x=b.x+b.width-42;
         y=b.y+b.height/2;
-        offset={on=>21;3;};
+        offset=3+18*v.check/1000;
+        when tree.size>=Controls.layoutWords {
+            do Controls.setBoxModel(edit tree,id,Layout.uniform(0),Layout.uniform(0),Layout.Thickness(0,0,42,0))?;
+        }
+        scale=Motion.checkScale(v);
+        moved=Motion.transform(edit frame,f32.cast(x+42),f32.cast(y),Motion._min(8000,v.dx),v.dy,scale,scale)?;
         do Drawing.rounded(edit frame,x,y-12,42,24,12,edge)?;
+        token=Motion.transform(edit frame,0.0,0.0,8000+18*v.check%1000,8000,1000,1000)?;
         do Drawing.rounded(edit frame,x+offset,y-9,18,18,9,thumb)?;
-        _end(tree,edit frame,id,15,ink,title,"")?;
+        do Motion.finish(edit frame,token)?;
+        do Motion.finish(edit frame,moved)?;
+        do Drawing.restore(edit frame)?;
+        Controls._emit(tree,edit frame,id,15,ink,title,description,false)?;
     }
-    textBox(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,title:[u8],value:[u8])? noalloc = {
-        b.width<40 or b.height<32 => fail System.invalid;
-        f=_start(edit tree,edit frame,id,parent,Accessibility.field,flags,b)?;
-        f==Accessibility.hidden => 0;
-        bg={(f&Accessibility.disabled)!=0=>s.base;s.control;};
-        do _panel(edit frame,b,12,s.border,bg)?;
-        _end(tree,edit frame,id,16,s.text,title,value)?;
+    toggleSwitch(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,on:bool,title:[u8])? noalloc =
+        switchCaption(edit tree,edit frame,id,parent,flags,b,s,on,title,"")?;
+    errorInk(s:Style) noalloc = {
+        // Use the resolved text in the system contrast palette.
+        s.border==s.track=>s.text;
+        y=(s.base>>16&255)*299+(s.base>>8&255)*587+(s.base&255)*114;
+        y<128000=>0xffff929b;
+        0xffae2036;
+    }
+    _fieldColors(s:Style,animated:bool) noalloc = {
+        dark=_luma(s.control)<11740;
+        selected={dark=>0xff284665;0xffcfe4fa;};
+        // A numeric control may already be animating the resolved border.
+        // A window-level override still takes precedence over that palette.
+        hot={animated=>s.border;s.secondary;};
+        focus={animated=>s.border;s.accent;};
+        error={animated=>s.border;errorInk(s);};
+        TextBox.colors(TextBox.Colors(s.control,s.text|0xff000000,s.border,s.control,hot,
+            s.control,focus,s.base,s.secondary|0xff000000,s.border,s.secondary|0xff000000,
+            s.text|0xff000000,selected,error,s.base));
+    }
+    fieldColors(s:Style) noalloc = _fieldColors(s,false);
+    textBoxHint(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,title:[u8],value:[u8],hint:[u8])? noalloc =
+        TextBox.templatedTextBox(edit tree,edit frame,id,parent,flags,b,TextBox.current(),fieldColors(s),0,title,value,hint)?;
+    textBox(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,title:[u8],value:[u8])? noalloc =
+        textBoxHint(edit tree,edit frame,id,parent,flags,b,s,title,value,"")?;
+
+    // Numeric editors can add a second validation mark inside the frame.
+    // A custom template owns all decoration, including error feedback.
+    validationMark(tree:[u32],edit frame:[u8],id,ink)? noalloc = {
+        TextBox.current().chrome==TextBox.custom=>0;
+        b=Controls.visibleBox(tree,id)?;
+        b.width<28 or b.height<24 or !Controls.enabled(tree,id)?=>0;
+        inner={tree.size>=Controls.layoutWords=>Controls.contentBox(tree,id)?;
+            TextBox.content(Controls.bounds(tree,id)?,TextBox.current())?;};
+        mark=Layout.intersect(b,inner)?;
+        mark.width<2 or mark.height<6=>0;
+        Drawing.rounded(edit frame,mark.x,mark.y+mark.height-5,mark.width,2,1,ink)?;
     }
 
     // Bounded integer range. The upper limit keeps coordinate products in u32.
     _range(value,limit) noalloc = limit>0 and limit<=65535 and value<=limit;
+    // Bounds and hit tests stay in logical DIP. Keep the paint position
+    // fractional until the composed transform reaches the renderer.
+    _offset(width,value,limit) noalloc =
+        u32.cast((i64.cast(width)*i64.cast(value)*1000+i64.cast(limit)/2)/i64.cast(limit));
+    _fillTrack(edit dst:[u8],x,y,from,to,vertical:bool,color)? noalloc = {
+        from>=to=>0;
+        length=(to-from+999)/1000;
+        origin={vertical=>y+from/1000;x+from/1000;};
+        depth=Drawing._span(edit dst,origin,from,to-from,vertical)?;
+        when vertical {do Drawing.rect(edit dst,x-2,origin,4,length,color)?;}
+        when !vertical {do Drawing.rect(edit dst,origin,y-2,length,4,color)?;}
+        Drawing._endSpan(edit dst,depth)?;
+    }
     progressBar(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,value,limit,title:[u8],description:[u8])? noalloc = {
         !_range(value,limit) or b.width>65535 or b.height<4 or b.width<b.height => fail System.invalid;
         f=_start(edit tree,edit frame,id,parent,Accessibility.image,flags,b)?;
         f==Accessibility.hidden => 0;
         ink={(f&Accessibility.disabled)!=0=>s.border;s.accent;};
         do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,b.height/2,s.track)?;
-        n=b.width*value/limit;
-        when n!=0 {
+        amount=_offset(b.width,value,limit);
+        when amount!=0 {
+            n=(amount+999)/1000;
             r={n<b.height=>n/2;b.height/2;};
+            depth=Drawing._span(edit frame,b.x,0,amount,false)?;
             do Drawing.rounded(edit frame,b.x,b.y,n,b.height,r,ink)?;
+            do Drawing._endSpan(edit frame,depth)?;
         }
         _end(tree,edit frame,id,14,s.text,title,description)?;
     }
@@ -95,25 +335,54 @@ module UI.Widgets {
         b.height<32 or b.height>128 or b.width>65535 or b.width<2*b.height+52 => fail System.invalid;
         Layout.Box(b.x+b.height+8,b.y,b.width-2*b.height-16,b.height);
     }
+    // Inclusive horizontal centres of the two endpoints and the painted
+    // four-pixel track. Tick marks can align with the same interval.
+    sliderRail(b:Layout.Box)? noalloc = {
+        !Layout.valid(b)=>fail System.invalid;
+        t=_track(b)?;
+        Layout.Box(t.x+10,t.y+t.height/2-2,t.width-19,4);
+    }
+    _thumb(edit dst:[u8],key,x,y,pos,ink,paper,off:bool,vertical:bool)? noalloc = {
+        hit=Layout.Box(x-11,y-11,22,22);
+        v=Motion.sample(edit dst,key|0x14000000,hit,off,0,true)?;
+        delta=8000+pos-(pos+500)/1000*1000;
+        dx={vertical=>v.dx;delta;};dy={vertical=>delta;v.dy;};
+        scale=Motion.thumbScale(v);
+        pushed=Motion.transform(edit dst,f32.cast(x),f32.cast(y),dx,dy,scale,scale)?;
+        do Drawing.rounded(edit dst,x-8,y-8,16,16,8,ink)?;
+        do Drawing.rounded(edit dst,x-5,y-5,10,10,5,paper)?;
+        Motion.finish(edit dst,pushed)?;
+    }
     slider(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,value,limit,title:[u8],less:[u8],more:[u8])? noalloc = {
         id>65533 or !_range(value,limit) => fail System.invalid;
-        t=_track(b)?;
+        rail=sliderRail(b)?;
         f=_start(edit tree,edit frame,id,parent,Accessibility.group,flags,b)?;
         f==Accessibility.hidden => 0;
         ink={(f&Accessibility.disabled)!=0=>s.border;s.accent;};
-        y=t.y+t.height/2;
-        x=t.x+10;
-        w=t.width-20;
-        n=(w*value+limit/2)/limit;
+        y=rail.y+2;
+        x=rail.x;
+        w=rail.width-1;
+        direct=Motion.activated()==id+1 or Motion.activated()==id+2;
+        offset=Motion.positionIn(edit frame,id,b,_offset(w,value,limit),direct or (f&Accessibility.disabled)!=0)?;
+        n=Layout.constrain(offset,0,w*1000)?;
         do Drawing.rounded(edit frame,x,y-2,w,4,2,s.track)?;
-        when n!=0 {do Drawing.rect(edit frame,x,y-2,n,4,ink)?;}
-        do Drawing.rounded(edit frame,x+n-10,y-10,20,20,10,ink)?;
-        do Drawing.rounded(edit frame,x+n-6,y-6,12,12,6,s.control)?;
+        do _fillTrack(edit frame,x,y,0,n,false,ink)?;
+        do _thumb(edit frame,id,x+(n+500)/1000,y,n,ink,s.control,(f&Accessibility.disabled)!=0,false)?;
         do _end(tree,edit frame,id,14,s.text,title,"")?;
         left={value==0=>Accessibility.disabled;0;};
         right={value==limit=>Accessibility.disabled;0;};
         do button(edit tree,edit frame,id+1,id,left,Layout.Box(b.x,b.y,b.height,b.height),s,false,"−",less)?;
         button(edit tree,edit frame,id+2,id,right,Layout.Box(b.x+b.width-b.height,b.y,b.height,b.height),s,false,"+",more)?;
+    }
+    adjust(value,min,max,step,key)? noalloc = {
+        min>value or value>max or step==0 => fail System.invalid;
+        key==Input.home=>min;
+        key==Input.endKey=>max;
+        large=key==Input.pageUp or key==Input.pageDown;
+        delta={large and step>0xffffffff/10=>0xffffffff;large=>step*10;step;};
+        key==Input.left or key==Input.downKey or key==Input.pageDown=>{delta>value-min=>min;value-delta;}
+        key==Input.right or key==Input.upKey or key==Input.pageUp=>{delta>max-value=>max;value+delta;}
+        value;
     }
     // Keep one capture word per slider. Dispatch against the previous tree.
     slide(tree:[u32],edit capture:[u32],id,e:Window.Event,value,limit,step,focused)? noalloc = {
@@ -121,11 +390,16 @@ module UI.Widgets {
         when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.pointerDown {capture[0] -> 0;}
         Controls.find(tree,id)?==0 or (Controls.flagsOf(tree,id)?&(Accessibility.hidden|Accessibility.disabled))!=0 => {capture[0] -> 0;value;}
         c=Controls.visibleBox(tree,id)?;
-        c.width==0 or c.height==0 => {capture[0] -> 0;value;}
+        c.width==0 or c.height==0 or Controls.roleOf(tree,id)?!=Accessibility.group => {capture[0] -> 0;value;}
         key=e.kind==Window.keyDown and e.y==0 and (focused==id+1 or focused==id+2) and Controls.accepts(tree,focused)?;
         action=e.kind==Window.action and Controls.accepts(tree,e.x)?;
-        action and e.x==id+1 or key and (e.x==37 or e.x==40) => {value<step=>0;value-step;}
-        action and e.x==id+2 or key and (e.x==39 or e.x==38) => {limit-value<step=>limit;value+step;}
+        key => adjust(value,0,limit,step,e.x)?;
+        when e.kind==Window.scroll and e.y!=0 and (focused==id+1 or focused==id+2) and Controls.accepts(tree,focused)? {
+            wheelKey={e.y>0x7fffffff=>Input.right;Input.left;};
+            true=>adjust(value,0,limit,step,wheelKey)?;
+        }
+        action and e.x==id+1 => adjust(value,0,limit,step,Input.left)?;
+        action and e.x==id+2 => adjust(value,0,limit,step,Input.right)?;
         e.kind!=Window.pointerDown and e.kind!=Window.pointerMove and e.kind!=Window.pointerUp => value;
         t=_track(Controls.bounds(tree,id)?)?;
         when e.kind==Window.pointerDown and Layout.contains(t,e.x,e.y) and Layout.contains(c,e.x,e.y) {capture[0] -> id;}
@@ -136,5 +410,492 @@ module UI.Widgets {
         pos==w => limit;
         raw=(pos*limit+w/2)/w;
         Layout.constrain((raw+step/2)/step*step,0,limit)?;
+    }
+
+    toggleButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,on:bool,title:[u8])? noalloc = {
+        state={on=>Accessibility.selected;0;};
+        f=(flags&253)|Accessibility.selectable|state;
+        button(edit tree,edit frame,id,parent,f,b,s,false,title,"")?;
+    }
+    nextCheck(state,three:bool)? noalloc = {
+        state>2=>fail System.invalid;
+        state==0=>1;
+        state==1 and three=>2;
+        0;
+    }
+    // Group order is supplied by the caller, not inferred from consecutive
+    // IDs. Skip disabled, clipped and hidden options, wrapping at either end.
+    radioMove(tree:[u32],ids:[u32],current,key)? noalloc = {
+        ids.size==0 or ids.size>512=>fail System.invalid;
+        reverse=key==Input.left or key==Input.upKey;
+        !reverse and key!=Input.right and key!=Input.downKey=>current;
+        start:=0;
+        each i,id in ids {when id==current {start -> i;}}
+        each i<ids.size {
+            index={reverse=>(start+ids.size-i-1)%ids.size;(start+i+1)%ids.size;};
+            candidate=ids[index];
+            Controls.accepts(tree,candidate)?=>candidate;
+        }
+        current;
+    }
+    // One selected ID per explicit group, independent of UI tree order.
+    // A hidden, disabled or removed selection falls back to the group's
+    // configured default or its first enabled member.
+    radioGroup(tree:[u32],ids:[u32],current,initial,focused,e:Window.Event)? noalloc = {
+        ids.size==0 or ids.size>512=>fail System.invalid;
+        chosen:=0;preferred:=0;first:=0;active:=0;click:=0;
+        each i,id in ids {
+            id==0 or id>65535=>fail System.invalid;
+            each j<i {ids[j]==id=>fail System.invalid;}
+            when Controls.accepts(tree,id)? {
+                when first==0 {first->id;}
+                when id==initial {preferred->id;}
+                when id==current {chosen->id;}
+                when id==focused {active->id;}
+                when e.kind==Window.action and id==e.x {click->id;}
+            }
+        }
+        click!=0=>click;
+        when active!=0 and e.kind==Window.keyDown and e.y==0 {
+            e.x==32 or e.x==Input.enter=>active;
+            e.x==Input.left or e.x==Input.right or e.x==Input.upKey or e.x==Input.downKey=>radioMove(tree,ids,active,e.x)?;
+        }
+        chosen!=0=>chosen;
+        preferred!=0=>preferred;
+        first;
+    }
+    // Only the mark participates in the transform. Use the same path and
+    // progress for standalone selectors and either grid implementation.
+    _markGlyph(edit dst:[u8],x,y,s:Style,disabled:bool,v:Motion.State,radio:bool,amount)? noalloc = {
+        accent={disabled=>s.border;s.accent;};
+        progress=Layout.constrain(v.check+v.mixed,0,1000)?;
+        pulse=progress*(1000-progress)/2500;
+        scale=(Motion.checkScale(v)+pulse)*amount/1000;
+        moved=Motion.transform(edit dst,f32.cast(x),f32.cast(y),v.dx,v.dy,scale,scale)?;
+        r=10;
+        edge=Animation.color(Animation.color(s.border,accent,v.hover/2)?,accent,progress)?;
+        when radio {
+            do Drawing.rounded(edit dst,x-r,y-r,2*r,2*r,r,edge)?;
+            inner=8;
+            ring=1000-progress/8;
+            ringToken=Motion.transform(edit dst,f32.cast(x),f32.cast(y),8000,8000,ring,ring)?;
+            do Drawing.rounded(edit dst,x-inner,y-inner,2*inner,2*inner,inner,s.control)?;
+            do Motion.finish(edit dst,ringToken)?;
+            when v.check>4 {
+                dot=Animation.outBack(v.check)?;
+                token=Motion.transform(edit dst,f32.cast(x),f32.cast(y),8000,8000,dot,dot)?;
+                do Drawing.rounded(edit dst,x-5,y-5,10,10,5,accent)?;
+                do Motion.finish(edit dst,token)?;
+            }
+        }
+        when !radio {
+            do Drawing.rounded(edit dst,x-r,y-r,2*r,2*r,5,edge)?;
+            fill=Animation.color(s.control,accent,progress)?;
+            do Drawing.rounded(edit dst,x-r+2,y-r+2,2*r-4,2*r-4,3,fill)?;
+            first=Motion._min(v.check,350)*256/350;
+            when first!=0 {do Drawing.stroke64(edit dst,(x-6)*64,(y-1)*64,(x-6)*64+first,(y-1)*64+first,2,s.onAccent)?;}
+            when v.check>350 {
+                t=v.check-350;
+                do Drawing.stroke64(edit dst,(x-2)*64,(y+3)*64,(x-2)*64+448*t/650,(y+3)*64-512*t/650,2,s.onAccent)?;
+            }
+            dash=v.mixed*320/1000;
+            when dash!=0 {do Drawing.stroke64(edit dst,x*64-dash,y*64,x*64+dash,y*64,2,s.onAccent)?;}
+        }
+        do Motion.finish(edit dst,moved)?;
+        0;
+    }
+    _mark(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,state,title:[u8],radio:bool)? noalloc = {
+        b.width<32 or b.width<72 and title!=" " or b.height<32 or state>2 => fail System.invalid;
+        selected={state==1=>Accessibility.selected;0;};
+        lead=(flags&Accessibility.leadingMark)!=0 and title!=" ";
+        before={lead=>32;0;};
+        f=(flags&213)|before|Accessibility.selectable|selected;
+        bits=_start(edit tree,edit frame,id,parent,Accessibility.button,f,b)?;
+        bits==Accessibility.hidden => 0;
+        when tree.size>=Controls.layoutWords {
+            do Controls.setBoxModel(edit tree,id,Layout.uniform(0),Layout.uniform(0),Layout.Thickness(before,0,32-before,0))?;
+        }
+        disabled=(bits&Accessibility.disabled)!=0;
+        ink={disabled=>s.secondary;s.text;};
+        v=Motion.sampleIn(edit frame,id,b,Controls.visibleBox(tree,id)?,disabled,state)?;
+        x={lead=>b.x+14;b.x+b.width-14;};y=b.y+b.height/2;
+        do _markGlyph(edit frame,x,y,s,disabled,v,radio,1000)?;
+        radio=>_end(tree,edit frame,id,Theme.metrics().buttonSize,ink,title,"JAL:radio")?;
+        state==2=>_end(tree,edit frame,id,Theme.metrics().buttonSize,ink,title,"JAL:mixed")?;
+        _end(tree,edit frame,id,Theme.metrics().buttonSize,ink,title,"JAL:check")?;
+    }
+    triCheckBox(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,state,title:[u8])? noalloc =
+        _mark(edit tree,edit frame,id,parent,flags,b,s,state,title,false)?;
+    checkBox(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,on:bool,title:[u8])? noalloc = {
+        state={on=>1;0;};
+        _mark(edit tree,edit frame,id,parent,flags,b,s,state,title,false)?;
+    }
+    radioButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,on:bool,title:[u8])? noalloc = {
+        state={on=>1;0;};
+        _mark(edit tree,edit frame,id,parent,flags,b,s,state,title,true)?;
+    }
+
+    // Rows share one selection model, including tree depth and expanded state.
+    selectionRow(edit tree:[u32],edit frame:[u8],id,parent,role,flags,b:Layout.Box,s:Style,depth,title:[u8])? noalloc = {
+        b.height<20 or b.width<24 or depth>128 or depth*16+24>b.width => fail System.invalid;
+        role!=Accessibility.branch and role!=Accessibility.item and role!=Accessibility.menuItem and role!=Accessibility.tab and role!=Accessibility.button => fail System.invalid;
+        x=b.x+depth*16;
+        branch=role==Accessibility.branch;
+        bounds=Layout.Box(x,b.y,b.width-depth*16,b.height);
+        bits={branch=>flags|Accessibility.treeIcon;flags;};
+        do Controls.add(edit tree,id,parent,role,bits,bounds)?;
+        when depth!=0 and tree.size>=Controls.layoutWords {
+            padding=Controls.paddingOf(tree,id)?;
+            do Controls.setBoxModel(edit tree,id,Layout.Thickness(depth*16,0,0,0),Layout.uniform(0),padding)?;
+        }
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0 => 0;
+        selected=(f&Accessibility.selected)!=0;
+        color={(f&Accessibility.disabled)!=0=>s.border;selected=>s.onAccent;s.text;};
+        when parent!=0 {
+            clip=Controls.visibleBox(tree,parent)?;
+            do Drawing.clip(edit frame,clip.x,clip.y,clip.width,clip.height)?;
+        }
+        when selected {do Drawing.rounded(edit frame,bounds.x,bounds.y,bounds.width,bounds.height,7,s.accent)?;}
+        when branch {
+            y=b.y+b.height/2;
+            when (f&Accessibility.expanded)!=0 {
+                do Drawing.roundLine(edit frame,x+4,y-3,x+9,y+2,2,color)?;
+                do Drawing.roundLine(edit frame,x+9,y+2,x+14,y-3,2,color)?;
+            }
+            when (f&Accessibility.expanded)==0 {
+                do Drawing.roundLine(edit frame,x+7,y-5,x+12,y,2,color)?;
+                do Drawing.roundLine(edit frame,x+12,y,x+7,y+5,2,color)?;
+            }
+        }
+        when parent!=0 {do Drawing.restore(edit frame)?;}
+        Controls.emit(tree,edit frame,id,14,color,title,"")?;
+    }
+    // Inclusive range with two independent thumbs and non-crossing bounds.
+    record Interval(low,high);
+    _paintRange(edit dst:[u8],b:Layout.Box,s:Style,key,low,high,limit,off:bool)? noalloc = {
+        w=b.width-22;
+        x=b.x+11;
+        y=b.y+b.height/2;
+        ink={off=>s.border;s.accent;};
+        left=Motion._min(w*1000,Motion.positionIn(edit dst,key,b,_offset(w,low,limit),off)?);
+        right=Motion._min(w*1000,Motion.positionIn(edit dst,key+1,b,_offset(w,high,limit),off)?);
+        do Drawing.rounded(edit dst,x,y-2,w,4,2,s.track)?;
+        do _fillTrack(edit dst,x,y,left,right,false,ink)?;
+        each i<2 {
+            pos={i==0=>left;right;};
+            do _thumb(edit dst,key+i,x+(pos+500)/1000,y,pos,ink,s.control,off,false)?;
+        }
+        Interval(left,right);
+    }
+    rangeSlider(edit dst:[u8],b:Layout.Box,s:Style,low,high,limit)? noalloc = {
+        b.width<48 or b.width>65535 or b.height<24 or limit==0 or limit>65535 or low>high or high>limit => fail System.invalid;
+        key=Motion.anonymous();
+        do Motion.anonymous();
+        do _paintRange(edit dst,b,s,key,low,high,limit,false)?;
+        0;
+    }
+    dragRange(edit capture:[u32],e:Window.Event,b:Layout.Box,low,high,limit)? noalloc = {
+        capture.size==0 or b.width<48 or b.width>65535 or limit==0 or limit>65535 or low>high or high>limit => fail System.invalid;
+        when e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or e.kind==Window.pointerDown {capture[0] -> 0;}
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerMove and e.kind!=Window.pointerUp => Interval(low,high);
+        w=b.width-22;
+        value=((Layout.constrain(e.x,b.x+11,b.x+11+w)?-b.x-11)*limit+w/2)/w;
+        when e.kind==Window.pointerDown and Layout.contains(b,e.x,e.y) {
+            thumb={value*2<=low+high=>1;2;};
+            capture[0] -> thumb;
+        }
+        t=capture[0];
+        when e.kind==Window.pointerUp {capture[0] -> 0;}
+        t==1 => Interval(Layout.constrain(value,0,high)?,high);
+        t==2 => Interval(low,Layout.constrain(value,low,limit)?);
+        Interval(low,high);
+    }
+
+    // The optional four-word capture preserves the distance between the
+    // two handles and tracks the original pointer, even beyond the rail.
+    dragInterval(edit capture:[u32],e:Window.Event,b:Layout.Box,v:Interval,limit,minSpan,maxSpan)? noalloc = {
+        capture.size<4 or minSpan>maxSpan or maxSpan>limit or v.low>v.high or v.high>limit or limit==0 or limit>65535
+            or b.width<48 or b.width>65535 or !Layout.valid(b) or v.high-v.low<minSpan or v.high-v.low>maxSpan=>fail System.invalid;
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.closing or e.kind==Window.pointerDown {capture[0] -> 0;}
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerUp and e.kind!=Window.pointerMove=>v;
+        width=b.width-22;
+        pos=Layout.constrain(e.x,b.x+11,b.x+b.width-11)?-b.x-11;
+        value=(pos*limit+width/2)/width;
+        when e.kind==Window.pointerDown and Layout.contains(b,e.x,e.y) {
+            a=v.low*width/limit;z=v.high*width/limit;
+            target={pos>a+11 and pos+11<z=>3;a==z and pos==a=>4;pos*2<=a+z=>1;2;};
+            capture[0] -> target;capture[1] -> value;capture[2] -> v.low;capture[3] -> v.high;
+            target==4=>v;
+        }
+        when capture[0]==4 and value!=capture[1] {
+            side={value<capture[1]=>1;2;};capture[0] -> side;
+        }
+        mode=capture[0];
+        when e.kind==Window.pointerUp {capture[0] -> 0;}
+        mode==3=>{
+            capture[3]>limit or capture[2]>capture[3] or capture[1]>limit=>v;
+            widthValue=capture[3]-capture[2];
+            start={value+capture[2]<capture[1]=>0;Layout.constrain(value+capture[2]-capture[1],0,limit-widthValue)?;};
+            Interval(start,start+widthValue);
+        }
+        lo={v.high>maxSpan=>v.high-maxSpan;0;};
+        hi=Layout.constrain(v.low+maxSpan,0,limit)?;
+        mode==1=>Interval(Layout.constrain(value,lo,v.high-minSpan)?,v.high);
+        mode==2=>Interval(v.low,Layout.constrain(value,v.low+minSpan,hi)?);
+        v;
+    }
+    record Scale(min,max,small,large,vertical:bool,reverse:bool,defer:bool);
+    _scaleValid(b:Layout.Box,r:Scale) noalloc = Layout.valid(b) and b.width>=24 and b.height>=24 and b.width<=65535 and b.height<=65535
+        and r.min<r.max and r.max-r.min<=65535 and r.small!=0 and r.large!=0;
+    scaleSlider(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,r:Scale,value,title:[u8])? noalloc = {
+        !_scaleValid(b,r) or value<r.min or value>r.max=>fail System.invalid;
+        bits=_start(edit tree,edit frame,id,parent,Accessibility.button,Accessibility.dragHandle|(flags&69),b)?;
+        bits==Accessibility.hidden=>0;
+        off=(bits&Accessibility.disabled)!=0;
+        ink={off=>s.border;s.accent;};
+        length={r.vertical=>b.height-22;b.width-22;};
+        offset=Motion.positionIn(edit frame,id,b,_offset(length,value-r.min,r.max-r.min),off)?;
+        n=Layout.constrain(offset,0,length*1000)?;
+        flip=r.vertical!=r.reverse;
+        pos={flip=>length*1000-n;n;};
+        first={flip=>pos;0;};
+        x={r.vertical=>b.x+b.width/2;b.x+11;};
+        y={r.vertical=>b.y+11;b.y+b.height/2;};
+        when r.vertical {do Drawing.rounded(edit frame,x-2,y,4,length,2,s.track)?;}
+        when !r.vertical {do Drawing.rounded(edit frame,x,y-2,length,4,2,s.track)?;}
+        do _fillTrack(edit frame,x,y,first,first+n,r.vertical,ink)?;
+        cx={r.vertical=>x;x+(pos+500)/1000;};
+        cy={r.vertical=>y+(pos+500)/1000;y;};
+        do _thumb(edit frame,id,cx,cy,pos,ink,s.control,off,r.vertical)?;
+        do Drawing.restore(edit frame)?;
+        Controls.emitSlider(tree,edit frame,id,s.text,title,r.min,r.max,value,r.vertical)?;
+    }
+    scaleInput(tree:[u32],edit capture:[u32],id,r:Scale,value,e:Window.Event,focused)? noalloc = {
+        capture.size<2 or r.max<r.min=>fail System.invalid;
+        current=Layout.constrain(value,r.min,r.max)?;
+        when e.kind==Window.pointerDown or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.closing or e.kind==Window.keyDown and e.x==Input.escape {capture[0] -> 0;}
+        !Controls.accepts(tree,id)?=>{capture[0] -> 0;current;}
+        b=Controls.bounds(tree,id)?;
+        !_scaleValid(b,r)=>fail System.invalid;
+        when focused==id {
+            key=e.kind==Window.keyDown;
+            key and e.x==Input.home=>r.min;
+            key and e.x==Input.endKey=>r.max;
+            when key and (Input.forward(e.x) or Input.backward(e.x)) or e.kind==Window.scroll and e.y!=0 {
+                forward={key=>e.x==Input.upKey or e.x==Input.right or e.x==Input.pageUp;e.y>0x7fffffff;};
+                action={forward!=r.reverse=>Input.right;Input.left;};
+                step={key and (e.x==Input.pageUp or e.x==Input.pageDown)=>r.large;r.small;};
+                true=>adjust(current,r.min,r.max,step,action)?;
+            }
+        }
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>current;
+        when e.kind==Window.pointerDown and Layout.contains(Controls.visibleBox(tree,id)?,e.x,e.y) {capture[0] -> id;}
+        capture[0]!=id=>current;
+        length={r.vertical=>b.height-22;b.width-22;};
+        axis={r.vertical=>e.y;e.x;};start={r.vertical=>b.y+11;b.x+11;};
+        p=Layout.constrain(axis,start,start+length)?-start;
+        offset={r.vertical!=r.reverse=>length-p;p;};
+        span=r.max-r.min;
+        raw=(offset*span+length/2)/length;
+        step=Layout.constrain(r.small,1,span)?;
+        snapped={offset==length=>span;Layout.constrain((raw+step/2)/step*step,0,span)?;};
+        capture[1] -> r.min+snapped;
+        when e.kind==Window.pointerUp {capture[0] -> 0;}
+        r.defer and capture[0]!=0=>current;
+        capture[1];
+    }
+
+    // Jalium UI Mini palette used by the Gallery. Preserve style() for
+    // applications with a custom light/dark palette based on its colors.
+    miniStyle(mode,flags)? noalloc = {
+        mode>Theme.dark => fail System.invalid;
+        (flags&Window.contrast)!=0 => style(mode,flags)?;
+        s={Theme.isDark(mode,flags)=>Style(0xfff1f5fc,0xffa3b2c7,0xff212c3b,0xff0e141e,0xff57e6bf,0xff062c25,0xff39475b,0xff2c3849);
+            Style(0xff142235,0xff536479,0xfff8fafd,0xfff1f5f9,0xff00765f,0xffffffff,0xffc5d1df,0xffdfe6ef);};
+        tint(s,Theme.accent(mode,flags))?;
+    }
+    label(edit tree:[u32],edit frame:[u8],id,parent,role,flags,b:Layout.Box,pt,color,text:[u8])? noalloc = {
+        role!=Accessibility.heading and role!=Accessibility.label and role!=Accessibility.status and role!=Accessibility.image and role!=Accessibility.group => fail System.invalid;
+        do Controls.add(edit tree,id,parent,role,flags,b)?;
+        Controls.emit(tree,edit frame,id,pt,color,text,"")?;
+    }
+    panel(edit frame:[u8],b:Layout.Box,radius,edge,fill)? noalloc = {
+        b.width<3 or b.height<3 or radius>b.width/2 or radius>b.height/2 => fail System.invalid;
+        fill>>24==0=>Drawing.outline(edit frame,b.x,b.y,b.width,b.height,radius,1,edge)?;
+        radius==0 and edge!=fill => {
+            do Drawing.rect(edit frame,b.x,b.y,b.width,b.height,edge)?;
+            Drawing.rect(edit frame,b.x+1,b.y+1,b.width-2,b.height-2,fill)?;
+        }
+        _panel(edit frame,b,radius,edge,fill)?;
+    }
+    // Keep icon buttons independent of font glyphs and system locale.
+    left = 0;
+    right = 1;
+    up = 2;
+    down = 3;
+    close = 4;
+    plus = 5;
+    minus = 6;
+    check = 7;
+    more = 8;
+    maximize = 9;
+    restoreWindow = 10;
+    minimize = 11;
+    icon(edit dst:[u8],b:Layout.Box,kind,color)? noalloc = {
+        b.width<16 or b.height<16 or kind>minimize => fail System.invalid;
+        x=b.x+b.width/2; y=b.y+b.height/2;
+        kind<=right => {
+            start={kind==left=>x+3;x-3;};
+            end={kind==left=>x-2;x+2;};
+            do Drawing.roundLine(edit dst,start,y-5,end,y,2,color)?;
+            Drawing.roundLine(edit dst,end,y,start,y+5,2,color)?;
+        }
+        kind<=down => {
+            start={kind==up=>y+3;y-3;};
+            end={kind==up=>y-2;y+2;};
+            do Drawing.roundLine(edit dst,x-5,start,x,end,2,color)?;
+            Drawing.roundLine(edit dst,x,end,x+5,start,2,color)?;
+        }
+        kind==close => {
+            do Drawing.roundLine(edit dst,x-5,y-5,x+5,y+5,2,color)?;
+            Drawing.roundLine(edit dst,x-5,y+5,x+5,y-5,2,color)?;
+        }
+        kind==plus or kind==minus => {
+            when kind==plus {do Drawing.rounded(edit dst,x-1,y-6,2,12,1,color)?;}
+            Drawing.rounded(edit dst,x-6,y-1,12,2,1,color)?;
+        }
+        kind==check => {
+            do Drawing.roundLine(edit dst,x-6,y,x-2,y+4,2,color)?;
+            Drawing.roundLine(edit dst,x-2,y+4,x+6,y-4,2,color)?;
+        }
+        kind==minimize=>Drawing.rect(edit dst,x-6,y,12,1,color)?;
+        kind==maximize=>Drawing.outline(edit dst,x-6,y-6,12,12,2,1,color)?;
+        kind==restoreWindow=>{
+            do Drawing.rect(edit dst,x-3,y-6,9,1,color)?;
+            do Drawing.rect(edit dst,x+5,y-5,1,8,color)?;
+            do Drawing.rect(edit dst,x-3,y-5,1,2,color)?;
+            do Drawing.rect(edit dst,x+3,y+2,2,1,color)?;
+            Drawing.outline(edit dst,x-6,y-3,9,9,1,1,color)?;
+        }
+        each i<3 {do Drawing.rounded(edit dst,x-7+i*6,y-1,3,3,1,color)?;}
+        0;
+    }
+    iconButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,kind,description:[u8])? noalloc = {
+        b.width<24 or b.height<24 or description.size==0 or kind>minimize => fail System.invalid;
+        f=_start(edit tree,edit frame,id,parent,Accessibility.button,flags|Accessibility.centered,b)?;
+        f==Accessibility.hidden => 0;
+        off=(f&Accessibility.disabled)!=0;
+        color={off=>s.secondary;s.accent;};
+        wash={off=>s.track&0xffffff|0x48000000;s.accent&0xffffff|0x1a000000;};
+        v=Motion.sampleIn(edit frame,id,b,Controls.visibleBox(tree,id)?,off,0)?;
+        visual=b;
+        moved=_movingClip(tree,edit frame,id,b,v)?;
+        tint=Animation.color(wash,s.accent&0xffffff|0x55000000,(v.hover+v.press)/2)?;
+        radius=Theme.metrics().iconRadius;
+        do Drawing.rounded(edit frame,visual.x,visual.y,visual.width,visual.height,radius,tint)?;
+        when v.fade!=0 {
+            do Controls._bloomInk(edit frame,visual,v,radius,Theme._highlight((s.accent&0xffffff)|0x55000000)?,0,_base(tint,s.base)?,color)?;
+        }
+        do icon(edit frame,visual,kind,color)?;
+        do Motion.finish(edit frame,moved)?;
+        _end(tree,edit frame,id,14,color," ",description)?;
+    }
+
+    pageButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,forward:bool,description:[u8])? noalloc = {
+        kind={forward=>right;left;};
+        iconButton(edit tree,edit frame,id,parent,flags,b,s,kind,description)?;
+    }
+
+    // Two independently addressable handles, even when their values meet.
+    // The pointer travels on the track while Tab visits the two handles.
+    rangeControl(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Style,v:Interval,limit,title:[u8],lower:[u8],upper:[u8])? noalloc = {
+        b.width<48 or b.height<24 or b.width>65535 or limit==0 or limit>65535 or v.low>v.high or v.high>limit=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,3)?;
+        do label(edit tree,edit frame,base,parent,Accessibility.group,flags&65,b,14,s.text,title)?;
+        f=Controls.flagsOf(tree,base)?;
+        (f&Accessibility.hidden)!=0=>0;
+        view=Controls.visibleBox(tree,base)?;
+        view.width==0 or view.height==0=>0;
+        do Drawing.clip(edit frame,view.x,view.y,view.width,view.height)?;
+        pos=_paintRange(edit frame,b,s,base+1,v.low,v.high,limit,(f&Accessibility.disabled)!=0)?;
+        do Drawing.restore(edit frame)?;
+        each i<2 {
+            value={i==0=>pos.low;pos.high;};
+            x=b.x+(value+500)/1000;
+            h=Layout.Box(x,b.y+(b.height-24)/2,22,24);
+            do Controls.add(edit tree,base+1+i,base,Accessibility.button,Accessibility.dragHandle,h)?;
+            when i==0 {do Controls.emitSlider(tree,edit frame,base+1,s.text,lower,0,v.high,v.low,false)?;}
+            when i==1 {do Controls.emitSlider(tree,edit frame,base+2,s.text,upper,v.low,limit,v.high,false)?;}
+        }
+        base;
+    }
+    boundedRangeInput(tree:[u32],edit capture:[u32],base,e:Window.Event,v:Interval,limit,step,focused,minSpan,maxSpan)? noalloc = {
+        minSpan>maxSpan or maxSpan>limit or v.low>v.high or v.high-v.low<minSpan or v.high-v.low>maxSpan
+            or capture.size<4 and (minSpan!=0 or maxSpan!=limit)=>fail System.invalid;
+        capture.size==0 or base==0 or base>65533 or v.low>v.high or v.high>limit or limit>65535 or step==0 or step>limit=>fail System.invalid;
+        // A navigation action can reuse this ID while the old layout still
+        // describes a label. Never run a new gesture against that geometry.
+        e.kind==Window.closing or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized
+            or !Controls.enabled(tree,base)? or Controls.roleOf(tree,base)?!=Accessibility.group=>{capture[0] -> 0;v;}
+        lo={v.high>maxSpan=>v.high-maxSpan;0;};
+        hi=Layout.constrain(v.low+maxSpan,0,limit)?;
+        wheel=e.kind==Window.scroll and e.y!=0;
+        when (wheel or e.kind==Window.keyDown and e.y==0) and Controls.accepts(tree,focused)? {
+            key={!wheel=>e.x;e.y>0x7fffffff=>Input.right;Input.left;};
+            focused==base+1=>Interval(adjust(v.low,lo,v.high-minSpan,step,key)?,v.high);
+            focused==base+2=>Interval(v.low,adjust(v.high,v.low+minSpan,hi,step,key)?);
+        }
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerUp and e.kind!=Window.pointerMove=>v;
+        when e.kind==Window.pointerDown and !Layout.contains(Controls.visibleBox(tree,base)?,e.x,e.y) {capture[0] -> 0;true=>v;}
+        when capture.size>=4 {
+            result=dragInterval(edit capture,e,Controls.bounds(tree,base)?,v,limit,minSpan,maxSpan)?;
+            result.low==v.low and result.high==v.high=>v;
+            when result.low!=v.low and result.high!=v.high {
+                span=result.high-result.low;
+                start=Layout.constrain((result.low+step/2)/step*step,0,limit-span)?;
+                true=>Interval(start,start+span);
+            }
+            result.low!=v.low=>Interval(Layout.constrain((result.low+step/2)/step*step,lo,v.high-minSpan)?,v.high);
+            result.high==limit=>result;
+            true=>Interval(v.low,Layout.constrain((result.high+step/2)/step*step,v.low+minSpan,hi)?);
+        }
+        pos=dragRange(edit capture,e,Controls.bounds(tree,base)?,v.low,v.high,limit)?;
+        pos.low!=v.low=>Interval(Layout.constrain((pos.low+step/2)/step*step,0,v.high)?,v.high);
+        pos.high!=v.high and pos.high!=limit=>Interval(v.low,Layout.constrain((pos.high+step/2)/step*step,v.low,limit)?);
+        pos;
+    }
+    rangeInput(tree:[u32],edit capture:[u32],base,e:Window.Event,v:Interval,limit,step,focused)? noalloc =
+        boundedRangeInput(tree,edit capture,base,e,v,limit,step,focused,0,limit)?;
+    // The clock is supplied by the application. A reduced-motion presenter
+    // stays at the midpoint and does not request an animation tick.
+    busy(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,elapsed,reduced:bool,title:[u8])? noalloc = {
+        b.width<32 or b.width>65535 or b.height<4 or b.height>b.width/4=>fail System.invalid;
+        f=_start(edit tree,edit frame,id,parent,Accessibility.image,flags,b)?;
+        f==Accessibility.hidden=>0;
+        p=elapsed%2000;
+        t={reduced=>500;p>1000=>2000-p;p;};
+        w=b.width/4;
+        x=Animation.mix(0,b.width-w,Animation.ease(t,Animation.smooth)?)?;
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,b.height/2,s.track)?;
+        do Drawing.rounded(edit frame,b.x+x,b.y,w,b.height,b.height/2,s.accent)?;
+        when !reduced {do Animation.request(edit frame)?;}
+        _end(tree,edit frame,id,14,s.text,title,"")?;
+    }
+    // The arc advances clockwise from twelve o'clock. Unlike a full
+    // progress disc the center stays available for a label or check mark.
+    progressRing(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Style,value,limit,title:[u8],description:[u8])? noalloc = {
+        !_range(value,limit) or !Layout.valid(b) or b.width<16 or b.height<16 or b.width>4096 or b.height>4096 or title.size==0=>fail System.invalid;
+        size={b.width<b.height=>b.width;b.height;};
+        x=b.x+(b.width-size)/2;
+        y=b.y+(b.height-size)/2;
+        f=_start(edit tree,edit frame,id,parent,Accessibility.image,flags,Layout.Box(x,y,size,size))?;
+        f==Accessibility.hidden=>0;
+        ink={(f&Accessibility.disabled)!=0=>s.secondary;s.accent;};
+        hole={size<32=>74;82;};
+        part={value==0=>0;value==limit=>4000;Layout.constrain((value*4000+limit/2)/limit,1,3999)?;};
+        when part<4000 {do Drawing.sector(edit frame,x,y,size,size,part,4000,hole,s.track,false)?;}
+        when part!=0 {do Drawing.sector(edit frame,x,y,size,size,0,part,hole,ink,false)?;}
+        _end(tree,edit frame,id,14,s.text,title,description)?;
     }
 }

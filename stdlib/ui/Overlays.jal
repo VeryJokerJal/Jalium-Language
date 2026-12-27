@@ -1,0 +1,176 @@
+module UI.Overlays {
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Window;
+    use UI.Inspector;
+    use UI.Drawing;
+    use UI.Components;
+    use UI.Input;
+    use UI.Animation;
+    use System;
+    use Memory;
+
+    // Return focus is a semantic ID on the previous page, not a native handle.
+    pending = 0;
+    accepted = 1;
+    dismissed = 2;
+    record Dialog(open,restore,focus,result);
+    show(tree:[u32],base,focused)? noalloc = {
+        base==0 or base>65531 or focused!=0 and !Controls.accepts(tree,focused)?=>fail System.invalid;
+        Dialog(1,focused,base+4,pending);
+    }
+    respond(tree:[u32],base,state:Dialog,e:Window.Event,outside:bool)? noalloc = {
+        base==0 or base>65531=>fail System.invalid;
+        state.open==0=>Dialog(0,state.restore,0,pending);
+        ready=Controls.enabled(tree,base)?;
+        accept=ready and e.kind==Window.action and e.x==base+4 and Controls.accepts(tree,e.x)?;
+        cancel=ready and e.kind==Window.action and e.x==base+3 and Controls.accepts(tree,e.x)?;
+        escape=e.kind==Window.keyDown and e.x==Input.escape;
+        click=ready and outside and e.kind==Window.pointerDown and !Layout.contains(Controls.bounds(tree,base)?,e.x,e.y);
+        accept=>Dialog(0,state.restore,state.restore,accepted);
+        cancel or escape or click or e.kind==Window.closing=>Dialog(0,state.restore,state.restore,dismissed);
+        Dialog(1,state.restore,0,pending);
+    }
+    // Semantic ink is composed after geometry. On capable hosts, mark the
+    // paint boundary so partially covered captions keep their full layout,
+    // crop and glyph origin. Hit testing still uses the shielded tree.
+    clipsText() noalloc = Memory._motion(56)!=0;
+    occlude(edit frame:[u8],cover:Layout.Box)? noalloc = {
+        !Layout.valid(cover) or cover.width==0 or cover.height==0=>fail System.invalid;
+        !clipsText()=>0;
+        Drawing.command(edit frame,20,cover.x,cover.y,cover.width,cover.height,0,0,0)?;
+    }
+    _bits(role,flags,b:Layout.Box,cover:Layout.Box,modal:bool)? noalloc = {
+        role==Accessibility.group or role==Accessibility.dialog=>flags;
+        overlap=Layout.intersect(b,cover)?;
+        overlap.width!=0 and overlap.height!=0=>(flags&251)|Accessibility.hidden;
+        modal and Accessibility.focusable(role)=>(flags&251)|Accessibility.disabled;
+        flags;
+    }
+    shield(edit tree:[u32],edit frame:[u8],cover:Layout.Box,modal:bool)? noalloc = {
+        point=Controls.mark(tree,frame)?;
+        !Layout.valid(cover) or cover.width==0 or cover.height==0=>fail System.invalid;
+        pixels=clipsText() and frame.size-point.bytes>=32;
+        // Validate lengths before mutating either committed stream.
+        checked [at=16] = {
+            at==point.bytes=>0;
+            next Inspector.nextCommand(frame,at)?;
+        };
+        each i<point.count {
+            at=1+i*Controls.stride;
+            offset={tree[at+2]==Accessibility.field=>at+8;at+4;};
+            box=Controls._box(tree,offset);
+            bits=_bits(tree[at+2],tree[at+3],box,cover,modal)?;
+            tree[at+3] -> bits;
+        }
+        done [at=16] = {
+            at==point.bytes=>checked;
+            stop=Inspector.nextCommand(frame,at)?;
+            when frame[at:le32]==6 or frame[at:le32]==18 or frame[at:le32]==21 {
+                // The native input viewport can be smaller than the full
+                // edit rectangle. An overlap outside it must not hide a field.
+                row={frame[at+24]==Accessibility.field=>Controls.find(tree,frame[at+20:le32]&65535)?;0;};
+                box={row!=0=>Controls._box(tree,row+8);
+                    Layout.Box(frame[at+4:le32],frame[at+8:le32],frame[at+12:le32],frame[at+16:le32]);};
+                original=frame[at+25];
+                bits=_bits(frame[at+24],original,box,cover,modal)?;
+                partial=pixels and (bits&Accessibility.hidden)!=0 and (original&Accessibility.hidden)==0 and
+                    (box.x<cover.x or box.y<cover.y or box.x+box.width>cover.x+cover.width or box.y+box.height>cover.y+cover.height);
+                when partial {frame[at+25] -> original&251;}
+                when !partial {frame[at+25] -> bits;}
+            }
+            next stop;
+        };
+        when pixels {do Drawing.command(edit frame,20,cover.x,cover.y,cover.width,cover.height,1,0,0)?;}
+        done;
+    }
+    center(screen:Layout.Box,width,height)? noalloc = {
+        !Layout.valid(screen) or width==0 or height==0 or width>screen.width or height>screen.height=>fail System.invalid;
+        Layout.Box(screen.x+(screen.width-width)/2,screen.y+(screen.height-height)/2,width,height);
+    }
+    contentDialog(edit tree:[u32],edit frame:[u8],base,parent,screen:Layout.Box,b:Layout.Box,s:Widgets.Style,state:Dialog,title:[u8],message:[u8],accept:[u8],cancel:[u8])? noalloc = {
+        state.open==0=>0;
+        box=Layout.intersect(screen,b)?;
+        b.width<192 or b.height<140 or box.width!=b.width or box.height!=b.height=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,5)?;
+        do shield(edit tree,edit frame,b,true)?;
+        do Drawing.rect(edit frame,screen.x,screen.y,screen.width,screen.height,0x80050911)?;
+        do Widgets.panel(edit frame,b,16,s.border,s.control)?;
+        do Controls.add(edit tree,base,parent,Accessibility.dialog,Accessibility.modal,b)?;
+        do Controls.emit(tree,edit frame,base,16,s.text,title,"")?;
+        inner={tree.size>=Controls.layoutWords=>Controls.setBoxModel(edit tree,base,Layout.uniform(0),Layout.uniform(1),Layout.uniform(15))?;
+            Layout.inset(b,16)?;};
+        do Widgets.label(edit tree,edit frame,base+1,base,Accessibility.heading,Accessibility.bold,Layout.Box(inner.x,inner.y,inner.width,30),18,s.text,title)?;
+        do Widgets.label(edit tree,edit frame,base+2,base,Accessibility.label,0,Layout.Box(inner.x,inner.y+32,inner.width,inner.height-78),14,s.secondary,message)?;
+        strip=Layout.Box(inner.x,inner.y+inner.height-38,inner.width,38);
+        first={state.focus==base+3=>Accessibility.focus;0;};
+        last={state.focus==base+4=>Accessibility.focus;0;};
+        do Widgets.button(edit tree,edit frame,base+3,base,first,Layout.row(strip,2,0,8)?,s,false,cancel,"")?;
+        Widgets.button(edit tree,edit frame,base+4,base,last,Layout.row(strip,2,1,8)?,s,true,accept,"")?;
+    }
+    toolTip(edit tree:[u32],edit frame:[u8],id,parent,screen:Layout.Box,anchor:Layout.Box,width,s:Widgets.Style,tip:[u8])? noalloc = {
+        width<40=>fail System.invalid;
+        b=Components.popup(anchor,screen,width,34)?;
+        do shield(edit tree,edit frame,b,false)?;
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,8,s.text)?;
+        Widgets.label(edit tree,edit frame,id,parent,Accessibility.status,Accessibility.centered,b,13,s.base,tip)?;
+    }
+    // FIFO triples (ID, remaining milliseconds, original duration). Reposting
+    // a live ID refreshes its duration. A zero duration stays until dismissed.
+    _count(queue:[u32])? noalloc = {
+        queue.size<4 or queue[0]>(queue.size-1)/3=>fail System.invalid;
+        queue[0];
+    }
+    post(edit queue:[u32],id,ms)? noalloc = {
+        id==0=>fail System.invalid;
+        n=_count(queue)?;
+        each i<n {
+            at=1+i*3;
+            when queue[at]==id {queue[at+1] -> ms;queue[at+2] -> ms;true=>i;}
+        }
+        n==(queue.size-1)/3=>fail System.exhausted;
+        at=1+n*3;
+        queue[at] -> id;queue[at+1] -> ms;queue[at+2] -> ms;
+        queue[0] -> n+1;
+        n;
+    }
+    advance(edit queue:[u32],e:Window.Event,dismiss,paused:bool)? noalloc = {
+        n=_count(queue)?;
+        elapsed={e.kind==Window.tick and !paused=>e.x;0;};
+        keep:=0;
+        each i<n {
+            at=1+i*3;id=queue[at];left=queue[at+1];total=queue[at+2];
+            when id!=dismiss and (total==0 or left>elapsed) {
+                to=1+keep*3;
+                nextTime={total==0=>0;left-elapsed;};
+                queue[to] -> id;queue[to+1] -> nextTime;queue[to+2] -> total;
+                keep -> keep+1;
+            }
+        }
+        queue[0] -> keep;
+        keep;
+    }
+    needsTick(queue:[u32])? noalloc = {
+        n=_count(queue)?;
+        each i<n {queue[i*3+3]!=0=>true;}
+        false;
+    }
+    toast(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,queue:[u32],index,message:[u8])? noalloc = {
+        index>=_count(queue)? or b.width<120 or b.height<42=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,2)?;
+        do shield(edit tree,edit frame,b,false)?;
+        do Widgets.panel(edit frame,b,10,s.border,s.control)?;
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.status,0,Layout.Box(b.x+12,b.y,b.width-60,b.height-2),14,s.text,message)?;
+        end=Layout.Box(b.x+b.width-38,b.y+(b.height-30)/2,30,30);
+        do Widgets.iconButton(edit tree,edit frame,base+1,parent,0,end,s,Widgets.close,"关闭通知")?;
+        left=queue[index*3+2];total=queue[index*3+3];
+        when total!=0 {
+            fraction={left>=total=>1000;total<=4294967=>left*1000/total;left/(total/1000+1);};
+            p=Animation.mix(0,b.width-20,fraction)?;
+            when p!=0 {do Drawing.rect(edit frame,b.x+10,b.y+b.height-3,p,2,s.accent)?;}
+        }
+        queue[index*3+1];
+    }
+}

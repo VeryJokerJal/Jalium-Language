@@ -12,7 +12,7 @@
 
 在 `bin/releases/Std2-M15-UI` 打开 `prism.html`。海湾和山海明信片分别为 `index.html` 和 `postcard.html`。三个页面均内嵌场景、软件光栅器和字形资源，无需服务器。分发时保留 `FontLicense.txt`。
 
-桌面端解压 `Jalium-Prism-目标.zip`，保留同目录资源，启动 `Start.command`、`Start.cmd` 或 `./start`。只运行 `scene` 会等待宿主事件。各 ZIP 及发行目录附带 SHA256SUMS。桌面包供本地开发与验证，未做发行公证或商店签名。
+桌面端解压 `Jalium-Prism-目标.zip`，保留同目录资源，启动 `Start.command`、`Jalium.exe` 或 `./start`。Linux 与 macOS 的 `scene` 由同目录的宿主加载。各 ZIP 及发行目录附带 SHA256SUMS。桌面包供本地开发与验证，未做发行公证或商店签名。
 
 开发时将 `Jalium-Std.UI-M15.zip` 安装到带有匹配编译器和 M13 核心包的工具链，保留包内相对路径。UI 命令使用 [Std.UI.jalpkg](../stdlib/Std.UI.jalpkg) 和配套宿主。普通构建沿用 22 个核心模块。UI 包另含 `Std.UI` 和 10 个子模块，共 33 个模块。声明见[模块索引](../stdlib/Std.UI.index.json)。
 
@@ -70,7 +70,7 @@ main noalloc [state=1] = {
 
 [Animation](../stdlib/ui/Animation.jal) 的每条时间线使用 5 个 `u32`。`start` 接受单程 1–3,600,000 毫秒、迭代数、往返开关和减少动态效果标志。0 次表示无限循环。`pause`、`resume`、`seek`、`cancel` 控制进度，`advance` 一次可以跨过多个周期。`progress` 返回 0–1000，支持 `linear`、`easeIn`、`easeOut`、`smooth`，配合 `mix` 和 `color` 插值。减少动态效果时，有限动画直接到达最终端点，无限动画回到起点。
 
-播放期间每帧只调用一次 `Animation.request(edit frame)?`。它请求一次 `Window.tick`，事件的 `x` 为距离上次更新的毫秒数。无需继续时停止请求。浏览器隐藏后停止定时，重新可见时刷新。系统降低动态效果后，示例停止播放，拖动和方向键仍可使用。
+播放期间调用 `Animation.request(edit frame)?`。同一帧中多个控件的请求会合并为一次。它请求一次 `Window.tick`，事件的 `x` 为距离上次更新的毫秒数。无需继续时停止请求。浏览器隐藏后停止定时，重新可见时刷新。系统降低动态效果后，示例停止播放，拖动和方向键仍可使用。
 
 ## 命令与渲染
 
@@ -78,7 +78,7 @@ main noalloc [state=1] = {
 
 - 命令 7 记录材质矩形、颜色、类型、圆角，随后是 22 个参数字和每个邻居的 5 个字。命令 8 请求一次动画时钟。命令 9 是 `Drawing.mesh`，按列存放垂直位置和 ARGB 色标，最多 256 列、每列 32 个单调色标。位置 10000 表示框高，允许色标伸到框外，相同位置形成硬边。
 - 帧上限 256 KiB，最多 512 个语义控件、16 层裁剪、16,384 个四边形、32 个材质或网格命令。帧缓冲单边最多 8192 像素，总计最多 16,777,216 像素，还受设备缓冲区上限约束。参数或格式错误通常返回 65，写入容量不足返回 75。接收端独立校验长度、范围、嵌套及重复请求。
-- [分层记录](../ui/layers.hpp)比较同一窗口前后两帧的几何和参数，合并新旧覆盖区。先沿绘制顺序扩展受影响范围，再逆序计算嵌套模糊和折射所需的取样区。临时平面与上一帧成品分开。移动或缩放后重新确定有效范围。文字和焦点环由上层控件提供，避免再次模糊。
+- [分层记录](../ui/render/30-frame.jal)比较同一窗口前后两帧的几何和参数，合并新旧覆盖区。先沿绘制顺序扩展受影响范围，再逆序计算嵌套模糊和折射所需的取样区。临时平面与上一帧成品分开。移动或缩放后重新确定有效范围。文字和焦点环由上层控件提供，避免再次模糊。
 - [共享材质计算](../ui/shaders/materials.inc)使用预乘 sRGB RGBA8，边缘夹取，横纵两次滤波。对称权重总和为 65536，超宽卷积最多 129 个采样点。玻璃支持七点色散采样，同一双线性单元内可按二次函数合并计算。离屏比较和 Canvas 输出均转为直通 RGBA8。
 - macOS 使用 Metal 计算与 AppKit。Windows 使用 DirectX 12，纯绘图窗口走 DXGI。带 Win32 控件时将 GPU 结果读回同一张位图，再合成子控件与焦点，避免透明标签出现黑底。Linux 使用 Vulkan，控件窗口由 GTK 4 的 Vulkan 渲染器显示 GPU 生成的内存纹理。需要相应驱动和中文字体。缺失指定后端时报告失败。
 - Metal 从随包源码创建计算管线。DirectX 12 读取工具链预编译的 Shader Model 5 DXBC，Windows 示例无需 `D3DCompiler_47.dll`。Linux 带 SPIR-V。打包器按目标和源码选择资源，遇到 `draw`、`mesh`、`surface`、`command`、`write`、`le32`、`JUI1` 或缺少标准 `beginFrame` 时保留完整实现。此检查会保留部分不可达代码。手写命令流时应使用 `Drawing.command` 或 `le32` 格式写入。海湾和明信片没有额外材质着色器。浏览器的完整软件光栅器使用 Wasm SIMD，Canvas 2D 只提交受影响的像素，HTML 控件提供语义和焦点。没有 WebGL、WebGPU 或网络依赖。
@@ -190,7 +190,7 @@ python3 -IB tests/ui-compare.py comparison reference-a reference-b Metal=out-met
 
 修改标准库后用 `node tools/pack-ui.mjs` 更新包和索引。修改共享材质文件后用 `glslangValidator -V -D -S comp -e materials ui/shaders/materials.inc -o ui/shaders/materials.spv` 重新生成 Vulkan 资源，再用 `spirv-val ui/shaders/materials.spv` 校验。Windows 资源由 [compile-hlsl.cpp](../ui/native/compile-hlsl.cpp) 生成。在带 Windows SDK 的开发人员命令行中用 `cl /EHsc /std:c++17 ui\native\compile-hlsl.cpp d3dcompiler.lib` 编译维护程序，进入 `ui\shaders` 后运行 `..\..\compile-hlsl.exe`。它从同目录的 `bay.hlsl` 和 `materials.inc` 生成三份 DXBC，适用于两个 Windows 架构。
 
-运行 `ui/web/build` 和各平台的 `ui/native/build-metal`、`ui/native/build-d3d12 windows-x64`、`ui/native/build-vulkan` 生成配套宿主。`ARCH=x86_64` 用于 Intel Mac，Windows ARM64 参数是 `windows-arm64`。应用打包不调用这些维护工具。
+参见 [JAL 渲染器构建依赖](ui-render.md)。运行 `ui/web/build` 和各平台的 `ui/native/build-metal`、`ui/native/build-d3d12 windows-x64`、`ui/native/build-vulkan` 生成配套宿主。`ARCH=x86_64` 用于 Intel Mac，Windows ARM64 参数是 `windows-arm64`。应用打包不调用这些维护工具。
 
 ### 本次未覆盖
 

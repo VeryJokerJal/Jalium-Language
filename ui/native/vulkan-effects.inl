@@ -46,7 +46,7 @@
         cap=bytes;
     }
     void dispatch(const ui::ComputePlan& plan){
-        if(plan.jobs.empty()){
+        if(!plan.pending){
             if(!pixels.map)throw std::runtime_error("no retained material surface");
             return;
         }
@@ -65,16 +65,17 @@
         vkUpdateDescriptorSets(device,2,writes,0,nullptr);
         vkCmdBindPipeline(list,VK_PIPELINE_BIND_POINT_COMPUTE,fxPipeline);
         vkCmdBindDescriptorSets(list,VK_PIPELINE_BIND_POINT_COMPUTE,fxBinding,0,1,&fxSet,0,nullptr);
-        for(U job:plan.jobs){
-            vkCmdPushConstants(list,fxBinding,VK_SHADER_STAGE_COMPUTE_BIT,0,4,&job);
-            vkCmdDispatch(list,(plan.args[job+2]+7)/8,(plan.args[job+3]+7)/8,1);
+        if(!plan.encode([&](U offset,U nx,U ny){
+            vkCmdPushConstants(list,fxBinding,VK_SHADER_STAGE_COMPUTE_BIT,0,4,&offset);
+            vkCmdDispatch(list,nx,ny,1);
             VkMemoryBarrier b{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             b.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
             b.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT|VK_ACCESS_HOST_READ_BIT;
             vkCmdPipelineBarrier(list,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_HOST_BIT,
                 0,1,&b,0,nullptr,0,nullptr);
-        }
+            return true;
+        }))throw std::runtime_error("JAL Vulkan dispatch");
     }
     const ui::Byte* render(const ui::ComputePlan& plan){
         check(vkResetCommandBuffer(list,0));
@@ -91,8 +92,6 @@
         if(!transfer||scene.width!=size.width||scene.height!=size.height)
             throw std::runtime_error("incompatible material swapchain extent or transfer mode");
         auto& plan=scene.plan;
-        if(!plan.build(*scene.recording,scene.atlas.data(),format==VK_FORMAT_B8G8R8A8_UNORM))
-            throw std::runtime_error("material tile budget exceeded");
         dispatch(plan);
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.image=images[index];

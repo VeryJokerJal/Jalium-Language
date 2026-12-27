@@ -1,0 +1,138 @@
+use Std.UI.Motion as M;
+use Std.UI.ScrollViewer as V;
+use Std.UI.Bars as B;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Drawing as D;
+use Std.UI.Window as E;
+buffer scroll[12]:u32;
+buffer outer[12]:u32;
+buffer drag[1]:u32;
+buffer frame[4096];
+event(k,x,y) noalloc = {
+    flags={k==E.pointerDown or k==E.pointerMove or k==E.pointerUp=>E.touch;0;};
+    E.Event(k,640,480,x,y,1000,flags,0);
+}
+view() noalloc = L.Box(20,20,160,100);
+input(k,x,y,at)? noalloc = V.scrollGesture(edit scroll,event(k,x,y),view(),500,at,10,true,true,240)?;
+wheel()? noalloc = {
+    a=input(14,0,75,0)?;
+    !a.handled or !a.moving or a.offset==0 or a.offset>6=>1;
+    do D.beginFrame(edit frame,0,0)?;
+    do V.scrollClock(edit frame,scroll)?;
+    frame[0:le32]!=48=>2;
+    b=input(17,60,0,a.offset)?;
+    b.offset<=a.offset or b.offset>=75=>3;
+    c=input(14,0,0-%54,b.offset)?;
+    c.offset>=b.offset=>4;
+    d=input(17,300,0,c.offset)?;
+    d.offset!=0 or d.moving or c.remaining!=b.offset-%54=>5;
+    e=input(10,34,0,d.offset)?;
+    !e.moving=>6;
+    f=input(17,280,0,e.offset)?;
+    f.offset!=100=>7;
+    child=V.wheel(edit scroll,380,400,60,0)?;
+    parent=V.wheel(edit outer,10,120,child.remaining,0)?;
+    child.offset!=400 or child.remaining!=40 or parent.offset!=50 or parent.remaining!=0=>8;
+    back=V.wheel(edit scroll,12,400,0-%20,0)?;
+    back.remaining!=0-%8 or back.offset!=0=>9;
+    V.wheel(edit outer,0,0xffffffff,0x7fffffff,0)?.offset!=0x7fffffff=>10;
+    // Precision input moves immediately, without losing the pending
+    // displacement or consuming the parent's share at a boundary.
+    first=input(14,0,56,340)?;
+    drift=input(17,16,0,first.offset)?;
+    small=input(14,0,7,drift.offset)?;
+    small.offset!=drift.offset+4 or small.remaining!=3 or !small.moving=>31;
+    final=input(17,240,0,small.offset)?;
+    final.offset!=400 or final.moving=>32;
+    bounce=input(14,0,0-%1,final.offset)?;
+    bounce.offset!=399 or bounce.moving or bounce.remaining!=0=>33;
+    precise=E.Event(14,640,480,0,0-%80,1000,E.preciseScroll,0);
+    pos=V.scrollGesture(edit scroll,precise,view(),500,399,10,true,true,240)?;
+    pos.offset!=319 or pos.moving or !pos.handled or pos.remaining!=0=>34;
+    0;
+}
+inertia()? noalloc = {
+    start=input(11,40,90,30)?;
+    small=input(16,40,86,30)?;
+    start.handled or small.dragging or small.offset!=30=>11;
+    horizontal=input(16,80,86,30)?;
+    horizontal.handled or horizontal.dragging=>12;
+    do input(11,40,90,30)?;
+    do input(17,16,0,30)?;
+    moved=input(16,40,60,30)?;
+    moved.offset!=60 or !moved.dragging=>13;
+    release=input(12,40,60,moved.offset)?;
+    !release.moving or release.dragging=>14;
+    after=input(17,40,0,release.offset)?;
+    after.offset<=60 or !after.moving=>15;
+    touching=input(11,25,68,after.offset)?;
+    touching.offset!=after.offset or touching.moving=>16;
+    do input(16,25,90,touching.offset)?;
+    can=input(13,0,0,touching.offset)?;
+    can.dragging or can.moving or scroll[0]!=0=>17;
+    edge=V.scrollGesture(edit scroll,event(17,16,0),view(),105,300,10,true,true,200)?;
+    edge.offset!=5 or edge.moving=>18;
+    do M.configure(false,100,20,2,600)?;
+    still=input(14,0,60,70)?;
+    still.offset!=130 or still.moving=>19;
+    do M.configure(true,100,20,2,600)?;
+    0;
+}
+arrows()? noalloc = {
+    b=L.Box(16,20,16,200);
+    do E._observe(11,20,24,0,0);
+    a=B.scrollSteps(edit drag,event(11,20,24),b,500,100,250,true,5,390,70)?;
+    a!=245 or drag[0]==0=>20;
+    B.scrollSteps(edit drag,event(17,389,0),b,500,100,a,true,5,390,70)?!=245=>21;
+    at:=a;
+    each i<11 {
+        d={i==0=>1;70;};
+        n=B.scrollSteps(edit drag,event(17,d,0),b,500,100,at,true,5,390,70)?;
+        at->n;
+    }
+    at>=190 or (drag[0]&65535)>35=>22;
+    do B.scroll(edit drag,event(12,20,24),b,500,100,at,true)?;
+    drag[0]!=0=>23;
+    do B.scroll(edit drag,event(11,20,108),b,500,100,200,true)?;
+    B.scroll(edit drag,event(16,20,52),b,120,100,200,true)?!=20 or drag[0]!=0=>24;
+    h=L.Box(20,20,200,16);
+    B.scroll(edit drag,event(11,211,26),h,500,100,220,false)?!=221=>25;
+    0;
+}
+visibility()? noalloc = {
+    s=W.miniStyle(1,0)?;
+    b=L.Box(20,20,16,200);
+    do D.beginFrame(edit frame,0,0)?;
+    do E._observe(13,0,0,0,0);
+    do B.appearance(B.hidden,750)?;
+    do B.scrollBar(edit frame,b,s,500,100,50,true)?;
+    frame[0:le32]!=16=>26;
+    do B.appearance(B.always,750)?;
+    do B.scrollBar(edit frame,b,s,20,100,0,true)?;
+    frame[0:le32]!=48=>27;
+    do B.appearance(B.autoHide,750)?;
+    do E._observe(1,0,0,0,4);
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBar(edit frame,b,s,500,100,0,true)?;
+    frame[0:le32]!=16=>28;
+    do E._observe(1,22,64,0,1);
+    do B.scrollBar(edit frame,b,s,500,100,0,true)?;
+    do E._observe(17,180,0,0,0);
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBar(edit frame,b,s,500,100,0,true)?;
+    frame[0:le32]<=16=>29;
+    do E._observe(1,0,0,0,4);
+    do B.scrollBar(edit frame,b,s,500,100,0,true)?;
+    do E._observe(17,1600,0,0,0);
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBar(edit frame,b,s,500,100,0,true)?;
+    frame[0:le32]!=16=>30;
+    0;
+}
+main noalloc = {
+    a=wheel()?;a!=0=>a;
+    b=inertia()?;b!=0=>b;
+    c=arrows()?;c!=0=>c;
+    visibility()?;
+}

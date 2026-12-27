@@ -1,0 +1,157 @@
+use Std.UI.View as UI;
+use Std.UI.Layout as L;
+use Std.UI.Window as E;
+use Std.UI.Accessibility as A;
+use Std.UI.Widgets as W;
+use Std.UI.DecimalModel as D;
+use Std.UI.DecimalMath as B;
+use Std.UI.DecimalText as F;
+use Std.UI.Motion as M;
+
+buffer prices[8]:i128;
+buffer ps[36]:u32;
+buffer units[8]:i128;
+buffer us[36]:u32;
+buffer rebate[8]:i128;
+buffer rs[36]:u32;
+buffer amount[4096];
+buffer count[4096];
+buffer rate[4096];
+buffer input[4096];
+buffer calc[128]:i128;
+buffer scratch[512];
+buffer view[12]:u32;
+min(a,b) noalloc = {a<b=>a;b;}
+scale() noalloc = i128(1000000000000000000);
+money() noalloc = F.spec(18,2,F.expressions|F.nonnegative);
+pieces() noalloc = F.spec(0,0,F.expressions|F.integer|F.nonnegative);
+percent() noalloc = F.spec(6,2,F.expressions|F.nonnegative);
+priceOptions() noalloc = {
+    locked={view[2]==1=>D.readOnly;view[2]==2=>D.disabled;0;};
+    flags=locked|D.selectAll;
+    D.Options(view[1],6,view[0],flags,390,64,40,34);
+}
+quantityOptions() noalloc = D.Options(D.correct,7,D.split,D.selectAll|D.hoverWheel,415,65,40,8);
+discountOptions() noalloc = D.Options(D.preserve,6,D.compact,D.nullable|D.wrap|D.selectAll|D.roundPlaces,420,70,40,8);
+reset()? noalloc = {
+    each i<12 {view[i]->0;}
+    view[0]->D.inline;
+    do D.init(edit prices,edit ps,edit amount,money(),priceOptions(),scale()*1285/10,i128(0),scale()*99999999,scale()/10,scale()*10,scale()/100,false)?;
+    do D.init(edit units,edit us,edit count,pieces(),quantityOptions(),i128(12),i128(1),i128(999999),i128(1),i128(10),i128(1),false)?;
+    do D.init(edit rebate,edit rs,edit rate,percent(),discountOptions(),i128(5000000),i128(0),i128(100000000),i128(1000000),i128(5000000),i128(100000),false)?;
+    0;
+}
+inputs(e:E.Event)? noalloc = {
+    when e.kind==E.action and e.x>=4 and e.x<=6 {view[3]->e.x-4;}
+    when UI.clicked(e,2) {true=>reset()?;}
+    when UI.clicked(e,7) {view[0]->(view[0]+1)%6;ps[15]->0;}
+    when UI.clicked(e,8) {view[1]->(view[1]+1)%3;}
+    when UI.clicked(e,9) {view[2]->(view[2]+1)%3;}
+    when UI.clicked(e,10) {
+        view[4]->view[4]+1;
+        nextPrice={(view[4]&1)==1=>scale()*113;scale()*1285/10;};
+        do D.bind(edit prices,edit ps,edit amount,money(),priceOptions(),nextPrice,false,view[4])?;
+    }
+    n={e.kind==E.changed=>E.readText(e,edit input)?;0;};
+    p=UI.editNumber(20,edit prices,edit ps,edit amount,edit calc,edit scratch,input[0..n],money(),priceOptions(),"C2","","","",e)?;
+    q=UI.editNumber(30,edit units,edit us,edit count,edit calc,edit scratch,input[0..n],pieces(),quantityOptions(),"N0","",""," 件",e)?;
+    r=UI.editNumber(40,edit rebate,edit rs,edit rate,edit calc,edit scratch,input[0..n],percent(),discountOptions(),"P2","","","",e)?;
+    when ((p.events|q.events|r.events)&D.changed)!=0 {view[5]->view[5]+%1;}
+    0;
+}
+price(b:L.Box)? noalloc = {
+    opts=priceOptions();
+    width={opts.placement==D.standalone=>b.width-78;b.width;};
+    field=L.Box(b.x,b.y,width,b.height);
+    do UI.numberEditor(edit scratch,20,field,prices,ps,amount,money(),opts,"单价","单价","支持表达式，保留 18 位小数","输入单价","C2","","","","")?;
+    when opts.placement==D.standalone {
+        do UI.spinButton(20,L.Box(b.x+width+6,b.y+29,32,36),prices,ps,opts,false)?;
+        do UI.spinButton(20,L.Box(b.x+width+46,b.y+29,32,36),prices,ps,opts,true)?;
+    }
+    0;
+}
+quantity(b:L.Box)? noalloc = UI.numberEditor(edit scratch,30,b,units,us,count,pieces(),quantityOptions(),
+    "数量","数量","输入整数，滚轮可调整数量","输入数量","N0","",""," 件","")?;
+discount(b:L.Box)? noalloc = UI.numberEditor(edit scratch,40,b,rebate,rs,rate,percent(),discountOptions(),
+    "优惠比例","优惠比例","0 至 100，可留空并循环步进","无优惠","P2","","","","")?;
+mode(b:L.Box)? noalloc = {
+    view[0]==0=>UI.button(7,b,"隐藏")?;
+    view[0]==1=>UI.button(7,b,"内嵌")?;
+    view[0]==2=>UI.button(7,b,"紧凑")?;
+    view[0]==3=>UI.button(7,b,"两侧")?;
+    view[0]==4=>UI.button(7,b,"上下")?;
+    UI.button(7,b,"独立")?;
+}
+validation(b:L.Box)? noalloc = {
+    view[1]==0=>UI.button(8,b,"提示")?;
+    view[1]==1=>UI.button(8,b,"修正")?;
+    UI.button(8,b,"阻止")?;
+}
+editable(b:L.Box)? noalloc = {
+    view[2]==0=>UI.button(9,b,"可编辑")?;
+    view[2]==1=>UI.button(9,b,"只读")?;
+    UI.button(9,b,"禁用")?;
+}
+total(b:L.Box,s:W.Style)? noalloc = {
+    subtotal=prices[0]*units[0];
+    percentOff={rs[2]==0=>rebate[0];i128(0);};
+    final=B.ratio(subtotal,i128(100000000)-percentOff,i128(100000000),0)?;
+    n=F.format(edit scratch,final,money(),"C2","","","")?;
+    pt={b.width<380=>20;27;};
+    do UI.labelIn(11,0,A.label,A.bold,L.Box(b.x,b.y,64,b.height),16,s.text,"应付")?;
+    UI.labelIn(12,0,A.status,A.bold,L.Box(b.x+62,b.y,b.width-62,b.height),pt,s.accent,scratch[0..n])?;
+}
+paint(e:E.Event)? noalloc = {
+    when e.state==0 {do reset()?;}
+    when e.width<280 or e.height<306 {do UI.begin(e)?;true=>UI.present()?;}
+    do inputs(e)?;
+    s=UI.begin(e)?;
+    w=min(e.width-24,680);x=(e.width-w)/2;
+    compact=e.height<562;top={e.height>=628=>38;7;};
+    do UI.label(1,A.group,L.Box(0,0,e.width,e.height),14,s.text,"采购试算")?;
+    do UI.labelIn(3,0,A.heading,A.bold,L.Box(x,top,w-90,36),24,s.text,"采购试算")?;
+    do UI.button(2,L.Box(x+w-80,top,80,36),"重置")?;
+    when compact {
+        tabs=L.Box(x,top+46,w,34);
+        do UI.segment(4,tabs,3,0,view[3],"单价")?;
+        do UI.segment(5,tabs,3,1,view[3],"数量")?;
+        do UI.segment(6,tabs,3,2,view[3],"优惠")?;
+    }
+    begin={compact=>top+88;top+52;};
+    pad={w>=420=>20;10;};
+    inner=L.Box(x+pad,begin+10,w-2*pad,96);
+    body={compact=>116;352;};
+    do UI.panel(L.Box(x,begin,w,body),14,s.border,s.control)?;
+    when !compact or view[3]==0 {do price(inner)?;}
+    when !compact or view[3]==1 {
+        y={compact=>inner.y;inner.y+111;};
+        do quantity(L.Box(inner.x,y,inner.width,96))?;
+    }
+    when !compact or view[3]==2 {
+        y={compact=>inner.y;inner.y+222;};
+        do discount(L.Box(inner.x,y,inner.width,96))?;
+    }
+    at=begin+body+6;
+    do total(L.Box(x+6,at,w-12,40),s)?;
+    extra={at+120<=e.height=>34;0;};
+    when extra!=0 {
+        do UI.label(13,A.label,L.Box(x+6,at+46,w-12,26),14,s.secondary,"单价设置　布局、校验、状态与外部报价")?;
+    }
+    line=L.Box(x,at+46+extra,w,34);
+    do mode(UI.row(line,4,0)?)?;
+    do validation(UI.row(line,4,1)?)?;
+    do editable(UI.row(line,4,2)?)?;
+    do UI.button(10,UI.row(line,4,3)?,"调价")?;
+    when line.y+70<e.height and w>332 {
+        do UI.label(14,A.label,L.Box(x+5,line.y+42,w-10,26),13,s.secondary,"回车提交，Esc 还原。按 Ctrl 或 Alt 滚动可切换步长。")?;
+    }
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do E.allowCompact();
+    do paint(e)?;
+    next 1;
+}

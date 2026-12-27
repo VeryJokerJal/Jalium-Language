@@ -1,0 +1,171 @@
+    // Margin, border, padding and content have independent foreground and
+    // surface colours. High-contrast themes keep their own text pair.
+    _boxInk(layer) noalloc = {
+        s=style();
+        s.border==s.track=>s.text;
+        dark=(s.base>>8&255)<128;
+        layer==0=>{dark=>0xffffca82;0xff7a4408;};
+        layer==1=>{dark=>0xffcfc0ff;0xff553895;};
+        layer==2=>{dark=>0xff93e5b6;0xff17613b;};
+        dark=>0xff96e4f4;
+        0xff07586e;
+    }
+    _boxPaper(layer) noalloc = {
+        s=style();
+        s.border==s.track=>s.base;
+        dark=(s.base>>8&255)<128;
+        layer==0=>{dark=>0xff382c1f;0xffffedcf;};
+        layer==1=>{dark=>0xff2c273e;0xffeee7fc;};
+        layer==2=>{dark=>0xff18362c;0xffdef3e5;};
+        dark=>0xff133342;
+        0xffdceff7;
+    }
+    // In the target window every band is drawn at its actual thickness.
+    // Paint disjoint strips so the four corners do not blend twice and
+    // the application can still be read through the inspector overlay.
+    _highlightStrip(x,y,w,h,ink)? noalloc = {
+        w==0 or h==0 or x>=_viewOpen[_dw] or y>=_viewOpen[_dh]=>0;
+        rect(x,y,_dmin(w,_viewOpen[_dw]-x),_dmin(h,_viewOpen[_dh]-y),ink)?;
+    }
+    _highlightBand(outer:Layout.Box,inner:Layout.Box,layer)? noalloc = {
+        // Keep even a one-DIP border distinct from the underlying stroke.
+        ink=_boxInk(layer);
+        tint={layer==1=>ink;(ink&0xffffff)|0x90000000;};
+        r=inner.x+inner.width;b=inner.y+inner.height;
+        do _highlightStrip(outer.x,outer.y,outer.width,inner.y-outer.y,tint)?;
+        do _highlightStrip(outer.x,b,outer.width,outer.y+outer.height-b,tint)?;
+        do _highlightStrip(outer.x,inner.y,inner.x-outer.x,inner.height,tint)?;
+        _highlightStrip(r,inner.y,outer.x+outer.width-r,inner.height,tint)?;
+    }
+    _highlightBox(id)? noalloc = {
+        // Three four-strip bands, content and outline, clip and restore.
+        // A nearly full application frame must still be presentable.
+        frameBytes()>262144-16*32 or find(id)?==0=>0;
+        (flagsOf(id)?&Accessibility.hidden)!=0=>0;
+        visible=visibleBox(id)?;
+        visible.width==0 or visible.height==0=>0;
+        window=Layout.Box(0,0,_viewOpen[_dw],_viewOpen[_dh]);
+        parent=parentOf(id)?;
+        // Clip to the parent, not the node: margin is outside its bounds.
+        mask={parent==0=>window;Layout.intersect(window,visibleBox(parent)?)?;};
+        mask.width==0 or mask.height==0=>0;
+        boxRect=bounds(id)?;
+        m=marginOf(id)?;
+        l=_dmin(m.left,boxRect.x);t=_dmin(m.top,boxRect.y);
+        slot=Layout.Box(boxRect.x-l,boxRect.y-t,boxRect.width+l+_dmin(m.right,window.width),
+            boxRect.height+t+_dmin(m.bottom,window.height));
+        padded=Layout.deflate(boxRect,borderOf(id)?)?;
+        content=contentBox(id)?;
+        do clip(mask.x,mask.y,mask.width,mask.height)?;
+        do _highlightBand(slot,boxRect,0)?;
+        do _highlightBand(boxRect,padded,1)?;
+        do _highlightBand(padded,content,2)?;
+        ink=_boxInk(3);
+        thin=content.width<2 or content.height<2;
+        tint={thin=>ink;(ink&0xffffff)|0x33000000;};
+        do _highlightStrip(content.x,content.y,content.width,content.height,tint)?;
+        when !thin and content.x<window.width and content.y<window.height {
+            role=roleOf(id)?;
+            leaf=(role==Accessibility.heading or role==Accessibility.label) and content.width==boxRect.width and content.height==boxRect.height;
+            // Leave a flush first glyph visible. Only the guide moves,
+            // the coloured area remains exactly the measured content.
+            grow={leaf and content.x>0 and content.y>0 and content.width<65534 and content.height<65534=>1;0;};
+            do outline(content.x-grow,content.y-grow,content.width+2*grow,content.height+2*grow,0,1,ink)?;
+        }
+        restore()?;
+    }
+    // The diagram is schematic. Reserve readable space even for zero-width
+    // edges. Cut is the part above the scrolled inspector viewport in DIP.
+    record _BoxView(x,y,width,height,cut,band);
+    _boxFill(d:_BoxView,layer,left,top,w,h)? noalloc = {
+        bottom=top+h;
+        bottom<=d.cut=>0;
+        start=_dmax(d.cut,top);
+        y=d.y+start-d.cut;
+        do Drawing.rect(edit _toolBytes,d.x+left,y,w,bottom-start,_boxPaper(layer))?;
+        s=style();
+        when s.border==s.track and bottom-start>=2 {
+            do Drawing.outline(edit _toolBytes,d.x+left,y,w,bottom-start,0,1,s.text)?;
+        }
+        0;
+    }
+    _boxLabel(d:_BoxView,layer,id,left,top,w,h,pt,flags,text:[u8])? noalloc = {
+        top+h<=d.cut=>0;
+        b=Layout.Box(d.x+left,d.y+top,w,h);
+        clip=Layout.Box(d.x,d.y,d.width,d.height-d.cut);
+        Controls.clippedLabel(edit _toolNodes,edit _toolBytes,id,62700,flags,b,clip,0,0-%d.cut,pt,_boxInk(layer),text)?;
+    }
+    _edgeText(d:_BoxView,layer,id,left,top,width,h,v)? noalloc = {
+        len=_dnum(0,v)?;
+        pt={d.width<250 or d.band<20=>11;13;};
+        _boxLabel(d,layer,id,left,top,width,h,pt,Accessibility.centered,_debugText[0..len])?;
+    }
+    _boxBand(d:_BoxView,layer,left,side,t:Layout.Thickness,title:[u8])? noalloc = {
+        id=62710+layer*10;
+        top=layer*d.band;
+        w=d.width-2*left;h=d.height-2*top;
+        do _boxFill(d,layer,left,top,w,h)?;
+        pad={w<170=>4;10;};
+        pt={w<170 or d.band<20=>11;13;};
+        do _boxLabel(d,layer,id,left+pad,top,w/2-pad,d.band,pt,Accessibility.bold,title)?;
+        labelW=_dmin(68,w/3);
+        center=(d.width-labelW)/2;
+        middle=(d.height-d.band)/2;
+        do _edgeText(d,layer,id+1,center,top,labelW,d.band,t.top)?;
+        do _edgeText(d,layer,id+2,d.width-left-side,middle,side,d.band,t.right)?;
+        do _edgeText(d,layer,id+3,center,d.height-top-d.band,labelW,d.band,t.bottom)?;
+        _edgeText(d,layer,id+4,left,middle,side,d.band,t.left)?;
+    }
+    _edgeSummary(start,t:Layout.Thickness)? noalloc = {
+        a=_dnum(_dstr(start," 左 ")?,t.left)?;
+        b=_dnum(_dstr(a," 上 ")?,t.top)?;
+        c=_dnum(_dstr(b," 右 ")?,t.right)?;
+        _dnum(_dstr(c," 下 ")?,t.bottom)?;
+    }
+    _bandWidth(w,t:Layout.Thickness) noalloc = {
+        digits=_dmax(t.left,t.right);
+        need={digits>=10000=>38;digits>=1000=>31;digits>=100=>24;16;};
+        _dmax(need,_dmin(54,(w-84)/6));
+    }
+    _boxModel(x,y,w,rows,cut,i)? noalloc = {
+        id=_nodeId(i);
+        margin=marginOf(id)?;
+        border=borderOf(id)?;
+        padding=paddingOf(id)?;
+        inner=contentBox(id)?;
+        h=rows*_propStep-6;
+        cut>=h=>0;
+        band={rows==5=>16;rows==6=>20;23;};
+        d=_BoxView(x,y,w,h,cut,band);
+        a=_edgeSummary(_dstr(0,"Margin")?,margin)?;
+        b=_edgeSummary(_dstr(a,"，Border")?,border)?;
+        c=_edgeSummary(_dstr(b,"，Padding")?,padding)?;
+        width=_dnum(_dstr(c,"，内容尺寸 ")?,inner.width)?;
+        len=_dstr(_dnum(_dstr(width," × ")?,inner.height)?," DIP")?;
+        s=style();
+        do Widgets.label(edit _toolNodes,edit _toolBytes,62700,62000,Accessibility.group,0,Layout.Box(x,y,w,h-cut),13,s.text,_debugText[0..len])?;
+        mw=_bandWidth(w,margin);bw=_bandWidth(w,border);pw=_bandWidth(w,padding);
+        // A compact pane can be narrower than three five-digit side labels.
+        // Fall back to labelled per-side readouts instead of clipping values.
+        side=mw+bw+pw;
+        when 2*side+68>w {
+            each k<3 {
+                t={k==0=>margin;k==1=>border;padding;};
+                off={k==0=>_dstr(0,"Margin")?;k==1=>_dstr(0,"Border")?;_dstr(0,"Padding")?;};
+                info=_edgeSummary(off,t)?;
+                do _boxLabel(d,k,62710+k*10,0,k*band,w,band,11,0,_debugText[0..info])?;
+            }
+        }
+        when 2*side+68<=w {
+            do _boxBand(d,0,0,mw,margin,"Margin")?;
+            do _boxBand(d,1,mw,bw,border,"Border")?;
+            do _boxBand(d,2,mw+bw,pw,padding,"Padding")?;
+        }
+        dx={2*side+68>w=>0;side;};
+        area=w-2*dx;top=3*band;body=h-2*top;
+        do _boxFill(d,3,dx,top,area,body)?;
+        pt={area<96 or body<40=>11;15;};
+        do _boxLabel(d,3,62740,dx,top,area,body/2,11,Accessibility.centered,"Content")?;
+        end=_dnum(_dstr(_dnum(0,inner.width)?," × ")?,inner.height)?;
+        _boxLabel(d,3,62741,dx,top+body/2,area,body-body/2,pt,Accessibility.centered|Accessibility.bold,_debugText[0..end])?;
+    }

@@ -1,0 +1,198 @@
+module UI.GridTemplates {
+    use UI.GridState;
+    use UI.GridLayout;
+    use UI.GridMotion;
+    use UI.GridPaint;
+    use UI.GridStyle;
+    use UI.GridGroups;
+    use UI.GridBands;
+    use UI.GridRows;
+    use UI.GridSelection;
+    use UI.GridEdit;
+    use UI.GridDetails;
+    use UI.Motion;
+    use UI.GridRules;
+    use UI.Layout;
+    use System;
+
+    // The application draws its own controls after gridView. Only visible
+    // slices are returned. Rebuild for each frame and identify a command
+    // by its stable row key, not by the position of a recycled slot.
+    cell=1;
+    columnHeader=2;
+    rowHeader=3;
+    editor=4;
+    groupHeader=5;
+    groupFooter=6;
+    details=7;
+    words=12;
+    record Slot(kind,row,column,key,template,formatter,validator,group,x,y,width,height);
+    headers(edit skin:[u32],columnId,rowId)? noalloc = {
+        skin.size<16=>fail System.exhausted;
+        skin[14]->rowId;skin[15]->columnId;
+        0;
+    }
+    at(items:[u32],i)? noalloc = {
+        i>=items.size/words=>fail System.invalid;
+        p=i*words;
+        Slot(items[p],items[p+1],items[p+2],items[p+3],items[p+4],items[p+5],items[p+6],items[p+7],
+            items[p+8],items[p+9],items[p+10],items[p+11]);
+    }
+    bounds(slot:Slot) noalloc=Layout.Box(slot.x,slot.y,slot.width,slot.height);
+    current(s:[u32],slot:Slot) noalloc = {
+        !GridState.ready(s) or slot.column!=GridState.none and GridState.columnPosition(s,slot.column)==GridState.none=>false;
+        slot.row!=GridState.none and (GridState.keyOf(s,slot.row)!=slot.key or GridState.position(s,slot.row)==GridState.none)=>false;
+        slot.kind!=details=>true;
+        slot.row==GridState.none or GridDetails.phase(s,slot.row)==GridDetails.closed=>false;
+        now=GridBands.detailBox(s,slot.row);
+        now.height!=0 and slot.x==now.x and slot.y==now.y and slot.width==now.width and slot.height==now.height;
+    }
+    _add(edit items:[u32],s:[u32],skin:[u32],n,kind,r,c,template,group,box:Layout.Box)? noalloc = {
+        box.width==0 or box.height==0 or GridStyle.covered(skin,box) or GridStyle.tooltip(skin,box)=>n;
+        sticky=s[GridState.currentGroup]!=0 and kind!=groupHeader and kind!=groupFooter;
+        a=s[GridState.originY]+s[GridState.paneY];b=a+s[GridState.groupHeaderHeight];
+        sticky and box.y<b and box.y+box.height>a=>n;
+        n>=items.size/words=>fail System.exhausted;
+        pos=n*words;key=GridState.keyOf(s,r);
+        items[pos]->kind;items[pos+1]->r;items[pos+2]->c;items[pos+3]->key;
+        items[pos+4]->template;items[pos+5]->0;items[pos+6]->0;items[pos+7]->group;
+        when c<s[GridState.columns] {
+            p=GridState.col(c);items[pos+5]->s[p+GridState.cFormatter];items[pos+6]->s[p+GridState.cValidator];
+        }
+        items[pos+8]->box.x;items[pos+9]->box.y;items[pos+10]->box.width;items[pos+11]->box.height;
+        n+1;
+    }
+    _cell(edit items:[u32],s:[u32],skin:[u32],n,r,c)? noalloc = {
+        (GridState.access(s,r,c)&GridState.hidden)!=0=>n;
+        p=GridState.col(c);
+        editing=s[GridState.editMode]>=GridEdit.editing and s[GridState.editRow]==r and s[GridState.editColumn]==c;
+        id=GridStyle.style(s,r,c);
+        special=(s[p+GridState.cFlags]&GridStyle.customCell)!=0 or id>0 and id<=skin[4] and GridStyle.words(id)<=skin.size and (skin[16*id+6]&GridStyle.external)!=0;
+        editing and s[p+GridState.cEditorId]==0 or !editing and !special=>n;
+        role={editing=>editor;cell;};
+        token={editing=>s[p+GridState.cEditorId];s[p+GridState.cTemplateId];};
+        box=GridPaint.screen(s,GridLayout.cellBox(s,r,c));
+        _add(edit items,s,skin,n,role,r,c,token,0,box)?;
+    }
+    _heading(edit items:[u32],s:[u32],skin:[u32],n,c)? noalloc = {
+        p=GridState.col(c);flags=s[p+GridState.cFlags];
+        skin[15]==0 and (flags&GridStyle.customHeader)==0 or s[p+GridState.cKind]==GridState.selection=>n;
+        t={skin[15]!=0=>skin[15];s[p+GridState.cTemplateId];};
+        band=GridLayout.columnBand(s,c);h=s[GridState.effectiveHeader];
+        b=GridPaint.screen(s,Layout.Box(band.start,0,band.pixels,h));
+        pad={band.pixels>=54 and h>=22 and (flags&GridState.filterable)!=0=>25;4;};
+        priority={s[p+GridState.cPriority]!=0 and s[GridState.sortCount]>1 and b.width>=86=>16;0;};
+        space={(s[p+GridState.cSortFlags]&3)!=0 and (flags&GridState.sortable)!=0=>pad+priority+18;pad;};
+        region=GridPaint.inset(b,GridState._min(12,s[p+GridState.cPadding]+2),space);
+        _add(edit items,s,skin,n,columnHeader,GridState.none,c,t,0,region)?;
+    }
+    _band(edit items:[u32],s:[u32],skin:[u32],groups:[u32],n,id,role,r,box:Layout.Box)? noalloc = {
+        id==0 or id>groups[GridGroups.count]=>n;
+        p=GridGroups.node(id);
+        _add(edit items,s,skin,n,role,r,groups[p+GridGroups.column],groups[p+GridGroups.templateId],id,GridStyle.band(skin,box))?;
+    }
+    _bands(edit items:[u32],s:[u32],skin:[u32],groups:[u32],n,r)? noalloc = {
+        p=GridState.row(s,r);k:=n;flags=s[GridState.modeFlags];
+        when skin[14]!=0 {
+            b=GridLayout.rowBand(s,r);
+            nextSlot=_add(edit items,s,skin,k,rowHeader,r,GridState.none,skin[14],0,GridPaint.screen(s,Layout.Box(0,b.start,s[GridState.effectiveGutter],b.pixels)))?;
+            k->nextSlot;
+        }
+        when (flags&GridBands.customDetails)!=0 and s[p+GridState.rDetailHeight]!=0 {
+            nextSlot=_add(edit items,s,skin,k,details,r,GridState.none,0,0,GridBands.detailBox(s,r))?;
+            k->nextSlot;
+        }
+        (flags&GridBands.customGroups)==0 or !GridGroups.valid(s,groups)=>k;
+        level=s[p+GridState.rGroupLevel];
+        each i<(level&255) {
+            id=GridGroups.headerAt(s,groups,r,i);
+            when id!=s[GridState.currentGroup] {
+                nextSlot=_band(edit items,s,skin,groups,k,id,groupHeader,r,GridBands.groupBox(s,r,i,false))?;
+                k->nextSlot;
+            }
+        }
+        current:=s[p+GridState.rGroupId];
+        each i<((level>>8)&255) {
+            when current!=0 {
+                nextSlot=_band(edit items,s,skin,groups,k,current,groupFooter,r,GridBands.groupBox(s,r,i,true))?;
+                parent=groups[GridGroups.node(current)+GridGroups.parent];
+                current->parent;k->nextSlot;
+            }
+        }
+        k;
+    }
+    collect(edit items:[u32],s:[u32],skin:[u32],groups:[u32])? noalloc = {
+        !GridState.ready(s) or s[GridState.layoutDirty]!=0 or skin.size<16=>fail System.invalid;
+        n:=0;
+        each i<GridLayout.columnCount(s) {
+            c=GridState.nextColumn(s,GridLayout.columnAt(s,i));
+            k=_heading(edit items,s,skin,n,c)?;
+            n->k;
+        }
+        each i<GridState.realized(s) {
+            r=GridState.item(s,GridState.realizedIndex(s,i));
+            k=_bands(edit items,s,skin,groups,n,r)?;
+            n->k;
+            each j<GridLayout.columnCount(s) {
+                c=GridState.nextColumn(s,GridLayout.columnAt(s,j));
+                when GridState.spanId(s,r,c)==0 {
+                    nextSlot=_cell(edit items,s,skin,n,r,c)?;
+                    n->nextSlot;
+                }
+            }
+        }
+        when s[GridState.mergeCount]!=0 {
+            each j<GridState.maxSpans {
+                p=GridState.span(j+1);
+                when s[p+4]!=GridState.none {
+                    k=_cell(edit items,s,skin,n,s[p+4],s[p+5])?;
+                    n->k;
+                }
+            }
+        }
+        id=s[GridState.currentGroup];
+        when id!=0 and (s[GridState.modeFlags]&GridBands.customGroups)!=0 and GridGroups.valid(s,groups) {
+            box=GridPaint.screen(s,Layout.Box(0,s[GridState.paneY],s[GridState.width],s[GridState.groupHeaderHeight]));
+            true=>_band(edit items,s,skin,groups,n,id,groupHeader,GridState.none,box)?;
+        }
+        n;
+    }
+    // Reject late events from a previous row or an obsolete editor.
+    input(edit s:[u32],edit draft:[u8],edit engine:[u32],config:[u8],slot:Slot,token,value:[u8])? noalloc = {
+        !current(s,slot) or slot.kind!=editor or slot.column>=s[GridState.columns] or !GridEdit.active(s,token) or slot.row!=s[GridState.editRow]
+            or slot.column!=s[GridState.editColumn] or slot.template!=s[GridState.col(slot.column)+GridState.cEditorId]=>fail GridRules.conflict;
+        GridEdit.input(edit s,edit draft,edit engine,config,slot.column,value)?;
+    }
+    gridTemplateBox(edit frame:[u8],s:[u32],slot:Slot)? noalloc = {
+        !current(s,slot) or slot.x<s[GridState.originX] or slot.y<s[GridState.originY]=>fail System.invalid;
+        slot.kind!=cell and slot.kind!=columnHeader=>bounds(slot);
+        slot.column>=s[GridState.columns]=>fail System.invalid;
+        local=Layout.Box(slot.x-s[GridState.originX],slot.y-s[GridState.originY],slot.width,slot.height);
+        GridPaint.screen(s,GridMotion.place(edit frame,s,slot.column,local)?);
+    }
+    // Reserve space for nested controls with padding. A stable owner ID
+    // keeps the text accessible across a reflow and a recycled viewport.
+    gridDetailText(edit tree:[u32],edit frame:[u8],edit s:[u32],skin:[u32],slot:Slot,id,size,ink,padding:Layout.Thickness,minimum,title:[u8])? noalloc = {
+        !current(s,slot) or slot.kind!=details or slot.row==GridState.none or id==0 or id>65535 or !Layout.valid(bounds(slot))=>fail System.invalid;
+        b=bounds(slot);
+        padding.top>2048 or padding.bottom>2048-padding.top=>fail System.invalid;
+        padding.left>=b.width or padding.right>=b.width-padding.left=>0;
+        width=b.width-padding.left-padding.right;extra=padding.top+padding.bottom;
+        when GridDetails.measure(edit s,slot.row,title,size,width,extra,minimum)? {do Motion.inputClock(edit frame)?;}
+        b.height<extra+size or title.size==0 or GridStyle.covered(skin,b) or GridStyle.tooltip(skin,b)=>0;
+        area=Layout.deflate(b,padding)?;
+        GridStyle._emit(edit tree,edit frame,id,s[GridState.gridId],area,size,ink,GridStyle.wrap,4,GridStyle.note,0,0,title)?;
+    }
+    gridTemplateLabel(edit tree:[u32],edit frame:[u8],s:[u32],skin:[u32],slot:Slot,size,ink,flags,alignment,title:[u8])? noalloc = {
+        !current(s,slot) or size==0 or size>128 or alignment>10 or (alignment&3)==3 or !Layout.valid(bounds(slot))=>fail System.invalid;
+        b=gridTemplateBox(edit frame,s,slot)?;
+        role={slot.kind==columnHeader=>GridStyle.header;slot.kind==rowHeader=>GridStyle.rowHeader;slot.kind==cell=>GridStyle.cell;GridStyle.note;};
+        selected={slot.kind==cell and GridSelection.contains(s,slot.row,slot.column) or slot.kind==rowHeader and GridSelection.any(s,slot.row)=>1;0;};
+        access={slot.kind==cell=>GridState.access(s,slot.row,slot.column);0;};
+        active={slot.kind==cell and slot.row==s[GridState.current] and slot.column==s[GridState.column]=>2;0;};
+        invalid={(access&GridState.error)!=0=>4;0;};fixed={(access&(GridState.disabled|GridState.readOnly))!=0=>8;0;};
+        state=selected|active|invalid|fixed;
+        order={slot.kind==columnHeader and slot.column<s[GridState.columns]=>s[GridState.col(slot.column)+GridState.cSortFlags]&3;0;};
+        GridStyle._label(edit tree,edit frame,s,skin,s[GridState.gridId],b,size,ink,flags,alignment,role,state,order,title)?;
+    }
+}

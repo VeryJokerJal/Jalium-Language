@@ -1,0 +1,64 @@
+// Both code tabs are byte ranges inside the complete downloadable program.
+tourAppend(text:[u8])? noalloc = {
+    at=hub[tourBase+20+0];
+    n=Memory.copy(edit excerpt[at..4096],text)?;
+    hub[tourBase+20+0] -> at+n;
+    0;
+}
+tourEventCode(i)? noalloc = {
+    i==0=>tourAppend("    when UI.clicked(e,60) {\n        v[0] -> (v[0]+1)%10000;\n    }\n")?;
+    i==1=>tourAppend("    when UI.changed(e,61) {\n        v[0] -> UI.readText(\n            e,edit buf)?;\n    }\n")?;
+    i==2=>tourAppend("    when UI.clicked(e,62) {\n        v[0] -> v[0]^1;\n    }\n")?;
+    i==3=>tourAppend("    when UI.clicked(e,63) {\n        v[0] -> v[0]^1;\n    }\n")?;
+    i==4=>tourAppend("    when UI.clicked(e,64) {\n        v[0] -> v[0]^1;\n    }\n")?;
+    i==5=>tourAppend("    when UI.clicked(e,65) {\n        v[0] -> 0;\n    }\n    when UI.clicked(e,66) {\n        v[0] -> 1;\n    }\n")?;
+    i==6=>tourAppend("    each k<3 {\n        when UI.clicked(e,67+k) {\n            v[0] -> k;\n        }\n    }\n")?;
+    i==7=>tourAppend("    v[0] -> UI.slide(\n        edit cap,70,e,v[0],\n        100,5,focus[0])?;\n")?;
+    tourAppend("    when UI.clicked(e,73) {\n        v[0] -> (v[0]+10)%110;\n    }\n")?;
+}
+tourWidgetCode(i)? noalloc = {
+    i==0=>tourAppend("    do UI.primary(60,b,\n        \"＋  点击我\")?;\n")?;
+    i==1=>tourAppend("    do UI.textBox(61,b,\n        \"示例文本\",\n        buf[0..v[0]])?;\n")?;
+    i==2=>tourAppend("    do UI.toggleButton(62,b,\n        v[0]==1,\"收藏本页\")?;\n")?;
+    i==3=>tourAppend("    do UI.toggleSwitch(63,b,\n        v[0]==1,\"自动保存\")?;\n")?;
+    i==4=>tourAppend("    do UI.checkBox(64,b,\n        v[0]==1,\"记住偏好\")?;\n")?;
+    i==5=>tourAppend("    do UI.radioButton(65,b,\n        v[0]==0,\"标准\")?;\n")?;
+    i==6=>tourAppend("    do UI.segment(67,b,\n        3,0,v[0],\"日\")?;\n")?;
+    i==7=>tourAppend("    do UI.slider(70,b,\n        v[0],100,\"亮度\",\n        \"降低\",\"提高\")?;\n")?;
+    tourAppend("    do UI.progressBar(74,b,\n        v[0],100,\"进度\",\"\")?;\n")?;
+}
+tourProgram(i)? noalloc = {
+    hub[tourBase+20+0] -> 0;
+    do tourAppend("use Std.UI.View as UI;\n")?;
+    when i==7 {do tourAppend("use Std.UI.Window;\n")?;}
+    when i==0 {do tourAppend("use Std.Convert;\n")?;}
+    do tourAppend("\nbuffer v[1]:u32;\n")?;
+    when i==0 or i==1 {do tourAppend("buffer buf[4096];\n")?;}
+    when i==7 {do tourAppend("buffer cap[1]:u32;\nbuffer focus[1]:u32;\n")?;}
+    do tourAppend("\nmain noalloc = {\n    e=UI.receive()?;\n    UI.closed(e) => 0;\n")?;
+    when i==3 or i==4 {do tourAppend("    when e.state==0 {v[0] -> 1;}\n")?;}
+    when i==7 or i==8 {do tourAppend("    when e.state==0 {v[0] -> 60;}\n")?;}
+    when i==7 {do tourAppend("    when e.kind==Window.focusIn {focus[0] -> e.x;}\n    when e.kind==Window.focusOut {focus[0] -> 0;}\n")?;}
+    hub[tourBase+20+1] -> hub[tourBase+20+0];
+    do tourEventCode(i)?;
+    hub[tourBase+20+2] -> hub[tourBase+20+0];
+    do tourAppend("    do UI.begin(e)?;\n")?;
+    when i!=8 {do tourAppend("    b=UI.box(24,24,220,42);\n")?;}
+    when i==8 {do tourAppend("    b=UI.box(24,24,220,10);\n")?;}
+    hub[tourBase+20+3] -> hub[tourBase+20+0];
+    do tourWidgetCode(i)?;
+    hub[tourBase+20+4] -> hub[tourBase+20+0];
+    when i==0 {
+        do tourAppend("    n=Convert.formatInto(edit buf,v[0])?;\n    do UI.status(90,UI.box(24,80,220,40),buf[0..n])?;\n")?;
+    }
+    when i==5 {
+        do tourAppend("    do UI.radioButton(66,UI.box(24,80,220,42),v[0]==1,\"紧凑\")?;\n")?;
+    }
+    when i==6 {
+        do tourAppend("    do UI.segment(68,b,3,1,v[0],\"周\")?;\n    do UI.segment(69,b,3,2,v[0],\"月\")?;\n")?;
+    }
+    when i==8 {
+        do tourAppend("    do UI.primary(73,UI.box(24,60,220,42),\"推进\")?;\n")?;
+    }
+    tourAppend("    do UI.present()?;\n    0;\n}\n")?;
+}

@@ -1,0 +1,135 @@
+module UI.GridDetails {
+    use UI.GridState;
+    use UI.GridRows;
+    use UI.GridEvents;
+    use UI.GridSelection;
+    use UI.GridLayout;
+    use UI.Layout;
+    use System;
+    manual=0;
+    onSelection=1;
+    always=2;
+    exclusive=4;
+    measured=8;
+    closed=0;
+    loading=1;
+    failed=2;
+    opening=3;
+    open=4;
+    closing=5;
+    phase(s:[u32],r) noalloc = {!GridState.live(s,r)=>closed;s[GridState.row(s,r)+GridState.rDetailPhase];}
+    _token(edit s:[u32],r) noalloc = {
+        p=GridState.row(s,r);id=GridState._bump(s[GridState.pendingToken]);
+        s[GridState.pendingToken]->id;s[p+GridState.rDetailToken]->id;s[p+GridState.rDetailError]->0;
+        id;
+    }
+    height(edit s:[u32],r,value)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r) or value>2048=>fail System.invalid;
+        p=GridState.row(s,r);before=s[p+GridState.rDetailHeight];
+        when before!=value {
+            s[p+GridState.rDetailHeight]->value;
+            do GridRows.dirty(edit s,r);
+        }
+        when value==s[p+GridState.rDetailTarget] {
+            when s[p+GridState.rDetailPhase]==closing {
+                s[p+GridState.rDetailPhase]->closed;
+                do GridState.post(edit s,GridEvents.rowDetailsClosed,r,GridState.none,0);
+            }
+            when s[p+GridState.rDetailPhase]==opening {
+                s[p+GridState.rDetailPhase]->open;
+                do GridState.post(edit s,GridEvents.rowDetailsOpened,r,GridState.none,value);
+            }
+        }
+        before!=value;
+    }
+    close(edit s:[u32],r,immediate:bool)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r)=>fail System.invalid;
+        p=GridState.row(s,r);
+        phase(s,r)==closed or phase(s,r)==closing and !immediate=>false;
+        do _token(edit s,r);
+        s[p+GridState.rDetailPhase]->closing;s[p+GridState.rDetailTarget]->0;
+        when s[GridState.expandedKey]==GridState.keyOf(s,r) {s[GridState.expandedKey]->0;}
+        when immediate or s[p+GridState.rDetailHeight]==0 {do height(edit s,r,0)?;}
+        true;
+    }
+    configure(edit s:[u32],mode)? noalloc = {
+        base=mode&7;
+        !GridState.ready(s) or mode>15 or base>5 or base==3=>fail System.invalid;
+        when (mode&exclusive)!=0 and (s[GridState.detailMode]&exclusive)==0 {
+            keep=s[GridState.expandedKey];
+            each i<s[GridState.rowCount] {
+                r=s[GridState.source(s)+i];
+                when phase(s,r)!=closed and GridState.keyOf(s,r)!=keep {do close(edit s,r,true)?;}
+            }
+        }
+        s[GridState.detailMode]->mode;
+        mode;
+    }
+    show(edit s:[u32],r,pixels,asyncLoad:bool)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r) or pixels==0 or pixels>2048=>fail System.invalid;
+        key=GridState.keyOf(s,r);p=GridState.row(s,r);
+        when (s[GridState.detailMode]&exclusive)!=0 and s[GridState.expandedKey]!=0 and s[GridState.expandedKey]!=key {
+            old=GridState.find(s,s[GridState.expandedKey]);
+            when old!=GridState.none {do close(edit s,old,false)?;}
+        }
+        when phase(s,r)==loading and asyncLoad {true=>s[p+GridState.rDetailToken];}
+        when !asyncLoad and (phase(s,r)==open or phase(s,r)==opening) and s[p+GridState.rDetailTarget]==pixels {
+            true=>s[p+GridState.rDetailToken];
+        }
+        id=_token(edit s,r);
+        do GridState.post(edit s,GridEvents.rowDetailsOpening,r,GridState.none,id);
+        s[GridState.expandedKey]->key;
+        mode={asyncLoad=>loading;opening;};
+        s[p+GridState.rDetailPhase]->mode;s[p+GridState.rDetailTarget]->pixels;
+        id;
+    }
+    resolve(edit s:[u32],key,token,pixels,error)? noalloc = {
+        r=GridState.find(s,key);r==GridState.none=>false;
+        p=GridState.row(s,r);
+        s[p+GridState.rDetailToken]!=token or phase(s,r)!=loading=>false;
+        pixels==0 or pixels>2048=>fail System.invalid;
+        s[p+GridState.rDetailTarget]->pixels;
+        when error!=0 {
+            s[p+GridState.rDetailPhase]->failed;s[p+GridState.rDetailError]->error;
+            do GridState.post(edit s,GridEvents.rowDetailsFailed,r,GridState.none,error);
+            true=>true;
+        }
+        s[p+GridState.rDetailPhase]->opening;
+        true;
+    }
+    sync(edit s:[u32],r,desired)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r) or desired>2048=>fail System.invalid;
+        p=GridState.row(s,r);mode=s[GridState.detailMode]&3;
+        active=phase(s,r)!=closed and phase(s,r)!=closing;
+        selected=GridSelection.any(s,r) and ((s[GridState.detailMode]&exclusive)==0 or r==s[GridState.current]);
+        wanted={mode==onSelection=>selected;mode==always=>true;active;};
+        when !wanted and active {do close(edit s,r,false)?;true=>true;}
+        when wanted and !active and desired!=0 {do show(edit s,r,desired,false)?;true=>true;}
+        when wanted and active and desired!=0 and phase(s,r)!=loading and phase(s,r)!=failed and s[p+GridState.rDetailTarget]!=desired {
+            s[p+GridState.rDetailTarget]->desired;
+            true=>true;
+        }
+        false;
+    }
+    // Measure only the visible owner template. While loading, showing an
+    // error, or closing, the request owns the target and cannot be reset
+    // by an older text layout.
+    measure(edit s:[u32],r,text:[u8],pt,width,extra,minimum)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r) or width==0 or extra>2048 or minimum>2048 or pt<6 or pt>128=>fail System.invalid;
+        phase(s,r)!=opening and phase(s,r)!=open=>false;
+        amount=GridRows.textHeight(text,pt,width,true)?;
+        desired=GridState._min(2048,GridState._max(minimum,amount+extra));
+        p=GridState.row(s,r);s[p+GridState.rDetailTarget]==desired=>false;
+        s[p+GridState.rDetailTarget]->desired;
+        true;
+    }
+    box(s:[u32],r) noalloc = {
+        i=GridState.position(s,r);
+        i==GridState.none=>Layout.Box(0,0,0,0);
+        band=GridLayout.band(s,i,i,true);
+        p=GridState.row(s,r);scale=GridRows.scale(s,r);
+        top=GridRows.header(s,r)+GridRows.height(s,r)*scale/1000;
+        b=GridLayout.subband(band,top,s[p+GridState.rDetailHeight]*scale/1000);
+        Layout.Box(s[GridState.effectiveGutter],b.start,s[GridState.viewportWidth],b.pixels);
+    }
+}

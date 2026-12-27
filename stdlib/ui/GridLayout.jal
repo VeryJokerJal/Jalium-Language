@@ -1,0 +1,358 @@
+module UI.GridLayout {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.GridColumns;
+    use UI.GridRows;
+    use UI.Layout;
+    use System;
+
+    // Coordinates are logical DIP. A Band describes the visible slice and
+    // how much of the original track lies before its leading edge.
+    record Band(start,pixels,trim,extent);
+    record Slice(leading,trailing,first,end);
+    record Hit(part,row,column,index,rank);
+    blank=0;
+    cell=1;
+    heading=2;
+    rowHeading=3;
+    corner=4;
+    columnDivider=5;
+    rowDivider=6;
+    filter=7;
+    selectAll=8;
+    detail=9;
+    groupHeader=10;
+    groupFooter=11;
+    addRow=12;
+    fillHandle=13;
+    sortMark=14;
+    pixels=0;
+    rows=1;
+    _sub(x,y) noalloc = x-GridState._min(x,y);
+    _n(s:[u32],vertical:bool) noalloc = {vertical=>s[GridState.visible];s[GridState.shown];}
+    edge(s:[u32],i,vertical:bool) noalloc = {
+        i==0=>0;
+        vertical=>GridRows.offset(s,i);
+        p=GridState.col(GridState.nextColumn(s,i-1));
+        s[p+GridState.cLeft]+s[p+GridState.cActual];
+    }
+    _at(s:[u32],px,vertical:bool) noalloc [lo=0,hi=_n(s,vertical)] = {
+        vertical=>GridRows.index(s,px);
+        lo==hi=>lo;
+        mid=lo+(hi-lo)/2;
+        edge(s,mid+1,vertical)<=px=>next mid+1,hi;
+        next lo,mid;
+    }
+    _lead(s:[u32],v:bool) noalloc = {v=>s[GridState.actualTop];s[GridState.actualLeft];}
+    _trail(s:[u32],v:bool) noalloc = {v=>s[GridState.actualBottom];s[GridState.actualRight];}
+    _before(s:[u32],v:bool) noalloc = {v=>s[GridState.topHeight];s[GridState.leftWidth];}
+    _after(s:[u32],v:bool) noalloc = {v=>s[GridState.bottomHeight];s[GridState.rightWidth];}
+    _offset(s:[u32],v:bool) noalloc = {v=>s[GridState.scrollY];s[GridState.scrollX];}
+    _space(s:[u32],v:bool) noalloc = {v=>s[GridState.paneHeight];s[GridState.paneWidth];}
+    _origin(s:[u32],v:bool) noalloc = {v=>s[GridState.effectiveHeader];s[GridState.effectiveGutter];}
+    _length(s:[u32],v:bool) noalloc = {v=>s[GridState.height];s[GridState.width];}
+    freeze(edit s:[u32],left,right,top,bottom)? noalloc = {
+        !GridState.ready(s) or left>s[GridState.columns] or right>s[GridState.columns]-left or top>s[GridState.capacity] or bottom>s[GridState.capacity]-top=>fail System.invalid;
+        do GridState.dissolve(edit s);
+        s[GridState.frozenLeft]->left;s[GridState.frozenRight]->right;s[GridState.frozenTop]->top;s[GridState.frozenBottom]->bottom;
+        s[GridState.layoutDirty]->1;
+        do GridState.post(edit s,GridEvents.layoutChanged,GridState.none,GridState.none,left+right+top+bottom);
+        0;
+    }
+    // Keep a readable scrolling lane before admitting either set of
+    // frozen columns. Preserve requested pins for a later wider viewport.
+    _minimum(s:[u32],v:bool) noalloc = {
+        v=>GridState._min(s[GridState.rowHeight],48);
+        widest:=48;
+        each i<s[GridState.shown] {
+            n=s[GridState.col(GridState.nextColumn(s,i))+GridState.cActual];
+            n>=160=>160;
+            when n>widest {widest->n;}
+        }
+        widest;
+    }
+    _pins(edit s:[u32],v:bool) noalloc = {
+        n=_n(s,v);full=edge(s,n,v);
+        size=_length(s,v)-_origin(s,v);
+        wantA={v=>s[GridState.frozenTop];s[GridState.frozenLeft];};
+        wantB={v=>s[GridState.frozenBottom];s[GridState.frozenRight];};
+        minimum=_minimum(s,v);
+        allowed={wantA+wantB>=n and full<=size=>size;_sub(size,minimum);};
+        a=GridState._min(wantA,_at(s,allowed,v));
+        first=edge(s,a,v);
+        cutoff=_sub(full,allowed-first);
+        firstBack={cutoff==0=>0;GridState._min(n,_at(s,cutoff-1,v)+1);};
+        b=GridState._min(wantB,n-GridState._max(firstBack,a));
+        last=full-edge(s,n-b,v);
+        middle=size-first-last;limit=_sub(full,size);
+        when a!=_lead(s,v) or b!=_trail(s,v) {do GridState.dissolve(edit s);}
+        when v {
+            s[GridState.topHeight]->first;s[GridState.bottomHeight]->last;s[GridState.actualTop]->a;s[GridState.actualBottom]->b;
+            s[GridState.paneY]->s[GridState.effectiveHeader]+first;s[GridState.paneHeight]->middle;s[GridState.viewportHeight]->size;
+            s[GridState.scrollLimitY]->limit;s[GridState.scrollY]->GridState._min(s[GridState.scrollY],limit);
+        }
+        when !v {
+            s[GridState.leftWidth]->first;s[GridState.rightWidth]->last;s[GridState.actualLeft]->a;s[GridState.actualRight]->b;
+            s[GridState.paneX]->s[GridState.effectiveGutter]+first;s[GridState.paneWidth]->middle;s[GridState.viewportWidth]->size;
+            s[GridState.scrollLimitX]->limit;s[GridState.scrollX]->GridState._min(s[GridState.scrollX],limit);
+        }
+        middle;
+    }
+    _range(s:[u32],v:bool) noalloc = {
+        lead=_lead(s,v);trail=_trail(s,v);
+        limit=_n(s,v)-trail;
+        space=_space(s,v);origin=_before(s,v)+_offset(s,v);
+        space==0 or lead>=limit=>Slice(lead,trail,lead,lead);
+        overscan={s[GridState.fastScroll]!=0=>0;v=>GridState._min(512,s[GridState.bufferRows]);GridState._min(128,s[GridState.bufferColumns]);};
+        first=GridState._min(limit,GridState._max(lead,_sub(_at(s,origin,v),overscan)));
+        stop=GridState._min(limit,_at(s,origin+space-1,v)+1+overscan);
+        Slice(lead,trail,first,GridState._max(first,stop));
+    }
+    _has(slice:Slice,n,i) noalloc = i<slice.leading or i>=n-slice.trailing or i>=slice.first and i<slice.end;
+    _trackIndex(a:Slice,n,i) noalloc = {
+        i<a.leading=>i;
+        k=i-a.leading;
+        k<a.end-a.first=>a.first+k;
+        n-a.trailing+(k-(a.end-a.first));
+    }
+    _count(a:Slice) noalloc = a.leading+a.trailing+a.end-a.first;
+    _previous(s:[u32]) noalloc = {
+        s[GridState.renderEpoch]==0=>Slice(0,0,0,0);
+        Slice(s[GridState.actualTop],s[GridState.actualBottom],s[GridState.firstRow],s[GridState.endRow]);
+    }
+    _viewport(edit s:[u32],previous:Slice) noalloc = {
+        x=_range(s,false);y=_range(s,true);n=s[GridState.visible];
+        changed=previous.first!=y.first or previous.end!=y.end or previous.leading!=y.leading or previous.trailing!=y.trailing
+            or s[GridState.firstColumn]!=x.first or s[GridState.endColumn]!=x.end or s[GridState.renderEpoch]==0;
+        when changed {
+            each i<_count(previous) {
+                j=_trackIndex(previous,n,i);
+                when !_has(y,n,j) {r=GridState.item(s,j);do GridState._unload(edit s,r);}
+            }
+            each i<_count(y) {
+                j=_trackIndex(y,n,i);
+                when !_has(previous,n,j) {r=GridState.item(s,j);do GridState.post(edit s,GridEvents.loadingRow,r,GridState.none,j);}
+            }
+            s[GridState.firstRow]->y.first;s[GridState.endRow]->y.end;s[GridState.firstColumn]->x.first;s[GridState.endColumn]->x.end;
+            s[GridState.renderEpoch]->s[GridState.viewEpoch];
+            do GridState.post(edit s,GridEvents.viewportChanged,GridState.none,x.first,y.first);
+        }
+        changed;
+    }
+    _reveal(s:[u32],first,last,v:bool) noalloc = {
+        current=_offset(s,v);
+        first<_lead(s,v) or last>=_n(s,v)-_trail(s,v)=>current;
+        start=edge(s,first,v)-_before(s,v);
+        end=edge(s,last+1,v)-_before(s,v);
+        size=_space(s,v);
+        start<current or end-start>=size=>start;
+        end>current+size=>end-size;
+        current;
+    }
+    _pending(edit s:[u32]) noalloc = {
+        s[GridState.pendingReveal]==0 or s[GridState.paneHeight]==0 or s[GridState.paneWidth]==0=>false;
+        s[GridState.pendingReveal]->0;
+        r=s[GridState.current];c=s[GridState.column];
+        GridState.position(s,r)==GridState.none or GridState.columnPosition(s,c)==GridState.none=>false;
+        area=GridState.area(s,r,c);
+        x=_reveal(s,area.firstColumn,area.lastColumn,false);
+        y=_reveal(s,area.firstRow,area.lastRow,true);
+        x==s[GridState.scrollX] and y==s[GridState.scrollY]=>false;
+        do GridState._clearHover(edit s);
+        s[GridState.scrollX]->x;s[GridState.scrollY]->y;
+        do GridState.post(edit s,GridEvents.scrollChanged,GridState.none,x,y);
+        true;
+    }
+    arrange(edit s:[u32],width,height)? noalloc = {
+        !GridState.ready(s) or width>65535 or height>65535=>fail System.invalid;
+        previous=_previous(s);
+        when width!=s[GridState.width] or height!=s[GridState.height] or s[GridState.layoutDirty]!=0 or s[GridState.geometryEpoch]!=s[GridState.viewEpoch] {
+            when width!=s[GridState.width] or s[GridState.layoutDirty]==1 {
+                do GridRows.invalidateMetrics(edit s);
+            }
+            s[GridState.width]->width;s[GridState.height]->height;
+            s[GridState.effectiveGutter]->GridState._min(s[GridState.gutter],width/3);
+            s[GridState.effectiveHeader]->GridState._min(s[GridState.headerHeight],height);
+            w=width-s[GridState.effectiveGutter];
+            do GridColumns.distribute(edit s,w)?;
+            do GridRows.reflow(edit s);
+            do _pins(edit s,false);
+            do _pins(edit s,true);
+            s[GridState.layoutDirty]->0;
+        }
+        do _pending(edit s);
+        _viewport(edit s,previous);
+    }
+    fitStyled(edit s:[u32],cells:[u8],skin:[u32])? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        s[GridState.autoHeight]==0=>0;
+        w=s[GridState.width];h=s[GridState.height];
+        // Measure only the realized set. Shrinking rows can reveal more
+        // records, so converge before the first frame at the new width.
+        count [pass=0] = {
+            n=GridState.realized(s);
+            each i<n {
+                r=GridState.item(s,GridState.realizedIndex(s,i));
+                do GridRows.measureNext(edit s,cells,skin,r)?;
+            }
+            s[GridState.layoutDirty]==0=>n;
+            start=s[GridState.firstRow];end=s[GridState.endRow];
+            do arrange(edit s,w,h)?;
+            pass>=4 or start==s[GridState.firstRow] and end==s[GridState.endRow]=>GridState.realized(s);
+            next pass+1;
+        };
+        count;
+    }
+    fitViewport(edit s:[u32],cells:[u8])? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        s[GridState.autoHeight]==0=>0;
+        n=GridState.realized(s);w=s[GridState.width];h=s[GridState.height];
+        each i<n {
+            r=GridState.item(s,GridState.realizedIndex(s,i));
+            p=GridState.row(s,r);
+            when s[p+GridState.rHeight]==0 and s[p+GridState.rStamp]!=s[GridState.measureEpoch] {
+                do GridRows.fit(edit s,cells,r,false)?;
+                do GridRows._remember(edit s,r);
+            }
+        }
+        when s[GridState.layoutDirty]!=0 {do arrange(edit s,w,h)?;}
+        n;
+    }
+    columnCount(s:[u32]) noalloc = s[GridState.actualLeft]+s[GridState.actualRight]+s[GridState.endColumn]-s[GridState.firstColumn];
+    columnAt(s:[u32],i) noalloc = {
+        i>=columnCount(s)=>GridState.none;
+        plan=Slice(s[GridState.actualLeft],s[GridState.actualRight],s[GridState.firstColumn],s[GridState.endColumn]);
+        _trackIndex(plan,s[GridState.shown],i);
+    }
+    band(s:[u32],first,last,v:bool) noalloc = {
+        count=_n(s,v);
+        first>last or last>=count=>Band(0,0,0,0);
+        pos=edge(s,first,v);stop=edge(s,last+1,v);
+        section=GridState.partition(first,count,_lead(s,v),_trail(s,v));
+        section!=GridState.partition(last,count,_lead(s,v),_trail(s,v))=>Band(0,0,0,0);
+        inset=_origin(s,v);
+        root={section==0=>inset;section==2=>_length(s,v)-_after(s,v);inset+_before(s,v);};
+        cut={section==0=>0;section==2=>edge(s,count-_trail(s,v),v);_before(s,v)+_offset(s,v);};
+        limit={section==0=>_before(s,v);section==2=>_after(s,v);_space(s,v);};
+        start=GridState._min(limit,_sub(pos,cut));
+        end=GridState._min(limit,_sub(stop,cut));
+        Band(root+start,end-start,GridState._min(stop-pos,_sub(cut,pos)),stop-pos);
+    }
+    subband(b:Band,offset,length) noalloc = {
+        x=GridState._min(b.pixels,_sub(offset,b.trim));
+        right=GridState._min(b.pixels,_sub(offset+length,b.trim));
+        Band(b.start+x,right-x,GridState._min(length,_sub(b.trim,offset)),length);
+    }
+    columnBand(s:[u32],c) noalloc = {
+        rank=GridState.columnPosition(s,c);band(s,rank,rank,false);
+    }
+    rowBand(s:[u32],r) noalloc = {
+        i=GridState.position(s,r);i==GridState.none=>Band(0,0,0,0);
+        b=band(s,i,i,true);
+        subband(b,GridRows.header(s,r),GridRows.height(s,r)*GridRows.scale(s,r)/1000);
+    }
+    cellBox(s:[u32],r,c) noalloc = {
+        a=GridState.area(s,r,c);
+        x=band(s,a.firstColumn,a.lastColumn,false);
+        a.firstRow>=s[GridState.visible] or a.lastRow>=s[GridState.visible]=>Layout.Box(0,0,0,0);
+        y=band(s,a.firstRow,a.lastRow,true);
+        head=GridRows.header(s,GridState.item(s,a.firstRow));
+        z=GridState.item(s,a.lastRow);tail=GridState._min(y.extent,s[GridState.row(s,z)+GridState.rDetailHeight]+GridRows.footer(s,z));
+        face=subband(y,head,_sub(y.extent-tail,head));
+        Layout.Box(x.start,face.start,x.pixels,face.pixels);
+    }
+    index(s:[u32],coord,v:bool) noalloc = {
+        origin=_origin(s,v);size=_length(s,v);
+        coord<origin or coord>=size=>GridState.none;
+        before=_before(s,v);after=_after(s,v);
+        n=_n(s,v);loc=coord-origin;
+        loc<before=>_at(s,loc,v);
+        coord>=size-after=>_at(s,edge(s,n,v)-(size-coord),v);
+        pos=_at(s,loc+_offset(s,v),v);
+        pos>=n-_trail(s,v)=>GridState.none;
+        pos;
+    }
+    _heading(s:[u32],x,i,c) noalloc = {
+        b=columnBand(s,c);p=GridState.col(c);distance=b.start+b.pixels-x;
+        distance<=s[GridState.hitRadius] and b.trim+b.pixels==b.extent and (s[p+GridState.cFlags]&GridState.resizable)!=0=>Hit(columnDivider,GridState.none,c,GridState.none,i);
+        when i>0 and x-b.start<s[GridState.hitRadius] and b.trim==0 {
+            prev=GridState.nextColumn(s,i-1);l=columnBand(s,prev);
+            l.start+l.pixels==b.start and l.pixels!=0 and l.trim+l.pixels==l.extent and (s[GridState.col(prev)+GridState.cFlags]&GridState.resizable)!=0=>Hit(columnDivider,GridState.none,prev,GridState.none,i-1);
+        }
+        distance<=26 and b.pixels>=54 and (s[p+GridState.cFlags]&GridState.filterable)!=0=>Hit(filter,GridState.none,c,GridState.none,i);
+        Hit(heading,GridState.none,c,GridState.none,i);
+    }
+    hit(s:[u32],x,y) noalloc = {
+        empty=Hit(blank,GridState.none,GridState.none,GridState.none,GridState.none);
+        x>=s[GridState.width] or y>=s[GridState.height]=>empty;
+        i=index(s,y,true);j=index(s,x,false);
+        r=GridState.item(s,i);c=GridState.nextColumn(s,j);
+        when y<s[GridState.effectiveHeader] {
+            x<s[GridState.effectiveGutter]=>Hit(corner,GridState.none,GridState.none,GridState.none,GridState.none);
+            c==GridState.none=>empty;
+            true=>_heading(s,x,j,c);
+        }
+        when r==GridState.none {
+            at=s[GridState.effectiveHeader]+s[GridState.contentHeight];
+            y>=at and y-at<s[GridState.addHeight]=>Hit(addRow,GridState.none,c,GridState.none,j);
+            true=>empty;
+        }
+        b=band(s,i,i,true);
+        offset=y-b.start+b.trim;head=GridRows.header(s,r);
+        offset<head=>Hit(groupHeader,r,c,i,j);
+        h=GridRows.height(s,r)*GridRows.scale(s,r)/1000;
+        when offset>=head+h {
+            offset<head+h+s[GridState.row(s,r)+GridState.rDetailHeight]=>Hit(detail,r,c,i,j);
+            true=>Hit(groupFooter,r,c,i,j);
+        }
+        when x<s[GridState.effectiveGutter] {
+            head+h-offset<=s[GridState.hitRadius]=>Hit(rowDivider,r,GridState.none,i,GridState.none);
+            true=>Hit(rowHeading,r,GridState.none,i,GridState.none);
+        }
+        c==GridState.none=>empty;
+        origin=GridState.origin(s,r,c);
+        Hit(cell,origin.row,origin.column,i,j);
+    }
+    scroll(edit s:[u32],x,y)? noalloc = {
+        !GridState.ready(s) or s[GridState.layoutDirty]!=0=>fail System.invalid;
+        a=GridState._min(x,s[GridState.scrollLimitX]);b=GridState._min(y,s[GridState.scrollLimitY]);
+        moved=a!=s[GridState.scrollX] or b!=s[GridState.scrollY];
+        !moved and s[GridState.fastScroll]==0=>false;
+        previous=_previous(s);
+        large=GridState._diff(a,s[GridState.scrollX])>s[GridState.paneWidth] or GridState._diff(b,s[GridState.scrollY])>s[GridState.paneHeight];
+        // The cell originally below the pointer may now be clipped or
+        // recycled even if the set of visible rows has not changed.
+        when moved {do GridState._clearHover(edit s);}
+        fast={large=>1;0;};
+        s[GridState.fastScroll]->fast;s[GridState.scrollX]->a;s[GridState.scrollY]->b;
+        do _viewport(edit s,previous);
+        when moved {do GridState.post(edit s,GridEvents.scrollChanged,GridState.none,a,b);}
+        true;
+    }
+    reveal(edit s:[u32],r,c)? noalloc = {
+        !GridState.ready(s) or r!=GridState.none and GridState.position(s,r)==GridState.none or c!=GridState.none and GridState.columnPosition(s,c)==GridState.none=>fail System.invalid;
+        area=GridState.area(s,r,c);
+        x=_reveal(s,area.firstColumn,area.lastColumn,false);
+        y=_reveal(s,area.firstRow,area.lastRow,true);
+        scroll(edit s,x,y)?;
+    }
+    revealKey(edit s:[u32],key,c)? noalloc = {
+        r=GridState.find(s,key);
+        r==GridState.none=>fail System.invalid;
+        reveal(edit s,r,c)?;
+    }
+    save(edit s:[u32]) noalloc = {
+        s[GridState.savedX]->s[GridState.scrollX];s[GridState.savedY]->s[GridState.scrollY];
+        0;
+    }
+    restore(edit s:[u32])? noalloc = {
+        x=s[GridState.savedX];y=s[GridState.savedY];
+        scroll(edit s,x,y)?;
+    }
+    rowStep(s:[u32],old,amount,up:bool) noalloc = {
+        before=s[GridState.topHeight];pos=_at(s,before+old,true);
+        target={up=>_sub(pos,amount);pos+GridState._min(amount,s[GridState.visible]-pos);};
+        y=_sub(edge(s,target,true),before);
+        GridState._min(y,s[GridState.scrollLimitY]);
+    }
+}

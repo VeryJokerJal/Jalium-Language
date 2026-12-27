@@ -1,0 +1,205 @@
+module UI.GridPaging {
+    use UI.GridEvents;
+    use UI.GridState;
+    use UI.GridSource;
+    use System;
+
+    continuous=0;
+    local=1;
+    server=GridState.remotePages;
+    stream=3;
+    // Opt-in automatic stream loading. The host consumes pending() or
+    // the loading event and returns the data via resolve / reject.
+    followViewport=16384;
+    idle=0;
+    loading=GridState.requestLoading;
+    failed=2;
+    ready=3;
+    first=1;
+    previous=2;
+    nextPage=3;
+    last=4;
+    record Request(token,offset,count,epoch);
+    _pages(n,size) noalloc = {n==GridState.none=>GridState.none;n==0 or size==0=>0;(n-1)/size+1;}
+    pages(s:[u32]) noalloc = {
+        !GridState.ready(s)=>0;
+        s[GridState.pageMode]==continuous=>_pages(s[GridState.matched],s[GridState.capacity]);
+        s[GridState.pageMode]==local=>_pages(s[GridState.matched],s[GridState.pageSize]);
+        _pages(s[GridState.totalRows],s[GridState.pageSize]);
+    }
+    hasMore(s:[u32]) noalloc = {
+        s[GridState.pageMode]>=server=>s[GridState.moreRows]!=0;
+        s[GridState.pageIndex]+1<pages(s);
+    }
+    _leave(edit s:[u32]) noalloc = {
+        do GridState.recycle(edit s);
+        do GridState.dissolve(edit s);
+        a=GridState.view(s);
+        each i<s[GridState.visible] {
+            p=GridState.row(s,s[a+i]);s[p+GridState.rViewIndex]->GridState.none;
+        }
+        s[GridState.visible]->0;
+        0;
+    }
+    _present(edit s:[u32],start,end) noalloc = {
+        do _leave(edit s);
+        b=GridState.result(s);a=GridState.view(s);
+        each i in start..end {
+            r=s[b+i];p=GridState.row(s,r);
+            s[a+i-start]->r;
+            s[p+GridState.rViewIndex]->i-start;
+            s[p+GridState.rGroupLevel]->0;s[p+GridState.rGroupId]->0;
+        }
+        s[GridState.visible]->end-start;s[GridState.scopeFirst]->start;s[GridState.scopeEnd]->end;
+        s[GridState.viewEpoch]->GridState._bump(s[GridState.viewEpoch]);s[GridState.layoutDirty]->1;
+        end-start;
+    }
+    // Apply the local page only after filtering and stable sorting.
+    refresh(edit s:[u32],reset:bool)? noalloc = {
+        !GridState.ready(s) or s[GridState.matched]>s[GridState.rowCount] or s[GridState.pageSize]==0=>fail System.invalid;
+        count=s[GridState.matched];size=s[GridState.pageSize];mode=s[GridState.pageMode];
+        when mode>=server {true=>_present(edit s,0,count);}
+        total=_pages(count,size);
+        page={reset or mode==continuous or total==0=>0;GridState._min(s[GridState.pageIndex],total-1);};
+        start=page*size;
+        end={mode==local=>GridState._min(start+size,count);count;};
+        s[GridState.pageIndex]->page;s[GridState.totalRows]->count;
+        when reset {s[GridState.scrollY]->0;}
+        _present(edit s,start,end);
+    }
+    cancel(edit s:[u32]) noalloc = GridState._cancelRequest(edit s);
+    configure(edit s:[u32],mode,size,total,threshold)? noalloc = {
+        !GridState.ready(s) or mode>stream or size==0 or size>1000000 or mode>=server and size>s[GridState.capacity]=>fail System.invalid;
+        do cancel(edit s);
+        s[GridState.pageMode]->mode;s[GridState.pageSize]->size;s[GridState.prefetch]->threshold;
+        s[GridState.pageIndex]->0;s[GridState.totalRows]->total;s[GridState.loadError]->0;s[GridState.loaderPhase]->idle;
+        available={total==GridState.none or s[GridState.rowCount]<total=>1;0;};s[GridState.moreRows]->available;
+        refresh(edit s,true)?;
+    }
+    // Repeated requests for the same range coalesce. A new range or a
+    // changed server query supersedes previous tokens without clearing data.
+    request(edit s:[u32],index,size,restart:bool)? noalloc = {
+        !GridState.ready(s) or size==0 or size>1000000 or index>(GridState.none-size)/size=>fail System.invalid;
+        mode=s[GridState.pageMode];
+        when mode<server {
+            n=_pages(s[GridState.matched],size);
+            index!=0 and (index>=n or mode==continuous)=>fail System.invalid;
+            do GridState.post(edit s,GridEvents.pageChanging,GridState.none,GridState.none,index);
+            s[GridState.pageIndex]->index;s[GridState.pageSize]->size;s[GridState.scrollY]->0;
+            do refresh(edit s,false)?;
+            do GridState.post(edit s,GridEvents.pageChanged,GridState.none,GridState.none,index);
+            true=>0;
+        }
+        size>s[GridState.capacity]=>fail System.exhausted;
+        offset={mode!=stream=>index*size;restart=>0;s[GridState.rowCount];};
+        total=s[GridState.totalRows];
+        when mode==stream and !restart {
+            s[GridState.moreRows]==0=>0;
+            offset>=s[GridState.capacity]=>fail System.exhausted;
+        }
+        !restart and total!=GridState.none and offset!=0 and offset>=total=>fail System.invalid;
+        room={mode==stream=>s[GridState.capacity]-offset;s[GridState.capacity];};
+        partial=GridState._min(size,room);
+        limit={restart or total==GridState.none or total==0=>partial;GridState._min(partial,total-offset);};
+        when s[GridState.loaderPhase]==loading and s[GridState.requestStart]==offset and s[GridState.requestedSize]==size and s[GridState.requestedEpoch]==s[GridState.queryEpoch]
+                and s[GridState.cacheKey]==s[GridState.modelEpoch] {
+            true=>0;
+        }
+        do cancel(edit s);
+        token=GridState._bump(s[GridState.requestId]);
+        s[GridState.requestId]->token;s[GridState.requestStart]->offset;s[GridState.requestSize]->limit;
+        s[GridState.requestedPage]->index;s[GridState.requestedSize]->size;s[GridState.requestedEpoch]->s[GridState.queryEpoch];s[GridState.cacheKey]->s[GridState.modelEpoch];
+        s[GridState.loaderPhase]->loading;s[GridState.loadError]->0;
+        do GridState.post(edit s,GridEvents.pageChanging,GridState.none,GridState.none,index);
+        do GridState.post(edit s,GridEvents.loading,GridState.none,GridState.none,token);
+        token;
+    }
+    pending(s:[u32]) noalloc = {
+        !GridState.ready(s) or s[GridState.loaderPhase]!=loading=>Request(0,0,0,0);
+        Request(s[GridState.requestId],s[GridState.requestStart],s[GridState.requestSize],s[GridState.requestedEpoch]);
+    }
+    active(s:[u32],token) noalloc = GridState.ready(s) and token!=0 and s[GridState.requestId]==token and s[GridState.loaderPhase]==loading
+        and s[GridState.requestedEpoch]==s[GridState.queryEpoch] and s[GridState.cacheKey]==s[GridState.modelEpoch];
+    reject(edit s:[u32],token,error) noalloc = {
+        !active(s,token)=>false;
+        s[GridState.loaderPhase]->failed;s[GridState.loadError]->error;
+        do GridState.post(edit s,GridEvents.dataLoadFailed,GridState.none,GridState.none,error);
+        true;
+    }
+    retry(edit s:[u32])? noalloc = {
+        !GridState.ready(s) or s[GridState.loaderPhase]!=failed=>0;
+        index=s[GridState.requestedPage];size=s[GridState.requestedSize];restart=s[GridState.requestStart]==0;
+        request(edit s,index,size,restart)?;
+    }
+    _loaded(edit s:[u32],n,total,more:bool) noalloc = {
+        offset=s[GridState.requestStart];size=s[GridState.requestedSize];index=s[GridState.requestedPage];
+        count={total!=GridState.none or more=>total;offset+n;};
+        s[GridState.totalRows]->count;s[GridState.pageSize]->size;
+        available={count==GridState.none and more or count!=GridState.none and offset+n<count=>1;0;};s[GridState.moreRows]->available;
+        s[GridState.pageIndex]->index;s[GridState.loaded]->s[GridState.rowCount];
+        s[GridState.loaderPhase]->ready;s[GridState.loadError]->0;
+        when s[GridState.pageMode]==server or offset==0 {s[GridState.scrollY]->0;}
+        do GridState.post(edit s,GridEvents.dataLoaded,GridState.none,GridState.none,n);
+        do GridState.post(edit s,GridEvents.pageChanged,GridState.none,GridState.none,index);
+        true;
+    }
+    resolve(edit s:[u32],edit cells:[u8],edit scratch:[u32],token,keys:[u32],data:[u8],total,more:bool)? noalloc = {
+        !active(s,token)=>false;
+        start=s[GridState.requestStart];n=keys.size;
+        when n>s[GridState.requestSize] or n==0 and more or total!=GridState.none and (start+n>total or n==0 and start<total)
+            or s[GridState.pageMode]==server and n<s[GridState.requestedSize] and (total==GridState.none and more or total!=GridState.none and start+n<total) {
+            do reject(edit s,token,System.invalid);
+            true=>fail System.invalid;
+        }
+        append=s[GridState.pageMode]==stream and start!=0;
+        // This replacement belongs to the active request. Other structural
+        // edits cancel that request when the old data is reindexed.
+        s[GridState.loaderPhase]->idle;
+        result=GridSource.replace(edit s,edit cells,edit scratch,keys,data,append) catch e=>e;
+        when (result&0x80000000)!=0 {
+            error=result;s[GridState.loaderPhase]->loading;
+            do reject(edit s,token,error);
+            true=>fail error;
+        }
+        _loaded(edit s,n,total,more);
+    }
+    navigate(edit s:[u32],direction)? noalloc = {
+        !GridState.ready(s) or direction==0 or direction>last=>fail System.invalid;
+        old=s[GridState.pageIndex];size=s[GridState.pageSize];n=pages(s);
+        direction==last and n==GridState.none or direction==previous and old==0 or direction==nextPage and !hasMore(s)=>0;
+        i={direction==first or n==0=>0;direction==last=>n-1;direction==previous=>old-1;old+1;};
+        request(edit s,i,size,false)?;
+    }
+    // Displayed pages are one-based. request() remains zero-based.
+    jump(edit s:[u32],page)? noalloc = {
+        !GridState.ready(s) or page==0 or s[GridState.pageMode]==stream=>fail System.invalid;
+        count=pages(s);
+        count!=GridState.none and page>count=>fail System.invalid;
+        size=s[GridState.pageSize];
+        request(edit s,page-1,size,false)?;
+    }
+    resize(edit s:[u32],size)? noalloc = {
+        !GridState.ready(s) or size==0=>fail System.invalid;
+        i=s[GridState.pageIndex]*s[GridState.pageSize]/size;
+        request(edit s,i,size,false)?;
+    }
+    query(edit s:[u32])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        s[GridState.queryEpoch]->GridState._bump(s[GridState.queryEpoch]);
+        size=s[GridState.pageSize];
+        when s[GridState.pageMode]>=server {s[GridState.totalRows]->GridState.none;s[GridState.moreRows]->1;}
+        request(edit s,0,size,true)?;
+    }
+    // endExclusive is in the scrolled body, excluding frozen bottom rows.
+    prefetch(edit s:[u32],endExclusive)? noalloc = {
+        !GridState.ready(s) or s[GridState.pageMode]!=stream or s[GridState.loaderPhase]==loading or s[GridState.loaderPhase]==failed
+            or !hasMore(s) or s[GridState.rowCount]>=s[GridState.capacity] or s[GridState.visible]-GridState._min(endExclusive,s[GridState.visible])>s[GridState.prefetch]=>0;
+        size=s[GridState.pageSize];i=s[GridState.rowCount]/size;
+        request(edit s,i,size,false)?;
+    }
+    viewport(edit s:[u32])? noalloc = {
+        !GridState.ready(s) or (s[GridState.modeFlags]&followViewport)==0 or s[GridState.pageMode]!=stream or s[GridState.viewportHeight]==0=>0;
+        end=s[GridState.endRow]+s[GridState.actualBottom];
+        prefetch(edit s,end)?;
+    }
+}

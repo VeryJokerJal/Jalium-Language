@@ -1,0 +1,84 @@
+module UI.HexEditor {
+    use System;
+    use UI.Layout;
+    use UI.Input;
+    use UI.Editing;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Controls;
+
+    record Cursor(index,low);
+    columns(b:Layout.Box)? noalloc = {
+        b.width<116=>fail System.invalid;
+        b.width>=696=>16;
+        b.width>=392=>8;
+        b.width>=240=>4;
+        b.width>=164=>2;
+        1;
+    }
+    address(edit dst:[u8],offset)? noalloc = {
+        dst.size<8=>fail System.exhausted;
+        each i<4 {do Editing.hexByte(edit dst[2*i..2*i+2],(offset>>(24-8*i))&255)?;}
+        8;
+    }
+    move(at,count,cols,visible,key)? noalloc = {
+        cols==0 or visible==0 or visible>0xffffffff/cols or at>=count=>fail System.invalid;
+        key==Input.upKey=>{at>=cols=>at-cols;at;}
+        key==Input.downKey=>{cols>=count-at=>count-1;at+cols;}
+        Input.travel(at,count,visible*cols,key)?;
+    }
+    type(edit bytes:[u8],cursor:Cursor,ch)? noalloc = {
+        cursor.index>=bytes.size or cursor.low>1=>fail System.invalid;
+        value={ch>=48 and ch<=57=>ch-48;ch>=65 and ch<=70=>ch-55;ch>=97 and ch<=102=>ch-87;16;};
+        value>15=>fail System.invalid;
+        before=bytes[cursor.index];
+        byte={cursor.low==0=>before&15|value<<4;before&240|value;};
+        bytes[cursor.index] -> byte;
+        advance=cursor.low==1 and cursor.index+1<bytes.size;
+        after={advance=>cursor.index+1;cursor.index;};
+        Cursor(after,1-cursor.low);
+    }
+    // One accessible action per visible byte. Selection uses both a filled
+    // cell and a caret under the active nibble for non-color feedback.
+    draw(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,bytes:[u8],first,cursor:Cursor)? noalloc = {
+        cols=columns(b)?;
+        cursor.low>1 or bytes.size!=0 and cursor.index>=bytes.size or first>bytes.size or first%cols!=0 or !Layout.valid(b)=>fail System.invalid;
+        scratch.size<8+cols=>fail System.exhausted;
+        available=Layout.constrain(b.height/30,0,512/(cols+2))?;
+        count=Layout.constrain(bytes.size-first,0,available*cols)?;
+        count==0=>0;
+        n=1+(count-1)/cols;
+        ascii=b.width>=88+38*cols;
+        each j<n {
+            y=b.y+j*30;
+            start=first+j*cols;
+            len=Layout.constrain(bytes.size-start,0,cols)?;
+            do address(edit scratch,start)?;
+            do Widgets.label(edit tree,edit frame,base+count+j*2,parent,Accessibility.label,Accessibility.monospace,Layout.Box(b.x,y,76,30),13,s.secondary,scratch[0..8])?;
+            each k<len {
+                index=start+k;
+                v=bytes[index];
+                ch={v>=32 and v<=126=>v;46;};
+                scratch[8+k] -> ch;
+                do Editing.hexByte(edit scratch,v)?;
+                x=b.x+80+k*28;
+                active=cursor.index==index;
+                when active {
+                    do Drawing.rounded(edit frame,x,y+1,27,28,6,s.track)?;
+                    do Drawing.rect(edit frame,x+5+9*cursor.low,y+24,8,2,s.accent)?;
+                }
+                flags={active=>Accessibility.selected|Accessibility.centered;Accessibility.centered;};
+                color={active=>s.accent;s.text;};
+                id=base+(index-first);
+                do Controls.add(edit tree,id,parent,Accessibility.item,flags,Layout.Box(x,y+1,27,28))?;
+                do Controls.emit(tree,edit frame,id,14,color,scratch[0..2],"")?;
+            }
+            when ascii {
+                panel=Layout.Box(b.x+88+28*cols,y,10*cols,30);
+                do Widgets.label(edit tree,edit frame,base+count+j*2+1,parent,Accessibility.label,Accessibility.monospace,panel,14,s.secondary,scratch[8..8+len])?;
+            }
+        }
+        count;
+    }
+}

@@ -1,0 +1,58 @@
+use Std.UI.Window;
+use Std.UI.Platform as P;
+use Std.UI.Widgets as W;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Accessibility as A;
+use Std.UI.Layout as L;
+use Std.UI.Inspector;
+use Std.System;
+buffer tree[481]:u32;
+buffer frame[16384];
+buffer stats[14]:u32;
+role(id)? noalloc = {
+    at=C.find(tree,id)?;
+    at==0=>fail System.missing;
+    tree[at+2];
+}
+event(id,value) noalloc = Window.Event(Window.serviceResult,420,600,id,value,1000,0,1);
+main noalloc = {
+    all=P.camera|P.media|P.documents|P.notifications|P.tray;
+    !P.supported(all|Window.touch,all) or P.supported(0xffffffff,0) or P.supported(all,Window.documents) or P.supported(65536,65536)=>1;
+    P.result(event(20,P.playing),20,P.idle)?!=P.playing or P.result(event(20,99),30,P.stopped)?!=P.stopped=>2;
+    bad=P.result(event(20,12),20,1) catch err=>err;
+    bad!=System.invalid=>3;
+    do D.beginFrame(edit frame,0,0xff110011)?;
+    do C.begin(edit tree)?;
+    s=W.miniStyle(2,0)?;
+    area=L.Box(16,16,388,120);
+    do P.cameraView(edit tree,edit frame,10,0,area,s,0,0,"相机","开启","关闭")?;
+    C.accepts(tree,10)? or role(10)?!=A.button or role(11)?!=A.image=>4;
+    do P.cameraView(edit tree,edit frame,20,0,area,s,all,P.waiting,"相机","开启","关闭")?;
+    !C.accepts(tree,20)? or role(20)?!=A.camera or C.accepts(tree,21)?=>5;
+    do P.mediaElement(edit tree,edit frame,30,0,L.Box(16,150,388,120),s,all,P.paused,"视频","选择","播放","暂停","停止")?;
+    role(30)?!=A.media or role(31)?!=A.image or role(32)?!=A.playPause or role(33)?!=A.stopPlayback=>6;
+    !C.accepts(tree,32)? or !C.accepts(tree,33)?=>7;
+    do P.mediaElement(edit tree,edit frame,40,0,L.Box(16,280,388,120),s,all,P.idle,"视频","选择","播放","暂停","停止")?;
+    C.accepts(tree,42)? or C.accepts(tree,43)?=>8;
+    do P.webView(edit tree,edit frame,50,0,L.Box(16,410,388,88),s,all,"<p>中文</p>","预览","打开")?;
+    role(50)?!=A.documentView or role(51)?!=A.image=>9;
+    last=L.Box(16,514,150,36);
+    do P.action(edit tree,edit frame,60,0,A.disabled,last,s,all,A.notification,"通知","有新的消息")?;
+    do P.action(edit tree,edit frame,61,0,0,last,s,all,A.tray,"图标","提示")?;
+    C.accepts(tree,60)? or !C.accepts(tree,61)? or role(61)?!=A.tray=>10;
+    n=C.count(tree)?;
+    p=frame[0:le32];
+    invalid=P.action(edit tree,edit frame,62,0,0,last,s,all,A.media,"选择","file") catch err=>err;
+    overflow=P.cameraView(edit tree,edit frame,65535,0,area,s,all,0,"相机","开启","关闭") catch err=>err;
+    invalid!=System.invalid or overflow!=System.invalid or C.count(tree)?!=n or frame[0:le32]!=p=>11;
+    do Inspector.profile(edit stats,frame)?;
+    stats[11]!=7=>12;
+    do P.activeXHost(edit tree,edit frame,70,0,area,s,all,P.idle,"本地组件","打开","卸载")?;
+    C.accepts(tree,70)? or role(70)?!=A.button=>13;
+    do P.activeXHost(edit tree,edit frame,72,0,area,s,P.activeX,P.opened,"本地组件","打开","卸载")?;
+    !C.accepts(tree,72)? or role(72)?!=A.activeX or role(73)?!=A.image=>14;
+    badId=P.action(edit tree,edit frame,75,0,0,last,s,P.activeX,A.activeX,"组件","file") catch err=>err;
+    badId!=System.invalid or P.capability(A.activeX)?!=P.activeX or Inspector.profile(edit stats,frame)?==0 or stats[11]!=8=>15;
+    0;
+}

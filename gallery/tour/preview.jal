@@ -1,0 +1,78 @@
+tourHeading(x,y,w,h,name:[u8],api:[u8],desc:[u8])? noalloc = {
+    compact=h<96 or w<400;
+    pad=2;
+    size=pick(compact,22,34);
+    base=y+h/2;
+    tw=name.size/3*size+10;
+    do tourNode(30,A.heading,A.bold,L.Box(x+pad,base-pick(compact,28,42),tw,pick(compact,32,50)),size,textColor(),name,"")?;
+    do tourLabel(31,x+pad+tw,base-pick(compact,24,34),w-tw-pad-6,pick(compact,28,44),pick(compact,15,21),secondaryColor(),A.bold,api)?;
+    tourLabel(32,x+pad,base+7,w-pad-6,pick(compact,24,34),pick(compact,13,15),secondaryColor(),0,desc)?;
+}
+tourHero(i,x,y,w,h)? noalloc = {
+    i==0=>tourHeading(x,y,w,h,"按钮","Button","点击或按下回车，触发一次操作。")?;
+    i==1=>tourHeading(x,y,w,h,"文本框","TextBox","输入一段文字，查看 UTF-8 字节数。")?;
+    i==2=>tourHeading(x,y,w,h,"切换按钮","ToggleButton","再次点击，取消选中状态。")?;
+    i==3=>tourHeading(x,y,w,h,"开关","ToggleSwitch","在开启与关闭之间即时切换。")?;
+    i==4=>tourHeading(x,y,w,h,"复选框","CheckBox","勾选选项，再次点击取消勾选。")?;
+    i==5=>tourHeading(x,y,w,h,"单选框","RadioButton","在两个选项中选择一个。")?;
+    i==6=>tourHeading(x,y,w,h,"分段选择","Segment","切换时间范围，观察选中状态。")?;
+    i==7=>tourHeading(x,y,w,h,"滑块","Slider","拖动滑块，或用加减按钮调整数值。")?;
+    tourHeading(x,y,w,h,"进度条","ProgressBar","每次增加 10%，完成后可重新开始。")?;
+}
+
+tourDemo(i,x,y,w,h)? noalloc = {
+    cx=x+w/2;
+    mid=y+h/2;
+    status=pick(hub[tourBase+2]==1,42,200+i);
+    t=mid-21;
+    sw=min(w-32,328);
+    left=cx-sw/2;
+    b=L.Box(left,t,sw,42);
+    v=hub[tourBase+10+i];
+    when i==0 {
+        do UI.buttonIn(60,catalogueParent(),A.bold,L.Box(cx-108,t,124,42),true,"＋  点击我","")?;
+        do tourLabel(220+i,cx+34,t,48,42,14,secondaryColor(),0,"计数")?;
+        do tourNumber(status,cx+66,t,52,42,19,accentColor(),v)?;
+    }
+    when i==1 {
+        do UI.textBoxIn(61,catalogueParent(),0,L.Box(left,t,sw-88,42),"示例文本",
+            excerpt[26000..26000+hub[tourBase+5]])?;
+        do tourNumber(status,left+sw-82,t,48,42,16,accentColor(),hub[tourBase+5])?;
+        do tourLabel(220+i,left+sw-34,t,34,42,14,secondaryColor(),0,"字节")?;
+    }
+    when i==2 {do UI.toggleButtonIn(62,catalogueParent(),0,L.Box(cx-70,t,140,42),v==1,"收藏本页")?;}
+    when i==3 {do UI.toggleSwitchIn(63,catalogueParent(),0,L.Box(cx-80,t,160,42),v==1,"自动保存")?;}
+    when i==4 {do UI.checkBoxIn(64,catalogueParent(),0,L.Box(cx-74,t,148,42),v==1,"记住偏好")?;}
+    when i==5 {
+        do UI.radioButtonIn(65,catalogueParent(),0,L.Box(cx-103,t,90,42),v==0,"标准")?;
+        do UI.radioButtonIn(66,catalogueParent(),0,L.Box(cx+13,t,90,42),v==1,"紧凑")?;
+    }
+    when i==6 {
+        do UI.segmentIn(67,catalogueParent(),0,b,3,0,v,"日")?;
+        do UI.segmentIn(68,catalogueParent(),0,b,3,1,v,"周")?;
+        do UI.segmentIn(69,catalogueParent(),0,b,3,2,v,"月")?;
+    }
+    when i==7 {
+        do UI.sliderIn(70,catalogueParent(),0,L.Box(left,t,sw-48,42),v,100,"亮度","降低亮度","提高亮度")?;
+        do tourNumber(status,left+sw-46,t,46,42,18,accentColor(),v)?;
+    }
+    when i==8 {
+        n=Convert.formatInto(edit digits,v)?;
+        digits[n] -> '%';
+        do UI.progressBarIn(74,catalogueParent(),0,L.Box(left,mid-5,sw-145,10),v,100,"进度",
+            digits[0..n+1])?;
+        do tourNode(status,A.status,A.centered|A.bold,L.Box(left+sw-144,t,58,42),15,accentColor(),digits[0..n+1],"")?;
+        do UI.buttonIn(73,catalogueParent(),0,L.Box(left+sw-84,t,84,42),true,"推进","")?;
+    }
+    0;
+}
+tourPreview(i,x,y,w,h)? noalloc = {
+    do tourPanel(x,y,w,h)?;
+    top=pick(h<165,40,56);
+    cy=y+top/2;
+    do mark(pick(i==7 or i==8,familyRange,pick(i==1,familyInput,familyCommand)),x+18,cy,secondaryColor(),panelColor())?;
+    do tourNode(40,A.heading,A.bold,L.Box(x+44,y,100,top),16,textColor(),"交互预览","")?;
+    do tourAction(50,L.Box(x+w-86,cy-17,68,34),8,controlColor(),secondaryColor(),A.centered,"↺  重置")?;
+    do tourBox(x+1,y+top,w-2,1,0,dividerColor())?;
+    tourDemo(i,x,y+top,w,h-top)?;
+}

@@ -1,0 +1,106 @@
+module Memory.Heap {
+    use System;
+
+    // Only scalar handles cross the host boundary. The control record and
+    // each borrowed range are consumed synchronously, including on Wasm.
+    buffer _request[32];
+    record Block(slot,generation);
+    record Usage(low,high,blocks);
+
+    // One byte span uses the signed result range of the existing IO ABI.
+    // Independent allocations do not consume a common address quota.
+    limit() noalloc = 0x7fffffff;
+    _set(b:Block,offset,n,value) noalloc = {
+        _request[0:le32] -> b.slot;
+        _request[4:le32] -> b.generation;
+        _request[8:le32] -> offset;
+        _request[12:le32] -> n;
+        _request[16:le32] -> value;
+        0;
+    }
+    _call(command)? noalloc = System.checked(host(33,command,edit _request))?;
+    usage() noalloc = {
+        status=host(33,0,edit _request);
+        status!=0 => Usage(0,0,0);
+        Usage(_request[0:le32],_request[4:le32],_request[8:le32]);
+    }
+    used() noalloc = { u=usage(); u.high!=0 => 0xffffffff; u.low; }
+    count() noalloc = { u=usage(); u.blocks; }
+    // Compatibility queries. The OS decides whether a request can succeed.
+    available() noalloc = limit();
+    compact() noalloc = 0;
+    valid(block:Block) noalloc = {
+        do _set(block,0,0,0);
+        host(33,1,edit _request)==0;
+    }
+    size(block:Block)? noalloc = {
+        do _set(block,0,0,0);
+        do _call(1)?;
+        _request[28:le32];
+    }
+    allocate(n)? = {
+        n>limit() => fail System.exhausted;
+        do _set(Block(0,0),0,n,0);
+        do System.checked(host(32,1,edit _request))?;
+        Block(_request[0:le32],_request[4:le32]);
+    }
+    resize(block:Block,n)? = {
+        n>limit() => fail System.exhausted;
+        do _set(block,0,n,0);
+        do System.checked(host(32,2,edit _request))?;
+        n;
+    }
+    reallocate(block:Block,n)? = {
+        do resize(block,n)?;
+        block;
+    }
+    free(block:Block)? noalloc = {
+        do _set(block,0,0,0);
+        _call(2)?;
+    }
+    dispose(block:Block) noalloc = free(block) catch e=>e;
+    get(block:Block,offset)? noalloc = {
+        do _set(block,offset,1,0);
+        do _call(4)?;
+        _request[28:le32];
+    }
+    put(block:Block,offset,value)? noalloc = {
+        value>255 => fail System.invalid;
+        do _set(block,offset,1,value);
+        _call(5)?;
+    }
+    get32(block:Block,offset)? noalloc = {
+        do _set(block,offset,4,0);
+        do _call(6)?;
+        _request[28:le32];
+    }
+    put32(block:Block,offset,value)? noalloc = {
+        do _set(block,offset,4,value);
+        _call(7)?;
+    }
+    readInto(block:Block,offset,edit dst:[u8])? noalloc = {
+        do _set(block,offset,dst.size,0);
+        do _call(3)?;
+        do System.checked(host(34,offset,edit dst))?;
+        dst.size;
+    }
+    writeAt(block:Block,offset,src:[u8])? noalloc = {
+        do _set(block,offset,src.size,0);
+        do _call(3)?;
+        do System.checked(host(35,offset,src))?;
+        src.size;
+    }
+    fill(block:Block,offset,n,value)? noalloc = {
+        value>255 => fail System.invalid;
+        do _set(block,offset,n,value);
+        do _call(8)?;
+        n;
+    }
+    copyTo(source:Block,from,target:Block,to,n)? noalloc = {
+        do _set(source,from,n,target.slot);
+        _request[20:le32] -> target.generation;
+        _request[24:le32] -> to;
+        do _call(9)?;
+        n;
+    }
+}

@@ -9,6 +9,15 @@ const [out,backend,...extra]=process.argv.slice(2)
 assert(out,"pass a scratch directory, then optionally the native host executable")
 mkdirSync(out,{recursive:true})
 const file=name=>read(new URL("../"+name,import.meta.url))
+// These backends load standalone sources. Detect drift between standalone
+// fragments and the Metal / D3D12 / Vulkan / Web compute source.
+for(const fn of ["sectorMask","signedAreaMask"]){
+  const body=name=>file("ui/shaders/"+name).toString().replaceAll("\r","")
+    .match(new RegExp("float "+fn+"\\([^]*?\\n\\}"))?.[0]
+  const reference=body("materials.inc")
+  assert(reference)
+  for(const name of ["bay.frag","bay.metal","bay.hlsl"])assert.equal(body(name),reference)
+}
 // Same synthetic coverage as replay.hpp. No platform font or tolerance changes.
 const font=Buffer.alloc(2048+512*512)
 for(let y=0;y<4;y++)font.fill(255,2048+y*512,2052+y*512)
@@ -123,17 +132,16 @@ for(let x of [20,25,92,316]){
 // cached blur reuse during play, drag, resize, theme and kernel transitions.
 const compile=await openCompiler(file("bin/jalc.wasm"))
 const program=compile(file("examples/ui/prism/main.jal"),"wasm32",{stdlib:file("stdlib/Std.UI.jalpkg"),release:true})
-let inputBytes,pos,state=0,frameBytes
-const app=new WebAssembly.Instance(new WebAssembly.Module(program),{env:{
-  read:()=>inputBytes[pos++]??256,write:v=>frameBytes.push(v),sys:()=>{throw Error("unexpected syscall")}
-}})
+const {sceneMemory}=await import("../ui/web/runtime.mjs")
+const app=new WebAssembly.Instance(new WebAssembly.Module(sceneMemory(program)),{env:{sys:()=>assert.fail("unexpected host request")}})
+const fields=new Uint32Array(app.exports.memory.buffer,1048576,16)
 function sample(w,h,scale,kind,x=0,y=0,flags=0){
-  inputBytes=words(0x31554a00+kind,w,h,x,y,Math.round(scale*1000),flags,state)
-  pos=0;frameBytes=[]
+  fields.set([kind,w,h,x,y,Math.round(scale*1000),flags,0])
+  fields[9]=0
   assert.equal(app.exports.main(),0)
-  const bytes=Buffer.from(frameBytes)
+  const bytes=Buffer.from(app.exports.memory.buffer,1048576+4160,fields[9])
   assert.equal(bytes.readUInt32LE(0),bytes.length)
-  state=bytes.readUInt32LE(8)
+  assert.equal(bytes.readUInt32LE(8),fields[8])
   return run("prism-"+cases.length,[bytes.subarray(16)],w,h,scale,bytes.readUInt32LE(12))
 }
 sample(900,560,1,1)
@@ -173,6 +181,87 @@ for(const op of [material({kind:0}),material({kind:9}),material({blur:65}),mater
                  Buffer.concat(Array(33).fill(material())),Buffer.concat(Array(2).fill(words(8,0,0,0,0,0,0,0)))]){
   assert.equal(render(cpu,packet([op]),320,200,320,200),null)
 }
+for(const scale of [1,1.25,2,2.75]){
+  const arc=[
+    words(15,8,4,164,72,0xa359e9df,4000<<12,0),
+    words(2,26,1,182,116,0,0,0),
+    words(15,20,7,116,116,0xff4378cb,533<<12,128|42),
+    words(15,20,7,116,116,0xffd58950,533|(2300<<12),128|42),
+    words(15,20,7,116,116,0xffa29df0,2300|(4000<<12),128|42),
+    words(15,120,53,86,71,0xc93ec591,1076|(3702<<12),34),
+    words(3,0,0,0,0,0,0,0)]
+  run("sectors-"+scale,[...bars,...arc],216,123,scale)
+  run("sectors-filtered-"+scale,[...bars,...arc,material({w:128,h:84,blur:3})],216,123,scale)
+  const shape=[
+    words(14,4,10,195,64,0x99e760a3,12,47),
+    words(14,4,73,195,18,0xb07edbea,32,5),
+    words(14,11,35,126,28,0x901921ae,5,30),
+    words(12,17,10,148,104,0xe7c2a460,2,16),
+    words(11,72,25,110,61,0xff43bdae,3,2),
+    words(11,72,97,110,61,0xff43bdae,3,2),
+    words(11,44,65,44,65,0xff218fc3,9,2),
+    words(11,65,65,146,35,0xff73e4ce,(5|(12<<8)|(45<<14)|(33<<20)|(61<<26))>>>0,3),
+    words(13,38,33,50,89,0xff24bf84,0xad80,106),
+    words(13,88,89,66,15,0xff24bf84,0x4bad,106)]
+  run("strokes-"+scale,[...bars,...shape],216,123,scale)
+  run("strokes-filtered-"+scale,[...bars,...shape,material({w:128,h:84,blur:3})],216,123,scale)
+  run("strokes-edge-"+scale,[...bars,...shape.slice(1),material({w:128,h:84,blur:3})],216,123,scale)
+}
+// Only the radii or the inherited mask change between some of these frames.
+// Replay both paths to check the shader, the partial redraw and restore.
+const pop=words(3,0,0,0,0,0,0,0)
+const rounded=(x,y,w,h,tl,tr,br,bl,inverse=0)=>words(2,x,y,w,h,tl+65536*tr,br+65536*bl,inverse)
+const stencil=rounded(13,7,74,101,22,2,12,16)
+for(const malformed of [[stencil],[pop],[rounded(1,1,4,4,1,1,1,1,2),pop],
+                         [...Array(17).fill(stencil),...Array(17).fill(pop)]])
+  assert(!render(cpu,packet(malformed),100,120,100,120))
+for(const scale of [1,1.25,1.5,2]){
+  const fill=rect(0,0,100,120,0xccf26549,0,0xff4077f4)
+  const hole=rounded(42,12,64,50,0,4,22,14,1)
+  const content=[...bars.slice(0,3),stencil,clipMesh(),hole,fill,
+    words(12,4,8,91,93,0xffa5f522,1,17),pop,pop,pop,rect(0,0,6,8,0xff04f798)]
+  run("rounded-nested-"+scale,content,100,120,scale)
+  run("rounded-glyph-"+scale,[rounded(26,55,48,24,12,4,7,3),label,pop],100,120,scale)
+  run("rounded-depth-"+scale,[...Array(16).fill(stencil),fill,...Array(16).fill(pop)],100,120,scale)
+  run("rounded-mesh-"+scale,[stencil,grid,pop],100,120,scale)
+  run("rounded-blur-"+scale,[...bars.slice(0,3),stencil,material({x:0,y:0,w:100,h:120,r:0,blur:6,invert:1000}),pop],100,120,scale)
+  for(const radius of [0,17,28,28,17,0]){
+    const mask=rounded(9,7,82,102,radius,radius,radius,radius)
+    run("rounded-damage-"+scale+"-"+radius,[mask,fill,pop],100,120,scale)
+  }
+}
+// Preserve subpixel edges through both native shader pipelines. The same
+// 1-DIP signed area crosses zero and a clip, followed by changing masks.
+for(const scale of [1,1.125,1.25,1.5,2,2.75]){
+  const move=words(16,24576,8192,32768,65536,0,0,0)
+  const area=(x,y,w,z,zero)=>words(14,x,y,w,z,0xffe97057,0x80000000,zero)
+  const regions=[area(3,4,1,21,12),area(6,20,9,5,21),area(16,10,11,3,1),
+    area(28,8,20,18,6),area(48,1,61,31,18)]
+  run("signed-area-"+scale,[move,words(2,2,4,99,15,0,0,0),...regions,pop,pop],64,32,scale)
+  run("signed-open-"+scale,[move,...regions,pop],64,32,scale)
+  const points=[[2,1],[42,1],[55,12],[42,23],[2,23],[11,12]]
+  const polygon=inverse=>words(19,4,4,56,24,points.length,0,inverse,...points.map(([x,y])=>x+65536*y))
+  for(const k of [0,1,0]){
+    run("polygon-"+scale+"-"+k,[polygon(k),rect(0,0,64,32,0xff25e7aa),pop],64,32,scale)
+  }
+  for(const [age,clock,fade] of [[20,20,1000],[160,160,1000],[340,410,650],[490,830,100]]){
+    const wave=words(17,4+(12<<16),4+(17<<16),56+(age<<16),24+(clock<<16),0xffffffff,fade,11)
+    run("bloom-"+scale+"-"+clock,[wave],64,32,scale)
+    run("contour-bloom-"+scale+"-"+clock,[polygon(0),wave,pop],64,32,scale)
+    // A nested path and an adjacent solid shape share one clip stack.
+    // Only the selected brush acquires the moving ink.
+    const ink=words(22,0,0xffacf0cd,0xff08431d,0xff051321,0xffffffff,0xffcabcde,58|(65<<8))
+    run("bloom-ink-"+scale+"-"+clock,[words(2,0,0,64,32,0,0,0),wave,ink,polygon(0),
+      rect(4,4,56,24,0xffacf0cd),pop,rect(14,7,18,17,0x88acf0cd,4),pop,
+      rect(50,4,3,20,0xffacf0cd)],64,32,scale)
+    // Different source and destination hues reveal unwanted tinting or
+    // double premultiplication. Keep the geometry fixed between presses.
+    for(const tint of [0xff1888bf,0x804abc87]){
+      const cast=words(17,4+(12<<16),4+(17<<16),56+(age<<16),24+(clock<<16),tint,fade,11)
+      run("bloom-color-"+scale+"-"+clock+"-"+tint,[rect(4,4,56,24,0xff912d4b,11),cast],64,32,scale,0xffced3d8)
+    }
+  }
+}
 const input=join(out,"frames.bin"),result=join(out,"device.rgba")
 write(input,Buffer.concat(cases.flatMap(c=>[words(c.w,c.h,c.pw,c.ph),c.buf])))
 write(join(out,"expected.rgba"),Buffer.concat(cases.map(c=>c.output)))
@@ -202,7 +291,7 @@ if(backend){
   for(const r of report){
     const nested=r.name.startsWith("nested-")
     assert(r.mae<=(nested?.7:.35)&&r.above3<=(nested?.03:.01),JSON.stringify(r))
-    if(/^reference-[04567]$/.test(r.name))assert(r.max<=2,JSON.stringify(r))
+    if(/^reference-[04567]$|^(?:rounded|signed|polygon|bloom|contour-bloom)-/.test(r.name))assert(r.max<=2,JSON.stringify(r))
   }
   console.log("ok  native device against software and full redraw")
 }

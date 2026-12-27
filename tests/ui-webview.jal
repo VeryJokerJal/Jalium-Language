@@ -1,0 +1,74 @@
+use Std.UI.WebView as V;
+use Std.UI.Window;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.RichText as R;
+use Std.UI.Inspector;
+use Std.Text;
+use Std.System;
+buffer text[1024];
+buffer runs[192]:u32;
+buffer stack[48]:u32;
+buffer frame[12000];
+buffer tree[681]:u32;
+buffer stats[14]:u32;
+buffer pages[16]:u32;
+html="<HEAD>private</HEAD><h1 id='>'>中文</h1><p>Hello &amp; <Strong>World</Strong></p><script>alert(1)</script><!-- hidden --><iframe>skip</iframe><style>body {}</style><li>&#x1f31f; &lt; &#62;</li><pre>A\r\n  B</pre>";
+main noalloc = {
+    t=V.parse(edit text,edit runs,edit stack,html)?;
+    text[0..t.size]!="中文\nHello & World\n• 🌟 < >\nA\n  B\n"=>1;
+    t.runs<5 or (runs[1]&R.bold)==0 or runs[1]>>9!=6=>2;
+    s=W.miniStyle(1,0)?;
+    do V.reset(edit pages)?;
+    at:=0;count:=0;
+    each i<14 {
+        when at<t.size {
+            do C.begin(edit tree)?;
+            do D.beginFrame(edit frame,1,s.base)?;
+            p=V.page(edit tree,edit frame,30,0,L.Box(20,10,90,38),s,text[0..t.size],runs[0..2*t.runs],at,14,6)?;
+            p.nextByte<=at or p.height>38 or C.count(tree)?!=p.used=>3;
+            do Inspector.profile(edit stats,frame)?;
+            stats[11]!=0 or !Text.validateUtf8(text[at..p.nextByte])=>4;
+            do V.turn(edit pages,t.size,p.nextByte,false)?;
+            at -> p.nextByte;count -> count+1;
+        }
+    }
+    at!=t.size or count<5=>5;
+    each i<count {do V.turn(edit pages,t.size,0,true)?;}
+    pages[0]!=0 or pages[1]!=0=>6;
+    z=V.parse(edit text,edit runs,edit stack,"<a href='https://example.org'>不会跳转</a><div><b><i>中文</i></b></div>")?;
+    text[0..z.size]!="不会跳转\n中文\n" or runs[1]!=R.underline=>7;
+    e=V.parse(edit text,edit runs,edit stack,"<B id='a>b'>字母</B>  &amp;  &bogus;")?;
+    text[0..e.size]!="字母 & &bogus;"=>8;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,1,s.base)?;
+    do V.clear(edit pages)?;
+    box=L.Box(0,10,220,36);
+    p=V.draw(edit tree,edit frame,edit pages,edit text,edit runs,edit stack,10,0,box,s,html,14,20,"本地")?;
+    p==0 or p>=pages[0] or !C.accepts(tree,12)? or C.accepts(tree,11)?=>9;
+    V.update(tree,edit pages,10,0,Window.Event(6,280,480,12,0,1000,0,1))?!=p=>10;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,1,s.base)?;
+    q=V.draw(edit tree,edit frame,edit pages,edit text,edit runs,edit stack,10,0,box,s,html,14,20,"本地")?;
+    q<=p or !C.accepts(tree,11)?=>11;
+    V.update(tree,edit pages,10,11,Window.Event(10,280,480,33,0,1000,0,1))?!=0 or pages[5]!=0=>12;
+    do C.begin(edit tree)?;
+    bad=V.draw(edit tree,edit frame,edit pages,edit text,edit runs,edit stack,10,0,box,s,"<b class='abc",14,20,"本地") catch err=>err;
+    small=V.draw(edit tree,edit frame,edit pages,edit text[0..1],edit runs,edit stack,10,0,box,s,html,14,20,"本地") catch err=>err;
+    bad!=System.invalid or small!=System.exhausted or C.count(tree)?!=0=>13;
+    // There is space for three characters. Keep the final period with
+    // its preceding character and resume from the same UTF-8 boundary.
+    prose=V.parse(edit text,edit runs,edit stack,"今天好。")?;
+    narrow=L.Box(0,0,56,30);
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,1,s.base)?;
+    a=V.page(edit tree,edit frame,40,0,narrow,s,text[0..prose.size],runs[0..2*prose.runs],0,14,8)?;
+    a.used!=1 or a.nextByte!=6 or a.height!=30=>14;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,1,s.base)?;
+    b=V.page(edit tree,edit frame,40,0,narrow,s,text[0..prose.size],runs[0..2*prose.runs],a.nextByte,14,8)?;
+    b.used!=1 or b.nextByte!=prose.size or b.height!=30=>15;
+    0;
+}

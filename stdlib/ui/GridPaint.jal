@@ -1,0 +1,386 @@
+module UI.GridPaint {
+    use UI.GridState;
+    use UI.GridActions;
+    use UI.Components;
+    use UI.GridFormat;
+    use UI.GridLayout;
+    use UI.GridColumns;
+    use UI.GridRows;
+    use UI.GridSelection;
+    use UI.GridValues;
+    use UI.GridStyle;
+    use UI.GridMotion;
+    use UI.GridInput;
+    use UI.GridDetails;
+    use UI.GridPaging;
+    use UI.Controls;
+    use UI.Animation;
+    use UI.Motion;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use Convert;
+    use System;
+
+    screen(s:[u32],b:Layout.Box) noalloc=Layout.Box(s[GridState.originX]+b.x,s[GridState.originY]+b.y,b.width,b.height);
+    inset(b:Layout.Box,left,right) noalloc = {
+        x=GridState._min(b.width,left);
+        Layout.Box(b.x+x,b.y,b.width-x-GridState._min(b.width-x,right),b.height);
+    }
+    middle(b:Layout.Box,w,h) noalloc = {
+        width=GridState._min(b.width,w);height=GridState._min(b.height,h);
+        Layout.Box(b.x+(b.width-width)/2,b.y+(b.height-height)/2,width,height);
+    }
+    check(edit dst:[u8],b:Layout.Box,w:Widgets.Style,value,scale)? noalloc = {
+        b.width<16 or b.height<16=>0;
+        box=middle(b,18,18);
+        do Drawing.rounded(edit dst,box.x,box.y,box.width,box.height,4,Animation.color(w.control,w.accent,scale)?)?;
+        do Drawing.outline(edit dst,box.x,box.y,box.width,box.height,4,1,Animation.color(w.border,w.accent,scale)?)?;
+        scale<=180=>0;
+        kind={value==2=>Widgets.minus;Widgets.check;};
+        Widgets.icon(edit dst,box,kind,Animation.color(w.accent,w.onAccent,scale)?)?;
+    }
+    _indicator(edit dst:[u8],s:[u32],b:Layout.Box,w:Widgets.Style,r,c,state,toggle:bool,off:bool)? noalloc = {
+        b.width<16 or b.height<16=>0;
+        fast=GridMotion._fast(s);
+        key={fast=>0;GridMotion.key(s,r,c,12);};
+        v=Motion.sample(edit dst,key,b,off,state,false)?;
+        x=b.x+b.width/2;y=b.y+b.height/2;
+        when !toggle {
+            x<10 or y<10=>check(edit dst,b,w,state,v.check+v.mixed)?;
+            size=GridState._min(940,GridState._min(b.width,b.height)*40);
+            true=>Widgets._markGlyph(edit dst,x,y,w,off,v,false,size)?;
+        }
+        b.width<28=>0;
+        slider=middle(b,36,20);
+        scale=Motion.checkScale(v);
+        moved=Motion.transform(edit dst,f32.cast(x),f32.cast(y),v.dx,v.dy,scale,scale)?;
+        accent={off=>w.border;w.accent;};
+        do Drawing.rounded(edit dst,slider.x,slider.y,slider.width,slider.height,slider.height/2,Animation.color(w.track,accent,v.check)?)?;
+        h=slider.height-6;
+        pos=(slider.width-slider.height)*v.check;
+        translated=Motion.transform(edit dst,0.0,0.0,8000+pos%1000,8000,1000,1000)?;
+        do Drawing.rounded(edit dst,slider.x+3+pos/1000,slider.y+3,h,h,h/2,Animation.color(w.control,w.onAccent,v.check)?)?;
+        do Motion.finish(edit dst,translated)?;
+        Motion.finish(edit dst,moved)?;
+    }
+    limits(s:[u32],c,lo,hi,step) noalloc=lo<hi and hi<=1000000000 and step!=0 and c<s[GridState.columns];
+    configureRange(edit s:[u32],c,lo,hi,step)? noalloc = {
+        !GridState.ready(s) or !limits(s,c,lo,hi,step)=>fail System.invalid;
+        i=GridState.col(c);s[i+GridState.cLow]->lo;s[i+GridState.cHigh]->hi;s[i+GridState.cStep]->step;
+        c;
+    }
+    maximum(s:[u32],c) noalloc = {
+        p=GridState.col(c);
+        s[p+GridState.cHigh]>s[p+GridState.cLow]=>s[p+GridState.cHigh];
+        s[p+GridState.cKind]==GridState.rating=>5;
+        100;
+    }
+    valueAt(s:[u32],c,part) noalloc = {
+        p=GridState.col(c);lo=s[p+GridState.cLow];hi=maximum(s,c);step=GridState._max(1,s[p+GridState.cStep]);
+        value=GridState._min(part,1000);
+        delta=hi-lo;
+        raw=delta/1000*value+(delta%1000*value+500)/1000;
+        lo+GridState._min(delta,(raw+step/2)/step*step);
+    }
+    _percent(s:[u32],c,v) noalloc = {
+        lo=s[GridState.col(c)+GridState.cLow];hi=maximum(s,c);
+        value=GridState._clamp(v,lo,hi)-lo;
+        u32.cast(i64.cast(value)*1000/i64.cast(hi-lo));
+    }
+    _meter(edit dst:[u8],s:[u32],b:Layout.Box,w:Widgets.Style,r,c,part,slider:bool,dragging:bool)? noalloc = {
+        b.width<24 or b.height<16=>0;
+        h={slider=>4;7;};
+        rail=middle(b,b.width-20,h);
+        pos=part*rail.width;
+        done=pos/1000;
+        off=slider and !GridState.editable(s,r,c);
+        ink={off=>w.border;w.accent;};
+        do Drawing.rounded(edit dst,rail.x,rail.y,rail.width,h,h/2,w.track)?;
+        when pos!=0 {
+            length=(pos+999)/1000;
+            depth=Drawing._span(edit dst,rail.x,0,pos,false)?;
+            do Drawing.rounded(edit dst,rail.x,rail.y,length,h,GridState._min(length,h)/2,ink)?;
+            do Drawing._endSpan(edit dst,depth)?;
+        }
+        when slider {
+            x=rail.x+done;y=b.y+b.height/2;
+            zone=Layout.Box(x-10,y-8,20,16);
+            key={GridMotion._fast(s)=>0;GridMotion.key(s,r,c,14);};
+            v=Motion.sample(edit dst,key,zone,off,0,true)?;
+            scale={dragging and !Motion.reduced()=>Motion.pressedFactor();Motion.thumbScale(v);};
+            dy={dragging=>8000;v.dy;};
+            moved=Motion.transform(edit dst,f32.cast(x),f32.cast(y),8000+pos%1000,dy,scale,scale)?;
+            do Drawing.rounded(edit dst,x-7,y-7,14,14,7,ink)?;
+            do Drawing.rounded(edit dst,x-3,y-3,6,6,3,w.control)?;
+            do Motion.finish(edit dst,moved)?;
+        }
+        0;
+    }
+    _picture(edit dst:[u8],b:Layout.Box,skin:[u32],id,ink)? noalloc = {
+        b.width<16 or b.height<16=>0;
+        when id!=0 and skin.size>=GridStyle.words(id) {
+            p=id*16;offset=skin[p+9];columns=skin[p+10];rows=skin[p+11];
+            when columns>0 and rows>0 and columns<=256 and rows<=256 and offset<=skin.size and rows*columns<=skin.size-offset {
+                limit=GridState._min(b.width*1000/columns,b.height*1000/rows);
+                width=GridState._max(1,columns*limit/1000);height=GridState._max(1,rows*limit/1000);
+                bytes=GridState._min(width,columns)*GridState._min(height,rows)*32+2048;
+                when bytes<=dst.size and dst[0:le32]<=dst.size-bytes {
+                    box=middle(b,width,height);
+                    true=>Components.bitmap(edit dst,box,columns,skin[offset..offset+columns*rows])?;
+                }
+            }
+        }
+        box=middle(b,22,20);
+        do Drawing.outline(edit dst,box.x,box.y,box.width,box.height,3,1,ink)?;
+        do Drawing.rounded(edit dst,box.x+4,box.y+4,4,4,2,ink)?;
+        do Drawing.roundLine(edit dst,box.x+3,box.y+box.height-4,box.x+box.width/2+1,box.y+7,1,ink)?;
+        Drawing.roundLine(edit dst,box.x+box.width/2+1,box.y+7,box.x+box.width-3,box.y+box.height-5,1,ink)?;
+    }
+    // Draw only exposed sides of a merged selection. Adjacent selected
+    // cells can cover part of a side, even across the realization window.
+    _spanOutline(edit dst:[u8],s:[u32],b:Layout.Box,r,c,ink)? noalloc = {
+        span=GridState.area(s,r,c);
+        left={span.firstColumn==0=>GridState.none;GridState.nextColumn(s,span.firstColumn-1);};
+        right=GridState.nextColumn(s,span.lastColumn+1);
+        above={span.firstRow==0=>GridState.none;GridState.item(s,span.firstRow-1);};
+        below=GridState.item(s,span.lastRow+1);
+        each k<GridLayout.columnCount(s) {
+            i=GridLayout.columnAt(s,k);
+            when i>=span.firstColumn and i<=span.lastColumn {
+                col=GridState.nextColumn(s,i);z=GridLayout.columnBand(s,col);
+                x=s[GridState.originX]+z.start;
+                when z.pixels!=0 and !GridSelection.contains(s,above,col) {do Drawing.rect(edit dst,x,b.y,z.pixels,1,ink)?;}
+                when z.pixels!=0 and !GridSelection.contains(s,below,col) {do Drawing.rect(edit dst,x,b.y+b.height-1,z.pixels,1,ink)?;}
+            }
+        }
+        each k<GridState.realized(s) {
+            i=GridState.realizedIndex(s,k);
+            when i>=span.firstRow and i<=span.lastRow {
+                row=GridState.item(s,i);z=GridLayout.band(s,i,i,true);
+                top=GridState._max(b.y,s[GridState.originY]+z.start);
+                end=GridState._min(b.y+b.height,s[GridState.originY]+z.start+z.pixels);
+                when top<end and !GridSelection.contains(s,row,left) {do Drawing.rect(edit dst,b.x,top,1,end-top,ink)?;}
+                when top<end and !GridSelection.contains(s,row,right) {do Drawing.rect(edit dst,b.x+b.width-1,top,1,end-top,ink)?;}
+            }
+        }
+        0;
+    }
+    _outline(edit dst:[u8],s:[u32],b:Layout.Box,r,c,ink)? noalloc = {
+        GridState.spanId(s,r,c)!=0=>_spanOutline(edit dst,s,b,r,c,ink)?;
+        i=GridState.position(s,r);j=GridState.columnPosition(s,c);
+        right=GridState.nextColumn(s,j+1);below=GridState.item(s,i+1);
+        prior={j==0=>GridState.none;GridState.nextColumn(s,j-1);};
+        above={i==0=>GridState.none;GridState.item(s,i-1);};
+        when !GridSelection.contains(s,above,c) {do Drawing.rect(edit dst,b.x,b.y,b.width,1,ink)?;}
+        when !GridSelection.contains(s,r,prior) {do Drawing.rect(edit dst,b.x,b.y,1,b.height,ink)?;}
+        when !GridSelection.contains(s,r,right) {do Drawing.rect(edit dst,b.x+b.width-1,b.y,1,b.height,ink)?;}
+        when !GridSelection.contains(s,below,c) {do Drawing.rect(edit dst,b.x,b.y+b.height-1,b.width,1,ink)?;}
+        0;
+    }
+    _surface(edit dst:[u8],s:[u32],b:Layout.Box,w:Widgets.Style,f:GridStyle.Paint,r,c,chosen:bool)? noalloc = {
+        separator=Animation.color(w.control,w.border,415)?;
+        do Drawing.rect(edit dst,b.x,b.y,b.width,b.height,f.background)?;
+        do Drawing.rect(edit dst,b.x+b.width-1,b.y,1,b.height,separator)?;
+        do Drawing.rect(edit dst,b.x,b.y+b.height-1,b.width,1,separator)?;
+        when f.border!=0 and b.height>=4 and b.width>=4 {do Drawing.outline(edit dst,b.x,b.y,b.width,b.height,1,1,f.border)?;}
+        outline=GridMotion.flag(edit dst,s,r,c,10,chosen,155)?;
+        when outline!=0 {do _outline(edit dst,s,b,r,c,Animation.color(f.background,w.accent,outline)?)?;}
+        when (GridState.access(s,r,c)&GridState.error)!=0 and b.height>=13 and b.width>=16 {
+            x=b.x+b.width-10;y=b.y+3;
+            do Drawing.rounded(edit dst,x,y,8,8,4,Widgets.errorInk(w))?;
+            do Drawing.rect(edit dst,x+3,y+1,2,4,w.control)?;
+            do Drawing.rect(edit dst,x+3,y+6,2,1,w.control)?;
+        }
+        0;
+    }
+    _symbol(edit dst:[u8],s:[u32],skin:[u32],b:Layout.Box,w:Widgets.Style,f:GridStyle.Paint,r,c,k,value:[u8])? noalloc = {
+        when k==GridState.check or k==GridState.toggle or k==GridState.selection {
+            state={k==GridState.selection=>GridSelection.check(s,GridSelection.currentPage,r,GridState.none);GridValues.boolean(value);};
+            visible={state==GridState.none and (s[GridState.col(c)+GridState.cFlags]&GridState.triState)!=0=>2;state==GridState.none=>0;state;};
+            off={k==GridState.selection=>(GridState.access(s,r,c)&GridState.disabled)!=0;!GridState.editable(s,r,c);};
+            true=>_indicator(edit dst,s,b,w,r,c,visible,k==GridState.toggle,off)?;
+        }
+        k==GridState.image=>_picture(edit dst,b,skin,f.style,f.text)?;
+        when k==GridState.expander and b.width>=16 and b.height>=16 {
+            icon={GridDetails.phase(s,r)==GridDetails.closed=>Widgets.right;Widgets.down;};
+            true=>Widgets.icon(edit dst,b,icon,f.text)?;
+        }
+        when k==GridState.icon and b.width>=16 and b.height>=16 {
+            icon=Convert.parseU32(value) catch err=>f.icon;
+            true=>Widgets.icon(edit dst,b,GridState._min(icon,Widgets.minimize),f.text)?;
+        }
+        when k==GridState.slider or k==GridState.progress or (f.flags&GridStyle.bar)!=0 {
+            v=Convert.parseU32(value) catch err=>0;
+            dragging=k==GridState.slider and s[GridState.dragMode]==GridInput.sliding and s[GridState.dragRow]==r and s[GridState.dragColumn]==c;
+            t={dragging=>s[GridState.dragTarget];_percent(s,c,v);};
+            ratio={dragging=>t;GridMotion.tween(edit dst,s,r,c,13,t,180)?;};
+            when (f.flags&GridStyle.bar)!=0 {
+                width=ratio*b.width/1000;
+                color={f.bar==0=>Animation.color(f.background,w.accent,185)?;f.bar;};
+                when width>0 and b.height>=10 {do Drawing.rect(edit dst,b.x,b.y+4,width,b.height-8,color)?;}
+            }
+            k==GridState.progress or k==GridState.slider=>_meter(edit dst,s,b,w,r,c,ratio,k==GridState.slider,dragging)?;
+        }
+        0;
+    }
+    _rating(edit buf:[u8],count,max)? noalloc = {
+        n=GridState._clamp(max,1,10);buf.size<n*3=>fail System.exhausted;
+        each j<n {
+            ch={j<count=>133;134;};
+            buf[3*j]->226;buf[3*j+1]->152;buf[3*j+2]->ch;
+        }
+        n*3;
+    }
+    _actions(edit nodes:[u32],edit dst:[u8],s:[u32],skin:[u32],w:Widgets.Style,parent,b:Layout.Box,f:GridStyle.Paint,r,c,bits,v:[u8])? noalloc = {
+        n=GridActions.count(v);
+        n==0 or b.height<12=>0;
+        off=(GridState.access(s,r,c)&GridState.disabled)!=0;
+        count=GridActions.shown(b.width,n);
+        ink={off=>w.secondary;w.accent;};
+        each i<count+1 {
+            box=GridActions.bounds(b,n,i);
+            when box.width>=12 {
+                chip=middle(box,box.width-4,GridState._min(26,b.height-2));
+                hue={off=>50;Motion.held(chip)=>300;Motion.pointer(chip)=>210;118;};
+                do Drawing.rounded(edit dst,chip.x,chip.y,chip.width,chip.height,6,Animation.color(f.background,ink,hue)?)?;
+                when i==count and chip.width>=16 and chip.height>=16 {do Widgets.icon(edit dst,chip,Widgets.more,ink)?;}
+                when i<count {
+                    p=GridActions.part(v,i);
+                    do GridStyle._label(edit nodes,edit dst,s,skin,parent,inset(chip,3,3),f.font,ink,0,5,GridStyle.cell,bits,0,v[p.start..p.end])?;
+                }
+            }
+        }
+        0;
+    }
+    _body(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],skin:[u32],w:Widgets.Style,parent,b:Layout.Box,f:GridStyle.Paint,r,c,bits,v:[u8])? noalloc = {
+        k=GridState.kindOf(s,c);h=b.height;size=f.font;
+        k==GridState.actions=>_actions(edit nodes,edit dst,s,skin,w,parent,b,f,r,c,bits,v)?;
+        arrow=k==GridState.choice or k==GridState.date or k==GridState.time or k==GridState.dateTime;
+        tail={arrow and b.width>=40=>21;0;};
+        extra={f.icon!=0 and k!=GridState.icon and b.width>=36=>20;0;};
+        center=middle(b,b.width,24);
+        when (f.flags&GridStyle.badge)!=0 or k==GridState.button {
+            tag=inset(center,4,4);
+            when tag.width>=14 and tag.height>=14 {
+                color={k==GridState.button=>w.accent;f.text;};
+                do Drawing.rounded(edit dst,tag.x,tag.y,tag.width,tag.height,6,Animation.color(f.background,color,118)?)?;
+            }
+        }
+        body=inset(b,f.padding+extra,f.padding+tail);
+        when extra!=0 and h>=16 {do Widgets.icon(edit dst,Layout.Box(b.x+3,b.y,16,h),GridState._min(f.icon,Widgets.minimize),f.text)?;}
+        when tail>0 and h>=16 {
+            kind=Widgets.down;
+            do Widgets.icon(edit dst,Layout.Box(b.x+b.width-tail,b.y,16,h),kind,w.secondary)?;
+        }
+        when k==GridState.link and h>=size+5 and body.width>5 {
+            length=GridState._min(body.width,GridColumns._extent(v,size,false)?);
+            when length!=0 {do Drawing.rect(edit dst,body.x,body.y+(h+size)/2+1,length,1,f.text)?;}
+        }
+        when k==GridState.rating or k==GridState.index {
+            n={k==GridState.index=>Convert.formatInto(edit buf,s[GridState.scopeFirst]+GridState.position(s,r)+1)?;
+                _rating(edit buf,Convert.parseU32(v) catch err=>0,maximum(s,c))?;};
+            ink={k==GridState.index=>w.secondary;w.accent;};
+            true=>GridStyle._label(edit nodes,edit dst,s,skin,parent,body,size,ink,0,5,GridStyle.cell,bits,0,buf[0..n])?;
+        }
+        visual=k==GridState.check or k==GridState.selection or k==GridState.toggle or k==GridState.slider or k==GridState.progress or k==GridState.image or k==GridState.icon or k==GridState.expander;
+        symbol={k==GridState.slider or k==GridState.check or k==GridState.toggle or k==GridState.selection=>b;body;};
+        when visual or (f.flags&GridStyle.bar)!=0 {do _symbol(edit dst,s,skin,symbol,w,f,r,c,k,v)?;}
+        align={k==GridState.button or (f.flags&GridStyle.badge)!=0=>5;f.alignment;};
+        ink={k==GridState.button=>w.accent;f.text;};
+        role={visual=>8;GridStyle.cell;};
+        when k==GridState.selection or k==GridState.expander {
+            active={k==GridState.selection=>GridSelection.any(s,r);GridDetails.phase(s,r)!=GridDetails.closed;};
+            when active {true=>GridStyle._label(edit nodes,edit dst,s,skin,parent,b,size,ink,0,5,role,bits,0,"已开启")?;}
+            true=>GridStyle._label(edit nodes,edit dst,s,skin,parent,b,size,ink,0,5,role,bits,0,"已关闭")?;
+        }
+        when v.size==0 {
+            true=>GridStyle._label(edit nodes,edit dst,s,skin,parent,b,size,ink,0,5,role,bits,0," ")?;
+        }
+        fmt=s[GridState.col(c)+GridState.cFormatter];
+        when !visual and GridFormat.builtin(fmt) {
+            n=GridFormat.render(edit buf,v,fmt) catch err=>0;
+            when n!=0 {true=>GridStyle._label(edit nodes,edit dst,s,skin,parent,body,size,ink,f.flags,align,role,bits,0,buf[0..n])?;}
+        }
+        GridStyle._label(edit nodes,edit dst,s,skin,parent,body,size,ink,f.flags,align,role,bits,0,v)?;
+    }
+    _match(edit dst:[u8],skin:[u32],b:Layout.Box,w:Widgets.Style,f:GridStyle.Paint,r,c,value:[u8])? noalloc = {
+        skin.size<16 or skin[5]==0 or skin[6]!=r or skin[7]!=c or skin[8]>skin[9] or skin[9]>value.size=>0;
+        body=inset(b,f.padding,f.padding);
+        first=GridColumns._extent(value[0..skin[8]],f.font,false)?;
+        length=GridColumns._extent(value[skin[8]..skin[9]],f.font,false)?;
+        first>=body.width or body.height<9=>0;
+        width=GridState._min(body.width-first,GridState._max(3,length));
+        ink=Animation.color(f.background,w.accent,340)?;
+        Drawing.rect(edit dst,body.x+first,body.y+4,width,body.height-8,ink)?;
+    }
+    _cell(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],skin:[u32],cells:[u8],w:Widgets.Style,parent,r,c,b:Layout.Box,background)? noalloc = {
+        b.width==0 or b.height==0 or (GridState.access(s,r,c)&GridState.hidden)!=0=>0;
+        f=GridStyle.paint(edit dst,s,skin,r,c,w,background)?;
+        chosen=GridSelection.contains(s,r,c);
+        do _surface(edit dst,s,b,w,f,r,c,chosen)?;
+        b.width<6 or b.height<6 or (f.flags&GridStyle.external)!=0 or s[GridState.editRow]==r and s[GridState.editColumn]==c and s[GridState.editMode]!=0=>0;
+        at=GridState.at(s,r,c);n=cells[at];
+        n>=s[GridState.stride]=>fail System.invalid;
+        do _match(edit dst,skin,b,w,f,r,c,cells[at+1..at+1+n])?;
+        selected={chosen=>1;0;};active={s[GridState.current]==r and s[GridState.column]==c=>2;0;};
+        invalid={(GridState.access(s,r,c)&GridState.error)!=0=>4;0;};
+        readOnly={!GridState.editable(s,r,c)=>8;0;};
+        bits=selected|active|invalid|readOnly;
+        _body(edit nodes,edit dst,edit buf,s,skin,w,parent,b,f,r,c,bits,cells[at+1..at+1+n])?;
+    }
+    // Paint the union once after the row backgrounds. The top-left
+    // slot can be outside both realization intervals.
+    _merged(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],skin:[u32],cells:[u8],w:Widgets.Style)? noalloc = {
+        s[GridState.mergeCount]==0=>0;
+        each i<GridState.maxSpans {
+            p=GridState.span(i+1);r=s[p+4];c=s[p+5];
+            when r!=GridState.none {
+                b=screen(s,GridLayout.cellBox(s,r,c));
+                when b.width!=0 and b.height!=0 {
+                    parent=GridStyle._group(edit nodes,edit dst,s,b,Accessibility.gridRow,"合并区域")?;
+                    bg=GridStyle.rowColor(edit dst,s,w,r,s[p])?;
+                    do _cell(edit nodes,edit dst,edit buf,s,skin,cells,w,parent,r,c,b,bg)?;
+                }
+            }
+        }
+        0;
+    }
+    _gutter(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],skin:[u32],w:Widgets.Style,parent,b:Layout.Box,r,i,bg)? noalloc = {
+        b.width==0 or b.height==0=>0;
+        active=GridSelection.any(s,r);p=GridState.row(s,r);
+        ink={s[p+GridState.rErrorCount]!=0=>Widgets.errorInk(w);active or s[GridState.current]==r=>w.accent;w.secondary;};
+        do Drawing.rect(edit dst,b.x,b.y,b.width,b.height,Animation.color(bg,w.base,400)?)?;
+        do Drawing.rect(edit dst,b.x,b.y+b.height-1,b.width,1,Animation.color(w.control,w.border,420)?)?;
+        when s[GridState.current]==r {do Drawing.rect(edit dst,b.x,b.y,GridState._min(3,b.width),b.height,w.accent)?;}
+        when s[p+GridState.rErrorCount]!=0 and b.width>=22 and b.height>=10 {
+            do Drawing.rounded(edit dst,b.x+5,b.y+b.height/2-4,8,8,4,ink)?;
+        }
+        skin.size>=16 and skin[14]!=0=>0;
+        n=Convert.formatInto(edit buf,s[GridState.scopeFirst]+i+1)?;
+        state={active=>1;0;};
+        GridStyle._label(edit nodes,edit dst,s,skin,parent,b,12,ink,0,5,GridStyle.rowHeader,state,0,buf[0..n])?;
+    }
+    _row(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],skin:[u32],cells:[u8],w:Widgets.Style,i)? noalloc = {
+        r=GridState.item(s,i);b=GridLayout.rowBand(s,r);
+        b.pixels==0=>0;
+        visible=Layout.Box(s[GridState.originX],s[GridState.originY]+b.start,s[GridState.width],b.pixels);
+        bg=GridStyle.rowColor(edit dst,s,w,r,i)?;
+        when b.pixels!=0 {do Drawing.rect(edit dst,visible.x,visible.y,visible.width,visible.height,bg)?;}
+        parent=GridStyle._group(edit nodes,edit dst,s,visible,Accessibility.gridRow,"数据行")?;
+        do _gutter(edit nodes,edit dst,edit buf,s,skin,w,parent,Layout.Box(visible.x,visible.y,s[GridState.effectiveGutter],b.pixels),r,i,bg)?;
+        each a<GridLayout.columnCount(s) {
+            j=GridLayout.columnAt(s,a);
+            c=GridState.nextColumn(s,j);
+            when GridState.spanId(s,r,c)==0 {
+                cell=GridLayout.cellBox(s,r,c);
+                when cell.width!=0 and cell.height!=0 {
+                    box=screen(s,GridMotion.place(edit dst,s,c,cell)?);
+                    do _cell(edit nodes,edit dst,edit buf,s,skin,cells,w,parent,r,c,box,bg)?;
+                }
+            }
+        }
+        parent;
+    }
+}

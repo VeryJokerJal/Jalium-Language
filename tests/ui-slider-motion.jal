@@ -1,0 +1,144 @@
+use Std.UI.Sliders as S;
+use Std.UI.Widgets as W;
+use Std.UI.Layout as L;
+use Std.UI.Motion as M;
+use Std.UI.Drawing as D;
+use Std.UI.Controls as C;
+use Std.UI.Inspector as I;
+use Std.UI.Window as E;
+
+buffer frame[16384];
+buffer text[256];
+buffer tree[501]:u32;
+buffer ticks[5]:i64;
+buffer model[18]:i64;
+buffer stats[14]:u32;
+box() noalloc=L.Box(20,50,224,32);
+reset(k,x,y)? noalloc={
+    do E._observe(k,x,y,0,0);
+    do D.beginFrame(edit frame,0,0)?;
+    C.begin(edit tree)?;
+}
+part(op,width)? noalloc = {
+    p:=16;
+    each i<stats[0] {
+        frame[p:le32]==op and (width==0 or frame[p+12:le32]==width)=>p;
+        after=I.nextCommand(frame,p)?;
+        p->after;
+    }
+    0;
+}
+matrix(p) noalloc={p<48 or frame[p-32:le32]!=16=>0;p-32;}
+scale(p) noalloc={matrix(p)==0=>65536;frame[p-20:le32];}
+center(p) noalloc={
+    pos=i64.cast(frame[p+4:le32]+frame[p+12:le32]/2);
+    matrix(p)==0=>pos*65536;
+    pos*i64.cast(scale(p))+i64.cast(i32.fromBits(frame[p-28:le32]));
+}
+draw(k,x,y)? noalloc = {
+    o=S.options(0,0);
+    e=E.Event(k,320,200,x,y,1000,0,0);
+    do E._observe(k,x,y,0,0);
+    do S.sliderInput(tree,edit model,10,o,ticks[0..0],e,11)?;
+    do D.beginFrame(edit frame,0,0)?;
+    do C.begin(edit tree)?;
+    do S.valueSlider(edit tree,edit frame,edit text,10,0,0,box(),L.Box(0,0,320,200),W.miniStyle(1,0)?,model,o,ticks[0..0],"功率")?;
+    do I.profile(edit stats,frame)?;
+    part(1,16)?;
+}
+thumb()? noalloc = {
+    do S.configure(edit model,i64(0),i64(200),i64(1),i64(10),i64(100))?;
+    do reset(E.cancelled,0,0)?;
+    p=draw(E.tick,10,0)?;
+    h=C.bounds(tree,11)?;
+    p==0 or frame[p+16:le32]!=16 or h.width!=24 or h.height!=24 or h.x!=120 or center(p)!=8650752=>1;
+    do draw(E.pointerMove,132,49)?;
+    n=draw(E.tick,50,0)?;
+    matrix(n)==0 or frame[n-24:le32]==0 or scale(n)!=65536=>2;
+    do draw(E.pointerMove,132,66)?;
+    u=draw(E.tick,62,0)?;
+    scale(u)<=65536 or scale(u)>=79954=>3;
+    z=draw(E.tick,190,0)?;
+    scale(z)!=79954 or center(z)<8650600 or center(z)>8650900=>4;
+    d=draw(E.pointerDown,132,66)?;
+    scale(d)!=91750=>5;
+    a=draw(E.pointerMove,191,190)?;
+    model[4]!=159 or scale(a)!=91750 or center(a)<12517200 or center(a)>12517400=>6;
+    do draw(E.keyDown,37,0)?;
+    model[8]!=1 or model[4]!=159=>7;
+    scale(draw(E.tick,1200,0)?)!=91750=>8;
+    do draw(E.pointerUp,191,190)?;
+    scale(draw(E.tick,300,0)?)!=65536=>9;
+    do draw(E.pointerDown,191,66)?;
+    do draw(E.tick,160,0)?;
+    do draw(E.pointerUp,191,66)?;
+    scale(draw(E.tick,300,0)?)!=79954=>10;
+    do S.setValues(edit model,i64(40),i64(40))?;
+    pos=center(draw(E.tick,52,0)?);
+    pos<=4718592 or pos>=12517376=>11;
+    center(draw(E.tick,400,0)?)!=4718592=>12;
+    do draw(E.pointerDown,72,66)?;
+    do draw(E.pointerMove,226,66)?;
+    do draw(E.cancelled,0,0)?;
+    model[4]!=40 or model[8]!=0=>13;
+    0;
+}
+legacy()? noalloc = {
+    s=W.miniStyle(1,0)?;
+    do reset(E.cancelled,0,0)?;
+    do W.scaleSlider(edit tree,edit frame,31,0,0,L.Box(10,20,222,32),s,W.Scale(0,3,1,2,false,false,false),1,"比例")?;
+    do I.profile(edit stats,frame)?;
+    handle=part(1,16)?;
+    strip=part(1,67)?;
+    matrix(handle)==0 or matrix(strip)==0 or frame[strip+20:le32]!=s.accent=>14;
+    edge=i64.cast(frame[strip+4:le32]+67)*i64.cast(scale(strip))+i64.cast(i32.fromBits(frame[strip-28:le32]));
+    edge<5745250 or edge>5745400 or center(handle)-edge>66 or edge-center(handle)>66=>15;
+    do reset(E.cancelled,0,0)?;
+    do W.rangeControl(edit tree,edit frame,41,0,0,L.Box(10,20,222,32),s,W.Interval(1,2),3,"范围","低","高")?;
+    do I.profile(edit stats,frame)?;
+    center(part(1,16)?)<5745200 or center(part(1,16)?)>5745400=>16;
+    matrix(part(1,67)?)==0 or C.bounds(tree,42)?.x!=77 or C.bounds(tree,43)?.x!=143=>17;
+    do reset(E.cancelled,0,0)?;
+    do W.progressBar(edit tree,edit frame,51,0,0,L.Box(10,20,200,8),s,1,3,"进度","")?;
+    do I.profile(edit stats,frame)?;
+    scale(part(1,67)?)>=65536=>18;
+    do reset(E.cancelled,0,0)?;
+    do W.slider(edit tree,edit frame,61,0,0,L.Box(10,20,300,32),s,1,3,"音量","低","高")?;
+    do I.profile(edit stats,frame)?;
+    center(part(1,16)?)<8301200 or center(part(1,16)?)>8301400=>19;
+    do reset(E.cancelled,0,0)?;
+    depth=D._span(edit frame,65000,1133,1,false)?;
+    do D.rect(edit frame,65000,0,1,1,0xffffffff)?;
+    do D._endSpan(edit frame,depth)?;
+    depth!=2 or I.profile(edit stats,frame)?!=5 or frame[60:le32]!=256=>20;
+    0;
+}
+track()? noalloc = {
+    each i<5 {ticks[i]->i64.cast(i)*50;}
+    flags=S.labels|S.divisions|S.tips;
+    o=S.Options(flags,0,5,4,2,0xff0f5332,0xff233754,0xff8c3000);
+    s=W.miniStyle(1,0)?;
+    do reset(E.cancelled,0,0)?;
+    do S.configure(edit model,i64(0),i64(200),i64(1),i64(10),i64(125))?;
+    b=L.Box(20,50,224,56);
+    screen=L.Box(0,0,320,200);
+    do S.valueSlider(edit tree,edit frame,edit text,71,0,0,b,screen,s,model,o,ticks,"电量")?;
+    do I.profile(edit stats,frame)?;
+    fill=part(9,125)?;
+    fill==0 or frame[fill+36:le32]!=o.startColor or frame[fill+52:le32]!=o.endColor=>21;
+    frame[part(1,200)?+20:le32]!=s.track or frame[part(1,16)?+20:le32]!=o.thumbColor=>22;
+    part(1,2)?==0 or part(1,1)?==0 or C.find(tree,76)?==0 or C.find(tree,77)?!=0 or C.find(tree,80)?==0=>23;
+    do reset(E.pointerMove,157,66)?;
+    do S.valueSlider(edit tree,edit frame,edit text,71,0,0,b,screen,s,model,o,ticks,"电量")?;
+    do reset(E.tick,220,0)?;
+    do S.valueSlider(edit tree,edit frame,edit text,71,0,0,b,screen,s,model,o,ticks,"电量")?;
+    do I.profile(edit stats,frame)?;
+    base=part(1,200)?;
+    matrix(base)==0 or frame[base-16:le32]!=98304 or C.find(tree,74)?==0=>24;
+    0;
+}
+main noalloc = {
+    a=thumb()?;a!=0=>a;
+    b=legacy()?;b!=0=>b;
+    track()?;
+}

@@ -47,7 +47,7 @@ export function joinSources(units) {
 // supplied package. The compiler validates it only on a matching import.
 export function standardHeader(stdlib = new Uint8Array()) {
   if (!(stdlib instanceof Uint8Array)) throw new TypeError("Expected Std.jalpkg bytes")
-  if (stdlib.length > 1048576) throw new RangeError("Std package exceeds 1 MiB")
+  if (stdlib.length > 0xffff_ffff) throw new RangeError("Std length does not fit the u32 request format")
   const count = new TextEncoder().encode("S" + stdlib.length + "\n")
   const header = new Uint8Array(count.length + stdlib.length)
   header.set(count)

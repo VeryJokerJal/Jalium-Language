@@ -1,0 +1,123 @@
+// hub[19..32] holds result offset, mode, search length, result count, selection,
+// viewport height, compact index, initialized, answer, compact code, search
+// focus, topic menu and independent topic offset. Both offsets are in DIPs.
+grammarStride(height) noalloc = max(38,(height+18)/19);
+grammarExtent(count,height) noalloc = lastStart(count*grammarStride(height),3);
+fieldBase=4100;
+resultBase=5600;
+grammarAt(i,part) noalloc = hub[fieldBase+i*9+part];
+grammarMatch(i,part,q:[u8]) noalloc =
+    match(grammarData[grammarAt(i,part)..grammarAt(i,part+1)-1],q);
+grammarReset() noalloc = {
+    do resetScroll(1);
+    hub[2] -> 0;hub[27] -> 0;hub[28] -> 0;
+    0;
+}
+grammarFilter(q:[u8]) noalloc = {
+    hub[30] -> 0;
+    n:=0;
+    each i<grammarCount {
+        term=grammarMatch(i,0,q);
+        exact=term and q.size==grammarAt(i,1)-grammarAt(i,0)-1;
+        when term or grammarMatch(i,1,q) or grammarMatch(i,2,q) or grammarMatch(i,8,q) {
+            when exact {
+                each j<n {hub[resultBase+n-j] -> hub[resultBase+n-1-j];}
+                hub[resultBase] -> i;
+            }
+            when !exact {hub[resultBase+n] -> i;}
+            n -> n+1;
+        }
+    }
+    hub[19] -> 0;hub[22] -> n;hub[23] -> 0;
+    grammarReset();
+}
+grammarInit() noalloc = {
+    hub[26]!=0=>0;
+    k:=1;
+    each i<grammarData.size {
+        when grammarData[i]==9 {
+            hub[fieldBase+k] -> i+1;
+            k -> k+1;
+        }
+    }
+    hub[26] -> 1;hub[24] -> 1;
+    grammarFilter("");
+}
+grammarChoose(pos) noalloc = {
+    pos>=hub[22]=>0;
+    height=hub[24];stride=grammarStride(height);
+    y=pos*stride;
+    when y<hub[19] {hub[19] -> y;}
+    when y+stride-3>hub[19]+height {hub[19] -> y+stride-3-height;}
+    hub[23] -> pos;hub[25] -> 0;
+    grammarReset();
+}
+grammarTurn(back:bool,step) noalloc = {
+    pos=hub[23];
+    back and pos>0=>grammarChoose(max(pos,step)-step);
+    !back and pos+1<hub[22]=>grammarChoose(min(pos+step,hub[22]-1));
+    0;
+}
+grammarAction(id) noalloc = {
+    when id==1100 or id==1101 {
+        do grammarInit();
+        hub[chapterMenu] -> 0;
+        hub[30] -> 0;hub[20] -> id-1100;hub[25] -> 0;hub[29] -> 0;
+        do grammarReset();
+    }
+    when id==1112 {hub[30] -> hub[30]^1;hub[31] -> 0;}
+    when id==1103 {hub[21] -> 0;do grammarFilter("");}
+    when id==1104 {hub[30] -> 0;hub[25] -> hub[25]^1;hub[29] -> 0;}
+    when id==1105 or id==1106 {do grammarTurn(id==1105,1);}
+    when id==1107 {hub[27] -> hub[27]^1;}
+    when id==1108 {hub[28] -> hub[28]^1;hub[2] -> 0;}
+    hub[30]!=0=>{
+        when id>=1140 and id<1160 {
+            i=sectionStart(hub[grammarFirst]+id-1140);
+            a=grammarAt(i,2);n=grammarAt(i,3)-1-a;
+            each j<n {excerpt[30100+j] -> grammarData[a+j];}
+            hub[21] -> n;hub[29] -> 0;
+            do grammarFilter(excerpt[30100..30100+n]);
+        }
+        0;
+    }
+    when id>=1140 and id<1160 {
+        do grammarChoose(hub[grammarFirst]+id-1140);
+        hub[29] -> 0;
+    }
+    0;
+}
+grammarWheel(e:Window.Event)? noalloc = {
+    e.kind!=Window.scroll or UI.find(1102)?==0=>false;
+    col=Window.scrollColumn(e);
+    searchBox=UI.bounds(1112)?;
+    UI.find(1180)?==0 or col!=0 and col<=searchBox.x+searchBox.width+10;
+}
+grammarUpdate(e:Window.Event)? noalloc = {
+    slot=pick(hub[30]!=0,31,19);
+    count=pick(hub[30]!=0,sectionCount,hub[22]);
+    extent=grammarExtent(count,hub[24]);
+    first=trackPixels(2,grammarTrack,e,extent,hub[24],hub[slot],grammarWheel(e)?,indexState[7])?;
+    hub[slot] -> first;
+    when e.kind==Window.focusIn {hub[29] -> pick(e.x==1102,1,0);}
+    when e.kind==Window.focusOut and e.x==1102 {hub[29] -> 0;}
+    when e.kind==Window.changed and e.x==1102 {
+        n=Window.readText(e,edit excerpt[30100..34196])?;
+        hub[21] -> n;
+        do grammarFilter(excerpt[30100..30100+n]);
+    }
+    when e.kind==Window.keyDown and indexState[7]!=grammarTrack and indexState[7]!=readerTrack {
+        when e.x==13 and hub[29]!=0 {do grammarChoose(hub[23]);}
+        when e.x==27 {
+            hub[30] -> 0;
+            when hub[25]==0 {hub[28] -> 0;}
+            hub[25] -> 0;
+        }
+        when e.x==38 or e.x==40 {
+            listing=hub[25];
+            do grammarTurn(e.x==38,1);
+            hub[25] -> listing;
+        }
+    }
+    0;
+}

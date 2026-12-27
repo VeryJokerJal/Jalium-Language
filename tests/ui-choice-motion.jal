@@ -1,0 +1,115 @@
+use Std.UI.Motion as M;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Layout as L;
+use Std.UI.Controls as C;
+use Std.UI.Window as E;
+use Std.UI.Inspector as I;
+use Std.UI.Accessibility as A;
+buffer tree[12289]:u32;
+buffer frame[8192];
+buffer stats[14]:u32;
+buffer result[8]:u32;
+
+box() noalloc=L.Box(32,30,160,40);
+start(kind,x,y)? noalloc = {
+    do C.begin(edit tree)?;
+    do E._observe(kind,x,y,0,0);
+    D.beginFrame(edit frame,0,0)?;
+}
+scan()? noalloc = {
+    n=I.profile(edit stats,frame)?;
+    each k<8 {result[k]->0;}
+    at:=16;
+    each i<n {
+        op=frame[at:le32];
+        when op==1 {
+            // Edge, field, or dot. No element may cover the label.
+            frame[at+12:le32]>20 or frame[at+16:le32]>20=>41;
+            when result[0]==0 {result[0]->frame[at+4:le32];result[1]->frame[at+20:le32];}
+            when frame[at+12:le32]==16 {result[2]->frame[at+20:le32];}
+            when frame[at+12:le32]==10 {result[3]->result[3]+1;}
+        }
+        when op==11 {
+            result[4]->result[4]+1;
+            when frame[at+8:le32]==frame[at+16:le32] {result[5]->frame[at+12:le32]-frame[at+4:le32];}
+        }
+        when op==16 and result[6]==0 {result[6]->frame[at+12:le32];}
+        when op==18 or op==17 {result[7]->op;}
+        end=I.nextCommand(frame,at)?;
+        at->end;
+    }
+    result[7]!=0=>42;
+    0;
+}
+sample(kind,x,y,state,flags)? noalloc = {
+    do start(kind,x,y)?;
+    do W.triCheckBox(edit tree,edit frame,1,0,flags,box(),W.miniStyle(1,0)?,state,"周末")?;
+    scan()?;
+}
+tick(ms,state)? noalloc = sample(E.tick,ms,0,state,0)?;
+progress(id) noalloc=M._get(M._sampled(id)+4);
+marks()? noalloc = {
+    s=W.miniStyle(1,0)?;
+    sample(E.redraw,0,0,0,0)?!=0 or result[0]!=168 or result[4]!=0 or C.paddingOf(tree,1)?.right!=32=>1;
+    result[1]!=s.border or result[2]!=s.control or C.hit(tree,43,53)?!=1=>2;
+    do sample(E.pointerMove,26,37,0,0)?;
+    tick(160,0)?!=0 or result[6]!=65536 or M._projection(M._sampled(1)).dx>=8000=>3;
+    do sample(E.pointerMove,43,53,0,0)?;
+    tick(160,0)?!=0 or result[6]<=65536 or result[1]==s.border or result[2]!=s.control=>4;
+    do sample(E.pointerDown,43,53,0,0)?;
+    tick(80,0)?!=0 or result[6]>=65536=>5;
+    do sample(E.pointerUp,43,53,1,0)?;
+    tick(38,1)?!=0 or result[4]!=1 or result[2]==s.control or result[2]==s.accent=>6;
+    first=progress(1);
+    tick(34,1)?!=0 or result[4]!=2 or progress(1)<=first=>7;
+    mid=progress(1);
+    tick(12,0)?!=0 or progress(1)>=mid or progress(1)==0=>8;
+    tick(230,1)?!=0 or result[4]!=2 or result[1]!=s.accent or result[2]!=s.accent=>9;
+    tick(80,2)?!=0 or result[4]!=3 or result[5]>=10 or result[5]==0=>10;
+    tick(120,2)?!=0 or result[4]!=1 or result[5]!=10=>11;
+    tick(61,0)?!=0 or result[5]>=10 or result[5]==0=>12;
+    tick(220,0)?!=0 or result[4]!=0=>13;
+    sample(E.cancelled,0,0,1,A.leadingMark)?!=0 or result[0]!=36 or C.paddingOf(tree,1)?.left!=32 or C.hit(tree,176,37)?!=1=>14;
+    sample(E.tick,400,0,2,A.disabled)?!=0 or result[6]!=0 or C.hit(tree,140,40)?!=0=>15;
+    0;
+}
+radio(ms,id)? noalloc = {
+    do start(E.tick,ms,0)?;
+    s=W.miniStyle(1,0)?;
+    do W.radioButton(edit tree,edit frame,2,0,0,box(),s,id==2,"30 秒")?;
+    do W.radioButton(edit tree,edit frame,3,0,A.leadingMark,L.Box(32,82,160,40),s,id==3,"60 秒")?;
+    scan()?;
+}
+radios()? noalloc = {
+    radio(256,2)?!=0 or result[3]!=1 or progress(2)!=1000 or progress(3)!=0=>16;
+    radio(80,3)?!=0 or result[3]!=2 or progress(2)!=500 or progress(3)!=500 or result[6]<=65536=>17;
+    radio(24,2)?!=0 or progress(2)<=500 or progress(3)>=500 or progress(2)+progress(3)!=1000=>18;
+    radio(128,3)?!=0 or progress(2)!=0 or progress(3)!=1000 or result[3]!=1=>19;
+    0;
+}
+nearby()? noalloc = {
+    do start(E.pointerMove,188,58)?;
+    do M.sample(edit frame,7,box(),false,0,false)?;
+    other=L.Box(198,30,160,40);
+    do M.sample(edit frame,8,other,false,0,false)?;
+    do start(E.tick,280,0)?;
+    b=M.sample(edit frame,8,other,false,0,false)?;
+    a=M.sample(edit frame,7,box(),false,0,false)?;
+    a.dx<=8000 or b.dx!=8000 or b.hover!=0 or a.hover!=1000=>20;
+    do start(E.pointerMove,205,65)?;
+    do M.sample(edit frame,7,box(),false,0,false)?;
+    do M.sample(edit frame,8,other,false,0,false)?;
+    do start(E.tick,400,0)?;
+    c=M.sample(edit frame,7,box(),false,0,false)?;
+    d=M.sample(edit frame,8,other,false,0,false)?;
+    c.dx!=8000 or d.dx>=8000=>21;
+    0;
+}
+main noalloc = {
+    do M.configure(true,100,22,2,850)?;
+    do M.timing(160,72,210,160,240,300,220,400,55)?;
+    a=marks()?;a!=0=>a;
+    b=radios()?;b!=0=>b;
+    nearby()?;
+}

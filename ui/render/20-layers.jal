@@ -1,0 +1,148 @@
+// Matches the packed shader constants in ui/shaders/materials.inc.
+// The retained layer table has 24 words per row. Visible, output,
+// horizontal and vertical rectangles start at 0, 4, 8 and 12.
+// The rest hold the painter index, mesh span, kind, radius and bend.
+sine(deg)={
+    a=fl(deg);x={deg>180=>a-360.0;a;};
+    y={x>90.0=>f32.cast(180.0)-x;x< -90.0=>f32.cast(-180.0)-x;x;};
+    z=y*0.01745329252;t=z*z;
+    c=f32.cast(1.0);
+    z*(c+t*(f32.cast(-1.0)/6.0+t*(c/120.0+t*(f32.cast(-1.0)/5040.0+t*(c/362880.0-t/39916800.0)))));
+}
+gaussian(v:f32)={
+    a=f32.cast(1.0)+v*v/512.0;
+    b=a*a;c=b*b;d=c*c;e=d*d;f=e*e;g=f*f;h=g*g;
+    f32.cast(1.0)/(h*h);
+}
+arg(p,i)=word(p+32+4*i);
+scaled(p,i)=fl(arg(p,i))/1000.0;
+kernel(p,kind)={
+    radius=min(512,ceilPos(fl(arg(p,1))*unit()));
+    step=max(1,(radius+63)/64);taps=radius/step;
+    values[32]->fl(radius);values[33]->fl(step);values[34]->fl(taps);
+    sigma=hi(hi(0.5,fl(radius)/3.0),scaled(p,21)*unit());
+    total:=f32.cast(1.0);
+    each i in 1..taps+1 {
+        k={kind==2=>f32.cast(1.0);gaussian(fl(i*step)/sigma);};
+        weights[i]->k;
+        total->total+k*2.0;
+    }
+    center:=65536;
+    each i in 1..taps+1 {
+        wt=u32.cast(weights[i]/total*65536.0+0.5);
+        values[56+i]->fl(wt);
+        center->center-2*wt;
+    }
+    values[56]->fl(center);
+    radius;
+}
+saveLayer(p,x:f32,y:f32,r:f32,b:f32,kind,radius,bend,length)={
+    i=state[5];at=i*24;off=i*121;start=state[6];
+    prior=getBox(layer,at);
+    d=state[10]*4;
+    l=hi(x,clips[d]);t=hi(y,clips[d+1]);right=lo(r,clips[d+2]);bottom=lo(b,clips[d+3]);
+    v={l>=right or t>=bottom=>emptyBox();Box(u32.cast(l),u32.cast(t),ceilPos(right),ceilPos(bottom));};
+    mask:=maskHead[state[10]];
+    dirty:=maskDirty[state[10]]!=0;
+    // Effects dispatch whole pixels. Keep the exact scissor as one extra
+    // mask, including the painted rectangle of a gradient mesh.
+    when l<right and t<bottom and (l!=fl(v.l) or t!=fl(v.t) or right!=fl(v.r) or bottom!=fl(v.b)) {
+        k=state[28];
+        scratch[0]->mask;scratch[1]->2;
+        scratch[2]->bits(l);scratch[3]->bits(t);scratch[4]->bits(right);scratch[5]->bits(bottom);
+        each j in 6..10 {scratch[j]->0;}
+        when !sameWords(clipData,k,scratch,0,10) {
+            dirty->true;
+            copy scratch[0..10] into clipData[k];
+        }
+        mask->k;state[28]->k+10;
+    }
+    changed:=i>=state[8] or dirty or clipData[16384+i]!=mask or layer[at+16]!=state[4] or layer[at+17]!=start or layer[at+18]!=length
+        or prior.l!=v.l or prior.t!=v.t or prior.r!=v.r or prior.b!=v.b;
+    each j<121 {
+        val={kind!=6 and j==30=>arg(p,18);bits(values[j]);};
+        when val!=material[off+j] {changed->true;material[off+j]->val;}
+    }
+    each j<length {
+        val=arg(p,j);
+        when start+j>=state[9] or stops[start+j]!=val {changed->true;stops[start+j]->val;}
+    }
+    when changed {
+        when i==0 {state[18]->1;}
+        when i<state[8] {do mark(prior);}
+        do mark(v);
+    }
+    do putBox(edit layer,at,v);
+    clipData[16384+i]->mask;
+    layer[at+16]->state[4];layer[at+17]->start;layer[at+18]->length;
+    layer[at+19]->kind;layer[at+20]->radius;layer[at+21]->bend;
+    state[5]->i+1;state[6]->start+length;
+    0;
+}
+addLayer(p,x,y,w,h,tint,kind,r,n)={
+    l=sx(x);t=sy(y);right=sx(x+w);bottom=sy(y+h);
+    u=unit();cx=(l+right)/2.0;cy=(t+bottom)/2.0;
+    rx=(right-l)/2.0;ry=(bottom-t)/2.0;
+    each i<121 {values[i]->0.0;}
+    values[0]->cx;values[1]->cy;values[2]->rx;values[3]->ry;
+    values[4]->lo(fl(r)*u,lo(rx,ry));
+    c=sine((arg(p,20)+90)%360);s=sine(arg(p,20));
+    values[5]->c;values[6]->s;values[7]->fl(arg(p,16));values[8]->fl(kind);
+    values[9]->scaled(p,0);
+    each i<4 {values[10+i]->scaled(p,i+2);values[16+i]->scaled(p,i+7);}
+    values[14]->sine((arg(p,6)+90)%360);values[15]->sine(arg(p,6));
+    values[20]->channel(tint>>16);values[21]->channel(tint>>8);
+    values[22]->channel(tint);values[23]->channel(tint>>24);
+    values[24]->fl(arg(p,11))*u;values[25]->scaled(p,12);
+    lightX={arg(p,13)==65535=>f32.cast(-1.0);sx(arg(p,13));};
+    lightY={arg(p,14)==65535=>f32.cast(-1.0);sy(arg(p,14));};
+    values[26]->lightX;values[27]->lightY;
+    values[28]->scaled(p,15);values[29]->fl(arg(p,17))*u;
+    values[31]->fl(n);values[35]->u;
+    each i<n {
+        a=22+5*i;b=36+5*i;
+        hw=widthOf(arg(p,a+2))/2.0;hh=heightOf(arg(p,a+3))/2.0;
+        values[b]->sx(arg(p,a))+hw;values[b+1]->sy(arg(p,a+1))+hh;
+        values[b+2]->hw;values[b+3]->hh;values[b+4]->lo(fl(arg(p,a+4))*u,lo(hw,hh));
+    }
+    radius=kernel(p,kind);
+    bend={kind==4=>ceilPos(values[24]*(values[25]+1.0))+2;kind==3 and radius>0=>1;0;};
+    halo={kind==5=>fl(radius);kind==4 and n!=0=>hi(u*28.0,values[29]);kind==4=>u*28.0;f32.cast(0.0);};
+    dx=absf(c)*rx+absf(s)*ry;dy=absf(c)*ry+absf(s)*rx;
+    pad=halo+0.5;
+    saveLayer(p,cx-dx-pad,cy-dy-pad,cx+dx+pad,cy+dy+pad,kind,radius,bend,0);
+}
+effect(p,x,y,w,h,tint,kind,r)={
+    state[16]-p<120 or kind<1 or kind>5=>0;
+    n=arg(p,19);
+    n>4 or (n!=0 and kind!=4) or state[16]-p<120+20*n=>0;
+    arg(p,0)>1000 or arg(p,1)>64 or arg(p,2)>1000 or arg(p,3)>4000 or
+    arg(p,4)>4000 or arg(p,5)>4000 or arg(p,6)>360 or arg(p,7)>1000 or
+    arg(p,8)>1000 or arg(p,9)>1000 or arg(p,10)>4000 or arg(p,11)>128 or
+    arg(p,12)>1000 or arg(p,13)>65535 or arg(p,14)>65535 or arg(p,15)>1000 or
+    arg(p,16)==1 or arg(p,16)>8 or arg(p,17)>128 or arg(p,20)>360 or arg(p,21)>64000=>0;
+    each i<n {
+        a=22+5*i;
+        arg(p,a+2)==0 or arg(p,a+3)==0=>0;
+        each j<5 {arg(p,a+j)>65535=>0;}
+    }
+    when arg(p,0)!=0 and state[15]==0 {do addLayer(p,x,y,w,h,tint,kind,r,n);}
+    p+120+20*n;
+}
+mesh(p,x,y,w,h,columns,rows,noise)={
+    noise>1000 or columns<2 or columns>256 or rows<2 or rows>32=>0;
+    n=columns*rows;
+    state[16]-p<32+n*8=>0;
+    each i<n {
+        pos=arg(p,2*i);
+        pos>65535 or (i%rows!=0 and pos<arg(p,2*i-2))=>0;
+    }
+    when state[15]==0 {
+        each i<121 {values[i]->0.0;}
+        l=sx(x);t=sy(y);r=sx(x+w);b=sy(y+h);
+        values[0]->l;values[1]->t;values[2]->r-l;values[3]->b-t;
+        values[4]->fl(columns);values[5]->fl(rows);values[6]->fl(noise)/1000.0;values[8]->6.0;
+        do saveLayer(p,l,t,r,b,6,0,0,n*2);
+    }
+    p+32+n*8;
+}

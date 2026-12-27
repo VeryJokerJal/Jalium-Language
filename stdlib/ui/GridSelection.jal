@@ -1,0 +1,331 @@
+module UI.GridSelection {
+    use UI.GridState;
+    use UI.GridLayout;
+    use UI.GridEvents;
+    use UI.Input;
+    use System;
+
+    cell=0;
+    fullRow=1;
+    fullColumn=2;
+    cellOrRow=3;
+    mixed=4;
+    none=5;
+    single=0;
+    multiple=1;
+    extended=2;
+    currentPage=0;
+    filtered=1;
+    allData=2;
+    clear=0;
+    select=1;
+    invert=2;
+    secondary=16;
+    drag=32;
+    focusOnly=64;
+    explicit=128;
+    byCells=0;
+    byRows=1;
+    byColumns=2;
+    record Counts(chosen,eligible);
+    configure(edit s:[u32],unit,mode,scope)? noalloc = {
+        !GridState.ready(s) or unit>none or mode>extended or scope>allData=>fail System.invalid;
+        s[GridState.selectionUnit]->unit;s[GridState.selectionMode]->mode;s[GridState.selectionScope]->scope;
+        unit;
+    }
+    _word(s:[u32],r,c) noalloc = GridState.row(s,r)+GridState.rSelected0+c/32;
+    contains(s:[u32],r,c) noalloc = GridState.live(s,r) and c<s[GridState.columns] and (s[_word(s,r,c)]&(1<<(c%32)))!=0;
+    any(s:[u32],r) noalloc = {
+        !GridState.live(s,r)=>false;
+        p=GridState.row(s,r)+GridState.rSelected0;
+        (s[p]|s[p+1]|s[p+2]|s[p+3])!=0;
+    }
+    _set(edit s:[u32],r,c,operation) noalloc = {
+        p=_word(s,r,c);bit=1<<(c%32);prev=(s[p]&bit)!=0;
+        value={operation==invert=>!prev;operation==select;};
+        value==prev=>false;
+        when value {s[p]->s[p]|bit;s[GridState.selectionCount]->s[GridState.selectionCount]+1;}
+        when !value {s[p]->s[p]^bit;s[GridState.selectionCount]->s[GridState.selectionCount]-1;}
+        true;
+    }
+    _reset(edit s:[u32]) noalloc = {
+        count=s[GridState.selectionCount];count==0=>0;
+        r=s[GridState.current];c=s[GridState.column];
+        when count==1 and contains(s,r,c) {
+            do _set(edit s,r,c,clear);
+            true=>count;
+        }
+        a=GridState.source(s);
+        each i<s[GridState.rowCount] {
+            p=GridState.row(s,s[a+i])+GridState.rSelected0;
+            s[p]->0;s[p+1]->0;s[p+2]->0;s[p+3]->0;
+        }
+        s[GridState.selectionCount]->0;
+        count;
+    }
+    _start(edit s:[u32],r,c) noalloc = {
+        n=s[GridState.selectionCount];
+        GridState.post(edit s,GridEvents.selectionChanging,r,c,n);
+    }
+    _finish(edit s:[u32],r,c) noalloc = {
+        n=s[GridState.selectionCount];
+        s[GridState.selectionEpoch]->GridState._bump(s[GridState.selectionEpoch]);
+        do GridState.post(edit s,GridEvents.selectionChanged,r,c,n);
+        n;
+    }
+    deselect(edit s:[u32])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        do _start(edit s,GridState.none,GridState.none);
+        do _reset(edit s);
+        s[GridState.anchor]->GridState.none;s[GridState.anchorColumn]->GridState.none;
+        _finish(edit s,GridState.none,GridState.none);
+    }
+    focus(edit s:[u32],r,c,anchor:bool)? noalloc = {
+        !GridState.ready(s) or !GridState.focusable(s,r,c) or GridState.position(s,r)==GridState.none or GridState.columnPosition(s,c)==GridState.none=>fail System.invalid;
+        a=GridState.origin(s,r,c);
+        !GridState.focusable(s,a.row,a.column)=>fail System.invalid;
+        prev=s[GridState.current];old=s[GridState.column];
+        s[GridState.current]->a.row;s[GridState.column]->a.column;s[GridState.focused]->1;
+        when anchor {s[GridState.anchor]->a.row;s[GridState.anchorColumn]->a.column;}
+        when prev!=a.row {do GridState.post(edit s,GridEvents.currentItemChanged,a.row,a.column,prev);}
+        when prev!=a.row or old!=a.column {
+            when s[GridState.selectionCount]==0 {s[GridState.selectionEpoch]->GridState._bump(s[GridState.selectionEpoch]);}
+            do GridState.post(edit s,GridEvents.currentCellChanged,a.row,a.column,old);
+        }
+        prev!=a.row or old!=a.column;
+    }
+    _expand(s:[u32],bounds:GridState.Area) noalloc = {
+        s[GridState.mergeCount]==0=>bounds;
+        // Merges may overlap the expanded edges of a different merge.
+        result [y=bounds.firstRow,x=bounds.firstColumn,b=bounds.lastRow,r=bounds.lastColumn] = {
+            y0:=y;x0:=x;y1:=b;x1:=r;
+            each i<GridState.maxSpans {
+                p=GridState.spanBase+i*6;
+                when s[p+4]!=GridState.none and s[p]<=y1 and s[p+2]>=y0 and s[p+1]<=x1 and s[p+3]>=x0 {
+                    when s[p]<y0 {y0->s[p];}
+                    when s[p+1]<x0 {x0->s[p+1];}
+                    when s[p+2]>y1 {y1->s[p+2];}
+                    when s[p+3]>x1 {x1->s[p+3];}
+                }
+            }
+            y0==y and x0==x and y1==b and x1==r=>GridState.Area(y,x,b,r);
+            next y0,x0,y1,x1;
+        };
+        result;
+    }
+    bounds(s:[u32],a:GridState.Cell,b:GridState.Cell,unit) noalloc = {
+        y=GridState.position(s,a.row);x=GridState.columnPosition(s,a.column);last=GridState.position(s,b.row);right=GridState.columnPosition(s,b.column);
+        y==GridState.none or x==GridState.none or last==GridState.none or right==GridState.none=>GridState.Area(GridState.none,GridState.none,GridState.none,GridState.none);
+        y0={unit==fullColumn=>0;GridState._min(y,last);};
+        y1={unit==fullColumn=>s[GridState.visible]-1;GridState._max(y,last);};
+        x0={unit==fullRow=>0;GridState._min(x,right);};
+        x1={unit==fullRow=>s[GridState.shown]-1;GridState._max(x,right);};
+        _expand(s,GridState.Area(y0,x0,y1,x1));
+    }
+    _box(edit s:[u32],box:GridState.Area,op) noalloc = {
+        each i in box.firstRow..box.lastRow+1 {
+            r=GridState.item(s,i);
+            each j in box.firstColumn..box.lastColumn+1 {
+                c=GridState.nextColumn(s,j);
+                when GridState.focusable(s,r,c) {do _set(edit s,r,c,op);}
+            }
+        }
+        s[GridState.selectionCount];
+    }
+    range(edit s:[u32],a:GridState.Cell,b:GridState.Cell,unit,op,append:bool)? noalloc = {
+        !GridState.ready(s) or op>invert or unit>fullColumn=>fail System.invalid;
+        s[GridState.selectionUnit]==none=>s[GridState.selectionCount];
+        box=bounds(s,a,b,unit);
+        box.firstRow==GridState.none=>fail System.invalid;
+        do _start(edit s,b.row,b.column);
+        when !append {do _reset(edit s);}
+        do _box(edit s,box,op);
+        _finish(edit s,b.row,b.column);
+    }
+    _first(s:[u32],r,c) noalloc = {
+        when r!=GridState.none {
+            old=s[GridState.column];GridState.focusable(s,r,old) and GridState.columnPosition(s,old)!=GridState.none=>GridState.Cell(r,old);
+            each j<s[GridState.shown] {col=GridState.nextColumn(s,j);GridState.focusable(s,r,col)=>GridState.Cell(r,col);}
+        }
+        when c!=GridState.none {
+            old=s[GridState.current];GridState.focusable(s,old,c) and GridState.position(s,old)!=GridState.none=>GridState.Cell(old,c);
+            each i<s[GridState.visible] {row=GridState.item(s,i);GridState.focusable(s,row,c)=>GridState.Cell(row,c);}
+        }
+        GridState.Cell(GridState.none,GridState.none);
+    }
+    // An absent column denotes a row header, an absent row a column header.
+    // Drag previews have their own bounds, so repeated moves never invert
+    // cells more than once during an extended selection.
+    // Keyboard and programmatic selection may move completely out of
+    // view. Keep a partial cell under the pointer stable during a drag.
+    _follow(edit s:[u32],r,c,flags)? noalloc = {
+        s[GridState.pendingReveal]->0;
+        r==GridState.none or c==GridState.none or (flags&drag)!=0=>false;
+        when s[GridState.layoutDirty]!=0 or s[GridState.paneHeight]==0 or s[GridState.paneWidth]==0 {
+            s[GridState.pendingReveal]->1;
+            true=>false;
+        }
+        b=GridLayout.cellBox(s,r,c);
+        b.height!=0 and b.width!=0=>false;
+        GridLayout.reveal(edit s,r,c)?;
+    }
+    choose(edit s:[u32],r,c,flags)? noalloc = {
+        !GridState.ready(s) or r==GridState.none and c==GridState.none=>fail System.invalid;
+        header=r==GridState.none or c==GridState.none;
+        target={header=>_first(s,r,c);GridState.origin(s,r,c);};
+        when !GridState.focusable(s,target.row,target.column) or GridState.position(s,target.row)==GridState.none or GridState.columnPosition(s,target.column)==GridState.none {
+            do GridState.post(edit s,GridEvents.selectionRejected,r,c,flags);
+            true=>false;
+        }
+        unit=s[GridState.selectionUnit];mode=s[GridState.selectionMode];
+        rowAllowed=unit==fullRow or unit==cellOrRow or unit==mixed or (flags&explicit)!=0;
+        colAllowed=unit==fullColumn or unit==mixed or (flags&explicit)!=0;
+        c==GridState.none and !rowAllowed or r==GridState.none and !colAllowed=>false;
+        scope={c==GridState.none=>fullRow;r==GridState.none=>fullColumn;unit==fullRow or unit==fullColumn=>unit;cell;};
+        focusOnlyFlag=unit==none or (flags&focusOnly)!=0 or (flags&secondary)!=0 and contains(s,target.row,target.column);
+        when focusOnlyFlag {
+            changed=focus(edit s,target.row,target.column,false)?;
+            do _follow(edit s,r,c,flags)?;
+            true=>changed;
+        }
+        ctrl=mode!=single and (flags&(Input.control|Input.meta))!=0;
+        shift=mode!=single and (flags&(Input.shift|drag))!=0 and GridState.position(s,s[GridState.anchor])!=GridState.none and GridState.columnPosition(s,s[GridState.anchorColumn])!=GridState.none;
+        first={shift=>GridState.Cell(s[GridState.anchor],s[GridState.anchorColumn]);target;};
+        append=ctrl or mode==multiple;
+        operation={append and !shift and contains(s,target.row,target.column)=>clear;select;};
+        do range(edit s,first,target,scope,operation,append)?;
+        do focus(edit s,target.row,target.column,!shift)?;
+        do _follow(edit s,r,c,flags)?;
+        true;
+    }
+    count(s:[u32],scope) noalloc = {
+        scope==allData=>s[GridState.rowCount];scope==filtered=>s[GridState.matched];s[GridState.visible];
+    }
+    slot(s:[u32],scope,i) noalloc = {
+        scope==allData=>s[GridState.source(s)+i];scope==filtered=>s[GridState.result(s)+i];GridState.item(s,i);
+    }
+    all(edit s:[u32],scope,operation)? noalloc = {
+        !GridState.ready(s) or scope>allData or operation>invert=>fail System.invalid;
+        s[GridState.selectionUnit]==none and operation!=clear=>s[GridState.selectionCount];
+        do _start(edit s,GridState.none,GridState.none);
+        n=count(s,scope);
+        each i<n {
+            r=slot(s,scope,i);
+            each j<s[GridState.shown] {
+                c=GridState.nextColumn(s,j);
+                when operation==clear or GridState.selectable(s,r,c) and (scope!=currentPage or GridState.focusable(s,r,c)) {do _set(edit s,r,c,operation);}
+            }
+        }
+        _finish(edit s,GridState.none,GridState.none);
+    }
+    status(s:[u32],scope,r,c) noalloc = {
+        !GridState.ready(s) or scope>allData or r!=GridState.none and !GridState.live(s,r) or c!=GridState.none and c>=s[GridState.columns]=>Counts(0,0);
+        n={r==GridState.none=>count(s,scope);1;};m={c==GridState.none=>s[GridState.shown];1;};
+        yes:=0;total:=0;
+        each i<n {
+            row={r==GridState.none=>slot(s,scope,i);r;};
+            each j<m {
+                col={c==GridState.none=>GridState.nextColumn(s,j);c;};
+                when GridState.selectable(s,row,col) and (scope!=currentPage or GridState.focusable(s,row,col)) {
+                    total->total+1;
+                    when contains(s,row,col) {yes->yes+1;}
+                }
+            }
+        }
+        Counts(yes,total);
+    }
+    check(s:[u32],scope,r,c) noalloc = {
+        s[GridState.selectionCount]==0=>0;
+        totals=status(s,scope,r,c);
+        totals.chosen==0=>0;
+        totals.chosen==totals.eligible=>1;
+        2;
+    }
+    // Output stable row keys, column slots, or (stable key, column) pairs
+    // in the current display order. Sizing with an empty view is supported.
+    collect(edit dst:[u32],s:[u32],scope,kind)? noalloc = {
+        !GridState.ready(s) or scope>allData or kind>byColumns=>fail System.invalid;
+        written:=0;n=count(s,scope);
+        when kind==byColumns {
+            each j<s[GridState.shown] {
+                c=GridState.nextColumn(s,j);
+                when check(s,scope,GridState.none,c)!=0 {
+                    when written<dst.size {dst[written]->c;}
+                    written->written+1;
+                }
+            }
+            true=>written;
+        }
+        each i<n {
+            r=slot(s,scope,i);
+            when any(s,r) {
+                key=GridState.keyOf(s,r);
+                when kind==byRows {
+                    when written<dst.size {dst[written]->key;}
+                    written->written+1;
+                }
+                when kind==byCells {
+                    each j<s[GridState.shown] {
+                        c=GridState.nextColumn(s,j);
+                        when contains(s,r,c) {
+                            when written+1<dst.size {dst[written]->key;dst[written+1]->c;}
+                            written->written+2;
+                        }
+                    }
+                }
+            }
+        }
+        written;
+    }
+    border(s:[u32],r,c) noalloc = {
+        !contains(s,r,c)=>0;
+        i=GridState.position(s,r);j=GridState.columnPosition(s,c);
+        i==GridState.none or j==GridState.none=>0;
+        a={i==0 or !contains(s,GridState.item(s,i-1),c)=>1;0;};
+        b={!contains(s,r,GridState.nextColumn(s,j+1))=>2;0;};
+        d={!contains(s,GridState.item(s,i+1),c)=>4;0;};
+        e={j==0 or !contains(s,r,GridState.nextColumn(s,j-1))=>8;0;};
+        a|b|d|e;
+    }
+    // External key cache for server pages. Local paging never needs this.
+    // Saving updates only resident records, removing deselected entries.
+    savePage(edit keys:[u32],s:[u32])? noalloc = {
+        !GridState.ready(s) or keys.size==0 or keys[0]>(keys.size-1)/5=>fail System.invalid;
+        n=keys[0];a=GridState.source(s);
+        needed:=0;
+        each i<n {when GridState.find(s,keys[1+5*i])==GridState.none {needed->needed+1;}}
+        each i<s[GridState.rowCount] {when any(s,s[a+i]) {needed->needed+1;}}
+        needed>(keys.size-1)/5=>fail System.exhausted;
+        total:=0;
+        each i<n {
+            when GridState.find(s,keys[1+5*i])==GridState.none {
+                each j<5 {keys[1+total*5+j]->keys[1+i*5+j];}
+                total->total+1;
+            }
+        }
+        each i<s[GridState.rowCount] {
+            r=s[a+i];p=GridState.row(s,r);
+            when any(s,r) {
+                keys[1+5*total]->s[p+GridState.rKey];
+                each j<4 {keys[2+5*total+j]->s[p+GridState.rSelected0+j];}
+                total->total+1;
+            }
+        }
+        keys[0]->total;
+        total;
+    }
+    restorePage(edit s:[u32],keys:[u32])? noalloc = {
+        !GridState.ready(s) or keys.size==0 or keys[0]>(keys.size-1)/5=>fail System.invalid;
+        do _start(edit s,GridState.none,GridState.none);
+        do _reset(edit s);
+        each i<keys[0] {
+            r=GridState.find(s,keys[1+5*i]);
+            when r!=GridState.none {
+                each c<s[GridState.columns] {
+                    when (keys[2+5*i+c/32]&(1<<(c%32)))!=0 and GridState.selectable(s,r,c) {do _set(edit s,r,c,select);}
+                }
+            }
+        }
+        _finish(edit s,GridState.none,GridState.none);
+    }
+}

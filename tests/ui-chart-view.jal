@@ -1,0 +1,177 @@
+use Std.System;
+use Std.UI.ChartView as G;
+use Std.UI.Motion as M;
+use Std.UI.Animation as T;
+use Std.UI.Plots as P;
+use Std.UI.Charts;
+use Std.UI.Drawing as D;
+use Std.UI.Controls as C;
+use Std.UI.Widgets as W;
+use Std.UI.Window as E;
+use Std.UI.Layout as L;
+use Std.UI.Choices;
+buffer labels[48]:u32;
+buffer model[200]:u32;
+buffer ids[6]:u32;
+buffer values[6]:i64;
+buffer out[12]:u32;
+buffer tree[481]:u32;
+buffer frame[32768];
+buffer text[96];
+opt() noalloc = G.Timing(400,0,0,T.linear);
+update(n,ms)? noalloc = G.sync(edit model,ids[0..n],values[0..n],i64(-100),i64(100),true,opt(),ms)?;
+data()? noalloc = {
+    ids[0]->10;ids[1]->20;ids[2]->30;ids[3]->40;ids[4]->50;ids[5]->60;
+    values[0]->80;values[1]->40;values[2]-> -60;values[3]->90;values[4]->G.missing();values[5]->i64(2000000000);
+    do update(4,0)?;
+    !G.moving(model) or G.displayed(model,10)?!=0 or G.opacity(model,10)?!=0=>1;
+    do update(4,200)?;
+    G.displayed(model,10)?!=40 or G.displayed(model,30)?!= -30 or G.opacity(model,20)?!=500=>2;
+    values[0]-> -40;
+    do update(4,200)?;
+    G.displayed(model,10)?!=0 or G.displayed(model,20)?!=40=>3;
+    do update(4,400)?;
+    G.displayed(model,10)?!= -40 or G.moving(model)=>4;
+    do G.selectItem(edit model,10,false)?;
+    do G.selectItem(edit model,30,true)?;
+    G.selection(model,edit out)?!=2=>5;
+    ids[0]->30;ids[2]->10;values[0]-> -60;values[2]-> -40;
+    do update(4,200)?;
+    G.position(model,10)?!=375000 or !G.selected(model,10)?=>6;
+    do update(4,220)?;
+    G.position(model,10)?!=625000 or G.position(model,30)?!=125000=>7;
+    do update(2,200)?;
+    G.opacity(model,10)?!=500 or G.selection(model,edit out)?!=1=>8;
+    do update(2,200)?;
+    G.contains(model,10) or G.contains(model,40)=>9;
+    do update(6,100)?;
+    G.opacity(model,10)?!=250 or G.opacity(model,50)?!=0 or G.opacity(model,60)?!=0=>10;
+    do G.sync(edit model,ids,values,i64(-200),i64(400),false,opt(),200)?;
+    G.axisLow(model)?!= -150 or G.axisHigh(model)?!=250 or G.opacity(model,30)?!=500=>11;
+    do G.sync(edit model,ids,values,i64(-200),i64(400),false,opt(),240)?;
+    G.opacity(model,30)?!=0 or G.moving(model)=>12;
+    do M.pause();
+    do update(6,400)?;
+    G.opacity(model,30)?!=0=>13;
+    do M.resume();
+    do update(6,400)?;
+    G.opacity(model,30)?!=1000=>14;
+    do G.zoom(edit model,500,500)?;
+    model[10]!=250000 or model[11]!=500000=>15;
+    do G.panView(edit model,600000,false)?;
+    model[10]!=500000=>16;
+    do G.resetView(edit model)?;
+    model[10]!=0 or model[11]!=1000000=>17;
+    do update(0,400)?;
+    G.contains(model,20)=>18;
+    0;
+}
+dispatch(k,x,y)? noalloc = G.chartInput(tree,edit model,ids,20,20,true,E.Event(k,500,320,x,y,1000,0,0))?;
+interaction()? noalloc = {
+    do G.reset(edit model)?;
+    do update(6,500)?;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0)?;
+    s=W.miniStyle(1,0)?;
+    b=L.Box(12,12,450,260);
+    g=G.chartAxes(edit tree,edit frame,edit text,1,0,b,s,model,4)?;
+    do G.chartSeries(edit frame,edit model,ids,g,s,P.area,s.accent,s.text,false)?;
+    do Charts.cursor(edit tree,edit frame,20,0,0,g,s,"读数")?;
+    p=G.point(model,g,20)?;
+    G.nearest(model,g,p.x,p.y,8)?!=20=>19;
+    do dispatch(11,p.x,p.y)?;
+    do dispatch(12,p.x,p.y)?;
+    !G.selected(model,20)?=>20;
+    q=G.point(model,g,30)?;
+    do dispatch(11,q.x,q.y)?;
+    do dispatch(12,q.x,q.y)?;
+    G.selection(model,edit out)?!=2=>21;
+    do dispatch(11,p.x,p.y)?;
+    do dispatch(12,p.x,p.y)?;
+    G.selected(model,20)?=>22;
+    do dispatch(10,39,0)?;
+    model[23]!=10=>23;
+    do dispatch(10,13,0)?;
+    !G.selected(model,10)?=>24;
+    do G.chartTip(edit tree,edit frame,edit text,edit model,21,0,g,s)?;
+    C.find(tree,21)?==0=>25;
+    do dispatch(14,0,0-%120)?;
+    model[11]!=800000 or model[10]!=100000=>26;
+    do dispatch(11,p.x,p.y)?;
+    do dispatch(16,p.x+42,p.y)?;
+    do dispatch(12,p.x+42,p.y)?;
+    model[10]>=100000 or G.selected(model,20)?=>27;
+    r=G.point(model,g,20)?;
+    G.nearest(model,g,r.x,r.y,9)?!=20=>28;
+    do dispatch(10,36,0)?;
+    model[10]!=0 or model[11]!=1000000=>29;
+    do dispatch(10,27,0)?;
+    G.selection(model,edit out)?!=0=>30;
+    do G.chartSeries(edit frame,edit model,ids,g,s,P.bars,s.accent,s.text,true)?;
+    do G.chartSeries(edit frame,edit model,ids,g,s,P.scatter,s.accent,s.text,false)?;
+    0;
+}
+timings()? noalloc = {
+    do G.reset(edit model)?;
+    t=G.Timing(250,60,65,T.outCubic);
+    do G.sync(edit model,ids,values,i64(-120),i64(120),true,t,55)?;
+    G.opacity(model,10)?!=0 or !G.moving(model)=>31;
+    do G.sync(edit model,ids,values,i64(-120),i64(120),true,t,30)?;
+    G.opacity(model,30)?==0 or G.opacity(model,20)?!=0=>32;
+    do G.sync(edit model,ids,values,i64(-120),i64(120),true,t,640)?;
+    G.moving(model) or G.opacity(model,20)?!=1000=>33;
+    ids[4]->ids[1];
+    bad=update(6,100) catch e=>e;
+    bad!=System.invalid or G.opacity(model,20)?!=1000=>34;
+    ids[4]->50;
+    do M.configure(false,100,22,2,800)?;
+    values[1]-> -72;
+    do update(6,0)?;
+    G.displayed(model,20)?!= -72 or G.moving(model)=>35;
+    each i<6 {out[i]->(i+1)*10;}
+    box=L.Box(10,10,190,190);
+    do D.beginFrame(edit frame,0,0)?;
+    P.radar(edit frame,box,out[0..6],100,4,4,0xffff0000,0xff777777)?!=6=>36;
+    P.horizontalBars(edit frame,box,out[0..6],100,0,0xffcc9933,0xff000000)?!=6=>37;
+    tip=P.polar64(100,100,50*64,1000)?;
+    tip.x!=150*64 or tip.y!=100*64=>38;
+    do D.beginFrame(edit frame,0,0)?;
+    do G._area(edit frame,5,3,6,29,19,0x88223344)?;
+    frame[0:le32]!=48 or frame[16:le32]!=14 or frame[28:le32]!=1=>39;
+    frame[40:le32]!=0x80000000 or frame[44:le32]!=19=>40;
+    do G._area(edit frame,5,19,6,19,19,0x88223344)?;
+    frame[0:le32]!=48=>41;
+    0;
+}
+categories()? noalloc = {
+    do G.reset(edit model)?;
+    each i<6 {ids[i]->i+1;values[i]->i64.cast(i);}
+    do update(6,0)?;do update(6,500)?;
+    s=W.miniStyle(0,0)?;
+    g=L.Box(12,12,192,140);
+    short="一\n二\n三\n四\n五\n六";
+    do Choices.filter(edit labels,short,"")?;
+    do C.begin(edit tree)?;do D.beginFrame(edit frame,0,0)?;
+    do G.chartCategories(edit tree,edit frame,30,0,g,s,model,ids,short,labels)?;
+    each i<6 {C.find(tree,30+i)?==0=>42;}
+    long="Morning\n上午时段\n十二点\n下午茶\n傍晚\nNight";
+    do Choices.filter(edit labels,long,"")?;
+    do C.begin(edit tree)?;do D.beginFrame(edit frame,0,0)?;
+    do G.chartCategories(edit tree,edit frame,30,0,g,s,model,ids,long,labels)?;
+    edge:=g.x;
+    each i<6 {
+        when C.find(tree,30+i)?!=0 {
+            box=C.bounds(tree,30+i)?;
+            box.x<edge or box.x+box.width>g.x+g.width=>43;
+            edge->box.x+box.width;
+        }
+    }
+    C.find(tree,30)?==0 or C.find(tree,35)?==0=>44;
+    0;
+}
+main noalloc = {
+    a=data()?;a!=0=>a;
+    b=interaction()?;b!=0=>b;
+    c=timings()?;c!=0=>c;
+    categories()?;
+}

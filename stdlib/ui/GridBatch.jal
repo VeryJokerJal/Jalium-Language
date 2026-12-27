@@ -1,0 +1,288 @@
+module UI.GridBatch {
+    use UI.GridEvents;
+    use UI.GridState;
+    use UI.GridRules;
+    use UI.GridValues;
+    use Memory;
+    use System;
+
+    // A batch owns both sides of each change. It is isolated from the
+    // committed history, so a failed edit does not destroy the redo tail.
+    skipReadOnly=1;
+    partial=2;
+    skipEmpty=4;
+    noHistory=8;
+    paste=16;
+    cut=32;
+    newRow=64;
+    replace=128;
+    fill=256;
+    clear=512;
+    header=48;
+    recordSize=16;
+    tag=0x47425431;
+    length=4;
+    count=8;
+    policy=12;
+    errors=16;
+    model=20;
+    revision=24;
+    phase=28;
+    validCount=32;
+    skipped=36;
+    firstError=40;
+    lastError=44;
+    building=0;
+    approved=1;
+    rejected=2;
+    done=3;
+    // Record: stable key, column, physical slot at staging time, old and
+    // new lengths, validation category, original error, old text, new text.
+    key=0;
+    column=4;
+    row=8;
+    oldSize=12;
+    newSize=13;
+    error=14;
+    previousError=15;
+    record Endpoints(original,proposed,end);
+    // Offsets refer to UTF-8 payloads, without length bytes. A batch reports
+    // its policy (paste, fill, clear, ...) as the source. Edits use their trigger.
+    record Change(key,row,column,source,original,originalSize,proposed,proposedSize);
+    offsets(data:[u8],at) noalloc = {
+        x=at+recordSize;y=x+data[at+oldSize];
+        Endpoints(x,y,y+data[at+newSize]);
+    }
+    nextAt(data:[u8],p) noalloc = p+recordSize+data[p+oldSize]+data[p+newSize];
+    ready(data:[u8]) noalloc = data.size>=header and data[0:le32]==tag and data[length:le32]>=header
+        and data[length:le32]<=data.size and data[count:le32]<=(data[length:le32]-header)/recordSize;
+    // Pass header for the first change and nextAt for subsequent records.
+    change(data:[u8],p)? noalloc = {
+        !ready(data) or p<header or p>data[length:le32] or data[length:le32]-p<recordSize=>fail System.invalid;
+        b=offsets(data,p);
+        b.end<b.original or b.end>data[length:le32]=>fail System.invalid;
+        Change(data[p+key:le32],data[p+row:le32],data[p+column:le32],data[policy:le32],b.original,data[p+oldSize],b.proposed,data[p+newSize]);
+    }
+    valid(data:[u8]) noalloc = {
+        !ready(data)=>false;
+        stop=data[length:le32];
+        good [p=header,i=0] = {
+            p==stop=>i==data[count:le32];
+            p>stop or stop-p<recordSize=>false;
+            next nextAt(data,p),i+1;
+        };
+        good;
+    }
+    _locate(data:[u8],r,c) noalloc [p=header] = {
+        p>=data[length:le32]=>0;
+        data[p+row:le32]==r and data[p+column:le32]==c=>p;
+        next nextAt(data,p);
+    }
+    _release(edit s:[u32],data:[u8],restore:bool) noalloc = {
+        !valid(data) or data[phase:le32]==done=>0;
+        stop [p=header] = {
+            p>=data[length:le32]=>p;
+            r=data[p+row:le32];c=data[p+column:le32];
+            when GridState.live(s,r) and GridState.keyOf(s,r)==data[p:le32] and c<s[GridState.columns] {
+                a=GridState.mask(s,r,c);s[a]->s[a]&(GridState.none-GridState.dirty);
+                when restore and data[p+error]!=0 {do GridRules.mark(edit s,r,c,data[p+previousError]);}
+            }
+            next nextAt(data,p);
+        };
+        stop;
+    }
+    cancel(edit s:[u32],edit data:[u8])? noalloc = {
+        !GridState.ready(s) or !valid(data)=>fail System.invalid;
+        do _release(edit s,data,true);
+        data[phase:le32]->done;
+        0;
+    }
+    begin(edit s:[u32],edit data:[u8],options)? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        data.size<header=>fail System.exhausted;
+        do _release(edit s,data,false);
+        each i<header {data[i]->0;}
+        data[0:le32]->tag;data[length:le32]->header;data[policy:le32]->options;
+        data[model:le32]->s[GridState.modelEpoch];data[revision:le32]->s[GridState.revision];
+        when (options&paste)!=0 {do GridState.post(edit s,GridEvents.pasting,GridState.none,GridState.none,options);}
+        header;
+    }
+    failure(edit s:[u32],edit data:[u8],r,c,reason) noalloc = {
+        when data[errors:le32]==0 {data[firstError:le32]->reason;}
+        data[errors:le32]->data[errors:le32]+1;data[lastError:le32]->reason;
+        when GridState.live(s,r) and c<s[GridState.columns] {do GridRules.mark(edit s,r,c,reason);}
+        when !GridState.live(s,r) or c>=s[GridState.columns] {do GridState.post(edit s,GridEvents.dataError,r,c,reason);}
+        reason;
+    }
+    _skip(edit data:[u8]) noalloc = {
+        data[skipped:le32]->data[skipped:le32]+1;
+        0;
+    }
+    _stage(edit s:[u32],edit data:[u8],cells:[u8],r,c,value:[u8])? noalloc = {
+        flags=data[policy:le32];
+        when !GridState.live(s,r) or c>=s[GridState.columns] {true=>failure(edit s,edit data,r,c,GridRules.missing);}
+        when !GridState.editable(s,r,c) {
+            (flags&skipReadOnly)!=0=>_skip(edit data);
+            true=>failure(edit s,edit data,r,c,GridRules.readOnly);
+        }
+        (flags&skipEmpty)!=0 and value.size==0=>_skip(edit data);
+        mask=GridState.mask(s,r,c);
+        when (s[mask]&GridState.dirty)!=0 and _locate(data,r,c)!=0 {
+            true=>failure(edit s,edit data,r,c,GridRules.conflict);
+        }
+        a=GridState.at(s,r,c);n=cells[a];n>=s[GridState.stride]=>fail System.invalid;
+        // Test the input format first. A localized boolean such as 是
+        // occupies three UTF-8 bytes but needs only one byte in the table.
+        invalid=GridRules._checkText(value,256);
+        invalid!=0=>failure(edit s,edit data,r,c,invalid);
+        kind=GridState.kindOf(s,c);type=GridRules._type(kind,value);
+        convert=value.size!=0 and type==0 and (kind==GridState.date or kind==GridState.time or kind==GridState.dateTime or kind==GridState.check or kind==GridState.toggle);
+        needed={!convert=>value.size;kind==GridState.date=>10;kind==GridState.time=>5;kind==GridState.dateTime=>16;1;};
+        needed>=s[GridState.stride]=>failure(edit s,edit data,r,c,GridRules.tooLong);
+        p=data[length:le32];
+        recordSize+n+needed>data.size-p=>fail System.exhausted;
+        old=p+recordSize;proposed=old+n;
+        size={convert=>GridRules.convert(edit data[proposed..proposed+needed],kind,value)?;
+            Memory.copy(edit data[proposed..proposed+needed],value)?;};
+        do Memory.copy(edit data[old..proposed],cells[a+1..a+1+n])?;
+        data[p:le32]->s[GridState.row(s,r)+GridState.rKey];data[p+column:le32]->c;data[p+row:le32]->r;
+        data[p+oldSize]->n;data[p+newSize]->size;data[p+error]->0;
+        previous=GridRules.error(s,r,c);
+        data[p+previousError]->previous;
+        data[length:le32]->proposed+size;data[count:le32]->data[count:le32]+1;
+        s[mask]->s[mask]|GridState.dirty;
+        0;
+    }
+    add(edit s:[u32],edit data:[u8],cells:[u8],r,c,value:[u8])? noalloc = {
+        !GridState.dataFits(s,cells) or !ready(data) or data[phase:le32]!=building=>fail System.invalid;
+        _stage(edit s,edit data,cells,r,c,value)?;
+    }
+    _pending(s:[u32],data:[u8],r,c) noalloc = {
+        (s[GridState.mask(s,r,c)]&GridState.dirty)==0=>0;
+        at=_locate(data,r,c);
+        at==0 or data[at+error]!=0=>0;
+        at;
+    }
+    _equal(s:[u32],cells:[u8],data:[u8],value:[u8],r,c) noalloc = {
+        at=_pending(s,data,r,c);
+        when at!=0 {
+            o=offsets(data,at);
+            true=>GridValues.compare(value,data[o.proposed..o.end],GridState.kindOf(s,c),0)==1;
+        }
+        p=GridState.at(s,r,c);n=cells[p];
+        n<s[GridState.stride] and GridValues.compare(value,cells[p+1..p+1+n],GridState.kindOf(s,c),0)==1;
+    }
+    _unique(s:[u32],cells:[u8],data:[u8],value:[u8],r,c) noalloc = {
+        value.size==0 or (GridState.access(s,r,c)&GridState.unique)==0=>true;
+        base=GridState.source(s);
+        each i<s[GridState.rowCount] {
+            other=s[base+i];
+            other!=r and _equal(s,cells,data,value,other,c)=>false;
+        }
+        true;
+    }
+    _dependent(s:[u32],cells:[u8],data:[u8],config:[u8],value:[u8],r,c,peer,reverse:bool) noalloc = {
+        peer>=s[GridState.columns]=>GridRules.dependent;
+        pending=_pending(s,data,r,peer);
+        rule={reverse=>peer;c;};type=GridState.kindOf(s,rule);
+        when pending!=0 {
+            pt=offsets(data,pending);
+            reverse=>GridRules.compare(config,rule,type,data[pt.proposed..pt.end],value);
+            true=>GridRules.compare(config,rule,type,value,data[pt.proposed..pt.end]);
+        }
+        p=GridState.at(s,r,peer);n=cells[p];n>=s[GridState.stride]=>GridRules.dependent;
+        reverse=>GridRules.compare(config,rule,type,cells[p+1..p+1+n],value);
+        GridRules.compare(config,rule,type,value,cells[p+1..p+1+n]);
+    }
+    _cross(s:[u32],cells:[u8],data:[u8],config:[u8],r,c,value:[u8]) noalloc = {
+        !_unique(s,cells,data,value,r,c)=>GridRules.duplicate;
+        peer=GridRules.peer(config,c);
+        peer!=GridState.none and _dependent(s,cells,data,config,value,r,c,peer,false)!=0=>GridRules.dependent;
+        each j<GridState._min(s[GridState.columns],config.size/GridRules.stride) {
+            GridRules.peer(config,j)==c and _dependent(s,cells,data,config,value,r,c,j,true)!=0=>GridRules.dependent;
+        }
+        0;
+    }
+    _reject(edit s:[u32],edit data:[u8],p,reason) noalloc = {
+        r=data[p+row:le32];c=data[p+column:le32];
+        data[p+error]->reason;
+        failure(edit s,edit data,r,c,reason);
+    }
+    _fields(edit s:[u32],edit data:[u8],edit engine:[u32],cells:[u8],config:[u8])? noalloc = {
+        stop [p=header] = {
+            p>=data[length:le32]=>p;
+            r=data[p+row:le32];c=data[p+column:le32];o=offsets(data,p);
+            do GridState.post(edit s,GridEvents.cellValidating,r,c,0);
+            issue={
+                !GridState.live(s,r) or c>=s[GridState.columns] or GridState.keyOf(s,r)!=data[p:le32]=>GridRules.missing;
+                !GridState.editable(s,r,c)=>GridRules.readOnly;
+                GridRules.check(edit engine,s,config,r,c,data[o.proposed..o.end])?;
+            };
+            when issue!=0 {do _reject(edit s,edit data,p,issue);}
+            next o.end;
+        };
+        stop;
+    }
+    _rules(edit s:[u32],edit data:[u8],cells:[u8],config:[u8]) noalloc = {
+        // A rejected field falls back to its old value. Recheck dependent
+        // survivors until the accepted subset can be committed as a unit.
+        n [old=data[errors:le32]] = {
+            stop [p=header] = {
+                p>=data[length:le32]=>p;
+                when data[p+error]==0 {
+                    r=data[p+row:le32];c=data[p+column:le32];o=offsets(data,p);
+                    issue=_cross(s,cells,data,config,r,c,data[o.proposed..o.end]);
+                    when issue!=0 {do _reject(edit s,edit data,p,issue);}
+                }
+                next nextAt(data,p);
+            };
+            old==data[errors:le32] or (data[policy:le32]&partial)==0=>stop;
+            next data[errors:le32];
+        };
+        n;
+    }
+    changed(data:[u8],p) noalloc = {
+        data[p+error]!=0=>false;
+        a=offsets(data,p);
+        data[p+oldSize]!=data[p+newSize] or data[a.original..a.proposed]!=data[a.proposed..a.end];
+    }
+    check(edit s:[u32],edit data:[u8],edit engine:[u32],cells:[u8],config:[u8])? noalloc = {
+        !GridState.dataFits(s,cells) or !valid(data) or data[phase:le32]!=building=>fail System.invalid;
+        when data[model:le32]!=s[GridState.modelEpoch] or data[revision:le32]!=s[GridState.revision] {
+            do failure(edit s,edit data,GridState.none,GridState.none,GridRules.conflict);
+            data[phase:le32]->rejected;
+            true=>false;
+        }
+        do _fields(edit s,edit data,edit engine,cells,config)?;
+        do _rules(edit s,edit data,cells,config);
+        changes [p=header,n=0] = {
+            p>=data[length:le32]=>n;
+            when data[p+error]==0 {
+                r=data[p+row:le32];c=data[p+column:le32];
+                do GridRules.mark(edit s,r,c,0);
+            }
+            inc={changed(data,p)=>1;0;};
+            next nextAt(data,p),n+inc;
+        };
+        data[validCount:le32]->changes;
+        allow=data[errors:le32]==0 or (data[policy:le32]&partial)!=0 and changes!=0;
+        status={allow=>approved;rejected;};
+        data[phase:le32]->status;
+        allow;
+    }
+    // The row validator also checks untouched required fields when adding
+    // a record or submitting an entire row. No source write occurs here.
+    validateRow(edit s:[u32],edit data:[u8],edit engine:[u32],cells:[u8],config:[u8],r)? noalloc = {
+        !GridState.dataFits(s,cells) or !GridState.live(s,r) or !valid(data) or data[phase:le32]!=building=>fail System.invalid;
+        do GridState.post(edit s,GridEvents.rowValidating,r,GridState.none,0);
+        each c<s[GridState.columns] {
+            when _pending(s,data,r,c)==0 {
+                p=GridState.at(s,r,c);n=cells[p];n>=s[GridState.stride]=>fail System.invalid;
+                issue=GridRules.check(edit engine,s,config,r,c,cells[p+1..p+1+n])?;
+                when issue!=0 {do failure(edit s,edit data,r,c,issue);}
+                when issue==0 {do GridRules.mark(edit s,r,c,0);}
+            }
+        }
+        check(edit s,edit data,edit engine,cells,config)?;
+    }
+}

@@ -1,0 +1,54 @@
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Fields as F;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Window;
+use Std.System;
+buffer tree[301]:u32;
+buffer frame[32768];
+buffer store[96];
+buffer scratch[512];
+event(kind,x) noalloc = Window.Event(kind,400,420,x,0,1000,0,0);
+main noalloc = {
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0xffffffff)?;
+    style=W.miniStyle(1,0)?;
+    r=F.Range(2,100,5);
+    valid=F.number("007",12,r)?;
+    invalid=F.number("4294967296",12,r)?;
+    boundary=F.number("4294967295",0,F.Range(0,0xffffffff,1))?;
+    valid.value!=7 or invalid.value!=12 or invalid.status!=F.rejected or boundary.value!=0xffffffff => 1;
+    do F.numberBox(edit tree,edit frame,10,0,0,L.Box(10,10,200,36),style,r,9,"速度","9")?;
+    low=F.spin(tree,10,r,9,"3",event(6,12),12)?;
+    high=F.spin(tree,10,r,9,"99",event(10,38),11)?;
+    page=F.spin(tree,10,r,9,"9",event(10,33),11)?;
+    low.value!=2 or high.value!=100 or page.value!=59 => 2;
+    bad=F.spin(tree,10,r,9,"",event(10,13),11)?;
+    cancel=F.spin(tree,10,r,9,"99",event(10,27),11)?;
+    bad.status!=F.rejected or bad.value!=9 or cancel.status!=F.reverted or cancel.value!=9 => 3;
+    secret="文👩‍💻é";
+    n=F.passwordEdit(edit store,0,secret)?;
+    n!=secret.size => 4;
+    do F.passwordBox(edit tree,edit frame,edit scratch,20,0,0,L.Box(10,58,200,40),style,"口令",store[0..n])?;
+    each i<frame[0:le32]-secret.size {
+        match [j=0] = {j==secret.size=>true;frame[i+j]!=secret[j]=>false;next j+1;};
+        match => 5;
+    }
+    size=F.passwordEdit(edit store,n,"•x••")?;
+    size!=n+1 or store[3]!=120 => 6;
+    shorter=F.passwordEdit(edit store,size,"••")?;
+    shorter!=4 or store[3]!=120 or store[4]!=0 => 7;
+    tooLong=F.passwordEdit(edit store[0..4],4,"••x") catch err=>err;
+    tooLong!=System.exhausted or store[3]!=120 => 8;
+    F.passwordEdit(edit store,4,"")?!=0 => 9;
+    each i<n+1 {store[i]!=0=>10;}
+    four=F.passwordEdit(edit store,0,"abcd")?;
+    middle=F.passwordEditAt(edit store,four,"•••",3)?;
+    middle!=3 or store[0]!=97 or store[1]!=99 or store[2]!=100 => 11;
+    first=F.passwordEditAt(edit store,middle,"••",3)?;
+    first!=2 or store[0]!=99 or store[1]!=100 => 12;
+    failTail=F.passwordEditAt(edit store,first,"•",9) catch err=>err;
+    failTail!=System.invalid or store[0]!=99 => 13;
+    0;
+}

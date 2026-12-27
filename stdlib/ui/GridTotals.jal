@@ -1,0 +1,98 @@
+module UI.GridTotals {
+    use UI.GridState;
+    use UI.GridGroups;
+    use UI.GridSummary;
+    use UI.GridTemplates;
+    use UI.GridBands;
+    use UI.GridStyle;
+    use UI.GridLayout;
+    use UI.GridMotion;
+    use UI.GridPaint;
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use UI.Animation;
+    use UI.Layout;
+    use UI.Drawing;
+    use System;
+
+    // Summary cells have the same physical column order, length prefix
+    // and stride as grid headers. Reuse the row for the clipboard and
+    // exports, or fill particular columns from a custom accumulator.
+    set(edit values:[u8],out:[i128],s:[u32],cells:[u8],c,stat,scale,pattern:[u8])? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns]=>fail System.invalid;
+        stride=s[GridState.stride];pos=c*stride;
+        values.size<stride*s[GridState.columns]=>fail System.exhausted;
+        values[pos]->0;
+        n=GridSummary.format(edit values[pos+1..pos+stride],out,s,cells,c,stat,scale,pattern)?;
+        values[pos]->n;
+        n;
+    }
+    // part=0 returns the interactive body, top and bottom are independent.
+    // Keep a usable body if there is not room for all of the pinned rows.
+    region(b:Layout.Box,flags,part,height) noalloc = {
+        top=(flags&GridSummary.top)!=0;bottom=(flags&GridSummary.bottom)!=0;
+        n={top and bottom=>2;1;};
+        h=GridState._min(height,GridLayout._sub(b.height,72)/n);
+        size={h<20=>0;h;};
+        a={top=>size;0;};z={bottom=>size;0;};
+        part==GridSummary.top=>Layout.Box(b.x,b.y,b.width,a);
+        part==GridSummary.bottom=>Layout.Box(b.x,b.y+b.height-z,b.width,z);
+        Layout.Box(b.x,b.y+a,b.width,b.height-a-z);
+    }
+    gridTotalRow(edit tree:[u32],edit frame:[u8],s:[u32],skin:[u32],values:[u8],id,parent,flags,b:Layout.Box,w:Widgets.Style,title:[u8])? noalloc = {
+        !GridState.ready(s) or s[GridState.layoutDirty]!=0 or !Layout.valid(b) or values.size<s[GridState.stride]*s[GridState.columns] or s[GridState.gridId]==0=>fail System.invalid;
+        b.height<20 or b.width<16 or (flags&Accessibility.hidden)!=0=>0;
+        do Controls.add(edit tree,id,parent,Accessibility.group,flags,b)?;
+        do Controls.emit(tree,edit frame,id,13,w.text,title,"")?;
+        face=Animation.color(w.control,w.accent,74)?;
+        do Drawing.rect(edit frame,b.x,b.y,b.width,b.height,face)?;
+        y={b.y<s[GridState.originY]=>b.y+b.height-1;b.y;};
+        do Drawing.rect(edit frame,b.x,y,b.width,1,w.border)?;
+        gutter=GridState._min(s[GridState.effectiveGutter],b.width);
+        when gutter>=26 {
+            box=Layout.Box(b.x,b.y,gutter,b.height);
+            do GridStyle._label(edit tree,edit frame,s,skin,id,box,12,w.secondary,GridStyle.bold,5,GridStyle.note,0,0,title)?;
+        }
+        each i<GridLayout.columnCount(s) {
+            c=GridState.nextColumn(s,GridLayout.columnAt(s,i));
+            p=c*s[GridState.stride];n=values[p];n>=s[GridState.stride]=>fail System.invalid;
+            when n>0 {
+                band=GridLayout.columnBand(s,c);
+                moved=GridMotion.place(edit frame,s,c,Layout.Box(band.start,0,band.pixels,b.height))?;
+                width=GridState._min(moved.width,GridLayout._sub(b.width,moved.x));
+                when width>=8 {
+                    at=GridState.col(c);pad=GridState._min(24,s[at+GridState.cPadding]);
+                    box=GridPaint.inset(Layout.Box(b.x+moved.x,b.y,width,b.height),pad,pad);
+                    do GridStyle._label(edit tree,edit frame,s,skin,id,box,13,w.text,GridStyle.bold,s[at+GridState.cAlignment],GridStyle.note,0,0,values[p+1..p+1+n])?;
+                }
+            }
+        }
+        id;
+    }
+    // A custom band can show one formatted metric alongside the count.
+    // Reserve space for the expand affordance on all nesting levels.
+    gridGroupTotal(edit tree:[u32],edit frame:[u8],edit buf:[u8],s:[u32],groups:[u32],skin:[u32],cells:[u8],slot:GridTemplates.Slot,w:Widgets.Style,total:[u8])? noalloc = {
+        id=slot.group;
+        !GridGroups.valid(s,groups) or id==0 or id>groups[GridGroups.count] or !GridTemplates.current(s,slot) or
+            slot.kind!=GridTemplates.groupHeader and slot.kind!=GridTemplates.groupFooter=>fail System.invalid;
+        box=GridTemplates.bounds(slot);
+        !Layout.valid(box) or box.height<16 or box.width<48 or GridStyle.covered(skin,box) or GridStyle.tooltip(skin,box)=>0;
+        footer=slot.kind==GridTemplates.groupFooter;p=GridGroups.node(id);
+        step=12+GridState._min(16,GridLayout._sub(groups[p+GridGroups.level],1))*16;
+        step+36>box.width=>0;
+        when !footer {
+            icon={groups[p+GridGroups.phase]!=0=>Widgets.down;Widgets.right;};
+            do Widgets.icon(edit frame,Layout.Box(box.x+step,box.y,16,box.height),icon,w.accent)?;
+        }
+        n=GridBands.groupTitle(edit buf,s,groups,cells,id,footer)?;
+        body=GridPaint.inset(box,step+24,10);
+        space={total.size!=0 and body.width>=204=>GridState._min(200,body.width*4/10);0;};
+        ink={footer=>w.secondary;w.text;};
+        left=GridPaint.inset(body,0,space);
+        do GridStyle._label(edit tree,edit frame,s,skin,s[GridState.gridId],left,13,ink,GridStyle.bold,4,GridStyle.note,0,0,buf[0..n])?;
+        space==0=>0;
+        right=GridPaint.inset(body,body.width-space,0);
+        GridStyle._label(edit tree,edit frame,s,skin,s[GridState.gridId],right,13,w.accent,GridStyle.bold,6,GridStyle.note,0,0,total)?;
+    }
+}

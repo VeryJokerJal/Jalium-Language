@@ -1,0 +1,133 @@
+use Std.UI.SwipeAction as S;
+use Std.UI.SwipeItems as I;
+use Std.UI.SwipeSession as T;
+use Std.UI.Layout as L;
+use Std.UI.Window as E;
+use Std.UI.Input as K;
+use Std.UI.Drawing as D;
+use Std.System;
+buffer t[64]:u32;
+buffer rows[192]:u32;
+buffer lanes[16]:u32;
+buffer items[30]:u32;
+buffer frame[128];
+box() noalloc = L.Box(20,20,300,80);
+event(k,x,y) noalloc = E.Event(k,360,300,x,y,1000,0,0);
+step(k,x,y)? noalloc = {
+    do E._observe(k,x,y,0,0);
+    T.update(edit t,items,lanes,box(),event(k,x,y),false,true,false,true,S.gesture())?;
+}
+propose(k,x,y)? noalloc = {
+    do E._observe(k,x,y,0,0);
+    T.preview(edit t,items,lanes,box(),event(k,x,y),false,true,false,true,S.gesture())?;
+}
+has(events,mask) noalloc = (events&mask)==mask;
+cancel()? noalloc = T.decide(edit t,items,lanes,false,true)?;
+start()? noalloc = {
+    !T.bind(edit t,59)? or T.bind(edit t,59)?=>1;
+    do I.put(edit items,0,I.Action(12,S.left,9,59,I.primary|I.allowFull|I.confirm|I.deferred,I.remove),I.size(64,72))?;
+    do I.put(edit items,1,I.Action(11,S.left,6,59,0,I.stay),I.size(68,72))?;
+    do I.put(edit items,2,I.Action(13,S.right,8,55,I.primary|I.allowFull,I.custom),I.size(72,72))?;
+    do I.configure(edit lanes,items,S.left,S.full,204)?;
+    do I.configure(edit lanes,items,S.right,S.reveal,30)?;
+    do step(E.pointerDown,270,60)?;
+    !has(step(E.pointerMove,31,63)?,T.started|T.changing|T.reached|T.consume) or t[0]!=S.armed=>2;
+    !has(step(E.pointerMove,100,65)?,T.exited) or t[0]!=S.dragging=>3;
+    do step(E.tick,130,0)?;
+    !has(propose(E.pointerUp,100,65)?,T.completed|T.opening) or t[0]!=S.dragging=>4;
+    cancel()?!=T.cancelled or t[0]!=S.closed=>5;
+    !has(step(E.keyDown,K.left,K.alt)?,T.opening) or t[0]!=S.opening=>6;
+    !has(step(E.tick,300,0)?,T.opened) or t[0]!=S.opened=>7;
+    !has(propose(E.keyDown,K.escape,0)?,T.closing) or cancel()?!=T.cancelled or t[0]!=S.opened=>8;
+    !has(propose(E.action,11,0)?,T.invoking) or cancel()?!=T.cancelled or t[0]!=S.opened=>9;
+    !has(step(E.keyDown,K.enter,0)?,T.ask) or T.job(t)?.state!=T.confirming=>10;
+    T.answer(edit t,items,lanes,false,true)?!=T.cancelled or T.job(t)?.state!=T.idle=>11;
+    !has(step(E.action,11,0)?,T.invoked|T.invoking) or T.job(t)?.command!=6=>12;
+    0;
+}
+run()? noalloc = {
+    token=T.job(t)?.token;
+    step(E.action,12,0)?!=0 or step(E.pointerDown,36,50)?!=0 or T.finish(edit t,token+1,0,false)?!=0=>13;
+    T.finish(edit t,token,13,true)?!=T.failed or T.job(t)?.error!=13 or t[0]!=S.opened=>14;
+    !has(step(E.action,11,0)?,T.invoked) or T.job(t)?.error!=0=>15;
+    retry=T.job(t)?.token;
+    T.finish(edit t,retry,0,false)?!=T.succeeded or t[0]!=S.opened or T.finish(edit t,retry,0,false)?!=0=>16;
+    do step(E.pointerDown,48,50)?;
+    !has(step(E.pointerUp,49,50)?,T.closing|T.consume) or !has(step(E.tick,370,0)?,T.closed)=>17;
+    do step(E.pointerDown,298,54)?;
+    !has(step(E.pointerUp,38,58)?,T.ask|T.invoking|T.reached|T.completed) or T.job(t)?.parameter!=59=>18;
+    T.answer(edit t,items,lanes,true,false)?!=T.invoked or T.job(t)?.state!=T.busy=>19;
+    deletion=T.job(t)?.token;
+    T.finish(edit t,deletion,0,false)?!=T.succeeded or T.rowHeight(t,80)?!=80=>20;
+    do step(E.tick,230,0)?;
+    x=T.displacement(t,box(),false)?;
+    x==0 or x!=0-%T.displacement(t,box(),true)? or T.rowHeight(t,80)?!=80=>21;
+    do step(E.tick,140,0)?;
+    h=T.rowHeight(t,80)?;
+    h>=80 or h==0 or T.undo(edit t,3,false)?!=0 or T.undo(edit t,59,false)?!=T.changing or T.rowHeight(t,80)?!=h=>22;
+    step(E.tick,390,0)?!=T.restored or T.rowHeight(t,80)?!=80 or T.job(t)?.state!=T.idle=>23;
+    do S.open(edit t,lanes,S.left,true)?;
+    do step(E.action,12,0)?;
+    do T.answer(edit t,items,lanes,true,false)?;
+    token2=T.job(t)?.token;
+    do T.finish(edit t,token2,0,false)?;
+    step(E.tick,520,0)?!=T.removed or T.rowHeight(t,80)?!=0 or T.job(t)?.state!=T.absent=>24;
+    do T.undo(edit t,59,false)?;
+    step(E.tick,600,0)?!=T.restored or T.rowHeight(t,80)?!=80=>25;
+    do S.open(edit t,lanes,S.right,true)?;
+    do step(E.action,13,0)?;
+    key=T.job(t)?.token;
+    T.finish(edit t,key,0,true)?!=T.succeeded or T.job(t)?.state!=T.waiting=>26;
+    !has(T.resolve(edit t,key,I.collapse,true)?,T.closed) or t[0]!=S.closed=>27;
+    0;
+}
+gestures()? noalloc = {
+    do step(E.pointerDown,90,60)?;
+    step(E.pointerUp,91,62)?!=T.tap=>28;
+    do step(E.pointerDown,91,62)?;
+    step(E.pointerUp,92,63)?!=T.doubleTap=>29;
+    do step(E.pointerDown,100,60)?;
+    !has(step(E.tick,550,0)?,T.longPress|T.consume) or t[0]!=S.closed or step(E.pointerUp,101,60)?!=0=>30;
+    do step(E.pointerDown,90,60)?;
+    step(E.pointerMove,92,34)?!=T.yielded or t[0]!=S.closed=>31;
+    do step(E.pointerDown,90,60)?;
+    do step(E.pointerMove,124,64)?;
+    !has(step(E.suspended,0,0)?,T.cancelled|T.completed)=>32;
+    do step(E.tick,350,0)?;
+    do step(E.pointerMove,125,50)?;
+    !has(step(E.scroll,114,3)?,T.started|T.consume) or t[1]!=S.left=>33;
+    do D.beginFrame(edit frame,0,0)?;
+    do T.swipeClock(edit frame,t)?;
+    frame[0:le32]!=48=>34;
+    do step(E.tick,44,0)?;
+    !has(step(E.tick,65,0)?,T.completed|T.opening)=>35;
+    do step(E.tick,320,0)?;
+    t[0]!=S.opened or !has(step(E.scroll,0,18)?,T.closing)=>36;
+    do step(E.tick,320,0)?;
+    do S.open(edit t,lanes,S.left,true)?;
+    do step(E.action,11,0)?;
+    token=T.job(t)?.token;
+    !T.bind(edit t,79)? or T.finish(edit t,token,0,false)?!=0 or t[0]!=S.closed or T.job(t)?.key!=79=>37;
+    do T.update(edit t,items,lanes,box(),event(11,90,60),false,false,false,true,S.gesture())?;
+    t[0]!=S.disabled=>38;
+    do T.update(edit t,items,lanes,box(),event(11,90,60),false,true,true,true,S.gesture())?;
+    t[0]!=S.closed=>39;
+    0;
+}
+group()? noalloc = {
+    each i<3 {
+        do T.bind(edit rows[i*64..i*64+64],i+1)?;
+        do S.open(edit rows[i*64..i*64+64],lanes,S.left,true)?;
+    }
+    !T.group(edit rows,2,true,true)? or rows[0]!=S.opened=>40;
+    !T.group(edit rows,1,false,true)? or rows[0]!=S.closed or rows[64]!=S.opened or rows[128]!=S.closed=>41;
+    do T.update(edit rows[64..128],items,lanes,box(),event(E.action,11,0),false,true,false,false,S.gesture())?;
+    T.group(edit rows,0,false,true)? or rows[64]!=S.executing=>42;
+    0;
+}
+main noalloc = {
+    a=start()?;a!=0=>a;
+    b=run()?;b!=0=>b;
+    c=gestures()?;c!=0=>c;
+    group()?;
+}

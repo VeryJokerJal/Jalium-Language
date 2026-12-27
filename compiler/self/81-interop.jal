@@ -31,6 +31,19 @@ cCode(pass, start, arm:bool) = {
     do chainReset();
     slots = { isWindows() => 40; 8; };
     do seek(start + slots);
+    when tcpUsed() != 0 {
+        mem[8388:le32] -> position();
+        // Call the host's four-argument service. ARM64 may tail-call
+        // directly. Realign the private x64 stack before calling C.
+        when arm { do word32(0xf85e0270); do word32(0xd61f0200); }
+        when !arm {
+            do tcpBytes("\x55\x48\x89\xe5\x48\x83\xe4\xf0");
+            when isWindows() {
+                do tcpBytes("\x48\x83\xec\x20\x41\x89\xc9\x41\x89\xd0\x89\xf2\x89\xf9");
+            }
+            do tcpBytes("\x41\xff\x57\xe0\x48\x89\xec\x5d\xc3");
+        }
+    }
     frames [at = codeOrigin() + 10] = {
         at >= here() => 0;
         opcode(at) == 70 and at + 5 < here() and opcode(at + 5) == 200 => {
@@ -45,13 +58,22 @@ cCode(pass, start, arm:bool) = {
     do ioHelper(114, arm); do ioHelper(119, arm); do ioHelper(113, arm);
     position();
 }
-cBuild(goal) = {
+cBuild(goal,scene:bool) = {
     mem[Layout.cAbi] -> 1;
     mem[196:le32] -> goal;
     !isLinux() and !isWindows() and !isDarwin() => failCMode();
     do seek(28);
     do frontEnd(goal);
-    tcpUsed() != 0 => { do location(); print "system and TCP services require a standalone executable"; stop 65; }
+    when tcpUsed() != 0 {
+        // Only the window owner installs the private service callback.
+        // A scene cannot reach arbitrary file, network or process imports.
+        when scene {
+            each i in codeOrigin()/5+2..here()/5 {
+                opcode(i*5)==110 and operand(i*5)<32 => failCMode();
+            }
+        }
+    }
+    !scene and tcpUsed() != 0 => { do location(); print "system and TCP services require a standalone executable"; stop 65; }
     // Every exported function is a root. Keep all frames, including
     // helpers with no callers in main. Do not run executable-only pruning.
     when isRelease() {

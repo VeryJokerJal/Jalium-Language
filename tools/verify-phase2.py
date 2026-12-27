@@ -16,9 +16,9 @@ out.mkdir()
 root=out/"kit"
 root.mkdir()
 for folder in ["bootstrap","compiler","runtime","web","docs","stdlib","ui","tests","tools","examples",
-               "benchmarks","gallery/works","bin/ui"]:
+               "benchmarks","gallery","bin/ui"]:
     shutil.copytree(src/folder,root/folder,ignore=shutil.ignore_patterns(".*","__pycache__","xcuserdata"))
-for name in ["jal","jal.ps1","README.md"]:
+for name in ["jal","jal.ps1","README.md","gallery.jalproj"]:
     shutil.copy2(src/name,root/name)
 py=[sys.executable,"-IB"]
 

@@ -1,0 +1,42 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridFormat as F;
+use Std.UI.GridColumns as X;
+use Std.UI.GridClipboard as C;
+use Std.UI.GridSelection as A;
+buffer grid[1600]:u32;
+buffer cells[1440];
+buffer shown[1440];
+buffer buf[4096];
+buffer order[8]:u32;
+is(src:[u8],code,target:[u8])? noalloc = {
+    n=F.render(edit buf,src,code)?;
+    buf[0..n]==target;
+}
+main noalloc = {
+    do G.init(edit grid,DataGrid.Table(8,5,32,8),2)?;
+    do DataGrid.load(edit cells,32,5,"名称\t价格\t比率\t日期\t完成\n茶\t1089.555\t80.5\t2024-02-29\t1\n果汁\t-1.5E2\t0.02\t2026-12-24\t0")?;
+    !is(".239",F.fixed+2,"0.24")? or !is("-0.005",F.fixed+2,"-0.01")?=>1;
+    !is("-1.024e5",F.yuan+2,"¥-102,400.00")? or !is("00.01007",F.grouped+4,"0.0101")?=>2;
+    !is("1.23450E+7",F.grouped+3,"12,345,000.000")? or !is("0",F.percent+1,"0.0%")?=>3;
+    !is("98765432109876543210.123456",F.grouped+6,"98,765,432,109,876,543,210.123456")?=>4;
+    !is("2024-02-29",F.chineseDate,"2024年2月29日")? or !is("2026-12-24",F.yearMonth,"2026-12")?=>5;
+    !is("2024-02-29",F.shortDate,"02-29")? or !is("true",F.yesNo,"是")? or !is("否",F.yesNo,"否")?=>6;
+    bad=F.render(edit buf,"2026-02-29",F.chineseDate) catch err=>err;
+    bad!=System.invalid=>7;
+    do X.templates(edit grid,1,X.Templates(0,0,F.yuan+2,0))?;
+    do X.templates(edit grid,2,X.Templates(0,0,F.percent+1,0))?;
+    do X.templates(edit grid,3,X.Templates(0,0,F.chineseDate,0))?;
+    do X.templates(edit grid,4,X.Templates(0,0,F.yesNo,0))?;
+    do F.project(edit shown,grid,cells,0,1)?;
+    do F.project(edit shown,grid,cells,1,1)?;
+    do F.converted(edit shown,grid,0,0,"花茶")?;
+    flags=C.Options(A.allData,44,C.headers);
+    n=C.encode(edit buf,grid,shown,order[0..0],cells[0..0],flags)?;
+    buf[0..n]!="名称,价格,比率,日期,完成\r\n花茶,\"¥1,089.56\",80.5%,2024年2月29日,是\r\n果汁,¥-150.00,0.0%,2026年12月24日,否"=>8;
+    raw=C.encode(edit buf,grid,cells,order[0..0],shown[0..0],flags)?;
+    buf[0..raw]!="名称,价格,比率,日期,完成\r\n茶,1089.555,80.5,2024-02-29,1\r\n果汁,-1.5E2,0.02,2026-12-24,0"=>9;
+    0;
+}

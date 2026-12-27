@@ -1,0 +1,136 @@
+module UI.Fields {
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.TextBox;
+    use UI.Accessibility;
+    use UI.Window;
+    use UI.Input;
+    use UI.Editing;
+    use UI.Typography;
+    use Text;
+    use Memory;
+    use System;
+
+    // Draft text stays with the caller. The last committed number is not
+    // lost when an IME sends a partial value, an empty string or overflow.
+    idle = 0;
+    accepted = 1;
+    rejected = 2;
+    reverted = 3;
+    record Number(value,status);
+    record Range(min,max,step);
+    _range(r:Range) noalloc = r.min<=r.max and r.step!=0;
+    number(text:[u8],previous,r:Range)? noalloc = {
+        !_range(r) or previous<r.min or previous>r.max => fail System.invalid;
+        text.size==0 => Number(previous,rejected);
+        parsed:=0;
+        each ch in text {
+            digit=ch-%48;
+            digit>9 or parsed>(0xffffffff-digit)/10 => Number(previous,rejected);
+            parsed -> parsed*10+digit;
+        }
+        parsed<r.min or parsed>r.max => Number(previous,rejected);
+        Number(parsed,accepted);
+    }
+    spin(tree:[u32],base,r:Range,value,draft:[u8],e:Window.Event,focused)? noalloc = {
+        base==0 or base>65532 or !_range(r) or value<r.min or value>r.max => fail System.invalid;
+        same=Number(value,idle);
+        !Controls.enabled(tree,base)? => same;
+        key=e.kind==Window.keyDown and e.y==0 and focused>base and focused<=base+3 and Controls.accepts(tree,focused)?;
+        key and e.x==Input.escape => Number(value,reverted);
+        when focused==base+1 and Controls.accepts(tree,focused)? {
+            e.kind==Window.keyDown and e.y==Input.control and e.x==Input.home=>Number(r.min,accepted);
+            e.kind==Window.keyDown and e.y==Input.control and e.x==Input.endKey=>Number(r.max,accepted);
+            when e.kind==Window.scroll and e.y!=0 {
+                current=number(draft,value,r)?;
+                current.status==rejected=>current;
+                v=Editing.step(current.value,r.min,r.max,r.step,e.y<=0x7fffffff)?;
+                v==value=>same;
+                true=>Number(v,accepted);
+            }
+        }
+        key and e.x==Input.enter and focused==base+1 or e.kind==Window.focusOut and e.x==base+1 => number(draft,value,r)?;
+        button=e.kind==Window.action and (e.x==base+2 or e.x==base+3) and Controls.accepts(tree,e.x)?;
+        !button and (!key or e.x!=Input.upKey and e.x!=Input.downKey and e.x!=Input.pageUp and e.x!=Input.pageDown) => same;
+        decrease={button=>e.x==base+2;e.x==Input.downKey or e.x==Input.pageDown;};
+        step={key and (e.x==Input.pageUp or e.x==Input.pageDown)=>10;1;};
+        draftNumber=number(draft,value,r)?;
+        v:=draftNumber.value;
+        each i<step {nextValue=Editing.step(v,r.min,r.max,r.step,decrease)?;v -> nextValue;}
+        Number(v,accepted);
+    }
+    numberBox(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,r:Range,value,title:[u8],draft:[u8])? noalloc = {
+        b.width<116 or b.height<32 => fail System.invalid;
+        parsed=number(draft,value,r)?;
+        do Controls.reserve(tree,base,parent,4)?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,flags&251,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0 => 0;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,"")?;
+        w={b.width>=150=>36;30;};
+        field=Layout.Box(b.x,b.y,b.width-2*w-12,b.height);
+        colors=Widgets.fieldColors(s);
+        state=(flags&Accessibility.focus)|Accessibility.numeric;
+        mode={parsed.status==rejected=>TextBox.invalid;0;};
+        do TextBox.templatedTextBox(edit tree,edit frame,base+1,base,state,
+            field,TextBox.current(),colors,mode,title,draft,"")?;
+        when parsed.status==rejected {do Widgets.validationMark(tree,edit frame,base+1,colors.errorBorder)?;}
+        lo={parsed.value==r.min=>Accessibility.disabled;0;};
+        hi={parsed.value==r.max=>Accessibility.disabled;0;};
+        do Widgets.iconButton(edit tree,edit frame,base+2,base,lo,Layout.Box(b.x+b.width-2*w-6,b.y,w,b.height),s,Widgets.minus,"减小数值")?;
+        do Widgets.iconButton(edit tree,edit frame,base+3,base,hi,Layout.Box(b.x+b.width-w,b.y,w,b.height),s,Widgets.plus,"增大数值")?;
+        parsed.status;
+    }
+    // The scene emits one bullet per grapheme. The platform reports an edit
+    // of that masked string. Only the inserted run replaces actual text.
+    _bullet(text:[u8],at) noalloc = at+3<=text.size and text[at]==226 and text[at+1]==128 and text[at+2]==162;
+    passwordEditAt(edit store:[u8],size,commit:[u8],tailHint)? noalloc = {
+        size>store.size or !Text.validateUtf8(commit) => fail System.invalid;
+        total=Text.length(store[0..size])?;
+        after={tailHint==0=>0;tailHint-1;};
+        after>total or after>commit.size/3 => fail System.invalid;
+        each i<after {!_bullet(commit,commit.size-3*(i+1))=>fail System.invalid;}
+        a [n=0] = {n==total-after or n+after>=commit.size/3 or !_bullet(commit,3*n)=>n;next n+1;};
+        b [n=0] = {
+            tailHint!=0 => after;
+            n==total-a or commit.size<(a+n+1)*3 or !_bullet(commit,commit.size-3*(n+1)) => n;
+            next n+1;
+        };
+        first=a*3;end=commit.size-b*3;
+        each i in first..end {commit[i]==0 or commit[i]==10 or commit[i]==13 => fail System.invalid;}
+        newSize=Typography.replace(edit store,size,Typography.Selection(a,total-b),commit[first..end])?;
+        when newSize<size {do Memory.fill(edit store[newSize..size],0)?;}
+        newSize;
+    }
+    // Without a host cursor, consecutive bullets represent a prefix.
+    passwordEdit(edit store:[u8],size,commit:[u8])? noalloc = passwordEditAt(edit store,size,commit,0)?;
+    passwordBox(edit tree:[u32],edit frame:[u8],edit scratch:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,title:[u8],secret:[u8])? noalloc = {
+        n=Editing.mask(edit scratch,secret)?;
+        n>4096 => fail System.exhausted;
+        Widgets.textBox(edit tree,edit frame,id,parent,flags|Accessibility.password,b,s,title,scratch[0..n])?;
+    }
+    templatedPasswordBox(edit tree:[u32],edit frame:[u8],edit scratch:[u8],id,parent,flags,b:Layout.Box,t:TextBox.Template,c:TextBox.Colors,options,title:[u8],secret:[u8],hint:[u8])? noalloc = {
+        n=Editing.mask(edit scratch,secret)?;
+        n>4096=>fail System.exhausted;
+        TextBox.templatedTextBox(edit tree,edit frame,id,parent,flags|Accessibility.password,b,t,c,options,title,scratch[0..n],hint)?;
+    }
+    // Accept just committed UTF-8. The previous value and length remain
+    // intact when the host or application exceeds the supplied capacity.
+    replace(edit dst:[u8],text:[u8])? noalloc = {
+        text.size>dst.size => fail System.exhausted;
+        !Text.validateUtf8(text) => fail System.invalid;
+        each c in text {c==0=>fail System.invalid;}
+        Memory.copy(edit dst,text)?;
+    }
+
+    // A hint occupies only the field's content inset. The caller decides
+    // whether to show it, so an active composition is never obscured.
+    hint(edit tree:[u32],edit frame:[u8],id,parent,field,s:Widgets.Style,text:[u8])? noalloc = {
+        b=Controls.bounds(tree,field)?;
+        b.width<32 or !Controls.enabled(tree,field)? => 0;
+        t=TextBox.current();
+        inset={tree.size>=Controls.layoutWords=>Controls.contentBox(tree,field)?;TextBox.content(b,t)?;};
+        Widgets.label(edit tree,edit frame,id,parent,Accessibility.label,0,inset,t.size,Widgets.fieldColors(s).placeholder,text)?;
+    }
+}

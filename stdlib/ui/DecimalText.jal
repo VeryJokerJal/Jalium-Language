@@ -1,0 +1,388 @@
+module UI.DecimalText {
+    use UI.DecimalMath;
+    use UI.NumberBox;
+    use Text;
+    use Memory;
+    use System;
+
+    expressions=1;
+    nonnegative=2;
+    integer=4;
+    strictPlaces=8;
+    allowUnderflow=16;
+    incomplete=2120;
+    malformed=2121;
+    illegal=2122;
+    grouping=2123;
+    negativeDenied=2124;
+    fractionDenied=2125;
+    excessPlaces=2126;
+    tooLong=2127;
+    tooDeep=2128;
+    specialValue=2129;
+    badFormat=2130;
+    // point and separator are ASCII punctuation. Secondary group size 2
+    // accepts 12,34,567 in addition to the primary group of three.
+    record Spec(precision,places,rounding,point,separator,secondary,flags);
+    spec(precision,places,flags) noalloc = Spec(precision,places,NumberBox.nearest,46,44,3,flags);
+    valid(o:Spec) noalloc = o.precision<=30 and o.places<=o.precision and o.rounding<=NumberBox.truncate
+        and (o.point==44 or o.point==46) and o.separator!=o.point and o.secondary>=2 and o.secondary<=3
+        and (o.separator==44 or o.separator==46 or o.separator==32 or o.separator==39 or o.separator==95 or o.separator==0)
+        and ((o.flags&integer)==0 or o.places==0) and o.flags<=31;
+    _space(c) noalloc = c==32 or c==9 or c==10 or c==13;
+    _digit(c) noalloc = c>=48 and c<=57;
+    _min(a,b) noalloc = {a<b=>a;b;}
+    _max(a,b) noalloc = {a>b=>a;b;}
+    _trimStart(src:[u8]) noalloc [p=0] = {p==src.size or !_space(src[p])=>p;next p+1;}
+    _trimEnd(src:[u8]) noalloc [p=src.size] = {p==0 or !_space(src[p-1])=>p;next p-1;}
+    _matchLeft(src:[u8],value:[u8]) noalloc = {
+        value.size==0=>0;
+        p=_trimStart(value);q=_trimEnd(value);
+        p>=q or q-p>src.size or src[0..q-p]!=value[p..q]=>0;
+        q-p;
+    }
+    _matchRight(src:[u8],value:[u8]) noalloc = {
+        value.size==0=>0;
+        p=_trimStart(value);q=_trimEnd(value);
+        p>=q or q-p>src.size or src[src.size-(q-p)..src.size]!=value[p..q]=>0;
+        q-p;
+    }
+    // A clipboard may contain a displayed value, an ordinary number or
+    // a full expression. Strip only exact decorations at the two ends.
+    _normalize(edit code:[u8],src:[u8],prefix:[u8],suffix:[u8],unit:[u8])? noalloc = {
+        code.size<256=>fail System.exhausted;
+        src.size>4096=>fail tooLong;
+        !Text.validateUtf8(src)=>fail illegal;
+        start=_trimStart(src);end=_trimEnd(src);
+        start>=end=>0;
+        sign=src[start]==43 or src[start]==45;
+        offset={sign=>1;0;};
+        first=_matchLeft(src[start..end],prefix);
+        after={first==0 and sign=>_matchLeft(src[start+offset..end],prefix);0;};
+        head={after!=0=>start+offset+after;start+first;};
+        stop=end-_matchRight(src[head..end],unit);
+        r=head+_trimEnd(src[head..stop]);
+        tail=r-_matchRight(src[head..r],suffix);
+        finish=head+_trimEnd(src[head..tail]);
+        begin=head+_trimStart(src[head..finish]);
+        n:=0;skip:=begin;
+        when after!=0 {code[0]->src[start];n->1;}
+        each i in begin..finish {
+            when i>=skip {
+                n>=256=>fail tooLong;
+                a=src[i];b={i+1<finish=>src[i+1];0;};c={i+2<finish=>src[i+2];0;};
+                wide=a==239 and (b==188 and c>=129 and c<=191 or b==189 and c>=128 and c<=158);
+                thin=a==226 and b==128 and (c==175 or c==137) or a==227 and b==128 and c==128;
+                minus=a==226 and b==136 and c==146;
+                ch={wide and b==189=>c-32;wide=>c-96;thin or a==194 and b==160=>32;minus=>45;a==195 and b==151=>42;a==195 and b==183=>47;a;};
+                ch==0 or ch>127=>fail illegal;
+                advance={wide or thin or minus=>3;a>=128=>2;1;};
+                skip->i+advance;code[n]->ch;n->n+1;
+            }
+        }
+        n;
+    }
+    _exp(edit stack:[i128],src:[u8],at)? noalloc = {
+        at>=src.size or src[at]!=69 and src[at]!=101=>{stack[127]->i128.cast(at);0;}
+        start=at+1;
+        neg=start<src.size and src[start]==45;
+        pos={neg or start<src.size and src[start]==43=>start+1;start;};
+        pos==src.size=>fail incomplete;
+        !_digit(src[pos])=>fail malformed;
+        e:=0;
+        end [i=pos] = {
+            i==src.size or !_digit(src[i])=>i;
+            e>1024=>fail DecimalMath.invalidExponent;
+            e->e*10+src[i]-48;
+            next i+1;
+        };
+        e>1024=>fail DecimalMath.invalidExponent;
+        stack[127]->i128.cast(end);
+        neg=>2048+e;
+        e;
+    }
+    _quantize(n:i128,exponent,fraction,dropped,negative:bool,o:Spec)? noalloc = {
+        n==0=>i128(0);
+        up={exponent>=2048=>0;exponent;};
+        down={exponent>=2048=>exponent-2048;0;};
+        multiply=o.precision+up+dropped;divide=fraction+down;
+        result:=n;
+        when multiply>divide {
+            multiply-divide>34=>fail DecimalMath.overflow;
+            each i<multiply-divide {
+                result>DecimalMath.limit()/10=>fail DecimalMath.overflow;
+                result->result*10;
+            }
+        }
+        when divide>multiply {
+            places=divide-multiply;
+            unit=DecimalMath.unit(_min(34,places))?;
+            // For very long tails, only the first discarded digit and the
+            // direction of rounding matter. Coefficients retain 35 digits.
+            when places<=34 {
+                rem=n%unit;result->n/unit;
+                when DecimalMath.increment(rem,unit,negative,o.rounding) {result->result+1;}
+            }
+            when places>34 {
+                result->0;
+                when o.rounding==NumberBox.nearest and places==35 and n>=unit*5
+                    or o.rounding==NumberBox.ceiling and !negative or o.rounding==NumberBox.floor and negative {result->1;}
+            }
+            result==0 and (o.flags&allowUnderflow)==0=>fail DecimalMath.underflow;
+        }
+        DecimalMath.check(result)?;
+    }
+    _literal(edit stack:[i128],src:[u8],at,neg:bool,o:Spec)? noalloc = {
+        n:=i128(0);digits:=0;places:=0;section:=0;dropped:=0;
+        point:=false;groups:=false;
+        pos [i=at] = {
+            i==src.size=>i;
+            c=src[i];
+            gap=c==o.separator and (c!=32 or i+1<src.size and _digit(src[i+1]));
+            !gap and c!=o.point and !_digit(c)=>i;
+            when c==o.point {
+                (o.flags&integer)!=0=>fail fractionDenied;
+                point=>fail malformed;
+                groups and section!=3=>fail grouping;
+                point->true;
+            }
+            when gap {
+                point or section==0 or !groups and section>o.secondary or groups and section!=o.secondary=>fail grouping;
+                groups->true;section->0;
+            }
+            when _digit(c) {
+                digits->digits+1;
+                when point {places->places+1;}
+                when !point {section->section+1;}
+                when n>DecimalMath.limit() {dropped->dropped+1;}
+                when n<=DecimalMath.limit() {n->n*10+i128.cast(c-48);}
+            }
+            next i+1;
+        };
+        digits==0 and pos==src.size=>fail incomplete;
+        digits==0=>fail malformed;
+        groups and section!=3 and pos==src.size and section<3=>fail incomplete;
+        groups and section!=3=>fail grouping;
+        (o.flags&strictPlaces)!=0 and places>o.places=>fail excessPlaces;
+        exp=_exp(edit stack,src,pos)?;
+        _quantize(n,exp,places,dropped,neg,o)?;
+    }
+    _reduce(edit stack:[i128],n,op,d:i128,mode)? noalloc = {
+        n==0=>fail malformed;
+        op==126=>{stack[n-1]->i128(0)-stack[n-1];n;}
+        op==125=>n;
+        n<2=>fail malformed;
+        result=DecimalMath.calculate(stack[n-2],stack[n-1],op,d,mode)?;
+        stack[n-2]->result;
+        n-1;
+    }
+    _unaryNegative(stack:[i128],ops) noalloc [j=ops,negative=false] = {
+        j==0 or stack[63+j]!=126 and stack[63+j]!=125=>negative;
+        next j-1,negative!=(stack[63+j]==126);
+    }
+    evaluate(edit stack:[i128],src:[u8],o:Spec)? noalloc = {
+        !valid(o)=>fail DecimalMath.invalidPrecision;
+        stack.size<128=>fail System.exhausted;
+        src.size>256=>fail tooLong;
+        src=="NaN" or src=="Infinity" or src=="-Infinity" or src=="+Infinity"=>fail specialValue;
+        expr=(o.flags&expressions)!=0;scale=DecimalMath.unit(o.precision)?;
+        n:=0;ops:=0;depth:=0;operand:=true;skip:=0;
+        each i<src.size+1 {
+            when i>=skip {
+                c={i==src.size=>0;src[i];};
+                i<src.size and c==0=>fail illegal;
+                number=_digit(c) or c==o.point;
+                when number {
+                    !operand or n>=63=>fail malformed;
+                    neg=_unaryNegative(stack,ops);
+                    token=_literal(edit stack,src,i,neg,o)?;
+                    stack[n]->token;skip->u32.cast(stack[127]);n->n+1;operand->false;
+                }
+                when !number and !_space(c) {
+                    unary=operand and (c==43 or c==45);
+                    !expr and c!=0 and (!unary or ops!=0)=>fail illegal;
+                    when c==40 or unary {
+                        !operand or ops>=63=>fail malformed;
+                        c==45 and (o.flags&nonnegative)!=0=>fail negativeDenied;
+                        op={c==40=>40;c==45=>126;125;};
+                        when c==40 {depth->depth+1;depth>16=>fail tooDeep;}
+                        stack[64+ops]->i128.cast(op);ops->ops+1;
+                    }
+                    when c!=40 and !unary {
+                        c!=0 and c!=41 and (NumberBox._priority(c)==0 or c>94)=>fail illegal;
+                        c==0 and (operand or depth!=0)=>fail incomplete;
+                        operand=>fail malformed;
+                        remain [j=ops] = {
+                            j==0=>0;
+                            top=u32.cast(stack[63+j]);
+                            top==40 or NumberBox._priority(top)<NumberBox._priority(c) or top==94 and c==94=>j;
+                            size=_reduce(edit stack,n,top,scale,o.rounding)?;
+                            n->size;
+                            next j-1;
+                        };
+                        ops->remain;
+                        c==0 and (ops!=0 or n!=1)=>fail malformed;
+                        when c==41 {
+                            ops==0 or depth==0=>fail malformed;
+                            ops->ops-1;depth->depth-1;
+                        }
+                        when c!=0 and c!=41 {
+                            ops>=63=>fail tooDeep;
+                            stack[64+ops]->i128.cast(c);ops->ops+1;operand->true;
+                        }
+                    }
+                }
+            }
+        }
+        v=stack[0];
+        v<0 and (o.flags&nonnegative)!=0=>fail negativeDenied;
+        (o.flags&integer)!=0 and v%scale!=0=>fail fractionDenied;
+        v;
+    }
+    parse(edit stack:[i128],edit code:[u8],src:[u8],o:Spec,prefix:[u8],suffix:[u8],unit:[u8])? noalloc = {
+        n=_normalize(edit code,src,prefix,suffix,unit)?;
+        evaluate(edit stack,code[0..n],o)?;
+    }
+    // F2, N0, C, P and E6 have their conventional fixed, grouped,
+    // currency, percent (50 = 50%) and scientific presentation. In a
+    // custom pattern, 0 forces a digit and # marks an optional place.
+    record Pattern(first,last,zeros,minimum,maximum,group:bool,kind);
+    pattern(src:[u8],o:Spec)? noalloc = {
+        !valid(o) or src.size>128 or !Text.validateUtf8(src)=>fail badFormat;
+        src.size==0=>Pattern(0,0,1,o.places,o.places,false,70);
+        k=src[0]&223;
+        when k==70 or k==78 or k==67 or k==80 or k==69 or k==71 {
+            src.size>3=>fail badFormat;
+            count:=0;
+            each i in 1..src.size {
+                !_digit(src[i])=>fail badFormat;
+                count->count*10+src[i]-48;
+            }
+            places={src.size>1=>count;k==71=>o.precision;o.places;};
+            places>30=>fail badFormat;
+            least={k==71=>0;places;};
+            true=>Pattern(0,src.size,1,least,places,k==78 or k==67,k);
+        }
+        f:=src.size;last:=0;zeros:=0;minimum:=0;maximum:=0;whole:=0;
+        fraction:=false;group:=false;ended:=false;
+        each i,c in src {
+            token=c==48 or c==35 or c==44 or c==46;
+            when token {
+                ended=>fail badFormat;
+                when f==src.size {f->i;}
+                last->i+1;
+                when c==44 {
+                    fraction or whole==0 or i+1==src.size or src[i+1]!=35 and src[i+1]!=48=>fail badFormat;
+                    group->true;
+                }
+                when c==46 {
+                    fraction or whole==0=>fail badFormat;
+                    fraction->true;
+                }
+                when c==48 or c==35 {
+                    when fraction {
+                        maximum->maximum+1;
+                        when c==48 {
+                            maximum!=minimum+1=>fail badFormat;
+                            minimum->minimum+1;
+                        }
+                    }
+                    when !fraction {
+                        whole->whole+1;
+                        when c==48 {zeros->zeros+1;}
+                    }
+                }
+            }
+            when !token and last!=0 {ended->true;}
+        }
+        whole==0 or maximum>30 or zeros>34 or fraction and maximum==0=>fail badFormat;
+        Pattern(f,last,_max(1,zeros),minimum,maximum,group,0);
+    }
+    _plain(edit dst:[u8],value:i128,precision,o:Spec,p:Pattern)? noalloc = {
+        !DecimalMath.valid(value)=>fail DecimalMath.overflow;
+        d=DecimalMath.unit(precision)?;
+        step=DecimalMath.unit(precision-_min(precision,p.maximum))?;
+        number=DecimalMath.round(value,step,o.rounding)?;
+        v=DecimalMath._abs(number);
+        whole=v/d;tail=v%d;
+        width=_max(p.zeros,DecimalMath.digits(whole));
+        grouped=p.group and o.separator!=0;
+        gaps={grouped and width>3=>(width-4)/o.secondary+1;0;};
+        sign={number<0=>1;0;};
+        end=sign+width+gaps;
+        ms=end+1+p.maximum;
+        need={p.maximum==0=>end;ms;};
+        need>dst.size=>fail System.exhausted;
+        when number<0 {dst[0]->45;}
+        x:=whole;at:=end;
+        each i<width {
+            when grouped and i>=3 and (i-3)%o.secondary==0 {at->at-1;dst[at]->o.separator;}
+            at->at-1;dst[at]->48+u32.cast(x%10);x->x/10;
+        }
+        p.maximum==0 or tail==0 and p.minimum==0=>end;
+        dst[end]->o.point;y:=tail;
+        stop:=p.minimum;
+        each j<p.maximum {
+            y->y*10;
+            digit=u32.cast(y/d);dst[end+j+1]->48+digit;
+            when digit!=0 and j>=p.minimum {stop->j+1;}
+            y->y%d;
+        }
+        stop==0=>end;
+        end+1+stop;
+    }
+    _sci(edit dst:[u8],v:i128,o:Spec,p:Pattern)? noalloc = {
+        !DecimalMath.valid(v)=>fail DecimalMath.overflow;
+        digits=DecimalMath.digits(v);
+        m:=v;
+        startIndex={v==0=>o.precision;digits-1;};index:=startIndex;
+        when digits>p.maximum+1 {
+            divisor=DecimalMath.unit(digits-p.maximum-1)?;
+            rounded=DecimalMath.ratio(v,i128(1),divisor,o.rounding)?;
+            m->rounded;
+            when DecimalMath.digits(rounded)>p.maximum+1 {m->rounded/10;index->index+1;}
+        }
+        when digits<p.maximum+1 {
+            factor=DecimalMath.unit(p.maximum+1-digits)?;
+            m->m*factor;
+        }
+        n=_plain(edit dst,m,p.maximum,o,p)?;
+        n+4>dst.size=>fail System.exhausted;
+        sign={index<o.precision=>45;43;};
+        exponent={index<o.precision=>o.precision-index;index-o.precision;};
+        dst[n]->69;dst[n+1]->sign;dst[n+2]->48+exponent/10;dst[n+3]->48+exponent%10;
+        n+4;
+    }
+    _copy(edit dst:[u8],at,src:[u8])? noalloc = {
+        at>dst.size or src.size>dst.size-at=>fail System.exhausted;
+        each i,c in src {dst[at+i]->c;}
+        at+src.size;
+    }
+    editable(edit dst:[u8],v:i128,o:Spec)? noalloc = {
+        !valid(o)=>fail DecimalMath.invalidPrecision;
+        _plain(edit dst,v,o.precision,o,Pattern(0,0,1,0,o.precision,false,71))?;
+    }
+    format(edit dst:[u8],v:i128,o:Spec,fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8])? noalloc = {
+        !Text.validateUtf8(prefix) or !Text.validateUtf8(suffix) or !Text.validateUtf8(unit)=>fail badFormat;
+        p=pattern(fmt,o)?;
+        lead={p.kind==67 and prefix.size==0=>_copy(edit dst,0,"¥")?;_copy(edit dst,0,prefix)?;};
+        beg=_copy(edit dst,lead,fmt[0..p.first])?;
+        n={p.kind==69=>_sci(edit dst[beg..dst.size],v,o,p)?;_plain(edit dst[beg..dst.size],v,o.precision,o,p)?;};
+        end=_copy(edit dst,beg+n,fmt[p.last..fmt.size])?;
+        tail={p.kind==80 and unit.size==0 and suffix.size==0=>_copy(edit dst,end,"%")?;_copy(edit dst,end,suffix)?;};
+        _copy(edit dst,tail,unit)?;
+    }
+    parseFormatted(edit stack:[i128],edit code:[u8],src:[u8],o:Spec,fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8])? noalloc = {
+        p=pattern(fmt,o)?;
+        p.kind==67 and prefix.size==0=>parse(edit stack,edit code,src,o,"¥",suffix,unit)?;
+        p.kind==80 and suffix.size==0 and unit.size==0=>parse(edit stack,edit code,src,o,prefix,"%","")?;
+        p.kind!=0=>parse(edit stack,edit code,src,o,prefix,suffix,unit)?;
+        a=_trimStart(src);b=_trimEnd(src);
+        a>=b=>fail incomplete;
+        begin=a+_matchLeft(src[a..b],prefix);
+        stop=b-_matchRight(src[begin..b],unit);
+        end=begin+_trimEnd(src[begin..stop]);
+        finish=end-_matchRight(src[begin..end],suffix);
+        parse(edit stack,edit code,src[begin..finish],o,fmt[0..p.first],fmt[p.last..fmt.size],"")?;
+    }
+}

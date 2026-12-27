@@ -1,0 +1,46 @@
+// The folder codec is independent of native selection and block boundaries.
+use Std.UI.Documents as Docs;
+use Std.UI.GridTransfer as X;
+use Std.UI.Window as W;
+use Std.Memory as M;
+buffer data[128];
+main noalloc = {
+    Docs.foldersSupported() or Docs.zipSupported() or W.closeGuardSupported()=>1;
+    do W.guardClose();
+    do W.forwardShortcuts();
+    do W.finishClose();
+    input=W.Event(W.opened,600,400,0xc0090001,0,1000,0,1);
+    output=W.Event(W.documentResult,600,400,0x80090001,0,1000,0,1);
+    !X.reading(input) or !X.last(input) or X.format(input)!=X.folder or X.writing(output)=>2;
+    archive=W.Event(W.documentResult,600,400,0x800a0001,0,1000,0,1);
+    !X.writing(archive) or X.format(archive)!=X.zip=>11;
+    do M.copy(edit data,"JFD1")?;
+    data[4:le32]->2;data[8:le32]->3;data[12:le32]->3;
+    do M.copy(edit data[16..19],"根")?;
+    data[19:le32]->3;data[23:le32]->0xffffffff;
+    do M.copy(edit data[27..30],"src")?;
+    data[30:le32]->11;data[34:le32]->4;
+    do M.copy(edit data[38..49],"src/例.jal")?;
+    do M.copy(edit data[49..53],"文\n")?;
+    h=Docs.folderHeader(data[0..53])?;
+    h.nameBytes!=3 or h.first!=19 or h.count!=2 or h.skipped!=3=>3;
+    a=Docs.folderEntry(data[0..53],h.first)?;
+    a.nextOffset!=30 or a.directory!=1 or a.size!=0=>4;
+    b=Docs.folderEntry(data[0..53],a.nextOffset)?;
+    b.nextOffset!=53 or b.directory!=0 or data[b.body..b.nextOffset]!="文\n"=>5;
+    short=Docs.folderEntry(data[0..52],30) catch code=>Docs.FolderEntry(0,0,0,code,0,0);
+    short.size!=Docs.invalid=>6;
+    data[49]->0;
+    badUtf8=Docs.folderEntry(data[0..53],30) catch code=>Docs.FolderEntry(0,0,0,code,0,0);
+    badUtf8.size!=Docs.invalid=>7;
+    data[34:le32]->0;
+    empty=Docs.folderEntry(data[0..49],30)?;
+    empty.size!=0 or empty.directory!=0 or empty.nextOffset!=49=>8;
+    do M.copy(edit data[38..49],"../file.jal")?;
+    unsafe=Docs.folderEntry(data[0..49],30) catch code=>Docs.FolderEntry(0,0,0,code,0,0);
+    unsafe.size!=Docs.invalid=>9;
+    data[30:le32]->0xffffffff;
+    huge=Docs.folderEntry(data[0..49],30) catch code=>Docs.FolderEntry(0,0,0,code,0,0);
+    huge.size!=Docs.tooLarge=>10;
+    0;
+}

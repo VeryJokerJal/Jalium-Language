@@ -1,0 +1,150 @@
+module UI.Containers {
+    use UI.Layout;
+    use UI.DataViews;
+    use UI.Widgets;
+    use UI.Window;
+    use UI.Workspace;
+    use UI.Controls;
+    use UI.Drawing;
+    use UI.Input;
+    use UI.Accessibility;
+    use System;
+
+    // Each definition holds basis, minimum, maximum, grow and shrink.
+    // Fixed tracks have min = max. An auto basis is measured by the child.
+    // A star track starts at its minimum and grows in proportion to weight.
+    define(edit defs:[u32],index,basis,min,max,grow,shrink)? noalloc = {
+        index>=defs.size/5 or min>basis or basis>max or max>65535 or grow>127 or shrink>127 => fail System.invalid;
+        p=index*5;
+        defs[p] -> basis;defs[p+1] -> min;defs[p+2] -> max;defs[p+3] -> grow;defs[p+4] -> shrink;
+        index;
+    }
+    fixed(edit defs:[u32],index,size)? noalloc = define(edit defs,index,size,size,size,0,0)?;
+    star(edit defs:[u32],index,min,max,weight)? noalloc = {
+        weight==0 => fail System.invalid;
+        define(edit defs,index,min,min,max,weight,0)?;
+    }
+    // Reassign unused shares after a track hits a bound. Rounding uses
+    // cumulative edges. There are at most N passes with N bounded tracks.
+    flex(edit sizes:[u32],defs:[u32],span,gap)? noalloc = {
+        n=defs.size/5;
+        n==0 or defs.size%5!=0 or n>512 or span>65535 or gap>65535 or (n-1)*gap>span => fail System.invalid;
+        sizes.size<n => fail System.exhausted;
+        total:=0;
+        each i<n {
+            p=i*5;
+            defs[p+1]>defs[p] or defs[p]>defs[p+2] or defs[p+2]>65535 or defs[p+3]>127 or defs[p+4]>127 => fail System.invalid;
+            total -> total+defs[p];
+        }
+        each i<n { sizes[i] -> defs[i*5]; }
+        free=span-(n-1)*gap;
+        grow=total<=free;
+        remaining:={grow=>free-total;total-free;};
+        slot={grow=>3;4;};
+        each pass<n {
+            remaining==0 => 0;
+            weight:=0;
+            each i<n {
+                p=i*5;
+                when grow and sizes[i]<defs[p+2] or !grow and sizes[i]>defs[p+1] { weight -> weight+defs[p+slot]; }
+            }
+            weight==0 and !grow => fail System.exhausted;
+            weight==0 => remaining;
+            prefix:=0;edge:=0;used:=0;
+            each i<n {
+                p=i*5;
+                when grow and sizes[i]<defs[p+2] or !grow and sizes[i]>defs[p+1] {
+                    prefix -> prefix+defs[p+slot];
+                    end=remaining/weight*prefix+remaining%weight*prefix/weight;
+                    cap={grow=>defs[p+2]-sizes[i];sizes[i]-defs[p+1];};
+                    delta={end-edge>cap=>cap;end-edge;};
+                    edge -> end;used -> used+delta;
+                    when grow {sizes[i] -> sizes[i]+delta;}
+                    when !grow {sizes[i] -> sizes[i]-delta;}
+                }
+            }
+            remaining -> remaining-used;
+        }
+        !grow and remaining!=0 => fail System.exhausted;
+        remaining;
+    }
+    // Include gutters inside a span, never after its last track.
+    track(sizes:[u32],index,length,gap)? noalloc = {
+        sizes.size>512 or gap>65535 or index>=sizes.size or length==0 or length>sizes.size-index => fail System.invalid;
+        start:=index*gap;amount:=(length-1)*gap;
+        each i<index+length {
+            sizes[i]>65535 => fail System.invalid;
+            when i<index {start -> start+sizes[i];}
+            when i>=index {amount -> amount+sizes[i];}
+        }
+        Layout.Range(start,start+amount);
+    }
+    grid(b:Layout.Box,columns:[u32],rows:[u32],x,y,cols,lines,dx,dy)? noalloc = {
+        !Layout.valid(b) => fail System.invalid;
+        h=track(columns,x,cols,dx)?;v=track(rows,y,lines,dy)?;
+        h.end>b.width or v.end>b.height => fail System.exhausted;
+        Layout.Box(b.x+h.first,b.y+v.first,h.end-h.first,v.end-v.first);
+    }
+    left = 0;
+    right = 1;
+    top = 2;
+    bottom = 3;
+    // Returns each arranged child and the final fill region in reading order.
+    dock(edit boxes:[u32],b:Layout.Box,edges:[u32],amounts:[u32],gap)? noalloc = {
+        !Layout.valid(b) or edges.size!=amounts.size or edges.size>512 => fail System.invalid;
+        boxes.size/4<=edges.size => fail System.exhausted;
+        loop [i=0,space=b] = {
+            c={i==edges.size=>space;DataViews.dock(space,edges[i],amounts[i],gap,false)?;};
+            p=i*4;
+            boxes[p] -> c.x;boxes[p+1] -> c.y;boxes[p+2] -> c.width;boxes[p+3] -> c.height;
+            i==edges.size => i+1;
+            next i+1,DataViews.dock(space,edges[i],amounts[i],gap,true)?;
+        };
+        loop;
+    }
+    child(boxes:[u32],index)? noalloc = {
+        index>=boxes.size/4 => fail System.invalid;
+        p=index*4;
+        b=Layout.Box(boxes[p],boxes[p+1],boxes[p+2],boxes[p+3]);
+        !Layout.valid(b) => fail System.invalid;
+        b;
+    }
+    first = 0;
+    handle = 1;
+    second = 2;
+    split(b:Layout.Box,extent,gap,vertical:bool,part)? noalloc = {
+        !Layout.valid(b) or gap<4 or part>second => fail System.invalid;
+        edge={vertical=>top;left;};
+        part!=handle => DataViews.dock(b,edge,extent,gap,part==second)?;
+        a=DataViews.dock(b,edge,extent,gap,false)?;
+        vertical => Layout.Box(b.x,a.y+a.height,b.width,gap);
+        Layout.Box(a.x+a.width,b.y,gap,b.height);
+    }
+    resize(edit drag:[u32],e:Window.Event,b:Layout.Box,extent,gap,minFirst,minLast,vertical:bool,focused:bool,step)? noalloc = {
+        length={vertical=>b.height;b.width;};
+        length>65535 or minLast>length or gap>length-minLast or minFirst>length-minLast-gap or step==0 => fail System.invalid;
+        limit=length-minLast-gap;
+        v=Layout.constrain(extent,minFirst,limit)?;
+        s=split(b,v,gap,vertical,handle)?;
+        p=Workspace.drag(edit drag,e,s,vertical,v,minFirst,limit)?;
+        !focused or e.kind!=Window.keyDown => p;
+        e.x==Input.home => minFirst;
+        e.x==Input.endKey => limit;
+        e.x==Input.left and !vertical or e.x==Input.upKey and vertical => {step>p-minFirst=>minFirst;p-step;}
+        e.x==Input.right and !vertical or e.x==Input.downKey and vertical => {step>limit-p=>limit;p+step;}
+        p;
+    }
+    splitter(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,vertical:bool,active:bool,title:[u8])? noalloc = {
+        len={vertical=>b.width;b.height;};
+        cross={vertical=>b.height;b.width;};
+        len<24 or cross<4 => fail System.invalid;
+        do Controls.add(edit tree,id,parent,Accessibility.button,(flags&69)|Accessibility.dragHandle,b)?;
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0 => 0;
+        color={active or (f&Accessibility.focus)!=0=>s.accent;s.border;};
+        w={len>60=>36;len-12;};
+        when vertical {do Drawing.rounded(edit frame,b.x+(len-w)/2,b.y+(cross-4)/2,w,4,2,color)?;}
+        when !vertical {do Drawing.rounded(edit frame,b.x+(cross-4)/2,b.y+(len-w)/2,4,w,2,color)?;}
+        Controls.emit(tree,edit frame,id,14,s.text," ",title)?;
+    }
+}

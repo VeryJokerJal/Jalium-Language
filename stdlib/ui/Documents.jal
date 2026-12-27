@@ -1,6 +1,9 @@
 module UI.Documents {
     use UI.Window;
     use UI.Accessibility;
+    use UI.Controls;
+    use Text;
+    use Memory;
     use UI.Layout;
     // Each activation is a one-shot grant. No paths or persistent tokens.
     saved = 0;
@@ -10,6 +13,87 @@ module UI.Documents {
     tooLarge = 75;
     exported = 3;
     supported(flags) noalloc = (flags&Window.documents)!=0;
+    // Use the most recent non-wheel event. Like Window.transfers, this bit
+    // carries a modifier on wheel packets. A capability grants no file access.
+    sourceFiles=16384;
+    sourcesSupported(flags) noalloc = (flags&sourceFiles)!=0;
+    // A fresh local file picker is required for every action. Open delivers
+    // a UTF-8 basename, NUL, then file bytes via GridTransfer.receive. Save
+    // requests just the file bytes via GridTransfer.send. A suggested name
+    // is never interpreted as a path.
+    sourceButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,size,color,label:[u8],edit scratch:[u8],suggestion:[u8],save:bool)? noalloc = {
+        n={save=>suggestion.size;0;};
+        n>255 or scratch.size<n+7=>fail tooLarge;
+        when save {
+            each c in suggestion {
+                c<32 or c==34 or c==42 or c==47 or c==58 or c==60 or c==62 or c==63 or c==92 or c==124=>fail invalid;
+            }
+        }
+        do Memory.copy(edit scratch,"source:")?;
+        when n!=0 {do Memory.copy(edit scratch[7..7+n],suggestion)?;}
+        role={save=>Accessibility.saveText;Accessibility.openText;};
+        do Controls.add(edit tree,id,parent,role,flags|Accessibility.centered|128,b)?;
+        Controls.emit(tree,edit frame,id,size,color,label,scratch[0..7+n])?;
+    }
+    sourceNameLength(data:[u8])? noalloc = {
+        each i,c in data {
+            i>255=>fail tooLarge;
+            c==0=>{i==0 or !Text.validateUtf8(data[0..i])=>fail invalid;i;}
+            c<32 or c==47 or c==58 or c==92=>fail invalid;
+        }
+        fail invalid;
+    }
+    // A selected folder is a one-shot read, never a directory handle. The
+    // complete JFD1 stream can be parsed after the last GridTransfer block.
+    foldersSupported() noalloc = (Memory._event(11)&0x02000000)!=0;
+    folderButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,size,color,label:[u8])? noalloc = {
+        block={foldersSupported()=>0;Accessibility.disabled;};
+        do Controls.add(edit tree,id,parent,Accessibility.openText,flags|Accessibility.centered|128|block,b)?;
+        Controls.emit(tree,edit frame,id,size,color,label,"folder")?;
+    }
+    // Explicit local ZIP transfer. Decoding and naming of its entries stay
+    // with the scene. The host never extracts or executes archive members.
+    zipSupported() noalloc = (Memory._event(11)&0x08000000)!=0;
+    zipButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,size,color,label:[u8],save:bool)? noalloc = {
+        block={zipSupported()=>0;Accessibility.disabled;};
+        role={save=>Accessibility.saveText;Accessibility.openText;};
+        do Controls.add(edit tree,id,parent,role,flags|Accessibility.centered|128|block,b)?;
+        Controls.emit(tree,edit frame,id,size,color,label,"zip")?;
+    }
+    record Folder(nameBytes,count,skipped,first);
+    record FolderEntry(path,length,body,size,directory,nextOffset);
+    _validFolderPart(name:[u8]) noalloc = {
+        name.size==0 or name=="." or name==".." or !Text.validateUtf8(name)=>false;
+        each c in name {c<32 or c==47 or c==58 or c==92=>false;}
+        true;
+    }
+    folderHeader(data:[u8])? noalloc = {
+        data.size<16 or data[0..4]!="JFD1"=>fail invalid;
+        n=data[12:le32];count=data[4:le32];
+        count>512 or n>1024=>fail tooLarge;
+        n>data.size-16 or !_validFolderPart(data[16..16+n])=>fail invalid;
+        Folder(n,count,data[8:le32],16+n);
+    }
+    folderEntry(data:[u8],at)? noalloc = {
+        at>data.size or data.size-at<8=>fail invalid;
+        len=data[at:le32];size=data[at+4:le32];
+        p=at+8;
+        len>1024=>fail tooLarge;
+        len>data.size-p=>fail invalid;
+        body=p+len;
+        start:=p;
+        each i in p..body {
+            when data[i]==47 {
+                !_validFolderPart(data[start..i])=>fail invalid;
+                start -> i+1;
+            }
+        }
+        !_validFolderPart(data[start..body])=>fail invalid;
+        size==0xffffffff=>FolderEntry(p,len,body,0,1,body);
+        size>data.size-body or !Text.validateUtf8(data[body..body+size])=>fail invalid;
+        each i in body..body+size {data[i]==0=>fail invalid;}
+        FolderEntry(p,len,body,size,0,body+size);
+    }
     open(edit dst:[u8],id,parent,b:Layout.Box,color,label:[u8])? noalloc =
         Accessibility.node(edit dst,id,parent,Accessibility.openText,Accessibility.centered,b,15,color,label,"")?;
     save(edit dst:[u8],id,parent,b:Layout.Box,color,label:[u8],value:[u8])? noalloc =

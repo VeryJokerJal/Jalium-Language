@@ -1,0 +1,141 @@
+use Std.UI.DecimalModel as D;
+use Std.UI.DecimalMath as Math;
+use Std.UI.DecimalText as F;
+use Std.UI.NumberBox as N;
+buffer value[8]:i128;
+buffer s[36]:u32;
+buffer code[256];
+buffer data[128]:i128;
+buffer text[512];
+d() noalloc = F.spec(12,2,F.expressions);
+o(validation,trigger,flags) noalloc = D.Options(validation,trigger,D.inline,flags,400,55,40,34);
+u() noalloc = i128(1000000000000);
+init(opts:D.Options)? noalloc = D.init(edit value,edit s,edit text,d(),opts,u(),i128(-5)*u(),u()*10,u()/10,u()*2,u()/100,false)?;
+typeText(src:[u8],opts:D.Options)? noalloc = D.typed(edit value,edit s,edit text,edit data,edit code,src,d(),opts,"N2","¥",""," kg")?;
+commit(opts:D.Options,dir,count,kind)? noalloc =
+    D.commit(edit value,edit s,edit text,edit data,edit code,d(),opts,"N2","¥",""," kg",D.Spin(dir,count,kind))?;
+respond(allow:bool)? noalloc = D.approve(edit value,edit s,edit text,d(),allow)?;
+bind(v:i128,revision)? noalloc = D.bind(edit value,edit s,edit text,d(),D.options(0),v,false,revision)?;
+accept(events)? noalloc = {(events&D.changing)!=0=>respond(true)?;events;}
+restore()? noalloc = D.restore(edit value,edit s,edit text,d())?;
+has(events,mask) noalloc = (events&mask)==mask;
+validation()? noalloc = {
+    a=o(D.preserve,D.onEnter,0);
+    init(a)?!=1 or text[0]!=49=>1;
+    typeText("-",a)?!=D.textChanged or s[5]!=0 or s[4]!=1=>2;
+    commit(a,0,0,0)?!=D.validationFailed or s[5]!=F.incomplete or value[0]!=u()=>3;
+    do typeText("4/0",a)?;
+    s[5]!=Math.divisionByZero or text[0..s[1]]!="4/0"=>4;
+    do typeText("¥ (1.2+3) kg",a)?;
+    s[5]!=0 or value[0]!=u()=>5;
+    !has(commit(a,0,0,0)?,D.changing) or value[0]!=u() or value[6]!=u()*42/10=>6;
+    respond(false)?!=D.vetoed or value[0]!=u() or s[4]==0=>7;
+    !has(accept(commit(a,0,0,0)?)?,D.changed|D.committed|D.validationSucceeded) or value[0]!=u()*42/10 or text[0..s[1]]!="4.2"=>8;
+    has(commit(a,0,0,0)?,D.changed) or s[6]!=0=>9;
+    b=o(D.reject,D.onInput,0);
+    typeText("BAD",b)?!=D.validationFailed or text[0..s[1]]!="4.2"=>10;
+    do typeText("-.",b)?;
+    text[0..s[1]]!="-." or s[5]!=0=>11;
+    !has(accept(typeText("-2+1",b)?)?,D.textChanged|D.changed) or value[0]!=i128(0)-u() or text[0..s[1]]!="-2+1"=>12;
+    do restore()?;
+    text[0..s[1]]!="-1"=>13;
+    c=o(D.correct,D.onBlur,D.nullable);
+    do typeText("200",c)?;
+    !has(accept(commit(c,0,0,0)?)?,D.maximumReached) or value[0]!=10*u()=>14;
+    do typeText("no",c)?;
+    !has(commit(c,0,0,0)?,D.cancelled|D.validationFailed) or text[0..s[1]]!="10"=>15;
+    do typeText("",c)?;
+    !has(accept(commit(c,0,0,0)?)?,D.changed) or s[2]!=1 or s[1]!=0=>16;
+    do typeText("0",c)?;
+    !has(accept(commit(c,0,0,0)?)?,D.changed) or s[2]!=0 or s[1]!=1=>17;
+    0;
+}
+limits()? noalloc = {
+    a=o(D.preserve,6,D.wrap);
+    do init(a)?;
+    do accept(commit(a,D.increase,90,D.small)?)?;
+    value[0]!=10*u()=>18;
+    !has(accept(commit(a,D.increase,1,D.small)?)?,D.minimumReached) or value[0]!=i128(-5)*u()=>19;
+    do accept(commit(a,D.decrease,1,D.large)?)?;
+    value[0]!=10*u()=>20;
+    do accept(commit(a,D.decrease,1,D.fine)?)?;
+    value[0]!=u()*999/100=>21;
+    do typeText("2+1",a)?;
+    do accept(commit(a,D.increase,1,D.large)?)?;
+    value[0]!=5*u()=>22;
+    do typeText("8.04",a)?;
+    do accept(commit(D.options(D.alignStep),0,0,0)?)?;
+    value[0]!=8*u()=>23;
+    do typeText("8.045",a)?;
+    do accept(commit(D.options(D.roundPlaces),0,0,0)?)?;
+    value[0]!=u()*805/100=>24;
+    invalid=D.setRange(edit value,edit s,edit text,d(),a,2*u(),u()) catch e=>e;
+    invalid!=D.configuration or value[2]!=10*u()=>25;
+    events=D.setRange(edit value,edit s,edit text,d(),a,2*u(),2*u())?;
+    !has(events,D.changed|D.maximumReached|D.minimumReached) or value[0]!=2*u()=>26;
+    do accept(commit(a,D.decrease,256,D.large)?)?;
+    value[0]!=2*u() or has(commit(a,D.decrease,1,D.small)?,D.changed)=>27;
+    unbounded=D.options(D.noMinimum|D.noMaximum);
+    do D.setRange(edit value,edit s,edit text,d(),unbounded,u(),u())?;
+    value[1]!=i128(0)-Math.limit() or value[2]!=Math.limit()=>28;
+    0;
+}
+binding()? noalloc = {
+    a=D.options(0);
+    do init(a)?;
+    !has(bind(u()*2,2)?,D.changed) or text[0..s[1]]!="2" or bind(u()*3,1)?!=0=>29;
+    do typeText("5+1",a)?;
+    bind(u()*8,3)?!=D.bindingPending or text[0..s[1]]!="5+1" or value[0]!=u()*2=>30;
+    !has(restore()?,D.changed|D.cancelled) or value[0]!=8*u() or text[0..s[1]]!="8"=>31;
+    do typeText("7",a)?;
+    do bind(u()*4,4)?;
+    do accept(commit(a,0,0,0)?)?;
+    value[0]!=7*u() or s[9]!=0=>32;
+    do typeText("6",a)?;
+    do bind(u()*4,5)?;
+    do accept(commit(D.options(D.preferSource),0,0,0)?)?;
+    value[0]!=u()*4 or s[9]!=0 or s[4]!=0=>33;
+    rev=s[18];
+    bind(u()*4,6)?!=0 or s[18]!=rev=>34;
+    typeText("6",D.options(D.readOnly))?!=0 or commit(D.options(D.disabled),D.increase,1,0)?!=0 or value[0]!=4*u()=>35;
+    0;
+}
+edges()? noalloc = {
+    unbounded=D.options(D.noMinimum|D.noMaximum);
+    integers=F.spec(6,0,F.integer);
+    q=i128(1000000);
+    do D.init(edit value,edit s,edit text,integers,unbounded,q,q,q,q,q,q,false)?;
+    value[1]%q!=0 or value[2]%q!=0 or value[2]+q<=Math.limit()=>36;
+    max=D.commit(edit value,edit s,edit text,edit data,edit code,integers,unbounded,"G","","","",D.Spin(D.increase,1,D.extreme))?;
+    !has(max,D.changing) or !has(D.approve(edit value,edit s,edit text,integers,true)?,D.maximumReached) or value[0]%q!=0=>37;
+    a=D.options(D.nullable);
+    do init(a)?;
+    do typeText("",a)?;
+    do accept(commit(a,0,0,0)?)?;
+    D.setRange(edit value,edit s,edit text,d(),a,5*u(),8*u())?!=0 or value[0]!=5*u() or s[2]!=1=>38;
+    do accept(commit(a,D.increase,1,D.small)?)?;
+    value[0]!=51*u()/10 or s[2]!=0=>39;
+    typed=D.typed(edit value,edit s,edit text[0..64],edit data,edit code,"12345678901234567890123456789012345678901234567890123456789012345",d(),a,"G","","","")?;
+    typed!=D.validationFailed or s[5]!=F.tooLong or text[0..s[1]]!="5.1" or value[0]!=51*u()/10=>40;
+    do typeText("6",a)?;
+    s[5]!=0=>41;
+    correction=D.options(D.roundPlaces);
+    do init(correction)?;
+    do typeText("-9",correction)?;
+    do accept(commit(o(D.correct,D.onBlur,0),0,0,0)?)?;
+    value[0]!=i128(-5)*u()=>42;
+    // Repeated, individually committed tenths remain exact.
+    do init(correction)?;
+    each i<83 {
+        events=accept(commit(correction,D.increase,1,D.small)?)?;
+        !has(events,D.changed|D.committed) or value[0]!=(i128.cast(i)+11)*u()/10=>43;
+    }
+    text[0..s[1]]!="9.3"=>44;
+    0;
+}
+main noalloc = {
+    a=validation()?;a!=0=>a;
+    b=limits()?;b!=0=>b;
+    c=binding()?;c!=0=>c;
+    edges()?;
+}

@@ -1,0 +1,100 @@
+module UI.GridFormat {
+    use UI.GridState;
+    use UI.GridValues;
+    use UI.DecimalText;
+    use UI.DecimalMath;
+    use UI.Calendar;
+    use UI.Workspace;
+    use Convert;
+    use Memory;
+    use System;
+
+    // IDs below the reserved band remain available to application formatters.
+    // For numeric formats add the number of decimal places, from 0 to 30.
+    fixed=0x10000;
+    grouped=0x10020;
+    yuan=0x10040;
+    percent=0x10060;
+    chineseDate=0x10080;
+    yearMonth=0x10081;
+    shortDate=0x10082;
+    yesNo=0x10083;
+    raw=0;
+    builtin(code) noalloc = (code>=fixed and code<chineseDate and (code&31)<=30) or code>=chineseDate and code<=yesNo;
+    // The decimal comparison parser already handles leading zeroes,
+    // sign and scientific notation. Round once, without a float conversion.
+    _numeric(src:[u8],o:DecimalText.Spec)? noalloc = {
+        d=GridValues.decimal(src);
+        d.sign==3=>fail System.invalid;
+        d.sign==1=>i128(0);
+        n:=i128(0);count:=0;dropped:=0;
+        each i in d.first..d.end {
+            when i!=d.point {
+                count->count+1;
+                when n>DecimalMath.limit() {dropped->dropped+1;}
+                when n<=DecimalMath.limit() {n->n*10+i128.cast(src[i]-48);}
+            }
+        }
+        down=d.power<1000000+count;
+        power=GridState._diff(d.power,1000000+count);
+        power>1024 and down=>i128(0);
+        power>1024=>fail DecimalMath.overflow;
+        exponent={down=>2048+power;power;};
+        value=DecimalText._quantize(n,exponent,0,dropped,d.sign==0,o)?;
+        DecimalMath._signed(value,d.sign==0);
+    }
+    render(edit dst:[u8],src:[u8],code)? noalloc = {
+        src.size==0=>0;
+        !builtin(code)=>Memory.copy(edit dst,src)?;
+        when code==yesNo {
+            n=GridValues.boolean(src);
+            n==1=>Memory.copy(edit dst,"是")?;
+            n==0=>Memory.copy(edit dst,"否")?;
+            true=>fail System.invalid;
+        }
+        when code>=chineseDate {
+            key=GridValues.date(src);
+            key==GridState.none=>fail System.invalid;
+            code==yearMonth=>{do Calendar.formatDate(edit dst,key)?;7;}
+            code==shortDate=>{do Calendar.formatDate(edit dst,key)?;do Memory.move(edit dst,0,5,5)?;5;}
+            dst.size<17=>fail System.exhausted;
+            n=Convert.formatInto(edit dst,key/10000)?;
+            do Memory.copy(edit dst[n..n+3],"年")?;
+            m=Convert.formatInto(edit dst[n+3..dst.size],key/100%100)?;
+            do Memory.copy(edit dst[n+3+m..n+6+m],"月")?;
+            day=Convert.formatInto(edit dst[n+6+m..dst.size],key%100)?;
+            tail=n+6+m+day;
+            do Memory.copy(edit dst[tail..tail+3],"日")?;
+            true=>tail+3;
+        }
+        places=code&31;o=DecimalText.spec(places,places,DecimalText.allowUnderflow);
+        number=_numeric(src,o)?;
+        code>=percent=>DecimalText.format(edit dst,number,o,"P","","","")?;
+        code>=yuan=>DecimalText.format(edit dst,number,o,"C","","","")?;
+        code>=grouped=>DecimalText.format(edit dst,number,o,"N","","","")?;
+        DecimalText.format(edit dst,number,o,"F","","","")?;
+    }
+    // Format into a second length-prefixed table. Its physical slots and
+    // headings match the raw source, so clipboard, export and auto-fit can
+    // share it. Conversion failure never alters the authoritative data.
+    project(edit dst:[u8],s:[u32],cells:[u8],first,count)? noalloc = {
+        !GridState.dataFits(s,cells) or dst.size<cells.size or first>s[GridState.rowCount] or count>s[GridState.rowCount]-first=>fail System.invalid;
+        step=s[GridState.stride];width=step*s[GridState.columns];
+        when first==0 {do Memory.copy(edit dst[0..width],cells[0..width])?;}
+        each i<count {
+            r=s[GridState.source(s)+first+i];
+            each c<s[GridState.columns] {
+                at=GridState.at(s,r,c);len=cells[at];
+                len>=step=>fail System.invalid;
+                n=render(edit dst[at+1..at+step],cells[at+1..at+1+len],s[GridState.col(c)+GridState.cFormatter])?;
+                dst[at]->n;
+            }
+        }
+        first+count;
+    }
+    // Replace just one projected presentation for a custom converter.
+    converted(edit dst:[u8],s:[u32],r,c,value:[u8])? noalloc = {
+        !GridState.dataFits(s,dst) or !GridState.live(s,r) or c>=s[GridState.columns]=>fail System.invalid;
+        Workspace.editCell(edit dst,s[GridState.stride],GridState.at(s,r,c)/s[GridState.stride],value)?;
+    }
+}

@@ -1,0 +1,139 @@
+module UI.GridValues {
+    use UI.GridState;
+    use UI.Calendar;
+    use Text;
+    use System;
+    ascending=1;
+    descending=2;
+    sensitive=4;
+    natural=8;
+    nullsFirst=16;
+    byLength=32;
+    customRank=64;
+    less=0;
+    same=1;
+    greater=2;
+
+    fold(cp) noalloc = {
+        cp>=65 and cp<=90 or cp>=192 and cp<=222 and cp!=215 or cp>=913 and cp<=939 and cp!=930
+            or cp>=1040 and cp<=1071 or cp>=65313 and cp<=65338=>cp+32;
+        cp>=1024 and cp<=1039=>cp+80;
+        cp==962=>963;
+        cp;
+    }
+    digit(ch) noalloc = ch>=48 and ch<=57;
+    order(a,b) noalloc = {a<b=>0;a>b=>2;1;}
+    _end(value:[u8],at) noalloc [i=at] = {i==value.size or !digit(value[i])=>i;next i+1;}
+    _start(value:[u8],at,stop) noalloc [i=at] = {i==stop or value[i]!=48=>i;next i+1;}
+    _digits(a:[u8],b:[u8]) noalloc = {
+        a.size!=b.size=>order(a.size,b.size);
+        each i<a.size {a[i]!=b[i]=>order(a[i],b[i]);}
+        same;
+    }
+    scalar(value:[u8],i) noalloc = {
+        value[i]<128=>value[i];
+        Text.scalarAt(value,i) catch e=>65533;
+    }
+    text(a:[u8],b:[u8],flags) noalloc [i=0,j=0] = {
+        i>=a.size or j>=b.size=>{i>=a.size and j>=b.size=>same;i>=a.size=>less;greater;};
+        (flags&natural)!=0 and digit(a[i]) and digit(b[j])=>{
+            x=_end(a,i);y=_end(b,j);
+            n=_digits(a[_start(a,i,x)..x],b[_start(b,j,y)..y]);
+            n!=same=>n;
+            next x,y;
+        }
+        x=scalar(a,i);y=scalar(b,j);
+        cmp={(flags&sensitive)!=0=>order(x,y);order(fold(x),fold(y));};
+        cmp!=same=>cmp;
+        next i+Text.width(x),j+Text.width(y);
+    }
+    // Compare arbitrary-length decimal strings without binary floating
+    // point or rounding to the editor's configured display precision.
+    record Number(sign,power,first,end,point);
+    decimal(a:[u8]) noalloc = {
+        invalid=Number(3,0,0,0,0);
+        a.size==0 or a.size>4096=>invalid;
+        offset={a[0]==45 or a[0]==43=>1;0;};
+        stop [at=offset] = {at==a.size or a[at]==69 or a[at]==101=>at;next at+1;};
+        point:=stop;first:=stop;digits:=0;leading:=0;exp:=1000000;
+        each i in offset..stop {
+            ch=a[i];
+            when ch==46 {
+                point!=stop=>invalid;
+                point->i;
+            }
+            when ch!=46 {
+                !digit(ch)=>invalid;
+                when first==stop and ch==48 {leading->leading+1;}
+                when first==stop and ch!=48 {first->i;}
+                digits->digits+1;
+            }
+        }
+        digits==0=>invalid;
+        when stop<a.size {
+            e=stop+1;e==a.size=>invalid;
+            start={a[e]==45 or a[e]==43=>e+1;e;};start>=a.size=>invalid;
+            amount:=0;
+            each j in start..a.size {
+                !digit(a[j]) or amount>9999=>invalid;
+                amount->amount*10+(a[j]-48);
+            }
+            when a[e]==45 {exp->exp-amount;}
+            when a[e]!=45 {exp->exp+amount;}
+        }
+        sign={first==stop=>1;a[0]==45=>0;2;};
+        Number(sign,exp+point-offset-leading,first,stop,point);
+    }
+    _magnitude(a:[u8],b:[u8],x:Number,y:Number) noalloc [i=x.first,j=y.first] = {
+        x.power!=y.power=>order(x.power,y.power);
+        i>=x.end and j>=y.end=>same;
+        i<x.end and i==x.point=>next i+1,j;
+        j<y.end and j==y.point=>next i,j+1;
+        l={i>=x.end=>48;a[i];};r={j>=y.end=>48;b[j];};
+        l!=r=>order(l,r);
+        next i+1,j+1;
+    }
+    numbers(a:[u8],b:[u8]) noalloc = {
+        x=decimal(a);y=decimal(b);
+        x.sign!=y.sign=>order(x.sign,y.sign);
+        x.sign==3=>text(a,b,natural);
+        x.sign==1=>same;
+        n=_magnitude(a,b,x,y);
+        x.sign==0=>2-n;
+        n;
+    }
+    boolean(a:[u8]) noalloc = {
+        a=="1" or a=="是" or text(a,"true",0)==same or text(a,"yes",0)==same=>1;
+        a=="0" or a=="否" or text(a,"false",0)==same or text(a,"no",0)==same=>0;
+        GridState.none;
+    }
+    _split(a:[u8]) noalloc [i=0] = {i==a.size or a[i]==84 or a[i]==32=>i;next i+1;}
+    date(a:[u8]) noalloc = Calendar.parseDate(a[0.._split(a)]) catch err=>GridState.none;
+    time(a:[u8]) noalloc = {
+        split=_split(a);pos={split==a.size=>0;split+1;};
+        Calendar.parseTime(a[pos..a.size]) catch err=>GridState.none;
+    }
+    ordinal(key)? noalloc = {
+        do Calendar._checked(key)?;
+        y=key/10000-1;m=key/100%100;
+        days:=y*365+y/4-y/100+y/400+key%100-1;
+        each i<m-1 {count=Calendar.days(y+1,i+1)?;days->days+count;}
+        days;
+    }
+    numeric(kind) noalloc = kind==GridState.number or kind==GridState.progress or kind==GridState.slider or kind==GridState.rating or kind==GridState.index;
+    compare(a:[u8],b:[u8],kind,flags) noalloc = {
+        a.size==0 and b.size==0=>same;
+        a.size==0 or b.size==0=>{(a.size==0)==((flags&nullsFirst)!=0)=>less;greater;};
+        cmp={
+            (flags&byLength)!=0=>order(a.size,b.size);
+            numeric(kind)=>numbers(a,b);
+            kind==GridState.check or kind==GridState.toggle=>order(boolean(a),boolean(b));
+            kind==GridState.date=>order(date(a),date(b));
+            kind==GridState.time=>order(time(a),time(b));
+            kind==GridState.dateTime=>{d=order(date(a),date(b));d!=same=>d;order(time(a),time(b));};
+            text(a,b,flags);
+        };
+        (flags&3)==descending=>2-cmp;
+        cmp;
+    }
+}

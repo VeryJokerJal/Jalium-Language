@@ -1,0 +1,140 @@
+module UI.GridFind {
+    use UI.GridState;
+    use UI.GridSelection;
+    use UI.GridLayout;
+    use UI.GridPaging;
+    use UI.GridGroups;
+    use UI.GridPattern;
+    use UI.GridBatch;
+    use UI.GridRules;
+    use Text;
+    use Memory;
+    use System;
+
+    // scope uses GridSelection.currentPage, filtered or allData. Column
+    // is physical or GridState.none. Occurrences are counted in UTF-8
+    // bytes for slicing, indices in the result list are one-based.
+    record Query(scope,column,flags,selected:bool);
+    record Hit(row,column,start,end,index,total);
+    none() noalloc = Hit(GridState.none,GridState.none,0,0,0,0);
+    _valid(s:[u32],cells:[u8],query:Query,pattern:[u8]) noalloc =
+        GridState.dataFits(s,cells) and query.scope<=GridSelection.allData and (query.column==GridState.none or query.column<s[GridState.columns])
+        and pattern.size!=0 and Text.validateUtf8(pattern);
+    _after(v:[u8],hit:GridPattern.Match) noalloc = {
+        hit.end>hit.start=>hit.end;
+        hit.end>=v.size=>v.size+1;
+        Text.nextBoundary(v,hit.end) catch err=>v.size+1;
+    }
+    _include(s:[u32],q:Query,r,c) noalloc = {
+        q.column!=GridState.none and c!=q.column or q.selected and !GridSelection.contains(s,r,c)=>false;
+        origin=GridState.origin(s,r,c);
+        origin.row==r and origin.column==c;
+    }
+    _cell(edit engine:[u32],v:[u8],pattern:[u8],flags,r,c,desired)? noalloc [at=0,n=0,first=0,last=0] = {
+        at>v.size=>Hit(r,c,first,last,desired,n);
+        hit=GridPattern.search(edit engine,v,pattern,flags,at)?;
+        hit.start==GridState.none=>Hit(r,c,first,last,desired,n);
+        pos=_after(v,hit);
+        n+1==desired=>next pos,n+1,hit.start,hit.end;
+        next pos,n+1,first,last;
+    }
+    scan(edit engine:[u32],s:[u32],cells:[u8],q:Query,pattern:[u8],desired)? noalloc = {
+        !_valid(s,cells,q,pattern)=>fail System.invalid;
+        n:=0;row:=GridState.none;col:=GridState.none;start:=0;end:=0;
+        each i<GridSelection.count(s,q.scope) {
+            r=GridSelection.slot(s,q.scope,i);
+            each j<s[GridState.shown] {
+                c=GridState.nextColumn(s,j);
+                when _include(s,q,r,c) {
+                    p=GridState.at(s,r,c);len=cells[p];len>=s[GridState.stride]=>fail System.invalid;
+                    index={desired>n=>desired-n;0;};
+                    hit=_cell(edit engine,cells[p+1..p+1+len],pattern,q.flags,r,c,index)?;
+                    when index>0 and index<=hit.total {
+                        row->r;col->c;start->hit.start;end->hit.end;
+                    }
+                    n->n+hit.total;
+                }
+            }
+        }
+        row==GridState.none=>Hit(GridState.none,GridState.none,0,0,0,n);
+        Hit(row,col,start,end,desired,n);
+    }
+    focus(edit s:[u32],hit:Hit)? noalloc = {
+        !GridState.ready(s) or hit.row==GridState.none or hit.column==GridState.none=>false;
+        when GridState.position(s,hit.row)==GridState.none and s[GridState.pageMode]==GridPaging.local {
+            a=GridState.result(s);n=s[GridState.matched];size=s[GridState.pageSize];
+            index [i=0] = {i>=n or s[a+i]==hit.row=>i;next i+1;};
+            when index<n and index/size!=s[GridState.pageIndex] {
+                do GridPaging.request(edit s,index/size,size,false)?;
+                w=s[GridState.width];h=s[GridState.height];
+                do GridLayout.arrange(edit s,w,h)?;
+            }
+        }
+        !GridState.focusable(s,hit.row,hit.column)=>false;
+        do GridSelection.focus(edit s,hit.row,hit.column,false)?;
+        when s[GridState.layoutDirty]==0 {do GridLayout.reveal(edit s,hit.row,hit.column)?;}
+        true;
+    }
+    // The owner rebuilds page-local group summaries after a page change
+    // and can then focus the result without opening unrelated groups.
+    focusGrouped(edit s:[u32],edit groups:[u32],hit:Hit)? noalloc = {
+        !GridGroups.valid(s,groups) or hit.row==GridState.none=>false;
+        do GridGroups.reveal(edit s,edit groups,hit.row)?;
+        when s[GridState.layoutDirty]!=0 {
+            w=s[GridState.width];h=s[GridState.height];
+            do GridLayout.arrange(edit s,w,h)?;
+        }
+        focus(edit s,hit)?;
+    }
+    step(edit s:[u32],edit engine:[u32],cells:[u8],q:Query,pattern:[u8],previous:Hit,back:bool)? noalloc = {
+        desired={back and previous.index>1=>previous.index-1;back=>previous.total;
+            previous.index>=previous.total=>1;previous.index+1;};
+        first=scan(edit engine,s,cells,q,pattern,desired)?;
+        first.total==0=>first;
+        when first.index==0 {
+            pos={back=>first.total;1;};
+            retry=scan(edit engine,s,cells,q,pattern,pos)?;
+            do focus(edit s,retry)?;
+            true=>retry;
+        }
+        do focus(edit s,first)?;
+        first;
+    }
+    _replace(edit dst:[u8],edit engine:[u32],value:[u8],pattern:[u8],replacement:[u8],flags,single:bool,hit:Hit)? noalloc [at=0,source=0,used=0,n=0] = {
+        when at>value.size or single and n!=0 {
+            n==0=>GridState.none;
+            value.size-source>dst.size-used=>GridState.none-1;
+            do Memory.copy(edit dst[used..dst.size],value[source..value.size])?;
+            true=>used+value.size-source;
+        }
+        item=GridPattern.search(edit engine,value,pattern,flags,at)?;
+        item.start==GridState.none=>next value.size+1,source,used,n;
+        nextPos=_after(value,item);
+        single and (item.start!=hit.start or item.end!=hit.end)=>next nextPos,source,used,n;
+        len=item.start-source;
+        len>dst.size-used or replacement.size>dst.size-used-len=>GridState.none-1;
+        do Memory.copy(edit dst[used..used+len],value[source..item.start])?;
+        do Memory.copy(edit dst[used+len..dst.size],replacement)?;
+        next nextPos,item.end,used+len+replacement.size,n+1;
+    }
+    stage(edit s:[u32],edit data:[u8],edit engine:[u32],edit dst:[u8],cells:[u8],q:Query,pattern:[u8],replacement:[u8],hit:Hit,all:bool,flags)? noalloc = {
+        !_valid(s,cells,q,pattern) or !Text.validateUtf8(replacement) or !all and hit.row==GridState.none=>fail System.invalid;
+        dst.size<s[GridState.stride]=>fail System.exhausted;
+        do GridBatch.begin(edit s,edit data,GridBatch.replace|flags)?;
+        each i<GridSelection.count(s,q.scope) {
+            r=GridSelection.slot(s,q.scope,i);
+            when all or r==hit.row {
+                each j<s[GridState.shown] {
+                    c=GridState.nextColumn(s,j);
+                    when (all or c==hit.column) and _include(s,q,r,c) {
+                        p=GridState.at(s,r,c);size=cells[p];size>=s[GridState.stride]=>fail System.invalid;
+                        n=_replace(edit dst,edit engine,cells[p+1..p+1+size],pattern,replacement,q.flags,!all,hit)?;
+                        when n==GridState.none-1 {do GridBatch.failure(edit s,edit data,r,c,GridRules.tooLong);}
+                        when n<GridState.none-1 {do GridBatch.add(edit s,edit data,cells,r,c,dst[0..n])?;}
+                    }
+                }
+            }
+        }
+        data[GridBatch.count:le32];
+    }
+}

@@ -24,6 +24,7 @@ static void systemGlyphs(ui::Scene& scene){
     cairo_destroy(ctx);cairo_surface_destroy(surface);
 }
 #include "replay.hpp"
+#include "frame-clock.hpp"
 #include <chrono>
 #include <X11/Xutil.h>
 #include <wayland-client.h>
@@ -41,21 +42,23 @@ struct WindowApp {
     bool keyboard=false,done=false,trace=false;
     std::unique_ptr<Vulkan> gpu;
     using Clock=std::chrono::steady_clock;
-    Clock::time_point last;
+    ui::FrameClock clock;
+    static ui::FrameClock::Time now(){
+        return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now().time_since_epoch()).count();
+    }
     void draw(U kind=1,U x=0,U y=0){
         if(!w||!h||done)return;
         bool started=scene.animated();
         if(!scene.update(kind,w,h,x,y,keyboard,w*scale,h*scale))throw std::runtime_error("invalid scene frame");
-        if(!started||kind==17)last=Clock::now();
+        if(!started&&scene.animated())clock.start(now(),60);
         gpu->present(scene,w*scale,h*scale);
         if(trace)fprintf(stderr,"frame %ux%u scale=%u state=%u\n",w,h,scale,scene.app.state);
     }
     bool frameDue(int fd){
         if(!scene.animated())return false;
-        auto ms=[&]{return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-last).count();};
         pollfd p{fd,POLLIN,0};
-        if(poll(&p,1,int(std::max<long long>(0,16-ms())))!=0)return false;
-        draw(17,U(std::clamp<long long>(ms(),1,3600000)));
+        if(poll(&p,1,int((clock.wait(now())+999)/1000))!=0)return false;
+        if(auto ms=clock.advance(now()))draw(17,ms);
         return true;
     }
     void key(U k){
@@ -103,7 +106,7 @@ static void x11(WindowApp& a,bool verify){
             switch(e.type){
             case ClientMessage:if(Atom(e.xclient.data.l[0])==close)a.done=true;break;
             case DestroyNotify:a.done=true;win=0;break;
-            case MapNotify:mapped=true;break;
+            case MapNotify:mapped=true;a.clock.start(a.now(),60);break;
             case UnmapNotify:mapped=false;break;
             case ConfigureNotify:
                 a.w=e.xconfigure.width;a.h=e.xconfigure.height;
@@ -290,16 +293,20 @@ int main(int argc,char** argv){
     bool verify=argc==3&&!strcmp(argv[2],"--verify");
     app.trace=verify||getenv("JALIUM_UI_TRACE");
     try{
+        bool gtk=access((app.folder+"controls.so").c_str(),R_OK)==0;
+        app.scene.expandVertices=!gtk;
+        app.scene.drawSwitches=gtk;
+        app.scene.shaderShapes=gtk;
         if(!app.scene.update(1,app.w,app.h,0,0,0,app.w,app.h))return 65;
         // Shipped windows share client-side decorations. Standalone WSI
         // remains available to minimal installations without the GTK bridge.
-        if(!app.scene.controls.empty()||access((app.folder+"controls.so").c_str(),R_OK)==0){
-            app.scene.recording->valid=false;
+        if(!app.scene.controls.empty()||gtk){
+            app.scene.invalidate();
             void* lib=dlopen((app.folder+"controls.so").c_str(),RTLD_NOW);
             if(!lib)throw std::runtime_error(dlerror());
-            auto run=reinterpret_cast<int(*)(ui::Scene*,bool,const char*)>(dlsym(lib,"jalControls"));
-            if(!run)throw std::runtime_error(dlerror());
-            return run(&app.scene,verify,app.folder.c_str());
+            auto run=reinterpret_cast<ui::RunControls>(dlsym(lib,"jalControlsV2"));
+            if(!run)throw std::runtime_error("Incompatible controls.so. Rebuild both Linux UI components");
+            return run(ui::controlsLayout,&app.scene,verify,app.folder.c_str());
         }
         if(getenv("WAYLAND_DISPLAY"))Wayland{app}.run(verify);
         else x11(app,verify);

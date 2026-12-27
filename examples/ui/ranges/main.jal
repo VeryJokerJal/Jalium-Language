@@ -1,0 +1,211 @@
+use Std.UI.View as UI;
+use Std.UI.Window as E;
+use Std.UI.Motion as M;
+use Std.UI.Sliders as S;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Animation as T;
+use Std.UI.ScrollViewer as V;
+use Std.Convert;
+buffer time[18]:i64;
+buffer day[18]:i64;
+buffer light[18]:i64;
+buffer ticks[5]:i64;
+buffer scroll[12]:u32;
+buffer grab[1]:u32;
+buffer view[8]:u32;
+buffer text[192];
+min(a,b) noalloc = {a<b=>a;b;}
+max(a,b) noalloc = {a>b=>a;b;}
+reset()? noalloc = {
+    each i<5 {ticks[i]->i64.cast(i)*6;}
+    do S.configure(edit time,i64(0),i64(2400),i64(25),i64(200),i64(1575))?;
+    do S.configureRange(edit day,i64(0),i64(24),i64(1),i64(3),i64(6),i64(19),i64(2),i64(22))?;
+    do S.configure(edit light,i64(0),i64(100),i64(1),i64(10),i64(85))?;
+    view[1]->18*32;view[2]->0;grab[0]->0;
+    V.stopScroll(edit scroll,18*32)?;
+}
+rangeOptions() noalloc = S.Options(S.snap|S.labels|S.discrete|S.tips|S.push,0,7,0,1,0xffe79147,0xff5278cc,0xff167e7b);
+timeOptions() noalloc = S.Options(S.tips|S.discrete|S.divisions,2,0,24,1,0xff137969,0xff269ba7,0);
+lightOptions(wide:bool) noalloc = {
+    axis={wide=>S.vertical;0;};
+    S.options(axis|S.tips|S.defer,0);
+}
+dates(b:L.Box) noalloc = L.Box(b.x+18,b.y+244,b.width-36,max(b.height,260)-260);
+inputs(e:E.Event,b:L.Box,wide:bool)? noalloc = {
+    when e.kind==E.focusIn {view[0]->e.x;}
+    when e.kind==E.focusOut and view[0]==e.x {view[0]->0;}
+    when UI.clicked(e,2) {do reset()?;}
+    when e.kind==E.action and e.x>=3 and e.x<=5 {
+        target={e.x==3=>700;e.x==4=>1200;1800;};
+        do S.setValues(edit time,i64.cast(target),i64(0))?;
+    }
+    do UI.sliderInput(edit time,10,timeOptions(),ticks[0..0],e,view[0])?;
+    do UI.sliderInput(edit day,20,rangeOptions(),ticks,e,view[0])?;
+    when wide or b.height>=258 {do UI.sliderInput(edit light,30,lightOptions(wide),ticks[0..0],e,view[0])?;}
+    when !wide or b.height<330 {
+        grab[0]->0;true=>V.stopScroll(edit scroll,view[1])?;
+    }
+    list=dates(b);
+    hit=M.pointer(list);
+    wheel=e.kind==E.scroll;
+    when wheel and !hit or e.kind==E.keyDown and view[0]!=40 {true=>0;}
+    start=view[1];
+    when !wheel {
+        value=UI.trackInput(edit grab,40,e,48*32,list.height,min(view[1],48*32-list.height),32,true,view[0])?;
+        view[1]->value;
+    }
+    when start!=view[1] or grab[0]!=0 {true=>V.stopScroll(edit scroll,view[1])?;}
+    v=V.scrollGesture(edit scroll,e,list,48*32,view[1],32,true,false,200)?;
+    view[1]->v.offset;
+    0;
+}
+clockText(hundredths)? noalloc = {
+    h=hundredths/100;m=(hundredths%100)*60/100;
+    text[0]->48+h/10;text[1]->48+h%10;text[2]->58;text[3]->48+m/10;text[4]->48+m%10;
+    5;
+}
+sunAt(t,lo,hi,factor)? noalloc = {
+    t<=lo or t>=hi=>0;
+    x=(t-lo)*1000/(hi-lo);
+    n=x*(1000-x)/250;
+    T.ease(n,T.smooth)?*factor/100;
+}
+sky(b:L.Box,at,lo,hi,factor)? noalloc = {
+    level=sunAt(at,lo,hi,factor)?;
+    dusk=min(1000,2*level);
+    morning=T.color(0xff192b50,0xfff29568,dusk)?;
+    horizon=T.color(morning,0xffffeac0,level)?;
+    top=T.color(0xff0b1834,0xff208fab,level)?;
+    do UI.clipRounded(b.x,b.y,b.width,b.height,14)?;
+    do UI.gradient(b.x,b.y,b.width,b.height,top,horizon)?;
+    w=b.width;h=b.height;
+    edge=b.y+h;
+    radius=min(31,h/7);
+    offset={at<=lo=>0;at>=hi=>1000;(at-lo)*1000/(hi-lo);};
+    x=b.x+radius+10+(w-2*radius-20)*offset/1000;
+    y=b.y+h*65/100-h*level/2400;
+    when level>0 {
+        each i<4 {
+            r=radius+(4-i)*radius/3;
+            left=max(x,r)-r;
+            do UI.rounded(left,max(y,r)-r,r*2,r*2,r,0x10fff5ca)?;
+        }
+        do UI.rounded(x-radius,y-radius,2*radius,2*radius,radius,0xfffff4ce)?;
+    }
+    when level==0 {
+        do UI.rounded(b.x+w*7/10,b.y+h/5,radius,radius,radius/2,0xfff4eed7)?;
+        each i<14 {
+            sx=b.x+9+(i*197+27)%(w-18);
+            sy=b.y+6+(i*53+11)%(h/2);
+            do UI.rounded(sx,sy,2,2,1,0x99fff5e0)?;
+        }
+    }
+    far=T.color(0xff1e3453,0xff749f98,level)?;
+    middle=T.color(0xff132945,0xff327b78,level)?;
+    front=T.color(0xff0a1f35,0xff115452,level)?;
+    do UI.sector(b.x+w/4,edge-h*39/100,w,h,0,4000,0,far,false)?;
+    do UI.sector(0,edge-h*31/100,w*7/8,h,0,4000,0,middle,false)?;
+    do UI.sector(b.x+w/3,edge-h/5,w,h,0,4000,0,front,false)?;
+    do UI.rect(b.x,edge-h/10,w,h/10,front)?;
+    do UI.restore()?;
+    0;
+}
+list(b:L.Box,s:W.Style,lo,hi,factor)? noalloc = {
+    h=b.height;
+    p=min(view[1],48*32-h);
+    area=L.Box(b.x,b.y,b.width-22,h);
+    do UI.label(41,A.group,area,13,s.text,"分时照度预览")?;
+    first=p/32;
+    count=min(48-first,(p%32+h+31)/32);
+    each i<count {
+        at=(first+i)*50;
+        level=sunAt(at,lo,hi,factor)?;
+        y=b.y+32*i-p%32;
+        n=clockText(at)?;
+        do UI.labelIn(50+i*2,41,A.label,0,L.Box(b.x,y,56,32),13,s.secondary,text[0..n])?;
+        w=b.width-146;
+        do UI.clip(b.x,b.y,b.width-22,h)?;
+        do UI.rounded(b.x+64,y+13,w,6,3,s.track)?;
+        when w*level/1000>=2 {do UI.rounded(b.x+64,y+13,w*level/1000,6,3,s.accent)?;}
+        do UI.restore()?;
+        k=Convert.formatInto(edit text,level/10)?;
+        text[k]->37;
+        do UI.labelIn(51+i*2,41,A.label,A.centered,L.Box(b.x+b.width-70,y,46,32),13,s.text,text[0..k+1])?;
+    }
+    do UI.scrollClock(scroll)?;
+    UI.scrollTrackFor(40,L.Box(b.x+b.width-18,b.y,18,h),48*32,h,p,true,"分时照度滚动条",41)?;
+}
+caption(id,b:L.Box,ink,title:[u8])? noalloc = UI.labelIn(id,0,A.heading,A.bold,b,17,ink,title)?;
+paint(e:E.Event)? noalloc = {
+    when e.state==0 {do reset()?;}
+    when e.width<280 or e.height<306 {do UI.begin(e)?;true=>UI.present()?;}
+    screen=L.Box(0,0,e.width,e.height);
+    w=min(944,e.width-24);x=(e.width-w)/2;
+    wide=w>=720 and e.height>=430;
+    y={e.height>=600=>42;12;};
+    available=min(510,e.height-y-64);
+    lw={wide=>w*48/100;w;};
+    gap={wide=>20;0;};
+    leftHeight={wide=>available;available>=410=>194;available>=344=>128;0;};
+    side={wide=>L.Box(x+lw+gap,y+52,w-lw-gap,available);
+        leftHeight==0=>L.Box(x,y+52,w,available);
+        L.Box(x,y+60+leftHeight,w,available-leftHeight-8);};
+    do inputs(e,side,wide)?;
+    at=u32.cast(S.lower(time)?);lo=u32.cast(S.lower(day)?)*100;hi=u32.cast(S.upper(day)?)*100;
+    factor=u32.cast(S.lower(light)?);
+    s=UI.begin(e)?;
+    do UI.label(1,A.group,screen,14,s.text,"日光模拟器")?;
+    do UI.labelIn(6,0,A.heading,A.bold,L.Box(x,y,w-94,36),23,s.text,"日光模拟器")?;
+    do UI.button(2,L.Box(x+w-86,y,86,34),"重置")?;
+    when leftHeight>0 {
+        box=L.Box(x,y+52,lw,leftHeight);
+        width={wide=>lw-58;lw;};
+        h={wide=>leftHeight-62;leftHeight-46;};
+        area=L.Box(x,box.y,width,h);
+        do sky(area,at,lo,hi,factor)?;
+        n=clockText(at)?;
+        do UI.labelIn(7,0,A.heading,A.bold,L.Box(x+16,box.y+12,132,40),28,0xffffffff,text[0..n])?;
+        when wide {
+            meter=L.Box(x+width+6,box.y+20,48,h-48);
+            do UI.valueSlider(edit text,30,meter,screen,light,lightOptions(true),ticks[0..0],"日光强度")?;
+            k=Convert.formatInto(edit text,factor)?;
+            text[k]->37;
+            do UI.labelIn(8,0,A.status,A.centered,L.Box(meter.x,box.y+h-26,48,24),14,s.text,text[0..k+1])?;
+        }
+        buttons=L.Box(x,box.y+leftHeight-36,width,36);
+        do UI.toggleButton(3,UI.row(buttons,3,0)?,at==700,"清晨")?;
+        do UI.toggleButton(4,UI.row(buttons,3,1)?,at==1200,"正午")?;
+        do UI.toggleButton(5,UI.row(buttons,3,2)?,at==1800,"黄昏")?;
+    }
+    do UI.panel(side,16,s.border,s.control)?;
+    a=side.x+18;z=side.y+14;width=side.width-36;
+    do caption(98,L.Box(a,z,width-68,28),s.text,"预览时间")?;
+    n=clockText(at)?;
+    do UI.labelIn(99,0,A.status,A.centered,L.Box(a+width-62,z,62,28),15,s.accent,text[0..n])?;
+    do UI.valueSlider(edit text,10,L.Box(a,z+32,width,36),screen,time,timeOptions(),ticks[0..0],"预览时间（小时）")?;
+    do caption(100,L.Box(a,z+82,width,28),s.text,"日照区间")?;
+    do UI.valueSlider(edit text,20,L.Box(a,z+116,width,54),screen,day,rangeOptions(),ticks,"日照区间（小时）")?;
+    when !wide and side.height>=258 {
+        do caption(101,L.Box(a,z+184,width-60,28),s.text,"日光强度")?;
+        k=Convert.formatInto(edit text,factor)?;
+        text[k]->37;
+        do UI.labelIn(8,0,A.status,A.centered,L.Box(a+width-58,z+184,58,28),14,s.accent,text[0..k+1])?;
+        do UI.valueSlider(edit text,30,L.Box(a,z+212,width,30),screen,light,lightOptions(false),ticks[0..0],"日光强度")?;
+    }
+    when wide and side.height>=330 {
+        do UI.rect(a,z+185,width,1,s.border)?;
+        do caption(101,L.Box(a,z+200,width,28),s.text,"分时亮度")?;
+        do list(dates(side),s,lo,hi,factor)?;
+    }
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do E.allowCompact();
+    do paint(e)?;
+    next 1;
+}

@@ -1,0 +1,365 @@
+module UI.GridHistory {
+    use UI.GridBatch;
+    use UI.GridEvents;
+    use UI.GridRules;
+    use UI.GridSource;
+    use UI.GridSelection;
+    use UI.GridState;
+    use Memory;
+    use System;
+    header=16;
+    tag=0x47485331;
+    _rowTag=0x47525231;
+    _rowHead=48;
+    _rowsTag=0x47525232;
+    length=4;
+    cursor=8;
+    epoch=12;
+    reset(edit log:[u8])? noalloc = {
+        log.size<header=>fail System.exhausted;
+        log[0:le32]->tag;log[length:le32]->header;log[cursor:le32]->header;log[epoch:le32]->0;
+        0;
+    }
+    ready(log:[u8]) noalloc = log.size>=header and log[0:le32]==tag and log[cursor:le32]>=header
+        and log[cursor:le32]<=log[length:le32] and log[length:le32]<=log.size;
+    canUndo(log:[u8]) noalloc = ready(log) and log[cursor:le32]>header;
+    canRedo(log:[u8]) noalloc = ready(log) and log[cursor:le32]<log[length:le32];
+    _size(log:[u8],at)? noalloc = {
+        at<header or at>log[length:le32] or log[length:le32]-at<GridBatch.header+4=>fail System.invalid;
+        n=log[at+GridBatch.length:le32];
+        n<GridBatch.header or n>log[length:le32]-at-4 or log[at+n:le32]!=n=>fail System.invalid;
+        when log[at:le32]==_rowTag {
+            cols=log[at+20:le32];stride=log[at+24:le32];
+            cols==0 or cols>128 or stride<2 or stride>256 or n!=_rowHead+cols*(stride+4) or log[at+8:le32]>1 or log[at+12:le32]==0=>fail System.invalid;
+            true=>n;
+        }
+        when log[at:le32]==_rowsTag {
+            count=log[at+8:le32];cols=log[at+12:le32];stride=log[at+16:le32];
+            cols==0 or cols>128 or stride<2 or stride>256 or count==0=>fail System.invalid;
+            size=_rowHead+cols*(stride+4)+8;
+            count!=(n-_rowHead)/size or (n-_rowHead)%size!=0=>fail System.invalid;
+            true=>n;
+        }
+        !GridBatch.valid(log[at..at+n])=>fail System.invalid;
+        n;
+    }
+    // A full ring evicts complete oldest batches. Never write a fragment
+    // that would make one logical paste require several undo operations.
+    _reserve(edit log:[u8],n)? noalloc = {
+        n+4>log.size or log.size-n-4<header=>fail System.exhausted;
+        when !ready(log) {do reset(edit log)?;}
+        end=log[cursor:le32];
+        first [start=header] = {
+            end-start<=log.size-n-4-header=>start;
+            size=_size(log,start)?;
+            size+4>end-start=>fail System.invalid;
+            next start+size+4;
+        };
+        when first!=header {do Memory.move(edit log,header,first,end-first)?;}
+        dst=header+end-first;
+        log[dst+n:le32]->n;
+        log[length:le32]->dst+n+4;log[cursor:le32]->dst+n+4;
+        log[epoch:le32]->GridState._bump(log[epoch:le32]);
+        dst;
+    }
+    _append(edit log:[u8],data:[u8])? noalloc = {
+        n=data[GridBatch.length:le32];
+        dst=_reserve(edit log,n)?;
+        do Memory.copy(edit log[dst..dst+n],data[0..n])?;
+        dst;
+    }
+    _current(cells:[u8],data:[u8],a,first,last) noalloc =
+        cells[a]==last-first and cells[a+1..a+1+cells[a]]==data[first..last];
+    // Check every original and destination before changing any row. Undo
+    // follows row keys across reorder, and refuses to overwrite newer data.
+    _preflight(s:[u32],cells:[u8],data:[u8],undoing:bool)? noalloc [p=GridBatch.header] = {
+        p>=data[GridBatch.length:le32]=>true;
+        !GridBatch.changed(data,p)=>next GridBatch.nextAt(data,p);
+        r=GridState.find(s,data[p:le32]);c=data[p+GridBatch.column:le32];
+        r==GridState.none or c>=s[GridState.columns]=>fail GridRules.missing;
+        !GridState.editable(s,r,c)=>fail GridRules.readOnly;
+        a=GridState.at(s,r,c);o=GridBatch.offsets(data,p);
+        cells[a]>=s[GridState.stride]=>fail System.invalid;
+        when undoing {
+            !_current(cells,data,a,o.proposed,o.end)=>fail GridRules.conflict;
+            GridRules._checkText(data[o.original..o.proposed],s[GridState.stride])!=0=>fail System.invalid;
+        }
+        when !undoing {
+            !_current(cells,data,a,o.original,o.proposed)=>fail GridRules.conflict;
+            GridRules._checkText(data[o.proposed..o.end],s[GridState.stride])!=0=>fail System.invalid;
+        }
+        next o.end;
+    }
+    _apply(edit s:[u32],edit cells:[u8],data:[u8],undoing:bool)? noalloc [p=GridBatch.header,n=0] = {
+        p>=data[GridBatch.length:le32]=>n;
+        !GridBatch.changed(data,p)=>next GridBatch.nextAt(data,p),n;
+        r=GridState.find(s,data[p:le32]);c=data[p+GridBatch.column:le32];
+        o=GridBatch.offsets(data,p);
+        begin={undoing=>o.original;o.proposed;};end={undoing=>o.proposed;o.end;};
+        do GridState.put(edit s,edit cells,r,c,data[begin..end])?;
+        do GridRules.mark(edit s,r,c,0);
+        next o.end,n+1;
+    }
+    // A structural record retains an entire row including untouched values
+    // from a duplicate. Transient selection, errors, merges and animation
+    // state belong to the old slot and are not applied to the recycled one.
+    _checkRow(s:[u32],cells:[u8],r)? noalloc = {
+        !GridState.live(s,r)=>fail GridRules.missing;
+        p=GridState.row(s,r);index=s[p+GridState.rSourceIndex];cols=s[GridState.columns];stride=s[GridState.stride];
+        index>=s[GridState.rowCount] or s[GridState.source(s)+index]!=r=>fail System.invalid;
+        each c<cols {
+            at=GridState.at(s,r,c);
+            cells[at]>=stride or GridRules._checkText(cells[at+1..at+1+cells[at]],stride)!=0=>fail System.invalid;
+        }
+        _rowHead+cols*(stride+4);
+    }
+    _storeRow(edit log:[u8],dst,s:[u32],cells:[u8],r,addition) noalloc = {
+        p=GridState.row(s,r);index=s[p+GridState.rSourceIndex];cols=s[GridState.columns];stride=s[GridState.stride];
+        size=_rowHead+cols*(stride+4);
+        log[dst:le32]->_rowTag;log[dst+4:le32]->size;log[dst+8:le32]->addition;
+        log[dst+12:le32]->s[p];log[dst+16:le32]->index;log[dst+20:le32]->cols;log[dst+24:le32]->stride;
+        log[dst+28:le32]->s[p+GridState.rFlags]&(GridState.none-GridState.excluded);log[dst+32:le32]->s[p+GridState.rHeight];
+        log[dst+36:le32]->s[p+GridState.rForeground];log[dst+40:le32]->s[p+GridState.rBackground];log[dst+44:le32]->s[p+GridState.rFont];
+        each c<cols {
+            at=GridState.at(s,r,c);base=dst+_rowHead+c*(stride+4);
+            flags=s[GridState.mask(s,r,c)]&0xff1f;log[base:le32]->flags;
+            each j<stride {log[base+4+j]->0;}
+            each j<cells[at]+1 {log[base+4+j]->cells[at+j];}
+        }
+        dst;
+    }
+    _capture(edit log:[u8],s:[u32],cells:[u8],r,addition)? noalloc = {
+        size=_checkRow(s,cells,r)?;
+        dst=_reserve(edit log,size)?;
+        _storeRow(edit log,dst,s,cells,r,addition);
+    }
+    _addition(edit log:[u8],s:[u32],cells:[u8],data:[u8])? noalloc = {
+        r=s[GridState.editRow];!GridState.live(s,r)=>fail GridRules.missing;
+        stride=s[GridState.stride];
+        checked [i=GridBatch.header] = {
+            i>=data[GridBatch.length:le32]=>i;
+            data[i:le32]!=GridState.keyOf(s,r) or data[i+GridBatch.column:le32]>=s[GridState.columns] or data[i+GridBatch.newSize]>=stride=>fail System.invalid;
+            next GridBatch.nextAt(data,i);
+        };
+        dst=_capture(edit log,s,cells,r,1)?;
+        end [i=GridBatch.header] = {
+            i>=checked=>i;
+            when GridBatch.changed(data,i) {
+                o=GridBatch.offsets(data,i);c=data[i+GridBatch.column:le32];a=dst+_rowHead+c*(stride+4)+4;
+                log[a]->o.end-o.proposed;
+                each j<o.end-o.proposed {log[a+1+j]->data[o.proposed+j];}
+            }
+            next GridBatch.nextAt(data,i);
+        };
+        end;
+    }
+    erase(edit s:[u32],edit cells:[u8],edit log:[u8],r)? noalloc = {
+        !GridState.dataFits(s,cells) or !GridState.live(s,r) or s[GridState.editMode]!=0=>fail System.invalid;
+        ((s[GridState.tableFlags]|s[GridState.row(s,r)+GridState.rFlags])&(GridState.readOnly|GridState.disabled))!=0=>fail GridRules.readOnly;
+        do _capture(edit log,s,cells,r,0)?;
+        n=GridSource.erase(edit s,edit cells,r)?;
+        do GridState.post(edit s,GridEvents.historyChanged,GridState.none,GridState.none,1);
+        n;
+    }
+    _checkReplay(s:[u32],cells:[u8],data:[u8],back:bool,prior)? noalloc = {
+        adding=(data[8:le32]==0)==back;key=data[12:le32];r=GridState.find(s,key);index=data[16:le32];
+        cols=s[GridState.columns];stride=s[GridState.stride];
+        data[20:le32]!=cols or data[24:le32]!=stride=>fail GridRules.incompatible;
+        (s[GridState.tableFlags]&(GridState.readOnly|GridState.disabled))!=0=>fail GridRules.readOnly;
+        adding and (r!=GridState.none or index>s[GridState.rowCount]+prior) or !adding and r==GridState.none=>fail GridRules.conflict;
+        !adding and (s[GridState.row(s,r)+GridState.rFlags]&(GridState.readOnly|GridState.disabled))!=0=>fail GridRules.readOnly;
+        each c<cols {
+            at=_rowHead+c*(stride+4)+4;
+            data[at]>=stride or GridRules._checkText(data[at+1..at+1+data[at]],stride)!=0=>fail System.invalid;
+            when !adding {
+                d=GridState.at(s,r,c);
+                cells[d]>=stride or !_current(cells,data,d,at+1,at+1+data[at])=>fail GridRules.conflict;
+            }
+        }
+        r;
+    }
+    _loadRow(edit s:[u32],edit cells:[u8],data:[u8],fresh) noalloc = {
+        cols=s[GridState.columns];stride=s[GridState.stride];
+        p=GridState.row(s,fresh);
+        s[p+GridState.rFlags]->data[28:le32];s[p+GridState.rHeight]->data[32:le32];
+        s[p+GridState.rForeground]->data[36:le32];s[p+GridState.rBackground]->data[40:le32];s[p+GridState.rFont]->data[44:le32];
+        each c<cols {
+            at=_rowHead+c*(stride+4);d=GridState.at(s,fresh,c);
+            s[GridState.mask(s,fresh,c)]->data[at:le32]&0xff1f;
+            each j<data[at+4]+1 {cells[d+j]->data[at+4+j];}
+        }
+        1;
+    }
+    _rowReplay(edit s:[u32],edit cells:[u8],data:[u8],back:bool)? noalloc = {
+        r=_checkReplay(s,cells,data,back,0)?;
+        when r!=GridState.none {do GridSource.erase(edit s,edit cells,r)?;true=>1;}
+        fresh=GridSource.insert(edit s,edit cells,data[16:le32],data[12:le32],GridState.none)?;
+        _loadRow(edit s,edit cells,data,fresh);
+    }
+    // The key index lives inside the undo record. It permits a complete
+    // linear preflight of a disjoint row set before either direction mutates
+    // the source, including duplicate-key checks when replaying an undo.
+    _bucket(data:[u8],count,size,key) noalloc = {
+        base=_rowHead+count*8;
+        start=((key*%2654435769)^(key>>16))%(count*2);
+        each i<count*2 {
+            p=_rowHead+4*((start+i)%(2*count));
+            item=data[p:le32];
+            item>count=>GridState.none;
+            item==0 or data[base+(item-1)*size+12:le32]==key=>p;
+        }
+        GridState.none;
+    }
+    _checkRows(s:[u32],cells:[u8],data:[u8],back:bool)? noalloc = {
+        n=data[8:le32];cols=data[12:le32];stride=data[16:le32];
+        s[GridState.columns]!=cols or s[GridState.stride]!=stride=>fail GridRules.incompatible;
+        back and n>s[GridState.capacity]-s[GridState.rowCount]=>fail System.exhausted;
+        !back and n>s[GridState.rowCount]=>fail GridRules.conflict;
+        size=_rowHead+cols*(stride+4);base=_rowHead+n*8;
+        each i<n {
+            a=base+i*size;key=data[a+12:le32];
+            data[a:le32]!=_rowTag or data[a+4:le32]!=size or data[a+8:le32]!=0 or key==0=>fail System.invalid;
+            i!=0 and data[a+16:le32]<=data[a-size+16:le32]=>fail System.invalid;
+            p=_bucket(data,n,size,key);
+            p==GridState.none or data[p:le32]!=i+1=>fail System.invalid;
+            do _checkReplay(s,cells,data[a..a+size],back,i)?;
+        }
+        n;
+    }
+    _removeRows(edit s:[u32],edit cells:[u8],data:[u8]) noalloc = {
+        count=data[8:le32];base=_rowHead+count*8;
+        n=s[GridState.rowCount];source=GridState.source(s);width=s[GridState.columns]*s[GridState.stride];
+        size=_rowHead+width+4*s[GridState.columns];before=s[GridState.current];anchor=s[GridState.anchor];
+        first:=n;
+        do GridState.recycle(edit s);
+        each i<count {
+            a=base+i*size;
+            r=GridState.find(s,data[a+12:le32]);p=GridState.row(s,r);
+            earliest=GridState._min(first,s[p+GridState.rSourceIndex]);first->earliest;
+            do GridSource._release(edit s,r);
+            do GridSource._empty(edit cells,(r+1)*width,width);
+        }
+        dst:=source;
+        each i<n {
+            r=s[source+i];
+            when GridState.live(s,r) {s[dst]->r;dst->dst+1;}
+        }
+        do GridSource._rebuild(edit s,n-count);
+        do GridSource._repair(edit s,before,anchor,first);
+        count;
+    }
+    _restoreRows(edit s:[u32],edit cells:[u8],data:[u8])? noalloc = {
+        count=data[8:le32];base=_rowHead+count*8;
+        n=s[GridState.rowCount]+count;source=GridState.source(s);
+        size=_rowHead+s[GridState.columns]*(s[GridState.stride]+4);
+        left:=count;free:=0;
+        do GridState.recycle(edit s);
+        // Merge from the back to avoid shifting all remaining rows for each
+        // insertion. The key and ordinal checks above guarantee enough slots.
+        each i<n {
+            j=n-1-i;
+            when left!=0 {
+                a=base+(left-1)*size;
+                when data[a+16:le32]!=j {s[source+j]->s[source+j-left];}
+                when data[a+16:le32]==j {
+                    r=GridSource._free(s,free);r==GridState.none=>fail System.exhausted;
+                    do GridState._register(edit s,r,data[a+12:le32])?;
+                    do _loadRow(edit s,edit cells,data[a..a+size],r);
+                    s[source+j]->r;
+                    do GridState.post(edit s,GridEvents.rowAdded,r,GridState.none,j);
+                    left->left-1;free->r+1;
+                }
+            }
+        }
+        do GridSource._rebuild(edit s,n);
+        count;
+    }
+    _rowsReplay(edit s:[u32],edit cells:[u8],data:[u8],back:bool)? noalloc = {
+        do _checkRows(s,cells,data,back)?;
+        back=>_restoreRows(edit s,edit cells,data)?;
+        _removeRows(edit s,edit cells,data);
+    }
+    // Clear handles cell ranges. Structural deletion requires whole rows.
+    // marks is scratch indexed by physical row, never visible position.
+    eraseSelected(edit s:[u32],edit cells:[u8],edit log:[u8],edit marks:[u32],scope,skipReadOnly:bool)? noalloc = {
+        !GridState.dataFits(s,cells) or s[GridState.editMode]!=0 or scope>GridSelection.allData=>fail System.invalid;
+        marks.size<s[GridState.capacity]=>fail System.exhausted;
+        each i<s[GridState.capacity] {marks[i]->0;}
+        n:=0;
+        each i<GridSelection.count(s,scope) {
+            r=GridSelection.slot(s,scope,i);
+            when GridSelection.any(s,r) and GridSelection.check(s,scope,r,GridState.none)==1 {
+                blocked=((s[GridState.tableFlags]|s[GridState.row(s,r)+GridState.rFlags])&(GridState.readOnly|GridState.disabled))!=0;
+                blocked and !skipReadOnly=>fail GridRules.readOnly;
+                when !blocked {
+                    do _checkRow(s,cells,r)?;
+                    marks[r]->1;n->n+1;
+                }
+            }
+        }
+        n==0=>0;
+        cols=s[GridState.columns];stride=s[GridState.stride];size=_rowHead+cols*(stride+4);
+        log.size<_rowHead or n>(log.size-_rowHead)/(size+8)=>fail System.exhausted;
+        total=_rowHead+n*(size+8);
+        dst=_reserve(edit log,total)?;
+        log[dst:le32]->_rowsTag;log[dst+4:le32]->total;log[dst+8:le32]->n;
+        log[dst+12:le32]->cols;log[dst+16:le32]->stride;
+        each j in 20.._rowHead+n*8 {log[dst+j]->0;}
+        block=dst+_rowHead+n*8;pos:=0;
+        each i<s[GridState.rowCount] {
+            r=s[GridState.source(s)+i];
+            when marks[r]!=0 {
+                do _storeRow(edit log,block+pos*size,s,cells,r,0);
+                p=_bucket(log[dst..dst+total],n,size,GridState.keyOf(s,r));
+                p==GridState.none or log[dst+p:le32]!=0=>fail System.invalid;
+                pos->pos+1;log[dst+p:le32]->pos;
+            }
+        }
+        pos!=n=>fail System.invalid;
+        do _removeRows(edit s,edit cells,log[dst..dst+total]);
+        do GridState.post(edit s,GridEvents.historyChanged,GridState.none,GridState.none,n);
+        n;
+    }
+    commit(edit s:[u32],edit cells:[u8],edit log:[u8],edit data:[u8])? noalloc = {
+        !GridState.dataFits(s,cells) or !GridBatch.valid(data) or data[GridBatch.phase:le32]!=GridBatch.approved=>fail System.invalid;
+        when data[GridBatch.revision:le32]!=s[GridState.revision] or data[GridBatch.model:le32]!=s[GridState.modelEpoch] {
+            do GridState.post(edit s,GridEvents.commitFailed,GridState.none,GridState.none,GridRules.conflict);
+            true=>fail GridRules.conflict;
+        }
+        do _preflight(s,cells,data,false)?;
+        policy=data[GridBatch.policy:le32];
+        structural=(policy&GridBatch.newRow)!=0 and (s[GridState.editFlags]&3)==2 and s[GridState.editMode]!=0;
+        when (policy&GridBatch.noHistory)==0 {
+            when structural {do _addition(edit log,s,cells,data)?;}
+            when !structural and data[GridBatch.validCount:le32]!=0 {do _append(edit log,data)?;}
+        }
+        n=_apply(edit s,edit cells,data,false)?;
+        do GridBatch._release(edit s,data,false);
+        data[GridBatch.phase:le32]->GridBatch.done;
+        when (policy&GridBatch.paste)!=0 {do GridState.post(edit s,GridEvents.pasted,GridState.none,GridState.none,n);}
+        when n>0 or structural {do GridState.post(edit s,GridEvents.historyChanged,GridState.none,GridState.none,n);}
+        n;
+    }
+    _replay(edit s:[u32],edit cells:[u8],edit log:[u8],back:bool)? noalloc = {
+        !GridState.dataFits(s,cells) or s[GridState.editMode]!=0=>fail System.invalid;
+        back and !canUndo(log) or !back and !canRedo(log)=>0;
+        pos=log[cursor:le32];
+        back and (pos-header<4 or log[pos-4:le32]>pos-header-4)=>fail System.invalid;
+        at={back=>pos-4-log[pos-4:le32];pos;};
+        size=_size(log,at)?;
+        back and at+size+4!=pos=>fail System.invalid;
+        structural=log[at:le32]==_rowTag;
+        rows=log[at:le32]==_rowsTag;
+        when !structural and !rows {do _preflight(s,cells,log[at..at+size],back)?;}
+        n={structural=>_rowReplay(edit s,edit cells,log[at..at+size],back)?;
+            rows=>_rowsReplay(edit s,edit cells,log[at..at+size],back)?;
+            _apply(edit s,edit cells,log[at..at+size],back)?;};
+        target={back=>at;at+size+4;};
+        log[cursor:le32]->target;
+        log[epoch:le32]->GridState._bump(log[epoch:le32]);
+        do GridState.post(edit s,GridEvents.historyChanged,GridState.none,GridState.none,n);
+        n;
+    }
+    undo(edit s:[u32],edit cells:[u8],edit log:[u8])? noalloc = _replay(edit s,edit cells,edit log,true)?;
+    redo(edit s:[u32],edit cells:[u8],edit log:[u8])? noalloc = _replay(edit s,edit cells,edit log,false)?;
+}

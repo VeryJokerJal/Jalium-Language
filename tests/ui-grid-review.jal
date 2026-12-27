@@ -1,0 +1,125 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridReview as R;
+use Std.UI.GridInput as I;
+use Std.UI.GridColumns as X;
+use Std.UI.GridPaging as P;
+use Std.UI.GridDetails as T;
+use Std.UI.GridSource as S;
+use Std.UI.GridEdit as D;
+use Std.UI.GridSelection as A;
+use Std.UI.GridBatch as B;
+use Std.UI.Window as W;
+use Std.UI.Layout as L;
+buffer s[4096]:u32;
+buffer cells[4096];
+buffer temp[44]:u32;
+buffer batch[1024];
+buffer draft[320];
+input(k,x,y)? noalloc=I.input(edit s,cells,W.Event(k,600,420,x,y,1000,0,0),L.Box(10,10,428,288),100)?;
+reset()? noalloc={
+    do G.init(edit s,DataGrid.Table(20,4,24,8),16)?;
+    s[G.modeFlags]->I.reviewColumns|I.dragRows;
+    each c<4 {do G.configure(edit s,c,G.Column(G.text,G.enabledColumn,G.fixed,100,48,180))?;}
+    do input(W.focusIn,100,0)?;
+    E.clear(edit s)?;
+}
+columns()? noalloc={
+    do reset()?;
+    s[G.resizePolicy]->X.resizeLinked;
+    a=G.col(1)+G.cActual;b=G.col(2)+G.cActual;
+    do input(W.pointerDown,257,28)?;
+    do input(W.pointerMove,447,28)?;
+    s[G.dragMode]!=I.sizingColumn or s[G.dragTarget]!=152 or s[a]!=100 or s[b]!=100=>1;
+    cmd=input(W.pointerUp,447,28)?;
+    cmd.kind!=I.resize or cmd.value!=152 or s[a]!=100 or s[b]!=100=>2;
+    p=R.command(s,cmd,R.pointer)?;
+    p.kind!=E.columnWidthChanging or p.column!=1 or p.source!=R.pointer or p.previous!=100 or p.target!=152=>3;
+    R.resolve(edit s,p,false)? or s[a]!=100 or s[b]!=100 or E.serial(s)!=p.serial=>4;
+    do E.clear(edit s)?;
+    !R.resolve(edit s,p,true)? or s[a]!=152 or s[b]!=48 or R.current(s,p)=>5;
+    R.resolve(edit s,p,true)?=>6;
+    do reset()?;
+    do input(W.pointerDown,195,28)?;
+    do input(W.pointerMove,305,28)?;
+    order=input(W.pointerUp,305,28)?;
+    order.kind!=I.reorder or G.nextColumn(s,1)!=1=>7;
+    move=R.command(s,order,R.touch)?;
+    R.resolve(edit s,move,false)? or G.nextColumn(s,1)!=1 or move.target!=2 or move.previous!=1=>8;
+    !R.resolve(edit s,move,true)? or G.nextColumn(s,2)!=1=>9;
+    0;
+}
+actions()? noalloc={
+    do reset()?;
+    prev=s[G.current];n=s[G.selectionCount];
+    sel=R.propose(s,E.selectionChanging,2,3,0,R.keyboard,0)?;
+    sel.previous!=prev or sel.target!=2 or sel.column!=3 or sel.key!=3 or sel.previousColumn!=0=>10;
+    R.resolve(edit s,sel,false)? or s[G.current]!=prev or s[G.selectionCount]!=n=>11;
+    !R.resolve(edit s,sel,true)? or s[G.current]!=2 or !A.contains(s,2,3)=>12;
+    detail=R.propose(s,E.rowDetailsOpening,2,G.none,105,R.menu,0)?;
+    R.resolve(edit s,detail,false)? or T.phase(s,2)!=T.closed or s[G.expandedKey]!=0=>13;
+    !R.resolve(edit s,detail,true)? or T.phase(s,2)!=T.opening=>14;
+    cmd=R.command(s,I.Command(I.sort,G.none,0,0,1),R.pointer)?;
+    R.resolve(edit s,cmd,false)? or s[G.sortCount]!=0 or cmd.previous!=0 or cmd.target!=1=>15;
+    !R.resolve(edit s,cmd,true)? or s[G.sortCount]!=1=>16;
+    group=R.command(s,I.Command(I.groupBy,G.none,1,1,0),R.touch)?;
+    R.resolve(edit s,group,false)? or s[G.groupDepth]!=0=>17;
+    !R.resolve(edit s,group,true)? or s[G.groupDepth]!=1=>18;
+    do reset()?;
+    do P.configure(edit s,P.local,8,16,0)?;
+    page=R.propose(s,E.pageChanging,G.none,G.none,1,R.code,0)?;
+    R.resolve(edit s,page,false)? or s[G.pageIndex]!=0 or G.item(s,0)!=0=>19;
+    !R.resolve(edit s,page,true)? or s[G.pageIndex]!=1 or G.item(s,0)!=8=>20;
+    do reset()?;
+    drag=R.command(s,I.Command(I.rowDrop,0,G.none,4,0),R.pointer)?;
+    R.drop(edit s,edit temp,drag,false)? or G.item(s,0)!=0=>21;
+    !R.drop(edit s,edit temp,drag,true)? or s[G.source(s)+3]!=0=>22;
+    0;
+}
+changes()? noalloc={
+    do reset()?;
+    do DataGrid.load(edit cells,24,4,"A\tB\tC\tD\n初值\tB\tC\tD")?;
+    do D.begin(edit s,edit draft,cells,0,0,D.cell,D.doubleTap)?;
+    do D.set(edit s,edit draft,0,"改")?;
+    v=D.change(s,draft,0)?;
+    v.source!=D.doubleTap or v.row!=0 or v.column!=0 or v.key!=1=>23;
+    draft[v.original..v.original+v.originalSize]!="初值" or draft[v.proposed..v.proposed+v.proposedSize]!="改"=>24;
+    do D.cancel(edit s,edit cells,edit batch,draft,true)?;
+    do B.begin(edit s,edit batch,B.paste)?;
+    do B.add(edit s,edit batch,cells,0,0,"更新")?;
+    t=B.change(batch,B.header)?;
+    t.key!=1 or t.source!=B.paste or batch[t.original..t.original+t.originalSize]!="初值" or batch[t.proposed..t.proposed+t.proposedSize]!="更新"=>25;
+    do B.cancel(edit s,edit batch)?;
+    a=G.at(s,0,0);
+    cells[a+1..a+1+cells[a]]!="初值" or (s[G.mask(s,0,0)]&G.dirty)!=0=>26;
+    0;
+}
+stale()? noalloc={
+    do reset()?;
+    p=R.propose(s,E.selectionChanging,0,2,0,R.keyboard,0)?;
+    do reset()?;
+    R.resolve(edit s,p,true)? or s[G.column]!=0=>27;
+    removed=R.propose(s,E.selectionChanging,1,1,0,R.code,0)?;
+    do S.erase(edit s,edit cells,1)?;
+    R.resolve(edit s,removed,true)? or s[G.current]!=0=>28;
+    do P.configure(edit s,P.server,4,G.none,0)?;
+    before=P.request(edit s,0,4,false)?;
+    do reset()?;
+    do P.configure(edit s,P.server,4,G.none,0)?;
+    after=P.request(edit s,0,4,false)?;
+    before==after or P.active(s,before) or !P.active(s,after)=>29;
+    do reset()?;
+    first=D.request(edit s,0,0,D.cell,D.f2)?;
+    do reset()?;
+    second=D.request(edit s,0,0,D.cell,D.f2)?;
+    first==second or D.approve(edit s,edit draft,cells,first,true)? or !D.active(s,second)=>30;
+    0;
+}
+main noalloc={
+    a=columns()?;a!=0=>a;
+    b=actions()?;b!=0=>b;
+    c=changes()?;c!=0=>c;
+    stale()?;
+}

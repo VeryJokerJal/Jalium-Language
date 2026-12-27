@@ -1,0 +1,137 @@
+module UI.RichText {
+    use System;
+    use Text;
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Accessibility;
+
+    bold=1;
+    italic=2;
+    underline=4;
+    strike=8;
+    code=16;
+    link=32;
+    highlight=64;
+    // Mnemonics use one underscore. A doubled underscore is literal.
+    // Return the upper-case ASCII key and byte offset of its glyph.
+    record Access(size,offset,key);
+    accessText(edit dst:[u8],src:[u8])? noalloc = {
+        !Text.validateUtf8(src)=>fail System.invalid;
+        loop [at=0,n=0,pos=0,key=0] = {
+            at==src.size=>Access(n,pos,key);
+            byte=src[at];
+            more=byte==95 and at+1<src.size;
+            after={more=>src[at+1];0;};
+            letter=after>=65 and after<=90 or after>=97 and after<=122 or after>=48 and after<=57;
+            more and key==0 and letter=>{
+                upper={after>=97=>after-32;after;};
+                next at+1,n,n,upper;
+            }
+            n>=dst.size=>fail System.exhausted;
+            dst[n] -> byte;
+            more and after==95=>next at+2,n+1,pos,key;
+            next at+1,n+1,pos,key;
+        };
+        loop;
+    }
+
+    // Conservative advances in thousandths of an em. Always slice at
+    // grapheme boundaries. Full text runs are shaped by the host.
+    _advance(c,mono:bool) noalloc = {
+        c==9=>2400;
+        c>=224=>1030;
+        mono=>630;
+        c==32=>300;
+        c=='i' or c=='l' or c=='.' or c==',' or c=='!' or c==':' or c==';'=>335;
+        c=='W' or c=='M' or c=='w' or c=='m' or c==64=>910;
+        c>=65 and c<=90=>735;
+        610;
+    }
+    record Slice(end,width);
+    // Prose prefers a break between words, after closing punctuation
+    // and before opening punctuation. Never split a grapheme to fit.
+    _word(c) noalloc = c>=65 and c<=90 or c>=97 and c<=122 or c>=48 and c<=57 or c==95;
+    _closing(src:[u8],at) noalloc = {
+        c=src[at];
+        c==32 or c==9 or c==',' or c=='.' or c=='!' or c=='?' or c==':' or c==';' or c==')' or c==']' or c=='}' or c=='%'=>true;
+        c<224 or src.size-at<3=>false;
+        mark=src[at..at+3];
+        mark=="，" or mark=="。" or mark=="！" or mark=="？" or mark=="、" or mark=="：" or mark=="；" or mark=="）" or mark=="】" or mark=="》" or mark=="」" or mark=="』" or mark=="”" or mark=="’" or mark=="％" or mark=="…";
+    }
+    _opening(src:[u8],at) noalloc = {
+        c=src[at];
+        c=='(' or c=='[' or c=='{'=>true;
+        c<224 or src.size-at<3=>false;
+        mark=src[at..at+3];
+        mark=="（" or mark=="【" or mark=="《" or mark=="「" or mark=="『" or mark=="“" or mark=="‘";
+    }
+    _measure(src:[u8],pt,style,available,flow:bool)? noalloc = {
+        pt<6 or pt>256 or style>127 or available>65535=>fail System.invalid;
+        loop [at=0,total=0,good=0,advance=0] = {
+            at>=src.size or src[at]==10 or src[at]==13=>Slice(at,(total+999)/1000);
+            w=_advance(src[at],(style&code)!=0);
+            weight={(style&bold)!=0=>35;0;};
+            used=total+(w+weight)*pt;
+            used>available*1000=>{
+                flow and good!=0=>Slice(good,(advance+999)/1000);
+                Slice(at,(total+999)/1000);
+            }
+            end=Text.nextBoundary(src,at)?;
+            flow and end<src.size and (_closing(src,end) or _opening(src,at) or _word(src[at]) and _word(src[end]))=>next end,used,good,advance;
+            next end,used,end,used;
+        };
+        loop;
+    }
+    measure(src:[u8],pt,style,available)? noalloc = _measure(src,pt,style,available,false)?;
+    // The byte count includes any trailing blanks. Overlong words break
+    // at the last fitting grapheme. An empty slice means no glyph fits or
+    // the caller has reached an explicit line break.
+    wrapLine(src:[u8],pt,style,available)? noalloc = _measure(src,pt,style,available,(style&code)==0)?;
+    span(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,src:[u8],pt,style,ink)? noalloc = {
+        src.size==0=>0;
+        !Layout.valid(b) or b.height<6 or b.width==0 or style>127 or pt<6 or pt>256=>fail System.invalid;
+        hot=(style&link)!=0;
+        role={hot=>Accessibility.button;Accessibility.label;};
+        weight={(style&bold)!=0=>Accessibility.bold;0;};
+        slant={!hot and (style&italic)!=0=>Accessibility.italic;0;};
+        face={!hot and (style&code)!=0=>Accessibility.monospace;0;};
+        color={hot or face!=0=>s.accent;ink;};
+        do Controls.add(edit tree,id,parent,role,weight|slant|face,b)?;
+        (Controls.flagsOf(tree,id)?&Accessibility.hidden)!=0=>0;
+        // Decorations follow the text, not the unused part of its slot.
+        decorated=(style&(highlight|code|link|underline|strike))!=0;
+        width={
+            decorated=>{
+                run=measure(src,pt,style,b.width)?;
+                run.end<src.size=>b.width;
+                run.width;
+            }
+            b.width;
+        };
+        when (style&(highlight|code))!=0 and width!=0 {
+            do Drawing.rounded(edit frame,b.x,b.y+1,width,b.height-2,2,s.track)?;
+        }
+        when width!=0 and (hot or (style&underline)!=0) {
+            dy=Layout.constrain(pt/2+2,0,b.height-b.height/2-1)?;
+            do Drawing.rect(edit frame,b.x,b.y+b.height/2+dy,width,1,color)?;
+        }
+        when (style&strike)!=0 and width!=0 {do Drawing.rect(edit frame,b.x,b.y+b.height/2,width,1,color)?;}
+        Controls.emit(tree,edit frame,id,pt,color,src,"")?;
+    }
+    mnemonic(edit tree:[u32],edit frame:[u8],edit scratch:[u8],id,parent,b:Layout.Box,s:Widgets.Style,src:[u8],pt,show:bool)? noalloc = {
+        info=accessText(edit scratch,src)?;
+        !Layout.valid(b) or b.width>65535 or b.height<8 or info.size==0=>fail System.invalid;
+        do span(edit tree,edit frame,id,parent,b,s,scratch[0..info.size],pt,0,s.text)?;
+        when info.key!=0 and show {
+            prefix=measure(scratch[0..info.offset],pt,0,b.width)?;
+            w=measure(scratch[info.offset..info.offset+1],pt,0,b.width-prefix.width)?;
+            when prefix.end==info.offset and w.width!=0 {
+                y=Layout.constrain(b.height/2+pt/2+1,0,b.height-1)?;
+                do Drawing.rect(edit frame,b.x+prefix.width,b.y+y,w.width,1,s.accent)?;
+            }
+        }
+        info.key;
+    }
+}

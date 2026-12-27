@@ -1,9 +1,15 @@
 #import <Cocoa/Cocoa.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CAShapeLayer.h>
+#import <QuartzCore/CATransaction.h>
 #include "host.hpp"
+#include "code-runs.hpp"
+#include "apple-regions.hpp"
+#include "apple-documents.hpp"
 #include "mac-controls.hpp"
 #include "mac-frame.hpp"
+#include "frame-clock.hpp"
 #include "metal-effects.hpp"
 static NSMutableArray<NSWindow*>* windows;
 static NSString* scenePath;
@@ -16,13 +22,43 @@ static void fail(NSString *reason) {
     exitCode=69;
     [NSApp stop:nil];
 }
-@interface Bay : NSView<NSWindowDelegate,NSTextFieldDelegate> {
+static unsigned inputModifiers(NSEvent* event){
+    NSEventModifierFlags m=event.modifierFlags;
+    return (m&NSEventModifierFlagShift?1u:0u)|(m&NSEventModifierFlagControl?2u:0u)|
+        (m&NSEventModifierFlagOption?4u:0u)|(m&NSEventModifierFlagCommand?8u:0u);
+}
+static unsigned windowKey(NSEvent* event){
+    switch(event.keyCode){
+        case 36:case 76:return 13;
+        case 53:return 27;
+        case 116:return 33;
+        case 121:return 34;
+        case 119:return 35;
+        case 115:return 36;
+        case 123:return 37;
+        case 126:return 38;
+        case 124:return 39;
+        case 125:return 40;
+        case 120:return 113;
+        case 96:return 116;
+        case 109:return 121;
+        case 49:return 32;
+        case 51:case 117:return 46;
+    }
+    NSString* chars=event.charactersIgnoringModifiers.uppercaseString;
+    unichar c=chars.length==1?[chars characterAtIndex:0]:0;
+    if(c=='+'||c=='=')return 187;
+    if(c=='-')return 189;
+    if(c=='0')return 48;
+    return c>='A'&&c<='Z'?c:0;
+}
+@interface Bay : NSView<NSWindowDelegate,NSTextFieldDelegate,JalButtonDelegate,JalDocumentHost,NSMenuItemValidation> {
 @public
     ui::Scene scene;
     MetalEffects effects;
     NSString* resources;
     NSTimer* animation;
-    double lastTick;
+    ui::FrameClock frames;
     NSUInteger ticks;
     CAMetalLayer *surface;
     id<MTLRenderPipelineState> pipeline;
@@ -30,29 +66,119 @@ static void fail(NSString *reason) {
     id<MTLTexture> atlas;
     id<MTLBuffer> stream;
     BOOL keyboard,syncing;
+    CGFloat wheelX,wheelY;
+    NSTrackingArea* tracking;
     NSMutableDictionary<NSNumber*,NSView*>* nodes;
     NSString* input;
+    JalDocuments* documents;
+    unsigned documentFlags;
     NSUInteger presented;
     double gpu;
 }
 -(BOOL)prepare:(NSString*)folder;
 -(void)redraw;
 -(void)paint:(unsigned)kind point:(NSPoint)p;
+-(void)paint:(unsigned)kind point:(NSPoint)p extra:(unsigned)extra;
 @end
 
 @implementation Bay
+-(NSWindow*)documentParent{return self.window;}
+-(int)advanceDocument:(ui::DocumentTransfer&)job{
+    unsigned width=lround(self.bounds.size.width),height=lround(self.bounds.size.height);
+    if(!width||!height||!self.window)return 2;
+    int status=job.advance(scene.app,scene.frame,width,height,
+        lround(1000*surface.drawableSize.width/width),documentFlags);
+    if(status<0)fail(@"文件传输时无法更新场景。");
+    return status;
+}
+-(void)documentEvent:(ui::U)kind target:(ui::U)node status:(ui::U)code text:(NSString*)text{
+    input=text;
+    [self paint:kind point:NSMakePoint(node,code)];
+    input=nil;
+}
 -(void)activateNode:(NSControl*)sender{
-    if(!syncing)[self paint:6 point:NSMakePoint(sender.tag,0)];
+    if(syncing||!sender.enabled||sender.hidden||nodes[@(sender.tag)]!=sender)return;
+    for(const auto& c:scene.controls)if(c.id==sender.tag&&(c.role==14||c.role==15)){
+        [documents activate:c];
+        return;
+    }
+    [self paint:6 point:NSMakePoint(sender.tag,inputModifiers(NSApp.currentEvent))];
+}
+-(unsigned)focusedGrid{
+    NSResponder* owner=self.window.firstResponder;
+    for(const auto& c:scene.controls)if(c.role==3&&(c.flags&249)==160&&c.name==" "&&
+        nodes[@(c.id)]==owner)return c.id;
+    return 0;
+}
+-(BOOL)gridEditor:(NSInteger)tag{
+    for(const auto& c:scene.controls)if(c.role==5&&c.id==tag)
+        for(const auto& p:scene.controls)if(p.id==c.parent&&p.role==1&&(p.flags&56)==16)return YES;
+    return NO;
+}
+-(BOOL)validateMenuItem:(NSMenuItem*)item{
+    SEL action=item.action;
+    if(action==@selector(cut:)||action==@selector(copy:)||action==@selector(paste:)||
+       action==@selector(selectAll:)||action==@selector(undo:)||action==@selector(redo:))return [self focusedGrid]!=0;
+    return YES;
+}
+-(void)cut:(id)sender{[documents clipboard:[self focusedGrid] key:'X'];}
+-(void)copy:(id)sender{[documents clipboard:[self focusedGrid] key:'C'];}
+-(void)paste:(id)sender{[documents clipboard:[self focusedGrid] key:'V'];}
+-(void)selectAll:(id)sender{if([self focusedGrid])[self paint:10 point:NSMakePoint('A',8)];}
+-(void)undo:(id)sender{if([self focusedGrid])[self paint:10 point:NSMakePoint('Z',8)];}
+-(void)redo:(id)sender{if([self focusedGrid])[self paint:10 point:NSMakePoint('Y',8)];}
+-(void)button:(NSButton*)sender contact:(unsigned)phase point:(NSPoint)point{
+    if(syncing||!nodes)return;
+    keyboard=NO;
+    [self paint:1 point:[self convertPoint:point fromView:nil] extra:phase<<16];
+}
+-(BOOL)button:(NSButton*)sender adjust:(unsigned)key{
+    if(syncing||!sender.enabled||sender.hidden||![self.window makeFirstResponder:sender])return NO;
+    keyboard=YES;
+    [self paint:8 point:NSMakePoint(sender.tag,0)];
+    if(nodes[@(sender.tag)]!=sender)return NO;
+    [self paint:10 point:NSMakePoint(key,0)];
+    return YES;
+}
+-(void)button:(NSButton*)sender focusChanged:(BOOL)focus{
+    // Wait for the responder transition to finish before reconciling views.
+    dispatch_async(dispatch_get_main_queue(),^{
+        if(!syncing&&nodes[@(sender.tag)]==sender&&((self.window.firstResponder==sender)==focus))
+            [self paint:(focus?8:9) point:NSMakePoint(sender.tag,0)];
+    });
 }
 -(BOOL)control:(NSControl*)field textView:(NSTextView*)editor doCommandBySelector:(SEL)action{
+    if(!syncing&&!editor.hasMarkedText){
+        unsigned key=action==@selector(cancelOperation:)?27:action==@selector(insertNewline:)?13:0;
+        if(action==@selector(moveUp:)||action==@selector(moveDown:)){
+            for(const auto& c:scene.controls)if(c.id==field.tag&&(c.flags&34)){
+                key=action==@selector(moveUp:)?38:40;break;
+            }
+        }
+        if(action==@selector(pageUp:)||action==@selector(pageDown:)){
+            for(const auto& c:scene.controls)if(c.id==field.tag&&(c.flags&2)){
+                key=action==@selector(pageUp:)?33:34;break;
+            }
+        }
+        if(key){[self paint:10 point:NSMakePoint(key,inputModifiers(NSApp.currentEvent))];return YES;}
+    }
     if(action==@selector(insertTab:)||action==@selector(insertBacktab:)){
+        if(!syncing&&!editor.hasMarkedText&&[self gridEditor:field.tag]){
+            [self paint:10 point:NSMakePoint(9,action==@selector(insertBacktab:)?1:0)];
+            if(!scene.app.exitTab)return YES;
+        }
         NSView* target=action==@selector(insertTab:)?field.nextKeyView:field.previousKeyView;
         return target&&[self.window makeFirstResponder:target];
     }
     return NO;
 }
 -(void)controlTextDidBeginEditing:(NSNotification*)n{
-    if(!syncing)[self paint:8 point:NSMakePoint([n.object tag],0)];
+    if(syncing)return;
+    NSTextField* field=n.object;
+    [self paint:8 point:NSMakePoint(field.tag,0)];
+    for(const auto& c:scene.controls)if(c.id==field.tag&&(c.flags&34)==34){
+        [field.currentEditor selectAll:nil];break;
+    }
 }
 -(void)controlTextDidEndEditing:(NSNotification*)n{
     if(!syncing)[self paint:9 point:NSMakePoint([n.object tag],0)];
@@ -66,13 +192,16 @@ static void fail(NSString *reason) {
         NSBeep();[self redraw];return;
     }
     input=text;
-    [self paint:7 point:NSMakePoint(field.tag,0)];
+    NSInteger tail=0;
+    if(editor&&[field isKindOfClass:[NSSecureTextField class]])
+        tail=1+MAX(0,(NSInteger)text.length-(NSInteger)NSMaxRange(editor.selectedRange));
+    [self paint:7 point:NSMakePoint(field.tag,tail)];
     input=nil;
 }
 -(void)reconcile{
     if(scene.controls.empty()&&!nodes.count)return;
     syncing=YES;
-    self.window.contentMinSize=NSMakeSize(280,480);
+    self.window.contentMinSize=NSMakeSize(280,scene.app.compact?306:480);
     [self setAccessibilityElement:NO];
     [self setAccessibilityRole:NSAccessibilityGroupRole];
     if(!nodes)nodes=[NSMutableDictionary dictionary];
@@ -80,23 +209,26 @@ static void fail(NSString *reason) {
     NSView* first=nil;
     NSView* last=nil;
     NSView* focus=nil;
+    ui::ControlRegion region;
     for(auto& c:scene.controls){
+        region.reset(c,size_t(&c-scene.controls.data()),scene.occluders);
+        BOOL enabled=c.enabled()&&!region.blocked;
         NSNumber* key=@(c.id);
         [stale removeObject:key];
         NSView* item=nodes[key];
         NSString* name=string(c.name);
         NSString* type=[NSString stringWithFormat:@"jal-%u-%u",c.id,c.role];
-        if(![item.identifier isEqualToString:type]){
+        if(![item.identifier isEqualToString:type]||(c.role==5&&[item isKindOfClass:[NSSecureTextField class]]!=bool(c.flags&128))){
             [item removeFromSuperview];
             if(c.role==5){
-                NSTextField* field=[NSTextField textFieldWithString:@""];
+                NSTextField* field=(c.flags&128)?[[NSSecureTextField alloc] initWithFrame:NSZeroRect]:[NSTextField textFieldWithString:@""];
                 field.delegate=self;field.bordered=NO;field.drawsBackground=NO;
                 field.focusRingType=NSFocusRingTypeExterior;
                 field.cell.scrollable=YES;field.cell.wraps=NO;
                 item=field;
             }else if(c.interactive()){
                 JalButton* button=[[JalButton alloc] initWithFrame:NSZeroRect];
-                button.target=self;button.action=@selector(activateNode:);
+                button.target=self;button.action=@selector(activateNode:);button.sceneDelegate=self;
                 button.bordered=NO;
                 if(c.role==4){button.toggle=YES;[button setButtonType:NSButtonTypeSwitch];}
                 item=button;
@@ -105,7 +237,8 @@ static void fail(NSString *reason) {
                 [item setAccessibilityElement:YES];
                 [item setAccessibilityRole:c.role==8?NSAccessibilityImageRole:NSAccessibilityGroupRole];
             }else{
-                NSTextField* label=[NSTextField labelWithString:@""];
+                JalLabel* label=[[JalLabel alloc] initWithFrame:NSZeroRect];
+                label.editable=NO;label.selectable=NO;label.bezeled=NO;label.drawsBackground=NO;
                 label.lineBreakMode=NSLineBreakByTruncatingTail;
                 item=label;
             }
@@ -115,37 +248,109 @@ static void fail(NSString *reason) {
         NSView* parent=nodes[@(c.parent)]?:self;
         if(item.superview!=parent)[parent addSubview:item];
         NSRect rect=[parent convertRect:NSMakeRect(c.x,c.y,c.w,c.h) fromView:self];
-        [item setAccessibilityLabel:c.role==3&&!c.value.empty()?string(c.value):name];
+        item.hidden=(c.flags&64)!=0;
+        if(c.role==5){
+            auto content=ui::ControlRegion::content(c);
+            rect=[parent convertRect:NSMakeRect(content.left,content.top,content.right-content.left,
+                                                content.bottom-content.top) fromView:self];
+        }
+        if(c.cropped())rect.size=NSMakeSize(c.labelWidth(),c.labelHeight());
+        [item setAccessibilityLabel:string(c.accessibleName())];
         if(c.role==8)[item setAccessibilityValue:string(c.value)];
         if(c.role==1&&!c.parent&&![self.window.title isEqualToString:name]){
             self.window.title=name;self.superview.subviews.lastObject.needsDisplay=YES;
         }
         if([item isKindOfClass:NSControl.class]){
-            [item setAccessibilityElement:YES];
-            [item setAccessibilityRole:c.role==5?NSAccessibilityTextFieldRole:c.role==4?NSAccessibilityCheckBoxRole:
+            [item setAccessibilityElement:!region.blocked];
+            auto range=c.range();
+            [item setAccessibilityRole:range?(range.scrollbar?NSAccessibilityScrollBarRole:NSAccessibilitySliderRole):
+                c.role==5?NSAccessibilityTextFieldRole:c.role==4?NSAccessibilityCheckBoxRole:
+                c.choiceMark()?(c.value=="JAL:radio"?NSAccessibilityRadioButtonRole:NSAccessibilityCheckBoxRole):
                 c.interactive()?NSAccessibilityButtonRole:NSAccessibilityStaticTextRole];
+            if(c.choiceMark())[item setAccessibilityValue:@(c.value=="JAL:mixed"?2:c.selected()?1:0)];
             NSControl* control=(NSControl*)item;
             control.tag=c.id;
-            control.enabled=c.enabled();
-            control.font=[NSFont systemFontOfSize:c.size weight:c.flags&16?NSFontWeightSemibold:NSFontWeightRegular];
+            control.enabled=enabled;
+            auto weight=(c.flags&16)?NSFontWeightSemibold:NSFontWeightRegular;
+            control.font=((c.role==2&&(c.flags&128))||(c.role==5&&c.field.monospace()))?[NSFont monospacedSystemFontOfSize:c.size weight:weight]:[NSFont systemFontOfSize:c.size weight:weight];
             if(c.role==2&&(c.flags&32))
                 control.font=[NSFontManager.sharedFontManager convertFont:control.font toHaveTrait:NSItalicFontMask];
             control.alignment=c.flags&8?NSTextAlignmentCenter:NSTextAlignmentNatural;
             if([item isKindOfClass:NSTextField.class]){
                 NSTextField* field=(NSTextField*)item;
-                field.textColor=ink(c.ink);
+                if(c.role==5){
+                    field.editable=enabled&&!c.field.readOnly()&&(c.flags&18)!=18;
+                    field.selectable=enabled;
+                    field.focusRingType=c.field.custom()?NSFocusRingTypeNone:NSFocusRingTypeExterior;
+                    if(!c.field.hint.empty()){
+                        NSAttributedString* hint=[[NSAttributedString alloc] initWithString:string(c.field.hint)
+                            attributes:@{NSForegroundColorAttributeName:ink(c.field.hintInk),NSFontAttributeName:field.font}];
+                        if(![field.placeholderAttributedString isEqualToAttributedString:hint])field.placeholderAttributedString=hint;
+                    }else if(field.placeholderAttributedString)field.placeholderAttributedString=nil;
+                }
+                const bool cell=c.role==2&&c.value.size()==12&&!c.value.compare(0,8,"JAL:cell");
+                field.textColor=cell&&c.value[8]>='I'?NSColor.clearColor:ink(c.ink);
+                if(cell){
+                    const auto align=(c.value[9]-'A')&3;
+                    if(align==2)field.alignment=NSTextAlignmentRight;
+                    field.lineBreakMode=((c.value[8]-'A')&4)?NSLineBreakByWordWrapping:NSLineBreakByTruncatingTail;
+                }else if(c.role==2)field.lineBreakMode=NSLineBreakByTruncatingTail;
                 NSString* value=c.role==5?string(c.value):name;
                 NSTextView* editor=(NSTextView*)field.currentEditor;
+                if(editor&&c.role==5){
+                    editor.insertionPointColor=c.field.custom()?ink(c.field.caret):NSColor.textColor;
+                    NSColor* selected=c.field.custom()?ink(c.field.selection):NSColor.selectedTextBackgroundColor;
+                    NSColor* selectedText=c.field.custom()?field.textColor:NSColor.selectedTextColor;
+                    if(![editor.selectedTextAttributes[NSBackgroundColorAttributeName] isEqual:selected]||
+                        ![editor.selectedTextAttributes[NSForegroundColorAttributeName] isEqual:selectedText]){
+                        NSMutableDictionary* style=[editor.selectedTextAttributes mutableCopy];
+                        style[NSBackgroundColorAttributeName]=selected;
+                        style[NSForegroundColorAttributeName]=selectedText;
+                        editor.selectedTextAttributes=style;
+                    }
+                }
                 if(!editor.hasMarkedText&&![(editor?editor.string:field.stringValue) isEqualToString:value]){
                     field.stringValue=value;
                     if(editor)editor.string=value;
                 }
-                CGFloat height=ceil(field.font.boundingRectForFont.size.height)+4;
+                if(c.role==2){
+                    const auto runs=ui::codeRuns(c);
+                    if(!runs.empty()){
+                        NSMutableAttributedString* line=[[NSMutableAttributedString alloc]
+                            initWithString:value attributes:@{NSFontAttributeName:field.font,
+                            NSForegroundColorAttributeName:ink(c.ink)}];
+                        for(const auto& run:runs)
+                            [line addAttribute:NSForegroundColorAttributeName value:ink(0xff000000|run.rgb)
+                                range:NSMakeRange(run.offset,run.length)];
+                        field.attributedStringValue=line;
+                    }else field.stringValue=value;
+                }
+                CGFloat height=cell&&((c.value[8]-'A')&4)?rect.size.height:field.font.boundingRectForFont.size.height+4;
+                if(c.captionScale){
+                    rect.origin.x+=c.captionX()+rect.size.width*(1-c.captionWidth())*.5;
+                    rect.origin.y+=c.captionY();
+                    rect.size.width*=c.captionWidth();
+                    field.font=[NSFontManager.sharedFontManager convertFont:field.font toSize:c.size*c.captionHeight()];
+                }
                 rect.origin.y+=MAX(0,(rect.size.height-height)/2);
                 rect.size.height=MIN(rect.size.height,height);
-                if(c.role==5)rect=NSInsetRect(rect,10,0);
             }else{
                 NSButton* button=(NSButton*)item;
+                ((JalButton*)button).choiceMark=c.choiceMark()&&!(c.flags&32);
+                NSAffineTransformStruct matrix={c.captionWidth(),0,0,c.captionHeight(),
+                    c.captionX()+rect.size.width*(1-c.captionWidth())*.5,
+                    -c.captionY()+rect.size.height*(1-c.captionHeight())*.5};
+                ((JalButton*)button).caption=matrix;
+                button.needsDisplay=YES;
+                ((JalButton*)button).forwardKey=range?(c.value[range.last+1]=='Y'?40:39):0;
+                if(range){
+                    [button setAccessibilityLabel:string(c.value.substr(0,range.first))];
+                    [button setAccessibilityMinValue:@(string(c.value.substr(range.first+1,range.second-range.first-1)).doubleValue)];
+                    [button setAccessibilityMaxValue:@(string(c.value.substr(range.second+1,range.third-range.second-1)).doubleValue)];
+                    [button setAccessibilityValue:@(string(c.value.substr(range.third+1,range.last-range.third-1)).doubleValue)];
+                }
+                ((JalButton*)button).dragHandle=c.role==3&&(c.flags&40)==32&&c.name==" ";
+                ((JalButton*)button).textInset=c.role==11&&(c.flags&128)?22:!(c.flags&32)?0:c.choiceMark()?32:c.role==10?12:c.role==3?((c.flags&8)?26:42):0;
                 button.title=name;button.contentTintColor=ink(c.ink);
                 if(c.role==4)button.state=c.selected()?NSControlStateValueOn:NSControlStateValueOff;
                 {
@@ -156,7 +361,25 @@ static void fail(NSString *reason) {
             }
         }
         item.frame=rect;
-        if(c.interactive()&&c.enabled()){
+        if([item isKindOfClass:JalButton.class]||[item isKindOfClass:JalLabel.class]){
+            CGFloat sx=self.bounds.size.width/scene.width,sy=self.bounds.size.height/scene.height;
+            CGPoint point=[item convertPoint:NSMakePoint(c.wave.x*sx,c.wave.y*sy) fromView:self];
+            JalCaptionInk brush{c.wave,point,sx,sy};
+            if([item isKindOfClass:JalButton.class])((JalButton*)item).brush=brush;
+            else{
+                JalLabel* label=(JalLabel*)item;
+                if(c.wave||label.brush.wave)label.needsDisplay=YES;
+                label.brush=brush;
+            }
+        }
+        if(c.role!=1&&c.role!=13&&(region.masked||item.layer.mask)){
+            item.wantsLayer=YES;
+            jalApplyRegion(item.layer,region,[&](const ui::ControlRegion::Box& box){
+                NSRect part=NSMakeRect(box.left,box.top,box.right-box.left,box.bottom-box.top);
+                return NSRectToCGRect([item convertRect:part fromView:self]);
+            });
+        }
+        if(c.interactive()&&enabled&&!item.hidden){
             if(!first)first=item;
             if(last)last.nextKeyView=item;
             last=item;
@@ -174,6 +397,8 @@ static void fail(NSString *reason) {
 -(BOOL)acceptsFirstMouse:(NSEvent*)event{return YES;}
 -(BOOL)prepare:(NSString*)folder {
     resources=folder;
+    documents=[[JalDocuments alloc]initWithHost:self];
+    scene.bgra=true;scene.drawSwitches=true;
     id<MTLDevice> device=MTLCreateSystemDefaultDevice();
     if(!device){fail(@"未找到 Metal 设备，请检查图形设备和系统权限。");return NO;}
     NSString *file=[folder stringByAppendingPathComponent:@"bay.metal"];
@@ -211,6 +436,7 @@ static void fail(NSString *reason) {
 -(BOOL)accessibilityPerformPress{[self paint:3 point:NSZeroPoint];return YES;}
 -(void)windowWillClose:(NSNotification*)notification{
     syncing=YES;
+    [documents close];
     [animation invalidate];animation=nil;
     [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
     [NSObject cancelPreviousPerformRequestsWithTarget:self];
@@ -224,23 +450,74 @@ static void fail(NSString *reason) {
     }
 }
 -(void)newWindow:(id)sender{openWindow();}
+-(void)rightMouseUp:(NSEvent*)event{
+    if(nodes&&!syncing){
+        keyboard=NO;
+        [self paint:12 point:[self convertPoint:event.locationInWindow fromView:nil]
+            extra:0x100000u|(inputModifiers(event)<<16)];
+    }
+}
 -(void)mouseDragged:(NSEvent*)event{if(nodes)[self paint:16 point:[self convertPoint:event.locationInWindow fromView:nil]];}
 -(void)mouseUp:(NSEvent*)event{if(nodes)[self paint:12 point:[self convertPoint:event.locationInWindow fromView:nil]];}
--(void)scrollWheel:(NSEvent*)event{if(nodes)[self paint:14 point:NSMakePoint(event.scrollingDeltaX,event.scrollingDeltaY)];}
--(void)windowDidResignKey:(NSNotification*)n{if(nodes&&!syncing)[self paint:13 point:NSZeroPoint];}
+-(void)updateTrackingAreas{
+    [super updateTrackingAreas];
+    if(tracking)[self removeTrackingArea:tracking];
+    tracking=[[NSTrackingArea alloc] initWithRect:NSZeroRect
+        options:NSTrackingMouseEnteredAndExited|NSTrackingMouseMoved|NSTrackingActiveInKeyWindow|
+                NSTrackingInVisibleRect|NSTrackingEnabledDuringMouseDrag owner:self userInfo:nil];
+    [self addTrackingArea:tracking];
+}
+-(void)mouseMoved:(NSEvent*)event{
+    if(nodes&&!syncing){
+        keyboard=NO;
+        [self paint:1 point:[self convertPoint:event.locationInWindow fromView:nil] extra:1u<<16];
+    }
+}
+-(void)mouseEntered:(NSEvent*)event{[self mouseMoved:event];}
+-(void)mouseExited:(NSEvent*)event{
+    if(nodes&&!syncing)[self paint:1 point:NSZeroPoint extra:4u<<16];
+}
+-(NSView*)hitTest:(NSPoint)p{
+    NSView* hit=[super hitTest:p];
+    for(NSView* item=hit;item&&item!=self;item=item.superview)
+        if(!jalVisibleAt(item.layer,NSPointToCGPoint([item convertPoint:p fromView:self.superview])))return self;
+    return hit;
+}
+-(void)scrollWheel:(NSEvent*)event{
+    if(!nodes)return;
+    CGFloat factor=event.hasPreciseScrollingDeltas?1:40;
+    wheelX-=factor*event.scrollingDeltaX;
+    wheelY-=factor*event.scrollingDeltaY;
+    int x=int(wheelX),y=int(wheelY);
+    wheelX-=x;wheelY-=y;
+    const unsigned flags=((inputModifiers(event)&7)<<13)|(event.hasPreciseScrollingDeltas?64u:0u);
+    if(x||y)[self paint:14 point:NSMakePoint(x,y) extra:flags];
+}
+-(void)windowDidResignKey:(NSNotification*)n{wheelX=wheelY=0;if(nodes&&!syncing)[self paint:13 point:NSZeroPoint];}
 -(void)windowDidResize:(NSNotification*)notification{[self paint:nodes?15:1 point:NSZeroPoint];}
--(void)windowDidMiniaturize:(NSNotification*)n{[animation invalidate];animation=nil;}
+-(void)windowDidMiniaturize:(NSNotification*)n{[documents pause:YES];[animation invalidate];animation=nil;}
 -(void)preferences:(NSNotification*)n{[self redraw];}
 -(void)viewDidChangeEffectiveAppearance{[super viewDidChangeEffectiveAppearance];if(surface&&self.window)[self redraw];}
+-(void)armFrame:(BOOL)restart{
+    auto now=llround(CACurrentMediaTime()*1e6);
+    NSInteger rate=self.window.screen.maximumFramesPerSecond;
+    unsigned hz=rate>0?unsigned(rate):60;
+    if(restart||frames.hz!=hz)frames.start(now,hz);
+    animation=[NSTimer timerWithTimeInterval:frames.wait(now)*1e-6 target:self selector:@selector(tick:) userInfo:nil repeats:NO];
+    [NSRunLoop.mainRunLoop addTimer:animation forMode:NSRunLoopCommonModes];
+}
+-(void)windowDidChangeScreen:(NSNotification*)notification{
+    [animation invalidate];animation=nil;
+    [self redraw];
+}
 -(void)tick:(NSTimer*)timer{
     animation=nil;
-    double now=CACurrentMediaTime();
-    unsigned delta=unsigned(MIN(3600000,MAX(1,lround(1000*(now-lastTick)))));
-    lastTick=now;
+    unsigned delta=frames.advance(llround(CACurrentMediaTime()*1e6));
+    if(!delta){[self armFrame:NO];return;}
     ++ticks;
     [self paint:17 point:NSMakePoint(delta,0)];
 }
--(void)windowDidDeminiaturize:(NSNotification*)notification{[self redraw];}
+-(void)windowDidDeminiaturize:(NSNotification*)notification{[self redraw];[documents pause:NO];}
 -(void)windowDidChangeBackingProperties:(NSNotification*)notification{[self redraw];}
 -(void)windowDidChangeOcclusionState:(NSNotification*)notification{
     if(self.window.occlusionState&NSWindowOcclusionStateVisible)[self redraw];
@@ -249,12 +526,39 @@ static void fail(NSString *reason) {
 -(void)redraw{[self paint:1 point:NSZeroPoint];}
 -(void)mouseDown:(NSEvent*)event{
     [self.window makeFirstResponder:self];keyboard=NO;
-    [self paint:nodes?11:2 point:[self convertPoint:event.locationInWindow fromView:nil]];
+    unsigned count=event.clickCount>0?unsigned((event.clickCount-1)%3):0;
+    [self paint:nodes?11:2 point:[self convertPoint:event.locationInWindow fromView:nil]
+        extra:nodes?((inputModifiers(event)<<16)|(count<<21)):0];
 }
 -(void)keyDown:(NSEvent*)event{
     if(nodes){
-        if(event.keyCode==48){[self.window selectNextKeyView:nil];return;}
-        [self paint:10 point:NSMakePoint(event.keyCode,0)];return;
+        keyboard=YES;
+        auto grid=[self focusedGrid];
+        unsigned key=windowKey(event),mods=inputModifiers(event);
+        if(grid&&(mods&14)==2&&(key=='C'||key=='X'||key=='V')){
+            [documents clipboard:grid key:key];return;
+        }
+        if(event.keyCode==48){
+            if(grid&&!(mods&14)){
+                [self paint:10 point:NSMakePoint(9,mods)];
+                if(!scene.app.exitTab)return;
+            }
+            if(inputModifiers(event)&1)[self.window selectPreviousKeyView:nil];
+            else [self.window selectNextKeyView:nil];
+            return;
+        }
+        if(grid&&!(mods&14)&&key!=32&&key!=46&&key!=116&&key!=121&&key!=113){
+            NSString* text=event.characters;
+            unichar first=text.length?[text characterAtIndex:0]:0;
+            if(first>32&&first!=127&&(first<0xf700||first>0xf8ff)&&[text lengthOfBytesUsingEncoding:NSUTF8StringEncoding]<=4096){
+                input=text;
+                [self paint:7 point:NSMakePoint(grid,0)];
+                input=nil;
+                return;
+            }
+        }
+        if(key)[self paint:10 point:NSMakePoint(key,mods)];
+        return;
     }
     if(event.isARepeat)return;
     if(event.keyCode==53){[self.window performClose:nil];return;}
@@ -264,6 +568,10 @@ static void fail(NSString *reason) {
     [super keyDown:event];
 }
 -(void)paint:(unsigned)kind point:(NSPoint)p {
+    unsigned extra=(kind==11||kind==12||kind==16)?inputModifiers(NSApp.currentEvent)<<16:0;
+    [self paint:kind point:p extra:extra];
+}
+-(void)paint:(unsigned)kind point:(NSPoint)p extra:(unsigned)extra {
     if(exitCode||!self.window.isVisible||self.window.isMiniaturized)return;
     unsigned w=lround(self.bounds.size.width),h=lround(self.bounds.size.height);
     if(!w||!h)return;
@@ -274,24 +582,30 @@ static void fail(NSString *reason) {
     NSWorkspace *workspace=NSWorkspace.sharedWorkspace;
     BOOL dark=[[self.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]]
                   isEqualToString:NSAppearanceNameDarkAqua];
-    unsigned flags=keyboard|(workspace.accessibilityDisplayShouldReduceMotion?8:0)|(dark?16:0)|(workspace.accessibilityDisplayShouldReduceTransparency?2:0)|
+    unsigned flags=keyboard|extra|32|(kind==14?0:8192|32768)|(workspace.accessibilityDisplayShouldReduceMotion?8:0)|(dark?16:0)|(workspace.accessibilityDisplayShouldReduceTransparency?2:0)|
         (workspace.accessibilityDisplayShouldIncreaseContrast?4:0);
-    if(kind==11||kind==12||kind==16){p.x=MAX(0,p.x);p.y=MAX(0,p.y);}
-    if(!scene.update(kind,w,h,unsigned(int(p.x)),unsigned(int(p.y)),flags,pw,ph,input?input.UTF8String:"")){
+    documentFlags=(flags&63)|8192|32768;
+    if(kind==14){
+        NSPoint cursor=[self convertPoint:self.window.mouseLocationOutsideOfEventStream fromView:nil];
+        if(cursor.x>=0&&cursor.x<w)flags|=(unsigned(cursor.x)+1)<<16;
+    }
+    if(kind==11||kind==12||kind==16||(kind==1&&extra)){
+        p.x=MAX(0,MIN(w,p.x));p.y=MAX(0,MIN(h,p.y));
+    }
+    NSString* payload=input;
+    input=nil;
+    if(!scene.update(kind,w,h,unsigned(int(p.x)),unsigned(int(p.y)),flags,pw,ph,payload?payload.UTF8String:"")){
         fail(@"无效帧或应用退出，请检查场景程序、尺寸和图集。");return;
     }
-    if(!scene.animated()||(flags&8)){[animation invalidate];animation=nil;}
+    if(!scene.animated()||((flags&8)&&!scene.app.inputClock)){[animation invalidate];animation=nil;}
     else if(!animation&&(capture||(self.window.occlusionState&NSWindowOcclusionStateVisible))){
-        if(kind!=17)lastTick=CACurrentMediaTime();
-        NSInteger hz=self.window.screen.maximumFramesPerSecond;
-        animation=[NSTimer timerWithTimeInterval:1.0/(hz>0?hz:60) target:self selector:@selector(tick:) userInfo:nil repeats:NO];
-        [NSRunLoop.mainRunLoop addTimer:animation forMode:NSRunLoopCommonModes];
+        [self armFrame:kind!=17];
     }
     [self reconcile];
     if(!nodes)[self setAccessibilityValue:scene.app.state?@"晨光":@"暮色"];
     auto drawable=[surface nextDrawable];
     if(!drawable){
-        scene.recording->valid=false;
+        scene.invalidate();
         [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(redraw) object:nil];
         if(self.window.occlusionState&NSWindowOcclusionStateVisible)[self performSelector:@selector(redraw) withObject:nil afterDelay:.1];
         return;
@@ -369,7 +683,7 @@ static void openWindow(){
         backing:NSBackingStoreBuffered defer:NO];
     window.releasedWhenClosed=NO;window.title=@"Jalium 光景";installFrame(window,view);
     window.contentMinSize=NSMakeSize(280,240+titleHeight);window.contentMaxSize=NSMakeSize(4096,4096+titleHeight);
-    [windows addObject:window];window.delegate=view;[window center];[window makeKeyAndOrderFront:nil];[window makeFirstResponder:view];
+    [windows addObject:window];window.acceptsMouseMovedEvents=YES;window.delegate=view;[window center];[window makeKeyAndOrderFront:nil];[window makeFirstResponder:view];
     if(!capture)[NSApp activateIgnoringOtherApps:YES];
     if(capture){
         NSView* strip=window.contentView.subviews.lastObject;
@@ -466,6 +780,7 @@ int main(int argc,char** argv){@autoreleasepool {
     [app addItemWithTitle:@"关闭窗口" action:@selector(performClose:) keyEquivalent:@"w"];
     [app addItemWithTitle:@"退出" action:@selector(terminate:) keyEquivalent:@"q"];
     [edit addItemWithTitle:@"撤销" action:@selector(undo:) keyEquivalent:@"z"];
+    [edit addItemWithTitle:@"重做" action:@selector(redo:) keyEquivalent:@"Z"];
     [edit addItemWithTitle:@"剪切" action:@selector(cut:) keyEquivalent:@"x"];
     [edit addItemWithTitle:@"复制" action:@selector(copy:) keyEquivalent:@"c"];
     [edit addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];

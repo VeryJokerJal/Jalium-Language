@@ -1,0 +1,168 @@
+module UI.SheetZip {
+    use UI.SheetInflate;
+    use Memory;
+    use System;
+
+    // ZIP32 package entries are accessed as bounded views. No extraction
+    // paths, links, encryption or executable content are interpreted.
+    record Directory(offset,end,count);
+    record Member(start,end,after,attributes);
+    record Entry(offset,packed,length,method,crc);
+    _local=0x04034b50;
+    _central=0x02014b50;
+    _end=0x06054b50;
+    _table="\x00\x00\x00\x00\x64\x10\xb7\x1d\xc8\x20\x6e\x3b\xac\x30\xd9\x26\x90\x41\xdc\x76\xf4\x51\x6b\x6b\x58\x61\xb2\x4d\x3c\x71\x05\x50\x20\x83\xb8\xed\x44\x93\x0f\xf0\xe8\xa3\xd6\xd6\x8c\xb3\x61\xcb\xb0\xc2\x64\x9b\xd4\xd2\xd3\x86\x78\xe2\x0a\xa0\x1c\xf2\xbd\xbd";
+    _u16(src:[u8],at) noalloc = src[at]+src[at+1]*256;
+    updateCrc(previous,src:[u8]) noalloc = {
+        v:=previous^0xffffffff;
+        each b in src {
+            a=v^b;
+            lo=(a>>4)^_table[(a&15)*4:le32];
+            v->(lo>>4)^_table[(lo&15)*4:le32];
+        }
+        v^0xffffffff;
+    }
+    crc(src:[u8]) noalloc = updateCrc(0,src);
+    directory(src:[u8])? noalloc = {
+        src.size<22=>fail System.invalid;
+        max={src.size>65557=>src.size-65557;0;};
+        pos [p=src.size-22] = {
+            src[p:le32]==_end and _u16(src,p+20)==src.size-22-p=>p;
+            p==max=>fail System.invalid;
+            next p-1;
+        };
+        n=_u16(src,pos+10);start=src[pos+16:le32];
+        src[pos+4:le32]!=0 or _u16(src,pos+8)!=n or start>pos or src[pos+12:le32]!=pos-start or n>(pos-start)/46=>fail System.invalid;
+        Directory(start,pos,n);
+    }
+    _entry(src:[u8],p,limit,name:[u8])? noalloc = {
+        local=src[p+42:le32];flags=_u16(src,p+8);method=_u16(src,p+10);
+        packed=src[p+20:le32];size=src[p+24:le32];
+        local>limit or limit-local<30 or src[local:le32]!=_local or (flags&0x2041)!=0 or _u16(src,p+34)!=0
+            or _u16(src,local+6)!=flags or _u16(src,local+8)!=method or method!=0 and method!=8=>fail System.invalid;
+        len=_u16(src,local+26);skip=30+len+_u16(src,local+28);
+        skip>limit-local or packed>limit-local-skip or len!=name.size or src[local+30..local+30+len]!=name=>fail System.invalid;
+        method==0 and packed!=size=>fail System.invalid;
+        Entry(local+skip,packed,size,method,src[p+16:le32]);
+    }
+    // Enumerate central-directory metadata without decoding entry bodies.
+    // Start at dir.offset and advance by member.after, ending at dir.end.
+    member(src:[u8],dir:Directory,at)? noalloc = {
+        dir.end>src.size or at<dir.offset or at>dir.end or dir.end-at<46 or src[at:le32]!=_central=>fail System.invalid;
+        len=_u16(src,at+28);
+        span=46+len+_u16(src,at+30)+_u16(src,at+32);
+        len==0 or span>dir.end-at=>fail System.invalid;
+        Member(at+46,at+46+len,at+span,src[at+38:le32]);
+    }
+    memberEntry(src:[u8],dir:Directory,at)? noalloc = {
+        part=member(src,dir,at)?;
+        _entry(src,at,dir.offset,src[part.start..part.end])?;
+    }
+    find(src:[u8],dir:Directory,name:[u8])? noalloc = {
+        dir.end>src.size or dir.offset>dir.end=>fail System.invalid;
+        at:=dir.offset;found:=0;
+        each i<dir.count {
+            dir.end-at<46 or src[at:le32]!=_central=>fail System.invalid;
+            len=_u16(src,at+28);
+            span=46+len+_u16(src,at+30)+_u16(src,at+32);
+            span>dir.end-at=>fail System.invalid;
+            when len==name.size and src[at+46..at+46+len]==name {
+                found!=0=>fail System.exists;
+                found->at;
+            }
+            at->at+span;
+        }
+        at!=dir.end=>fail System.invalid;
+        found==0=>Entry(0,0,0,0,0);
+        _entry(src,found,dir.offset,name)?;
+    }
+    _check=766;
+    beginRead(edit scratch:[u32])? noalloc = {
+        do SheetInflate.begin(edit scratch)?;
+        scratch[_check]->0;
+        0;
+    }
+    readStep(edit dst:[u8],edit scratch:[u32],src:[u8],file:Entry,limit)? noalloc = {
+        scratch.size<SheetInflate.words or limit==0 or file.offset==0 or file.offset>src.size or file.packed>src.size-file.offset
+            or file.method!=0 and file.method!=8 or file.method==0 and file.packed!=file.length=>fail System.invalid;
+        file.length>dst.size=>fail System.exhausted;
+        data=src[file.offset..file.offset+file.packed];first=scratch[SheetInflate.produced];
+        first>file.length=>fail System.invalid;
+        last={
+            file.method==0=>{
+                n={file.length-first>limit=>limit;file.length-first;};
+                do Memory.copy(edit dst[first..first+n],data[first..first+n])?;
+                scratch[SheetInflate.produced]->first+n;
+                first+n==file.length;
+            }
+            SheetInflate.step(edit dst[0..file.length],edit scratch,data,limit)?;
+        };
+        end=scratch[SheetInflate.produced];
+        check=updateCrc(scratch[_check],dst[first..end]);
+        scratch[_check]->check;
+        last and (end!=file.length or check!=file.crc)=>fail System.invalid;
+        last;
+    }
+    readInto(edit dst:[u8],edit scratch:[u32],src:[u8],file:Entry)? noalloc = {
+        file.offset==0 or file.offset>src.size or file.packed>src.size-file.offset=>fail System.invalid;
+        file.length>dst.size=>fail System.exhausted;
+        data=src[file.offset..file.offset+file.packed];
+        n={file.method==0=>Memory.copy(edit dst[0..file.length],data)?;
+            SheetInflate.inflate(edit dst[0..file.length],edit scratch,data)?;};
+        n!=file.length or crc(dst[0..n])!=file.crc=>fail System.invalid;
+        n;
+    }
+    _pair(edit dst:[u8],at,v) noalloc = {
+        dst[at]->v&255;dst[at+1]->v>>8;
+        0;
+    }
+    begin(edit dst:[u8],p,name:[u8])? noalloc = {
+        name.size==0 or name.size>65535=>fail System.invalid;
+        p>dst.size or 30+name.size>dst.size-p=>fail System.exhausted;
+        each i<30 {dst[p+i]->0;}
+        dst[p:le32]->_local;dst[p+4]->20;dst[p+7]->8;dst[p+12]->33;
+        do _pair(edit dst,p+26,name.size);
+        do Memory.copy(edit dst[p+30..dst.size],name)?;
+        p+30+name.size;
+    }
+    _seal(edit dst:[u8],p,first,end,check)? noalloc = {
+        p>first or end<first or end>dst.size or first-p<30 or dst[p:le32]!=_local=>fail System.invalid;
+        size=end-first;
+        dst[p+14:le32]->check;dst[p+18:le32]->size;dst[p+22:le32]->size;
+        end;
+    }
+    seal(edit dst:[u8],p,first,end)? noalloc = {
+        first>end or end>dst.size=>fail System.invalid;
+        check=crc(dst[first..end]);
+        _seal(edit dst,p,first,end,check)?;
+    }
+    add(edit dst:[u8],at,name:[u8],value:[u8])? noalloc = {
+        pos=begin(edit dst,at,name)?;
+        n=Memory.copy(edit dst[pos..dst.size],value)?;
+        seal(edit dst,at,pos,pos+n)?;
+    }
+    finish(edit dst:[u8],end)? noalloc = {
+        end>dst.size=>fail System.invalid;
+        pos:=end;count:=0;
+        stop [at=0] = {
+            at==end=>at;
+            end-at<30 or dst[at:le32]!=_local or count==65535=>fail System.invalid;
+            len=_u16(dst,at+26);size=dst[at+18:le32];
+            len+30>end-at or size>end-at-30-len=>fail System.invalid;
+            46+len>dst.size-pos=>fail System.exhausted;
+            each j<46 {dst[pos+j]->0;}
+            dst[pos:le32]->_central;dst[pos+4]->20;
+            each j<26 {dst[pos+6+j]->dst[at+4+j];}
+            dst[pos+42:le32]->at;
+            each j<len {dst[pos+46+j]->dst[at+30+j];}
+            count->count+1;pos->pos+46+len;
+            next at+30+len+size;
+        };
+        22>dst.size-pos=>fail System.exhausted;
+        each i<22 {dst[pos+i]->0;}
+        dst[pos:le32]->_end;
+        do _pair(edit dst,pos+8,count);do _pair(edit dst,pos+10,count);
+        dst[pos+12:le32]->pos-end;dst[pos+16:le32]->end;
+        pos+22;
+    }
+}

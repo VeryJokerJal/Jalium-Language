@@ -1,0 +1,122 @@
+module UI.FontDialog {
+    use System;
+    use Convert;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Window;
+    use UI.Input;
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.RichText;
+    use UI.Editing;
+    use UI.Overlays;
+
+    // Four caller-owned words. Draft changes update the preview only.
+    // The committed format is stable across cancellation and repaint.
+    idle=0;
+    edited=1;
+    accepted=2;
+    dismissed=3;
+    record Choice(size,style,result);
+    _check(pt,style) noalloc = pt>=8 and pt<=96 and style<=31;
+    begin(edit state:[u32],pt,style)? noalloc = {
+        state.size<4 or !_check(pt,style)=>fail System.invalid;
+        state[0] -> pt;state[1] -> style;state[2] -> pt;state[3] -> style;
+        0;
+    }
+    value(state:[u32],preview:bool)? noalloc = {
+        state.size<4 or !_check(state[0],state[1]) or !_check(state[2],state[3])=>fail System.invalid;
+        at={preview=>0;2;};
+        Choice(state[at],state[at+1],idle);
+    }
+    update(tree:[u32],edit state:[u32],base,focused,e:Window.Event)? noalloc = {
+        base==0 or base>65524=>fail System.invalid;
+        old=value(state,true)?;
+        !Controls.enabled(tree,base)?=>old;
+        hit=e.kind==Window.action and e.x>base and e.x<=base+11 and Controls.accepts(tree,e.x)? and Controls.belongsTo(tree,e.x,base)?;
+        key=e.kind==Window.keyDown and Controls.accepts(tree,focused)? and Controls.belongsTo(tree,focused,base)?;
+        action={
+            hit=>e.x-base;
+            key and e.x==Input.escape=>10;
+            key and e.y==2 and e.x==Input.enter=>11;
+            key and e.y==2 and e.x==66=>6;
+            key and e.y==2 and e.x==73=>7;
+            key and e.y==2 and e.x==85=>8;
+            key and e.y==0 and e.x==Input.downKey=>2;
+            key and e.y==0 and e.x==Input.upKey=>4;
+            0;
+        };
+        action==0=>old;
+        action==10=>{
+            state[0] -> state[2];state[1] -> state[3];
+            Choice(state[0],state[1],dismissed);
+        }
+        action==11=>{
+            state[2] -> state[0];state[3] -> state[1];
+            Choice(state[0],state[1],accepted);
+        }
+        when action==2 or action==4 {
+            pt=Editing.step(state[0],8,96,1,action==2)?;
+            state[0] -> pt;
+        }
+        when action==5 {state[1] -> state[1]^RichText.code;}
+        when action>=6 and action<=9 {state[1] -> state[1]^(1<<(action-6));}
+        Choice(state[0],state[1],edited);
+    }
+    _flag(enabled:bool) noalloc = {enabled=>0;Accessibility.disabled;}
+    _toggle(edit tree:[u32],edit frame:[u8],base,index,b:Layout.Box,s:Widgets.Style,style,name:[u8])? noalloc =
+        Widgets.toggleButton(edit tree,edit frame,base+6+index,base,0,Layout.row(b,4,index,4)?,s,(style&(1<<index))!=0,name)?;
+    // A monospaced typeface is independent of syntax highlighting.
+    preview(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,choice:Choice,sample:[u8])? noalloc = {
+        !Layout.valid(b) or b.height<16 or b.width<16 or !_check(choice.size,choice.style) or sample.size==0=>fail System.invalid;
+        pt=Layout.constrain(choice.size,8,b.height-8)?;
+        fmt=choice.style;
+        weight={(fmt&RichText.bold)!=0=>Accessibility.bold;0;};
+        slant={(fmt&RichText.italic)!=0=>Accessibility.italic;0;};
+        mono={(fmt&RichText.code)!=0=>Accessibility.monospace;0;};
+        flags=Accessibility.centered|weight|slant|mono;
+        do Widgets.label(edit tree,edit frame,id,parent,Accessibility.label,flags,b,pt,s.text,sample)?;
+        (Controls.flagsOf(tree,id)?&Accessibility.hidden)!=0 or (fmt&12)==0=>0;
+        run=RichText.measure(sample,pt,fmt,b.width)?;
+        width={run.end!=sample.size=>b.width;run.width;};
+        x=b.x+(b.width-width)/2;y=b.y+b.height/2;
+        when (fmt&RichText.underline)!=0 {do Drawing.rect(edit frame,x,y+pt/2+2,width,1,s.text)?;}
+        when (fmt&RichText.strike)!=0 {do Drawing.rect(edit frame,x,y,width,1,s.text)?;}
+        0;
+    }
+    draw(edit tree:[u32],edit frame:[u8],edit digits:[u8],base,parent,b:Layout.Box,s:Widgets.Style,state:[u32],modal:bool,title:[u8],sample:[u8])? noalloc = {
+        !Layout.valid(b) or b.width<208 or b.height<120 or b.width>65535 or b.height>65535 or sample.size==0 or sample.size>4096 or digits.size<2=>fail System.invalid;
+        draft=value(state,true)?;
+        do Controls.reserve(tree,base,parent,12)?;
+        flags={modal=>Accessibility.modal;0;};
+        when modal {do Overlays.shield(edit tree,edit frame,b,true)?;}
+        do Controls.add(edit tree,base,parent,Accessibility.dialog,flags,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,"")?;
+        pad={b.height>=212 and b.width>=280=>12;0;};
+        inner=Layout.inset(b,pad)?;
+        gap={inner.height>=180=>8;4;};
+        row=Layout.constrain((inner.height-28-3*gap)/3,24,40)?;
+        sampleBox=Layout.Box(inner.x,inner.y,inner.width,inner.height-3*row-3*gap);
+        sizes=Layout.Box(inner.x,inner.y+sampleBox.height+gap,inner.width,row);
+        styles=Layout.Box(inner.x,sizes.y+row+gap,inner.width,row);
+        buttons=Layout.Box(inner.x,styles.y+row+gap,inner.width,row);
+        when pad!=0 {do Widgets.panel(edit frame,b,14,s.border,s.control)?;}
+        do Widgets.panel(edit frame,sampleBox,9,s.border,s.base)?;
+        text=Layout.Box(sampleBox.x+8,sampleBox.y,sampleBox.width-16,sampleBox.height);
+        do preview(edit tree,edit frame,base+1,base,text,s,draft,sample)?;
+        unit=Layout.row(sizes,2,0,4)?;
+        do Widgets.button(edit tree,edit frame,base+2,base,_flag(draft.size>8),Layout.row(unit,3,0,2)?,s,false,"−","减小字号")?;
+        n=Convert.formatInto(edit digits,draft.size)?;
+        do Widgets.label(edit tree,edit frame,base+3,base,Accessibility.status,Accessibility.centered,Layout.row(unit,3,1,2)?,15,s.text,digits[0..n])?;
+        do Widgets.button(edit tree,edit frame,base+4,base,_flag(draft.size<96),Layout.row(unit,3,2,2)?,s,false,"+","增大字号")?;
+        do Widgets.toggleButton(edit tree,edit frame,base+5,base,0,Layout.row(sizes,2,1,4)?,s,(draft.style&RichText.code)!=0,"等宽字体")?;
+        do _toggle(edit tree,edit frame,base,0,styles,s,draft.style,"粗体")?;
+        do _toggle(edit tree,edit frame,base,1,styles,s,draft.style,"斜体")?;
+        do _toggle(edit tree,edit frame,base,2,styles,s,draft.style,"下划线")?;
+        do _toggle(edit tree,edit frame,base,3,styles,s,draft.style,"删除线")?;
+        do Widgets.button(edit tree,edit frame,base+10,base,0,Layout.row(buttons,2,0,6)?,s,false,"取消","")?;
+        Widgets.button(edit tree,edit frame,base+11,base,0,Layout.row(buttons,2,1,6)?,s,true,"应用","")?;
+    }
+}

@@ -3,12 +3,12 @@ import assert from "node:assert/strict"
 import {join} from "node:path"
 import {pathToFileURL} from "node:url"
 import {mkdirSync,readFileSync,writeFileSync,realpathSync} from "node:fs"
-const pw=await import(process.env.JALIUM_PLAYWRIGHT||"playwright-core")
+import {launch} from "./ui-engines.mjs"
 const [dist,out,...engines]=process.argv.slice(2)
 mkdirSync(out,{recursive:true})
 for(const engine of engines.length?engines:["chromium","firefox","webkit"]){
   const chromium=engine==="chromium"||engine==="edge"
-  const browser=await pw[engine==="edge"?"chromium":engine].launch(engine==="edge"?{executablePath:process.env.JALIUM_BROWSER}:{})
+  const browser=await launch(engine)
   try{
     const page=await browser.newPage({offline:engine!=="webkit",hasTouch:true,viewport:{width:390,height:844},deviceScaleFactor:2,acceptDownloads:true})
     await page.route(/^https?:/,r=>r.abort())

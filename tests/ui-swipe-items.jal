@@ -1,0 +1,104 @@
+use Std.UI.SwipeAction as S;
+use Std.UI.SwipeItems as I;
+use Std.UI.Layout as L;
+use Std.UI.Window;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Controls as C;
+use Std.UI.Accessibility as A;
+use Std.System;
+buffer s[16]:u32;
+buffer lanes[16]:u32;
+buffer items[50]:u32;
+buffer tree[361]:u32;
+buffer frame[16384];
+buffer pixels[4]:u32;
+box() noalloc = L.Box(10,20,360,100);
+configure(opts)? noalloc = {
+    do I.put(edit items,0,I.Action(11,S.left,7,700,0,I.stay),I.Size(32,124,60,88,36,88,2))?;
+    do I.put(edit items,1,I.Action(12,S.left,9,402,opts,I.remove),I.size(76,100))?;
+    do I.put(edit items,2,I.Action(13,S.left,0,0,I.hidden,I.collapse),I.size(76,100))?;
+    do I.put(edit items,3,I.Action(14,S.up,4,0,I.primary|I.allowFull,I.collapse),I.size(128,50))?;
+    do I.configure(edit lanes,items,S.up,S.execute,34)?;
+    I.configure(edit lanes,items,S.left,S.full,220)?;
+}
+draw(mode)? noalloc = {
+    do C.begin(edit tree)?;do D.beginFrame(edit frame,0,0)?;
+    f=I.Face(0xff881116,0xffffffff,0xff99151a,0xff770b10,0xff6b6b6b,0xff212121,9,2,14,A.bold,I.middle,I.above,W.close);
+    do I.swipeCommand(edit tree,edit frame,21,0,0,items,0,s,lanes,box(),false,mode,I.face(W.miniStyle(1,0)?),"置顶",pixels[0..0],0)?;
+    r=I.swipeCommand(edit tree,edit frame,22,0,0,items,1,s,lanes,box(),false,mode,f,"删除",pixels,2)?;
+    do I.swipeCommand(edit tree,edit frame,23,0,0,items,2,s,lanes,box(),false,mode,f,"隐藏",pixels,2)?;
+    r;
+}
+move(k,x,y)? noalloc = {
+    g=S.Gesture(14,140,1100,20,24,400,600,13000);
+    S.updateWith(edit s,lanes,box(),Window.Event(k,400,200,x,y,1000,0,0),false,true,false,g)?;
+}
+main noalloc = {
+    pixels[0]->0xff222222;pixels[3]->0xffffffff;
+    active=I.primary|I.allowFull|I.confirm;
+    configure(active)?!=140 or lanes[2]!=12 or I.lookup(items,13)!=2=>1;
+    a=I.get(items,1)?;
+    a.command!=9 or a.parameter!=402 or a.after!=I.remove or I.canInvoke(items,13,S.left,false)=>2;
+    do S.open(edit s,lanes,S.left,true)?;
+    each i<5 {
+        r=draw(i)?;
+        r.width!=72 or r.height!=96 or C.hit(tree,300,65)?!=12 or C.hit(tree,330,65)?!=11 or C.hit(tree,369,65)?!=0=>3;
+        C.find(tree,13)?!=0 or C.find(tree,22)?==0=>4;
+    }
+    r=I.slot(items,0,s,lanes,box(),true,0)?;
+    r.x!=12 or r.width!=60 or r.height!=88=>5;
+    do S.open(edit s,lanes,S.up,true)?;
+    u=I.slot(items,3,s,lanes,box(),false,0)?;
+    u.y!=70 or u.width!=128 or u.x!=126 or u.height!=50=>6;
+    do S.close(edit s,true)?;
+    do move(Window.pointerDown,350,55)?;
+    move(Window.pointerMove,338,62)?.state!=S.tracking or move(Window.pointerMove,320,82)?.state!=S.tracking=>7;
+    do move(Window.pointerMove,265,56)?;
+    each j<5 {
+        do draw(j)?;
+        C.hit(tree,350,65)?!=0=>8;
+    }
+    p=I.slot(items,0,s,lanes,box(),false,S.drag)?;
+    q=I.slot(items,0,s,lanes,box(),false,S.behind)?;
+    v=I.slot(items,0,s,lanes,box(),false,S.parallax)?;
+    p.width>=v.width or v.width>=q.width=>9;
+    do move(Window.pointerMove,165,83)?;
+    I.slot(items,1,s,lanes,box(),false,S.drag)?.width<=76 or I.slot(items,0,s,lanes,box(),false,S.drag)?.width>=60=>10;
+    move(Window.pointerMove,100,55)?.state!=S.armed or draw(0)?.width!=246 or I.slot(items,0,s,lanes,box(),false,0)?.width!=0=>11;
+    move(Window.pointerMove,194,65)?.event!=S.exited or move(Window.pointerUp,190,65)?.action!=0=>12;
+    move(Window.tick,300,0)?.state!=S.opening or move(Window.tick,100,0)?.state!=S.opened=>13;
+    do configure(active|I.unavailable)?;
+    do draw(0)?;
+    C.hit(tree,262,44)?!=0 or lanes[2]!=0 or I.canInvoke(items,12,S.left,false)=>14;
+    do move(Window.pointerDown,164,60)?;
+    move(Window.pointerUp,47,60)?.action!=0=>15;
+    do configure(I.primary)?;
+    !I.canInvoke(items,12,S.left,false) or I.canInvoke(items,12,S.left,true) or lanes[2]!=0=>16;
+    do S.close(edit s,true)?;
+    do S.lane(edit lanes,S.right,100,S.reveal,0,60)?;
+    do move(Window.pointerDown,10,60)?;
+    do move(Window.pointerMove,26,60)?;
+    move(Window.pointerUp,26,60)?.state!=S.closing=>17;
+    do move(Window.tick,150,0)?;
+    baseline=s[2];
+    do move(Window.pointerDown,25,60)?;
+    baseline==0 or move(Window.pointerMove,45,60)?.distance!=baseline+20 or move(Window.pointerUp,45,60)?.state!=S.opening=>18;
+    do S.close(edit s,true)?;
+    do move(Window.pointerDown,10,60)?;
+    do move(Window.tick,100,0)?;
+    do move(Window.pointerMove,32,60)?;
+    do move(Window.tick,101,0)?;
+    move(Window.pointerUp,32,60)?.state!=S.closing=>19;
+    do S.close(edit s,true)?;
+    do move(Window.pointerDown,10,60)?;
+    do move(Window.tick,125,0)?;
+    do move(Window.pointerMove,25,60)?;
+    do move(Window.tick,16,0)?;
+    move(Window.pointerUp,36,60)?.state!=S.opening=>20;
+    do move(Window.tick,430,0)?;
+    do move(Window.pointerDown,150,60)?;
+    d=move(Window.pointerMove,300,60)?.distance;
+    d<=100 or d>=124=>21;
+    0;
+}

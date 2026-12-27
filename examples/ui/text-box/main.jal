@@ -1,0 +1,70 @@
+// A stable ID can move between a bordered field, an underline and
+// application-drawn chrome. Only committed text belongs to this scene.
+use Std.UI.View as UI;
+use Std.UI.Layout as L;
+use Std.UI.Window as Win;
+use Std.UI.Widgets as W;
+use Std.UI.TextBox as T;
+use Std.UI.Accessibility as A;
+
+buffer query[4096];
+buffer info[2]:u32;
+
+standard() noalloc = T.Template(T.outline,6,1,11,0,11,0,0,0,15,1);
+searchTemplate(mode) noalloc = {
+    mode==0=>T.Template(T.outline,7,1,11,0,9,0,24,38,15,2);
+    mode==1=>T.Template(T.underline,0,2,6,2,7,0,0,38,15,1);
+    T.Template(T.custom,0,0,16,0,13,0,24,38,15,2);
+}
+search(b:L.Box,c:T.Colors,flags)? noalloc = {
+    t=searchTemplate(info[1]);
+    brushes=T.resolve(c,T.visualState(10,flags,b,0));
+    // Paint free-form chrome before handing the content slot to the editor.
+    when t.chrome==T.custom {
+        do UI.rounded(b.x,b.y,b.width,b.height,b.height/2,brushes.background)?;
+        do UI.outline(b.x,b.y,b.width,b.height,b.height/2,2,brushes.border)?;
+    }
+    do UI.templatedTextBoxIn(10,0,flags,b,t,c,0,"搜索文件",query[0..info[0]],"按名称搜索文件")?;
+    a=T.leadingSlot(b,t)?;
+    when a.width!=0 {
+        x=a.x+1;y=a.y+a.height/2-8;
+        do UI.outline(x,y,12,12,6,2,brushes.placeholder)?;
+        do UI.line(x+10,y+10,x+15,y+15,2,brushes.placeholder)?;
+    }
+    z=T.trailingSlot(b,t)?;
+    do UI.labelIn(11,0,A.label,A.centered,z,12,brushes.placeholder,".jal")?;
+    0;
+}
+main noalloc = {
+    e=Win.receive()?;
+    UI.closed(e)=>0;
+    when UI.changed(e,10) {
+        n=UI.readText(e,edit query)?;
+        info[0]->n;
+    }
+    toggle=UI.clicked(e,20) or e.kind==Win.keyDown and e.x==13;
+    when toggle {info[1]->(info[1]+1)%3;}
+    do T.setTemplate(standard())?;
+    s=UI.begin(e)?;
+    do UI.addIn(90,0,A.group,0,L.Box(0,0,e.width,e.height))?;
+    do UI.emit(90,15,s.text,"输入框模板  —  Jalium","")?;
+    c=W.fieldColors(s);
+    width={e.width>596=>536;e.width-40;};
+    x=(e.width-width)/2;
+    y={e.height>392=>(e.height-352)/2;18;};
+    do UI.heading(1,L.Box(x,y,width-114,34),"输入框模板")?;
+    do UI.button(20,L.Box(x+width-108,y,108,34),"切换模板")?;
+    do UI.label(2,A.label,L.Box(x,y+40,width,26),14,s.secondary,"切换外框时，输入内容和选区保持不变。")?;
+    flags={e.state==0 or toggle=>A.focus;0;};
+    do search(L.Box(x,y+80,width,42),c,flags)?;
+    do UI.caption(3,L.Box(x,y+145,width,24),"只读路径")?;
+    do UI.templatedTextBox(12,L.Box(x,y+175,width,38),T.current(),c,T.readOnly|T.monospace,
+        "只读路径","src/main.jal","")?;
+    do UI.caption(4,L.Box(x,y+235,width,24),"工作区")?;
+    do UI.textBoxHintIn(13,0,A.disabled,L.Box(x,y+265,width,38),"工作区","","尚未选择工作区")?;
+    when info[1]==0 {do UI.label(5,A.status,L.Box(x,y+319,width,24),13,s.secondary,"描边  ·  左右插槽")?;}
+    when info[1]==1 {do UI.label(5,A.status,L.Box(x,y+319,width,24),13,s.secondary,"下划线  ·  右侧插槽")?;}
+    when info[1]==2 {do UI.label(5,A.status,L.Box(x,y+319,width,24),13,s.secondary,"自绘外框  ·  左右插槽")?;}
+    do UI.present()?;
+    0;
+}

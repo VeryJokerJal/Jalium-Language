@@ -61,9 +61,17 @@ function cppDeclaration(fn) {
   return `extern "C++" ${spelling(fn,fn.result)} ${fn.name}(${parameters(fn)});`
 }
 
-export function header(mod) {
+// A statically linked host can own an isolated arena per instance. Keep
+// ordinary public exports, including all views, on the per-call ABI.
+function exportParameters(fn,instance) {
+  if (!instance || !fn.kind) return parameters(fn)
+  check(fn.kind===1 && fn.args.every(a=>!a.view))
+  return "uint8_t *arena"+(fn.words?", "+parameters(fn):"")
+}
+
+export function header(mod,{instance=false}={}) {
   const decls = mod.functions.filter(f=>f.kind!==2 && !f.cpp).map(f=>
-    `${scalar.get(f.result)} ${f.name}(${parameters(f)});`)
+    `${scalar.get(f.result)} ${f.name}(${exportParameters(f,instance)});`)
   if (mod.functions.some(f=>f.kind===1)) decls.push("uint32_t jal_last_status(void);")
   return `#pragma once
 #include <stdint.h>
@@ -85,16 +93,17 @@ function armBridge(mod, fn, label) {
   const {words:n,at,result,kind} = fn
   const lines = [], wide = (result&255) === 64
   if (kind) {
-    lines.push(label("enter",at)+":", "stp x29, x30, [sp, #-16]!", "mov x29, sp")
+    lines.push((fn.scene?fn.scene:label("enter",at))+":", "stp x29, x30, [sp, #-16]!", "mov x29, sp")
     for (let r=19;r<=27;r+=2) lines.push(`stp x${r}, x${r+1}, [sp, #-16]!`)
     for (let r=8;r<=14;r+=2) lines.push(`stp d${r}, d${r+1}, [sp, #-16]!`)
     lines.push("mov x19, x0","mov x9, sp","stur x9, [x19, #-8]")
-    if (mod.limit) lines.push(`movz w28, #${mod.limit & 65535}`, `movk w28, #${mod.limit>>>16}, lsl #16`)
+    if (fn.scene) lines.push("mov w28, w2", "adr x9, "+label("trap"), "stur x9, [x19, #-24]")
+    else if (mod.limit) lines.push(`movz w28, #${mod.limit & 65535}`, `movk w28, #${mod.limit>>>16}, lsl #16`)
     for (let i=0;i<n;i++) {
       if (n<=6) lines.push(`ldr w${3+i}, [x1, #${i*4}]`)
       else lines.push(`ldr w9, [x1, #${i*4}]`,"str x9, [sp, #-16]!")
     }
-    lines.push("bl "+label("body",at))
+    lines.push(fn.scene?"blr x1":"bl "+label("body",at))
     if (wide) lines.push("mov w0, w3","orr x0, x0, x4, lsl #32")
     lines.push("b "+label("restore"))
   } else {
@@ -124,10 +133,11 @@ function xBridge(mod, fn, label) {
   const [base,args] = mod.windows ? ["%rcx","%rdx"] : ["%rdi","%rsi"]
   const lines = [], wide = (result&255) === 64
   if (kind) {
-    lines.push(label("enter",at)+":","pushq %rbp","pushq %rbx","pushq %rsi","pushq %rdi",
+    lines.push((fn.scene?fn.scene:label("enter",at))+":","pushq %rbp","pushq %rbx","pushq %rsi","pushq %rdi",
       "pushq %r12","pushq %r13","pushq %r14","pushq %r15",`movq ${base}, %r15`,"movq %rsp, -8(%r15)")
     for (let i=0;i<n;i++) lines.push(`movl ${4*i}(${args}), %eax`,"pushq %rax")
-    lines.push("call "+label("body",at))
+    if (fn.scene) lines.push(`leaq ${label("trap")}(%rip), %rax`, "movq %rax, -24(%r15)", "call *"+args)
+    else lines.push("call "+label("body",at))
     if (wide) lines.push("movl %eax, %eax","shlq $32, %rdx","orq %rdx, %rax")
     lines.push("jmp "+label("restore"))
   } else {
@@ -150,7 +160,7 @@ function xBridge(mod, fn, label) {
   return lines
 }
 
-function assembly(mod, label) {
+function assembly(mod, label, sceneEntry) {
   const {arm,windows,functions,bytes,first} = mod
   const lines = [".text",".p2align 4"]
   // All references inside the block are PC-relative. Keep each external
@@ -192,6 +202,10 @@ function assembly(mod, label) {
       "popq %rsi","popq %rbx","popq %rbp","ret")
   }
   for (const fn of functions) lines.push(...(arm ? armBridge : xBridge)(mod,fn,label))
+  if (sceneEntry) {
+    const fn={kind:2,scene:sceneEntry,words:0,result:32}
+    lines.push(".p2align 4",".globl "+sceneEntry,...(arm?armBridge:xBridge)(mod,fn,label))
+  }
   return `__asm__(${JSON.stringify(lines.join("\n")+"\n")});`
 }
 
@@ -259,7 +273,7 @@ static uint64_t invoke_${at}(uint8_t *base, const uint32_t *w) {
 }`
 }
 
-function exportWrapper(mod, fn, label, symbol) {
+function exportWrapper(mod, fn, label, symbol, instance=false) {
   const {at,words,args,result,kind} = fn
   const main = kind === 2, ret = main ? "int" : scalar.get(result)
   const views = args.filter(a=>a.view), heap = views.length || mod.size > 2048
@@ -290,16 +304,16 @@ function exportWrapper(mod, fn, label, symbol) {
     if (view) continue
     before.push(type===1 ? `w[${i}] = !!a${i};` : `__builtin_memcpy(w+${i}, &a${i}, sizeof(a${i}));`)
   }
-  // An invocation owns its arena. Recursion through C and calls from
-  // different threads never reuse the caller's data or unwind record.
-  const alloc = heap
+  // Public calls own their arenas, including on reentry. A private host
+  // serializes calls per instance and retains only the data after the header.
+  const alloc = instance ? `if (!arena) ${fail(22)}\n    __builtin_memset(arena, 0, 16);` : heap
     ? `uint8_t *arena = (uint8_t *)calloc(1, 16 + ${views.length?"size":mod.size});
     if (!arena) ${fail(12)}`
     : `${mod.cpp?"alignas":"_Alignas"}(16) uint8_t arena[${16+mod.size}] = {0};`
   if (mod.text.length) before.unshift(`__builtin_memcpy(base+${mod.base}, jal_literals, ${mod.text.length});`)
   return `extern uint64_t enter_${at}(uint8_t *, const uint32_t *) __asm__("${label("enter",at)}");
-${main ? "" : `PUBLIC ${ret} public_${at}(${parameters(fn)}) __asm__("${symbol(fn.name)}");`}
-${main ? "int main(void)" : `PUBLIC ${ret} public_${at}(${parameters(fn)})`} {
+${main ? "" : `PUBLIC ${ret} public_${at}(${exportParameters(fn,instance)}) __asm__("${symbol(fn.name)}");`}
+${main ? "int main(void)" : `PUBLIC ${ret} public_${at}(${exportParameters(fn,instance)})`} {
     uint32_t w[${Math.max(1,words)}] = {0};
     ${setup.join("\n    ")}
     ${alloc}
@@ -309,7 +323,7 @@ ${main ? "int main(void)" : `PUBLIC ${ret} public_${at}(${parameters(fn)})`} {
     uint32_t status;
     __builtin_memcpy(&status, arena, sizeof(status));
     ${after.join("\n    ")}
-    ${heap ? "free(arena);" : ""}
+    ${heap && !instance ? "free(arena);" : ""}
     ${main ? "if (status) return (int)status;" : "jal_status = status;"}
     ${ret} value;
     __builtin_memcpy(&value, &bits, sizeof(value));
@@ -317,12 +331,13 @@ ${main ? "int main(void)" : `PUBLIC ${ret} public_${at}(${parameters(fn)})`} {
 }`
 }
 
-export function adapter(mod) {
+export function adapter(mod,{instance=false,sceneEntry=false}={}) {
+  if (instance) check(!mod.main)
   const label = (name,i="") => (mod.mac ? "L" : ".L")+"jal_"+name+i
   const symbol = name => (mod.mac ? "_" : "")+name
   const hasExports = mod.functions.some(f=>f.kind===1)
   const wrappers = mod.functions.filter(fn=>fn.kind!==2).map(fn=>
-    fn.kind ? exportWrapper(mod,fn,label,symbol) : importWrapper(fn,label,symbol))
+    fn.kind ? exportWrapper(mod,fn,label,symbol,instance) : importWrapper(fn,label,symbol))
   const main = mod.functions.find(fn=>fn.kind===2)
   return `// Generated from checked Jalium C ABI signatures.
 #if !defined(${mod.arm?"__aarch64__":"__x86_64__"}) || !defined(${mod.windows?"_WIN32":mod.mac?"__APPLE__":"__linux__"}) || __SIZEOF_POINTER__ != 8 || __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
@@ -339,11 +354,11 @@ typedef __INT64_TYPE__ int64_t;
 ${mod.cpp ? 'extern "C" {' : ""}
 extern void *calloc(__SIZE_TYPE__, __SIZE_TYPE__);
 extern void free(void *);
-#define PUBLIC ${mod.windows ? "__declspec(dllexport)" : '__attribute__((visibility("default")))'}
+#define PUBLIC ${instance ? "" : mod.windows ? "__declspec(dllexport)" : '__attribute__((visibility("default")))'}
 ${hasExports ? `static ${mod.cpp?"thread_local":"_Thread_local"} uint32_t jal_status;
 PUBLIC uint32_t jal_last_status(void) { return jal_status; }` : ""}
 ${mod.text.length ? `static const uint8_t jal_literals[] = {${mod.text.join(",")}};` : ""}
-${assembly(mod,label)}
+${assembly(mod,label,sceneEntry&&symbol("jalEnterScene"))}
 ${wrappers.join("\n")}
 ${mod.cpp ? "}" : ""}
 ${main ? exportWrapper(mod,main,label,symbol) : ""}

@@ -1,0 +1,540 @@
+module UI.Motion {
+    use Memory;
+    use UI.Animation;
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Window;
+
+    // Cache is private to the scene. Stamps evict detached controls without
+    // a tree walk. Explicit controls use their stable semantic ID.
+    record State(hover,press,check,mixed,dx,dy,age,fade,x,y,track,wall);
+    _get(i) noalloc = Memory._motion(i);
+    _set(i,v) noalloc = Memory._motionSet(i,v);
+    _min(a,b) noalloc = {a<b=>a;b;}
+    _max(a,b) noalloc = {a>b=>a;b;}
+    _diff(a,b) noalloc = {a>b=>a-b;b-a;}
+    configure(enabled:bool,speed,reach,offset,hideDelay)? noalloc = {
+        speed<10 or speed>400 or reach>64 or offset>6 or hideDelay>10000=>fail 65;
+        mode={enabled=>1;2;};do _set(12,mode);
+        do _set(13,speed);
+        do _set(14,reach);
+        do _set(15,offset);
+        do _set(16,hideDelay);
+        0;
+    }
+    // All durations are in milliseconds and scales in per-mille.
+    timing(hover,press,release,colour,popup,swipe,detail,initialDelay,repeat)? noalloc = {
+        hover<1 or press<1 or release<1 or colour<1 or popup<1 or swipe<1 or detail<1 or repeat<1
+            or (hover|press|release|colour|popup|swipe|detail|initialDelay|repeat)>16383=>fail 65;
+        do _set(25,hover);do _set(26,press);do _set(27,release);do _set(28,colour);
+        do _set(29,popup);do _set(30,swipe);do _set(31,detail);
+        do _set(32,initialDelay);do _set(33,repeat);
+        0;
+    }
+    scales(button,check,thumb,pressed)? noalloc = {
+        button<1000 or button>1150 or check<1000 or check>1250 or thumb<1000 or thumb>1500
+            or pressed<thumb or pressed>1800=>fail 65;
+        do _set(34,button);do _set(35,check);do _set(36,thumb);do _set(37,pressed);
+        0;
+    }
+    _option(index,fallback) noalloc = {_get(index)==0=>fallback;_get(index);}
+    speed() noalloc = _option(13,100);
+    reach() noalloc = {_get(12)==0=>22;_get(14);}
+    offset() noalloc = {_get(12)==0=>2;_get(15);}
+    hideDelay() noalloc = {_get(12)==0=>850;_get(16);}
+    hoverTime() noalloc = _option(25,155);
+    pressTime() noalloc = _option(26,72);
+    releaseTime() noalloc = _option(27,210);
+    colourTime() noalloc = _option(28,165);
+    chartTime() noalloc = _option(17,440);
+    chartDelay() noalloc = _get(18);
+    chartCurve() noalloc = {_get(17)==0=>Animation.outCubic;_get(19);}
+    buttonFactor() noalloc = _option(34,1030);
+    checkFactor() noalloc = _option(35,1080);
+    thumbFactor() noalloc = _option(36,1220);
+    pressedFactor() noalloc = _option(37,1400);
+    popupTime() noalloc = _option(29,240);
+    swipeTime() noalloc = _option(30,300);
+    detailTime() noalloc = _option(31,220);
+    holdDelay() noalloc = {_get(33)==0=>420;_get(32);}
+    holdInterval() noalloc = _option(33,70);
+    highContrast() noalloc = (_get(1)&Window.contrast)!=0;
+    reduced() noalloc = _get(12)==2 or (_get(1)&(Window.reducedMotion|Window.contrast))!=0;
+    pause() noalloc = _set(20,1);
+    resume() noalloc = _set(20,0);
+    paused() noalloc = _get(20)!=0;
+    elapsed() noalloc = {paused()=>0;_get(2);}
+    tickTime(ms) noalloc = {_get(0)==0 and !paused()=>ms;elapsed();}
+    pointer(b:Layout.Box) noalloc = _get(6)!=0 and Layout.contains(b,_get(7),_get(8));
+    pointerX() noalloc = _get(7);
+    pointerY() noalloc = _get(8);
+    keyboard() noalloc = _get(22)!=0;
+    contact() noalloc = _get(10);
+    activated() noalloc = _get(3);
+    focused() noalloc = _get(11);
+    held(b:Layout.Box) noalloc = _get(9)!=0 and pointer(b);
+    // Per-frame ordinal for old drawing APIs without a semantic ID.
+    anonymous() noalloc = 65536+_set(5,_get(5)+1);
+    // Keys from different control families share the same low bits. Mix
+    // all bits and search through stale entries before reusing a slot.
+    _slot(key,stamp) noalloc [i=0,free=0] = {
+        a=64+((((key*%0x9e3779b9)>>22)+i)&1023)*16;
+        found=_get(a);
+        found==key=>a;
+        found==0=>{free==0=>a;free;}
+        available={free==0 and stamp-%_get(a+1)>1=>a;free;};
+        i==63=>available;
+        next i+1,available;
+    }
+    timeline(duration,delay,curve)? noalloc = {
+        duration==0 or duration>60000 or delay>60000 or curve>Animation.outQuint=>fail 65;
+        do _set(17,duration);do _set(18,delay);do _set(19,curve);
+        0;
+    }
+    inputClock(edit frame:[u8])? noalloc = {
+        do Memory._inputClock();
+        when _get(4)==0 or _get(0)==0 {
+            do Animation.request(edit frame)?;
+            do _set(4,1);
+        }
+        0;
+    }
+    _wake(edit dst:[u8])? noalloc = {
+        when _get(4)==0 and !paused() {
+            do Animation.request(edit dst)?;
+            do _set(4,1);
+        }
+        0;
+    }
+    // Re-target from the displayed value, including while an earlier
+    // transition is still in flight. No clock is needed at a steady state.
+    _interpolate(start,target,p)? noalloc = {
+        p<=1000=>Animation.mix(start,target,p)?;
+        // A geometric overshoot must not wrap either end of u32.
+        distance=_diff(start,target);
+        extra=distance/1000*(p-1000)+distance%1000*(p-1000)/1000;
+        target<start=>target-_min(target,extra);
+        target+_min(0xffffffff-target,extra);
+    }
+    _tween(edit dst:[u8],id,initial,target,duration,delay,curve,control1,control2,priority,precise:bool)? noalloc = {
+        duration==0 or duration>60000 or delay>60000=>fail 65;
+        stamp=_get(0);
+        stamp==0=>target;
+        key=id|0x80000000;
+        a=_slot(key,stamp);
+        a==0=>target;
+        fresh=_get(a)!=key or stamp-%_get(a+1)>1;
+        !fresh and _get(a+1)==stamp and _get(a+10)>priority=>_get(a+2);
+        do _set(a+10,priority);
+        old={fresh=>initial;_get(a+2);};
+        settings=duration|(delay<<16);
+        when fresh or target!=_get(a+3) or curve!=_get(a+6) or control1!=_get(a+7)
+            or control2!=_get(a+8) or settings!=_get(a+9) {
+            do _set(a,key);do _set(a+2,old);do _set(a+3,target);
+            do _set(a+4,old);do _set(a+5,0);do _set(a+6,curve);
+            do _set(a+7,control1);do _set(a+8,control2);do _set(a+9,settings);
+        }
+        prior=_get(a+1);
+        do _set(a+1,stamp);
+        when reduced() {do _set(a+4,target);true=>_set(a+2,target);}
+        custom=curve>Animation.outQuint;
+        // A custom curve can cross the target and a short distance may
+        // already round to its last pixel while the track is still live.
+        old==target and (!custom and !precise or _get(a+4)==target or _get(a+5)==duration+delay)=>target;
+        delta={fresh or prior==stamp=>0;elapsed();};
+        time=_set(a+5,_min(delay+duration,_get(a+5)+delta));
+        precise=>{
+            p=Animation._phase(time,duration,delay,curve);
+            when time<delay+duration {do _wake(edit dst)?;}
+            _set(a+2,Animation._blend(_get(a+4),target,p));
+        }
+        t={time<=delay=>0;(time-delay)*1000/duration;};
+        part={custom=>Animation.bezier(t,control1&65535,control1>>16,control2&65535,control2>>16)?;
+            Animation.ease(t,curve)?;};
+        value=_interpolate(_get(a+4),target,part)?;
+        when value!=target or custom and t<1000 {do _wake(edit dst)?;}
+        _set(a+2,value);
+    }
+    // Priority lasts for this frame only. A drag can dominate a data refresh,
+    // then hand the same channel back to the model on the next frame.
+    priorityTween(edit dst:[u8],id,initial,target,duration,delay,curve,priority)? noalloc = {
+        curve>Animation.outQuint or priority>=65535=>fail 65;
+        _tween(edit dst,id,initial,target,duration,delay,curve,0,0,priority,false)?;
+    }
+    tween(edit dst:[u8],id,initial,target,duration,delay,curve)? noalloc = {
+        curve>Animation.outQuint=>fail 65;
+        _tween(edit dst,id,initial,target,duration,delay,curve,0,0,0,false)?;
+    }
+    bezierTween(edit frame:[u8],id,initial,target,duration,delay,x1,y1,x2,y2)? noalloc = {
+        x1>1000 or x2>1000 or y1>2000 or y2>2000=>fail 65;
+        _tween(edit frame,id,initial,target,duration,delay,Animation.outQuint+1,x1|(y1<<16),x2|(y2<<16),0,false)?;
+    }
+    // Keep the captured handle on the pointer. Do not stop unrelated
+    // position transitions when the user starts dragging elsewhere.
+    _position(edit dst:[u8],key,target,immediate:bool,curve)? noalloc = {
+        when immediate {
+            slot=_slot(key|0x80000000,_get(0));
+            when slot!=0 {
+                do _set(slot,key|0x80000000);do _set(slot+1,_get(0));
+                do _set(slot+2,target);do _set(slot+3,target);
+                do _set(slot+4,target);do _set(slot+5,0);do _set(slot+10,65535);
+            }
+            true=>target;
+        }
+        tween(edit dst,key,target,target,160,0,curve)?;
+    }
+    // For layout owners that already track pointer capture per element.
+    moveTo(edit dst:[u8],id,target,immediate:bool,curve)? noalloc = {
+        curve>Animation.outQuint=>fail 65;
+        _position(edit dst,id|0x12000000,target,immediate,curve)?;
+    }
+    position(edit dst:[u8],id,target,immediate:bool)? noalloc =
+        _position(edit dst,id|0x12000000,target,_get(9)!=0 or contact()==2 or immediate,Animation.outCubic)?;
+    positionIn(edit dst:[u8],id,b:Layout.Box,target,immediate:bool)? noalloc = {
+        key=id|0x12000000;stamp=_get(0);a=_slot(key|0x80000000,stamp);
+        a==0 or stamp==0=>target;
+        live=_get(a)==(key|0x80000000) and stamp-%_get(a+1)<=1;
+        when !live or contact()==1 or _get(9)==0 and contact()!=2 {
+            captured={contact()==1 and pointer(b)=>1;0;};
+            do _set(a+11,captured);
+        }
+        _position(edit dst,key,target,immediate or _get(a+11)!=0,Animation.outCubic)?;
+    }
+    // A recycled ID may be immediately rebound without an intervening frame.
+    // Expire entries in place so other keys in the same probe run remain visible.
+    forget(id) noalloc = {
+        stamp=_get(0);
+        stamp==0 or id==0=>false;
+        a=_slot(id,stamp);
+        a==0 or _get(a)!=id=>false;
+        do _set(a+1,stamp-%2);
+        true;
+    }
+    stopTween(id) noalloc = forget(id|0x80000000);
+    plot(edit dst:[u8],id,initial,target)? noalloc = {
+        _tween(edit dst,id|0x40000000,initial,target,chartTime(),chartDelay(),chartCurve(),0,0,0,true)?;
+    }
+    // Bind the next plot to a stable owner, even when its siblings are
+    // inserted, reordered or removed. Zero restores automatic numbering.
+    chartKey(id)? noalloc = {
+        id>8191=>fail 65;
+        _set(59,id);
+    }
+    // Reserve one channel for the reveal and the rest for samples.
+    // Neither the number of data points nor a button changes the next ID.
+    _chart(kind) noalloc = {
+        _get(0)==0=>0;
+        key=_get(59);
+        do _set(59,0);
+        owner={key!=0=>key;8192+_set(60,_get(60)+1);};
+        0x70000000|(kind<<24)|(owner<<10);
+    }
+    _tracks(edit dst:[u8],first,values:[u32],grow:bool,shift)? noalloc = {
+        _get(0)==0=>0;
+        each i,value in values {
+            target=value<<shift;
+            start={grow=>0;target;};
+            do plot(edit dst,first+i,start,target)?;
+        }
+        first;
+    }
+    series(edit dst:[u8],values:[u32],grow:bool)? noalloc = {
+        _get(0)==0 or reduced()=>0;
+        first=anonymous()+1;
+        do _set(5,_get(5)+values.size);
+        _tracks(edit dst,first,values,grow,0)?;
+    }
+    // Plot inputs are bounded to 65535. Store the fractional data value
+    // across retargets and resizes, converting to geometry only at paint.
+    _samples(edit dst:[u8],key,values:[u32],grow:bool)? noalloc = {
+        // Large XY sets still share the reveal but must not spill into
+        // another series' 1024-channel range.
+        values.size>1023=>0;
+        _tracks(edit dst,key+1,values,grow,16)?;
+    }
+    _scale(value,limit,extent) noalloc =
+        u32.cast((i64.cast(value)*i64.cast(extent)+i64.cast(limit)*32768)/(i64.cast(limit)*65536));
+    displayed(first,i,value,limit) noalloc = {
+        first==0=>value;
+        key=(first+i)|0xc0000000;
+        a=_slot(key,_get(0));
+        a==0 or _get(a)!=key=>value;
+        _min(_get(a+2),limit);
+    }
+    _scaled(first,i,value,limit,extent) noalloc = {
+        n=displayed(first,i,value<<16,limit<<16);
+        _scale(n,limit,extent);
+    }
+    // Shared phase advances once per frame, no matter how many loading
+    // buttons are visible. A hidden or static indicator schedules no work.
+    activity(edit dst:[u8],duration)? noalloc = {
+        duration<1 or duration>60000=>fail 65;
+        reduced() or _get(0)==0=>0;
+        when _get(43)!=_get(0) {
+            do _set(43,_get(0));do _set(44,(_get(44)+%elapsed())%3600000);
+        }
+        do _wake(edit dst)?;
+        (_get(44)%duration)*1000/duration;
+    }
+    // Idle visibility uses a separate key so a fading rail can be
+    // interrupted by wheel, keyboard, touch, or a change of extent.
+    _visibility(edit dst:[u8],key,position,active:bool,delay,focus:bool)? noalloc = {
+        stamp=_get(0);
+        stamp==0=>{active=>1000;0;}
+        k=key|0x31000000;
+        a=_slot(k,stamp);
+        a==0=>1000;
+        fresh=_get(a)!=k or stamp-%_get(a+1)>1;
+        when fresh {
+            do _set(a,k);do _set(a+2,position);do _set(a+3,0);do _set(a+4,0);
+        }
+        // Focus is visible immediately. Seed the same channel so a switch
+        // back to pointer input can fade out from the displayed opacity.
+        when focus {do _set(a+4,1000);}
+        same=!fresh and _get(a+1)==stamp;
+        elapsedMs={same=>0;_min(60000,elapsed());};
+        when paused() and !reduced() {
+            do _set(a+1,stamp);
+            true=>_get(a+4)*_get(a+4)*(3000-2*_get(a+4))/1000000;
+        }
+        activity=focus or active or _get(a+2)!=position;
+        heldFor={activity=>delay;elapsedMs>=_get(a+3)=>0;_get(a+3)-elapsedMs;};
+        do _set(a+1,stamp);do _set(a+2,position);do _set(a+3,heldFor);
+        target={activity or heldFor!=0=>1000;0;};
+        speed={reduced()=>1000;elapsedMs==0=>0;_max(1,elapsedMs*1000/hoverTime());};
+        old=_get(a+4);
+        nextValue={old<target=>_min(1000,old+speed);old<=speed and target==0=>0;old>target=>old-speed;old;};
+        when nextValue!=target or !active and !focus and heldFor!=0 {do _wake(edit dst)?;}
+        do _set(a+4,nextValue);
+        nextValue*nextValue*(3000-2*nextValue)/1000000;
+    }
+    visibility(edit dst:[u8],key,position,active:bool,delay)? noalloc =
+        _visibility(edit dst,key,position,active,delay,false)?;
+    _near(n,start,length) noalloc = {
+        n<start=>start-n;
+        n-start>length=>n-start-length;
+        0;
+    }
+    near(b:Layout.Box,range) noalloc = _get(6)!=0 and _near(_get(7),b.x,b.width)<=range and _near(_get(8),b.y,b.height)<=range;
+    _magnet(p,center,power) noalloc = {
+        d=_min(_diff(p,center),24);
+        shift=power*d/24;
+        p<center=>8000-shift;
+        8000+shift;
+    }
+    // Low 16 bits store a biased position in thousandths of a DIP.
+    // The high half stores signed velocity, preserved across reversals.
+    _spring(raw,target,dt,limit) noalloc = {
+        dt==0=>raw;
+        dt>=350 or limit==0=>target;
+        x:=f32.cast(raw&65535);
+        v0={raw>>16==0=>32768;raw>>16;};
+        v:=f32.cast(v0)-32768.0;
+        n=(dt+5)/6;
+        step=f32.cast(dt)/f32.cast(n)/10.0;
+        each i<n {
+            v->v+((f32.cast(target)-x)*0.15-v*0.51)*step;
+            x->x+v*step;
+        }
+        pos={x<=8000.0-f32.cast(limit)=>8000-limit;x>=8000.0+f32.cast(limit)=>8000+limit;u32.cast(x+0.5);};
+        speed={v< -32000.0=>768;v>32000.0=>64768;u32.cast(v+32768.5);};
+        _diff(pos,target)<5 and _diff(speed,32768)<4=>target;
+        pos|(speed<<16);
+    }
+    _toward(n,target,step) noalloc = {
+        n<target=>_min(n+step,target);
+        _diff(n,target)<=step=>target;
+        n-step;
+    }
+    _progress(value) noalloc = value*value*(3000-2*value)/1000000;
+    _local(p,start,length) noalloc = {p<=start=>0;_min(p-start,length);}
+    // 16 words: key, generation, four tracks, capture, press/release
+    // clocks, local origin, two biased translations, trough, delay, latch.
+    // Bit 0 of the last word is a visibility latch for bars. Buttons use
+    // bits 1..10 for selection at contact and bit 11 for the destination.
+    _sample(edit dst:[u8],key,b:Layout.Box,zone:Layout.Box,face:Layout.Box,disabled:bool,selection,bar:bool)? noalloc = {
+        stamp=_get(0);
+        check={selection==1=>1000;0;};
+        dash={selection==2=>1000;0;};
+        empty=State(0,0,check,dash,8000,8000,0,0,0,0,0,0);
+        stamp==0 or key==0=>empty;
+        a=_slot(key,stamp);
+        a==0=>empty;
+        fresh=_get(a)!=key or stamp-%_get(a+1)>1;
+        same=!fresh and _get(a+1)==stamp;
+        when fresh or disabled or reduced() {
+            each j<16 {do _set(a+j,0);}
+            do _set(a,key);
+            do _set(a+4,check);
+            do _set(a+5,dash);
+            do _set(a+11,8000);
+            do _set(a+12,8000);
+        }
+        do _set(a+1,stamp);
+        disabled=>empty;
+        over=pointer(b);
+        quiet=reduced();
+        dt={same=>0;_min(elapsed(),10000);};
+        move={quiet=>1000;dt==0=>0;_max(1,_min(1000,dt*1000/hoverTime()));};
+        colour={quiet=>1000;dt==0=>0;_max(1,_min(1000,dt*1000/colourTime()));};
+        when over and !bar {do _set(24,key);}
+        hot={over=>1000;0;};
+        h=_set(a+2,_toward(_get(a+2),hot,move));
+        c=_set(a+4,_toward(_get(a+4),check,colour));
+        m=_set(a+5,_toward(_get(a+5),dash,colour));
+        phase=_get(10);
+        when phase==1 and !same {
+            captured={over=>1;0;};do _set(a+6,captured);
+            when over {
+                do _set(a+7,1);do _set(a+8,0);
+                do _set(a+9,_local(_get(7),face.x,face.width));
+                do _set(a+10,_local(_get(8),face.y,face.height));
+                when !bar and !quiet {
+                    destination={selection==1=>0;2048;};
+                    do _set(a+15,(_progress(c)<<1)|destination);
+                }
+            }
+        }
+        when _get(a+6)!=0 and (phase==2 or phase==3) {
+            do _set(a+6,0);do _set(a+8,1);
+        }
+        // A host action immediately following pointer release keeps its
+        // origin. Keyboard and accessibility actions start at the centre.
+        when _get(3)==key and _get(a+6)==0 and (_get(a+8)==0 or _get(a+8)>40) {
+            do _set(a+7,1);do _set(a+8,1);
+            do _set(a+9,face.width/2);do _set(a+10,face.height/2);
+            when !bar and !quiet {do _set(a+15,_progress(c)<<1);}
+        }
+        // An action is rendered after the owner's state change. Retain
+        // the original shade and honour the committed target, including
+        // keyboard activation and a segment that was already selected.
+        when !bar and !quiet and _get(3)==key {
+            destination={selection==1=>2048;0;};
+            do _set(a+15,(_get(a+15)&2046)|destination);
+        }
+        down=_get(a+6)!=0;
+        pulse=_get(a+8)!=0 and _get(a+7)!=0 and _get(a+7)<96 and !bar;
+        // A single delayed frame can span both the minimum click pulse
+        // and the release. Spend the remaining time returning to rest.
+        heldMs={down and (over or bar)=>dt;pulse=>_min(dt,96-_get(a+7));0;};
+        upMs=dt-heldMs;
+        target={down and (over or bar) or pulse and upMs==0=>1000;0;};
+        rise={heldMs==0=>0;_max(1,heldMs*1000/pressTime());};
+        fall={upMs==0=>0;_max(1,upMs*1000/releaseTime());};
+        pressure={quiet=>target;_toward(_toward(_get(a+3),1000,rise),0,fall);};
+        p=_set(a+3,pressure);
+        px=_get(7);py=_get(8);
+        radius=reach();
+        distance=_max(_near(px,b.x,b.width),_near(py,b.y,b.height));
+        near=_get(6)!=0 and radius>distance;
+        maxShift=offset();
+        adjacent=_get(23)!=0 and _get(23)!=key or _get(24)!=0 and _get(24)!=key;
+        power={quiet or !near or down=>0;over=>maxShift*700;adjacent=>0;maxShift*_progress((radius-distance)*1000/radius)/2;};
+        tx=_magnet(px,b.x+b.width/2,power);
+        ty=_magnet(py,b.y+b.height/2,power);
+        dx=_set(a+11,_spring(_get(a+11),tx,dt,maxShift*1000))&65535;
+        dy=_set(a+12,_spring(_get(a+12),ty,dt,maxShift*1000))&65535;
+        age=_get(a+7);
+        up=_get(a+8);
+        when phase==1 or _get(3)==key and age==1 {do _set(a+14,0);}
+        when !bar and (phase==2 or phase==3) and up==1 and age>=381 {do _set(a+14,1);}
+        when age!=0 and (up==0 or bar or _get(a+14)==0) {do _set(a+7,_min(1100,age+dt));}
+        when up!=0 {do _set(a+8,_min(901,up+dt));}
+        when _get(a+8)>=901 or quiet {do _set(a+7,0);do _set(a+8,0);}
+        fade={_get(a+7)==0=>0;_get(a+8)==0=>1000;1000-_progress((_get(a+8)-1)*1000/900);};
+        linger=hideDelay();
+        nearby=near or _get(6)!=0 and _near(px,zone.x,zone.width)<=radius and _near(py,zone.y,zone.height)<=radius;
+        when bar and (down or nearby and _get(a+13)>0) {do _set(a+15,1);}
+        when bar and _get(a+15)==1 {
+            when down or nearby {do _set(a+14,0);}
+            when !down and !nearby {do _set(a+14,_get(a+14)+dt);}
+            when !down and (quiet or !nearby and _get(a+14)>=linger) {do _set(a+15,0);}
+        }
+        show={bar and _get(a+15)==1=>1000;0;};
+        t=_set(a+13,_toward(_get(a+13),show,move));
+        changing=h!=hot or p!=target or c!=check or m!=dash or dx!=tx or dy!=ty or _get(a+11)>>16!=0 or _get(a+12)>>16!=0
+            or fade>0 and (!down or _get(a+7)<960) or show!=t or bar and show!=0 and !nearby and !down;
+        when changing and !quiet {do _wake(edit dst)?;}
+        wall={_get(a+7)==0=>0;!bar and _get(a+14)!=0 and _get(a+8)!=0=>_get(a+7)+_get(a+8)-2;_get(a+7)-1;};
+        State(_progress(h),_progress(p),_progress(c),_progress(m),dx,dy,_get(a+7),fade,_get(a+9),_get(a+10),_progress(t),wall);
+    }
+    sampleArea(edit dst:[u8],key,b:Layout.Box,zone:Layout.Box,disabled:bool,selection,bar:bool)? noalloc =
+        _sample(edit dst,key,b,zone,b,disabled,selection,bar)?;
+    sampleIn(edit dst:[u8],key,face:Layout.Box,visible:Layout.Box,disabled:bool,selected)? noalloc =
+        _sample(edit dst,key,visible,visible,face,disabled,selected,false)?;
+    sample(edit dst:[u8],key,b:Layout.Box,disabled:bool,selection,bar:bool)? noalloc = {
+        sampleArea(edit dst,key,b,b,disabled,selection,bar)?;
+    }
+    translate(n,delta) noalloc = {
+        shift=(delta+500)/1000;
+        n+shift<8=>0;
+        n+shift-8;
+    }
+    surface(b:Layout.Box,v:State) noalloc = {
+        reduced()=>b;
+        growX=_min(3,(b.width*v.hover+30000)/60000);
+        growY=(v.hover+500)/1000;
+        insetX=_min(4,(b.width*v.press+36000)/72000);
+        insetY=(v.press+500)/1000;
+        x=translate(b.x+insetX,v.dx);
+        y=translate(b.y+insetY,v.dy);
+        Layout.Box(x-_min(x,growX),y-_min(y,growY),b.width+2*growX-2*insetX,b.height+2*growY-2*insetY);
+    }
+    // Anchor movement around a visual centre. The input tree keeps the
+    // original coordinates and pointer capture throughout the transition.
+    transform(edit dst:[u8],cx:f32,cy:f32,dx,dy,sx,sy)? noalloc = {
+        dx==8000 and dy==8000 and sx==1000 and sy==1000=>0;
+        scaleX=f32.cast(sx)/1000.0;scaleY=f32.cast(sy)/1000.0;
+        x=(f32.cast(1.0)-scaleX)*cx+(f32.cast(dx)-8000.0)/1000.0;
+        y=(f32.cast(1.0)-scaleY)*cy+(f32.cast(dy)-8000.0)/1000.0;
+        Drawing.pushTransform(edit dst,x,y,scaleX,scaleY)?;
+    }
+    record Projection(dx,dy,sx,sy);
+    _project(v:State) noalloc = {
+        reduced()=>Projection(8000,8000,1000,1000);
+        grow=(buttonFactor()-1000)*v.hover/1000;
+        width=1000+grow-57*v.press/1000;
+        height=1000+grow-79*v.press/1000;
+        Projection(v.dx,v.dy+v.press*3/2,width,height);
+    }
+    project(edit dst:[u8],b:Layout.Box,v:State)? noalloc = {
+        p=_project(v);
+        transform(edit dst,f32.cast(b.x)+f32.cast(b.width)*0.5,f32.cast(b.y)+f32.cast(b.height)*0.5,p.dx,p.dy,p.sx,p.sy)?;
+    }
+    // Never advance the clock twice for a custom-painted control whose
+    // caption is emitted after the surrounding transform has been popped.
+    _sampled(id) noalloc = {
+        stamp=_get(0);stamp==0 or id==0=>0;
+        p=_slot(id,stamp);
+        p==0 or _get(p)!=id or _get(p+1)!=stamp=>0;
+        p;
+    }
+    // The animated press amount can outlast the actual pointer capture.
+    _captured(id) noalloc = {
+        p=_sampled(id);
+        p!=0 and _get(p+6)!=0;
+    }
+    record ButtonPress(initial,target);
+    _buttonPress(id) noalloc = {
+        p=_sampled(id);
+        p==0=>ButtonPress(0,0);
+        pair=_get(p+15)>>1;
+        ButtonPress(pair&1023,pair>>10);
+    }
+    _projection(p) noalloc = {
+        p==0=>Projection(8000,8000,1000,1000);
+        _project(State(_progress(_get(p+2)),_progress(_get(p+3)),0,0,_get(p+11)&65535,_get(p+12)&65535,0,0,0,0,0,0));
+    }
+    finish(edit dst:[u8],token)? noalloc = {token==0=>0;Drawing.restore(edit dst)?;}
+    checkScale(v:State) noalloc = {reduced()=>1000;1000+(checkFactor()-1000)*v.hover/1000-145*v.press/1000;}
+    thumbScale(v:State) noalloc = {
+        reduced()=>1000;
+        a=1000+(thumbFactor()-1000)*v.hover/1000;
+        a+(pressedFactor()-a)*v.press/1000;
+    }
+    bloom(edit dst:[u8],b:Layout.Box,v:State,corner,light)? noalloc = {
+        v.fade==0 or v.age==0 or b.width==0 or b.height==0 or light>>24==0=>0;
+        Drawing.bloom(edit dst,b.x,b.y,b.width,b.height,_min(v.x,b.width),_min(v.y,b.height),
+            v.age-1,v.wall,v.fade,corner,light)?;
+    }
+}

@@ -24,7 +24,7 @@ def include(files, executables, library):
 def source_kit(ui):
     files, executable = {},set()
     include(files,executable,ui)
-    for folder in ["bootstrap","compiler","runtime","web","docs","stdlib","tests","tools","examples","benchmarks","gallery/works","bin/hosts"]:
+    for folder in ["bootstrap","compiler","runtime","web","docs","stdlib","tests","tools","examples","benchmarks","gallery","bin/hosts"]:
         for f in (root/folder).rglob("*"):
             name = f.relative_to(root)
             if not f.is_file() or f.is_symlink() or any(s.startswith(".") or s=="__pycache__" for s in name.parts):

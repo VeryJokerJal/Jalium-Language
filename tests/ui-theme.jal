@@ -1,0 +1,106 @@
+use Std.UI.Theme as T;
+use Std.UI.Window as W;
+use Std.UI.Widgets as U;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Commands as K;
+use Std.UI.Inspector as I;
+use Std.UI.Layout as L;
+use Std.UI.View as UI;
+buffer frame[8192];
+buffer tree[12289]:u32;
+buffer stats[14]:u32;
+
+palette()? noalloc = {
+    light=U.miniStyle(T.system,0)?;dark=U.miniStyle(T.system,W.darkMode)?;
+    light.accent!=0xff00765f or dark.accent!=0xff57e6bf or light.text==dark.text=>1;
+    do T.setAccents(0xff2244a2,0xffffca91)?;
+    a=U.miniStyle(T.system,0)?;b=U.style(T.system,W.darkMode)?;
+    a.accent!=0xff2244a2 or b.accent!=0xffffca91 or T.resolve(T.dark,0)?.accent!=b.accent=>2;
+    U._contrast(a.accent,a.onAccent)<45 or U._contrast(b.accent,b.onAccent)<45=>3;
+    hc=U.miniStyle(T.dark,W.contrast)?;
+    hc.accent!=0xff80eaff or hc.control!=0xff000000 or hc.onAccent!=0xff000000=>4;
+    (T.setAccents(0x70344799,0) catch err=>err)!=65 or T.accent(T.light,0)!=a.accent=>5;
+    // Adapt hard-to-read colours on both surfaces.
+    each i<16 {
+        color=0xff000000|i*0x111111;
+        x=U.tint(light,color)?;y=U.tint(dark,color)?;
+        !U._readable(x,x.accent) or U._contrast(x.accent,x.onAccent)<45=>6;
+        !U._readable(y,y.accent) or U._contrast(y.accent,y.onAccent)<45=>7;
+    }
+    e=W.Event(W.redraw,400,200,0,0,1000,W.darkMode,0);
+    base=UI.begin(e)?;
+    base.accent!=b.accent or UI.style().accent!=b.accent=>8;
+    save=UI.setStyle(a)?;
+    save.accent!=b.accent or UI.style().accent!=a.accent=>9;
+    do UI.button(2,L.Box(10,10,96,32),"继续")?;
+    do UI.setStyle(save)?;
+    UI.style().accent!=b.accent or UI.count()?!=1=>10;
+    do T.setAccents(0,0)?;
+    U.miniStyle(T.dark,0)?.accent!=dark.accent=>11;
+    0;
+}
+rect(x,y)? noalloc = {
+    p:=16;
+    each i<stats[0] {
+        frame[p:le32]==1 and frame[p+4:le32]==x and frame[p+8:le32]==y=>frame[p+28:le32];
+        after=I.nextCommand(frame,p)?;
+        p->after;
+    }
+    0xffffffff;
+}
+pt(id)? noalloc = {
+    p:=16;
+    each i<stats[0] {
+        frame[p:le32]==6 and (frame[p+20:le32]&65535)==id=>frame[p+24:le32]>>16;
+        after=I.nextCommand(frame,p)?;
+        p->after;
+    }
+    0;
+}
+metrics()? noalloc = {
+    m=T.metrics();
+    m.buttonRadius!=10 or m.iconRadius!=8 or m.fieldRadius!=12 or m.gap!=6 or m.inlineGap!=4=>12;
+    do T.setMetrics(T.Metrics(4,3,0,9,10,18,20))?;
+    s=U.miniStyle(0,0)?;
+    do D.beginFrame(edit frame,0,0)?;
+    do C.begin(edit tree)?;
+    do K.splitButton(edit tree,edit frame,1,0,0,L.Box(10,10,200,36),s,"创建","选项",false)?;
+    do U.textBox(edit tree,edit frame,3,0,0,L.Box(10,62,200,36),s,"名称","纸")?;
+    do U.colorButton(edit tree,edit frame,4,0,0,L.Box(10,110,200,36),s,U.ButtonColors(s.accent,0,0,0,0,0),11,true,false,"自定义","")?;
+    do K.repeatButton(edit tree,edit frame,5,0,0,L.Box(10,160,200,36),s,false,"连续增加","增加一次")?;
+    do I.profile(edit stats,frame)?;
+    C.bounds(tree,1)?.width!=155 or C.bounds(tree,2)?.x!=174 or C.bounds(tree,5)?.width!=151=>13;
+    rect(10,10)?!=4 or rect(174,10)?!=3 or rect(10,62)?!=0 or rect(10,160)?!=4=>14;
+    rect(10,110)?!=11 or pt(1)?!=18 or pt(3)?!=20=>15;
+    b=L.Box(10,10,200,200);
+    UI.row(b,2,1)?.x!=115 or UI.column(b,2,1)?.y!=115=>16;
+    (T.setMetrics(T.Metrics(30,4,4,0,0,14,14)) catch e=>e)!=65 or T.metrics().buttonRadius!=4=>17;
+    do T.setMetrics(T.defaults())?;
+    UI.row(b,2,1)?.x!=113 or T.metrics().fieldSize!=16=>18;
+    0;
+}
+feedback()? noalloc = {
+    light=U.miniStyle(T.light,0)?;
+    dark=U.miniStyle(T.dark,0)?;
+    each i<256 {
+        color=0xff000000|i*0x10101;
+        pale=U.buttonInk(light,color)?;
+        deep=U.buttonInk(dark,color)?;
+        T._contrast(color,pale)<45 or T._contrast(color,deep)<45=>19;
+        nextColor=T._feedback(color,color)?;
+        T._contrast(color,nextColor)<45=>20;
+        wash=T._feedback(color,color&0x55ffffff)?;
+        wash>>24!=85 or (wash&0xffffff)!=(nextColor&0xffffff)=>21;
+    }
+    T._feedback(0xff000000,0x81ffeabc)?!=0x81ffeabc or T._feedback(0xffffffff,0xff193652)?!=0xff193652=>22;
+    // A quick luminance estimate puts #747474 just across the limit.
+    hard=U.Style(0xff000000,0xff000000,0xff000000,0xff000000,0,0xff000000,0,0);
+    U.buttonInk(hard,0xff747474)?!=0xffffffff or U._readable(hard,0xff747474)=>23;
+    0;
+}
+main noalloc = {
+    a=palette()?;a!=0=>a;
+    m=metrics()?;m!=0=>m;
+    feedback()?;
+}

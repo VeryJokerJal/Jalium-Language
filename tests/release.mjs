@@ -71,7 +71,13 @@ export async function verifyRelease({all, compile, build, execute, format, compi
   for (const target of all) {
     assert.deepEqual(Buffer.from(self(chain, target, release)), build(chain, target, release))
   }
-  assert.equal(run("./jal", "", 0, ["run", "examples/basics.jal", "--release"]).stdout.toString(), "21\n231\n")
-  assert.equal(run("./jal", "", 65, ["run", "examples/conflict.invalid.jal", "--release"]).stdout.length, 0)
+  const example = (name, status) => {
+    const file = "examples/" + name + ".jal"
+    return process.platform === "win32"
+      ? run("pwsh", "", status, ["-NoProfile", "-File", "./jal.ps1", "run", file, "-Release"]).stdout
+      : run("./jal", "", status, ["run", file, "--release"]).stdout
+  }
+  assert.equal(example("basics", 0).toString(), "21\n231\n")
+  assert.equal(example("conflict.invalid", 65).length, 0)
   console.log("ok ", cases.length, "release graphs on seven targets, 4096 live / 4096 dead functions, Wasm bytes", raw.length, "to", wasm.length)
 }

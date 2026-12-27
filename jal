@@ -23,10 +23,6 @@ if [[ ${1-} == ui ]]; then
     shift
     if [[ ${1-} == desktop ]]; then
         shift
-        if [[ ${JALIUM_DESKTOP_SELF_CONTAINED:-0} == 1 && -f "$root/compat/desktop/tools/ui-desktop.py" && -d "${1-}" ]] &&
-           grep -Eq '^[[:space:]]*use[[:space:]]+Std\.UI\.Desktop[;[:space:]]' "$1"/*.jal; then
-            exec python3 -IB "$root/compat/desktop/tools/ui-desktop.py" "$@"
-        fi
         exec python3 -IB "$root/tools/ui-desktop.py" "$@"
     fi
     if [[ ${1-} == package ]]; then
@@ -50,6 +46,8 @@ if [[ "$packageName" == Std && ( "$action" == build || "$action" == run ) ]]; th
 fi
 if [[ "$action" == asm || "$action" == eval ]]; then
     [[ -x "$j0" ]] || { echo "Run $root/bootstrap/build first" >&2; exit 69; }
+elif [[ "$packageName" == Std.UI && "$action" == build ]]; then
+    command -v node >/dev/null || { echo 'jal ui build needs Node.js' >&2; exit 69; }
 elif [[ ! -x "$native" && ( ! -x "$j0" || ! -f "$compiler" ) ]]; then
     echo "Run $root/bootstrap/self first" >&2; exit 69
 fi
@@ -57,8 +55,15 @@ inputs=("$file")
 if [[ -d "$file" && ( "$action" = check || "$action" = run || "$action" = build ) ]]; then
     shopt -s nullglob
     inputs=("$file"/*.jal)
-    [[ ${#inputs[@]} -gt 0 ]] || { echo "No .jal files in $file" >&2; exit 66; }
-elif [[ "$file" == *.jalproj && ( "$action" = check || "$action" = run || "$action" = build ) ]]; then
+    if [[ ${#inputs[@]} -eq 0 ]]; then
+        if [[ "$packageName" == Std.UI ]]; then
+            manifest=$(CDPATH= cd -- "$file" && pwd -L).jalproj
+            if [[ -f "$manifest" ]]; then file=$manifest; fi
+        fi
+        if [[ -d "$file" ]]; then echo "No .jal files in $file" >&2; exit 66; fi
+    fi
+fi
+if [[ ! -d "$file" && "$file" == *.jalproj && ( "$action" = check || "$action" = run || "$action" = build ) ]]; then
     [[ -f "$file" && -r "$file" ]] || { echo "Cannot read $file" >&2; exit 66; }
     inputs=()
     folder=${file%/*}
@@ -106,14 +111,13 @@ source_bytes() {
     done
 }
 # The self-hosted compiler checks for possible Std references in memory.
-# Keep the original prefilter for the seed and for malformed oversized
-# packages, so these cannot reject an unrelated source file.
+# Prefilter for the seed and very large prefixes that would share the
+# space reserved for a full application in the self-hosted input arena.
 standard_header() {
     local part package="$root/stdlib/$packageName.jalpkg" size=0
-    if [[ "$packageName" == Std.UI && -n "${JALIUM_COMPAT_PACKAGE:-}" ]]; then package="$JALIUM_COMPAT_PACKAGE"; fi
     [[ "$action" != asm ]] || return 0
     if [[ -f "$package" && -r "$package" ]]; then size=$(wc -c < "$package"); fi
-    if [[ ! -x "$native" ]] || ((size>1048576)); then
+    if [[ ! -x "$native" ]] || ((size>5*1024*1024)); then
         local found=
         for part in "${inputs[@]}"; do
             if grep -Eq 'Std|Big|Dec|\?[a-zA-Z_]|[0-9a-fA-F_]{32}' < "$part"; then found=1; break; fi
@@ -205,6 +209,11 @@ else
         windows-x64) tag=w ;;
         *) usage ;;
     esac
+fi
+if [[ "$packageName" == Std.UI && "$action" == build ]]; then
+    options=()
+    if [[ -n "$release" ]]; then options+=(--release); fi
+    exec node "$root/tools/ui-scene.mjs" "$file" --target "$target" -o "$dest" "${options[@]}"
 fi
 # Both compilers buffer the complete image before emission. The self-hosted
 # driver also sends diagnostics on this stream. A binary always begins with

@@ -64,7 +64,10 @@ export function machine(target, image, {large=false}={}) {
   const mappedSize=target==="linux-x64" && entry-base>=176 && entry-base<256 &&
     image.readUIntLE(entry-base,3)===0xbeff31 ? image.readUInt32LE(entry-base+3) : 0
   if(mappedSize)assert(anonymous+mappedSize<=maxBytes)
-  const stack=anonymous+(mappedSize ? Math.ceil(mappedSize/4096)*4096+4096 : 0)
+  const pagesAt=anonymous+(mappedSize ? Math.ceil(mappedSize/4096)*4096+4096 : 0)
+  // Dynamic mappings are external to the program's static data. A
+  // released range is no longer writable. The model is reset on each run.
+  const stack=pagesAt+(large?8*MiB:0)
   const ram = new Uint8Array(stack+2*MiB)
   const view = new DataView(ram.buffer)
   const load64 = at => view.getUint32(at,true)+two32*view.getInt32(at+4,true)
@@ -157,6 +160,27 @@ export function machine(target, image, {large=false}={}) {
       } else if(count)streams[fd].push(Buffer.from(ram.subarray(at,at+count)))
       return count
     }
+    const allocations=new Map()
+    function mapBlock(length) {
+      const span=Math.ceil(length/4096)*4096
+      let start=pagesAt
+      for(const [at,extent] of [...allocations].sort(([a],[b])=>a-b)){
+        if(start+span<=at)break
+        start=at+Math.ceil(extent/4096)*4096
+      }
+      if(!(length>0)||start+span>stack)return 0
+      ram.fill(0,start,start+span)
+      allocations.set(start,length)
+      writable.push([start,length])
+      return base+start
+    }
+    function dropBlock(ptr,n) {
+      const at=ptr-base
+      assert(allocations.has(at),"free of unknown mapping")
+      if(n!==undefined)assert.equal(n,allocations.get(at))
+      allocations.delete(at)
+      writable.splice(writable.findIndex(([off])=>off===at),1)
+    }
     const mac=os==="macos", arm=cpu==="arm64"
     const number=mac ? (arm?0:0x2000000) : 0
     const sys=mac?[3,4,1]:arm?[63,64,93]:[0,1,60]
@@ -164,7 +188,7 @@ export function machine(target, image, {large=false}={}) {
       ssse3:options.ssse3!==false, pclmul:options.pclmul!==false, popcnt:options.popcnt!==false,
       syscall(id) {
         assert.notEqual(os,"windows")
-        if(mappedSize && id===9) {
+        if(mappedSize && id===9 && !writable.some(([at])=>at===anonymous)) {
           assert.equal(writable.length,staticRegions,"duplicate arena allocation")
           assert.deepEqual([r[7],r[6],r[2],r[10],r[8]>>>0,r[9]],[0,mappedSize,3,0x22,0xffffffff,0])
           r[1]=0xdead01
@@ -174,6 +198,17 @@ export function machine(target, image, {large=false}={}) {
             writable.push([anonymous,mappedSize])
             r[0]=base+anonymous
           }
+          return false
+        }
+        const mapId=mac?197:arm?222:9,dropId=mac?73:arm?215:11
+        if(large&&(id-number===mapId||id-number===dropId)){
+          const [ptr,n,protection,flags,fd,offset]=arm?r:[r[7],r[6],r[2],r[10],r[8],r[9]]
+          if(id-number===mapId){
+            assert.deepEqual([ptr,protection,flags,fd>>>0,offset],[0,3,mac?0x1002:0x22,0xffffffff,0])
+            r[0]=mapBlock(n)
+            if(!r[0]){r[0]=mac?12:-12;return mac}
+          }else{dropBlock(ptr,n);r[0]=0}
+          if(!arm){r[1]=0xdead01;r[11]=0xdead0b}
           return false
         }
         const op=sys.indexOf(id-number)
@@ -203,7 +238,14 @@ export function machine(target, image, {large=false}={}) {
         assert.equal(sp%16,0,"stack alignment at "+name)
         const [a,b,n,slot]=arm ? [r[0],r[1],r[2],r[3]] : [r[1],r[2],r[8],r[9]]
         let result=0
-        if(options.system && ((name==="ReadFile"||name==="WriteFile") && a>two32+3 ||
+        if(large&&name==="VirtualAlloc"){
+          assert.deepEqual([a,n,slot],[0,0x3000,4])
+          result=mapBlock(b)
+        }else if(large&&name==="VirtualFree"){
+          assert.deepEqual([b,n],[0,0x8000])
+          dropBlock(a)
+          result=1
+        }else if(options.system && ((name==="ReadFile"||name==="WriteFile") && a>two32+3 ||
             !["ReadFile","WriteFile","GetStdHandle","ExitProcess"].includes(name))) {
           const extra=arm ? r.slice(4,7) : [32,40,48].map(i=>load64(sp-base+i))
           result=options.system(code,name,[a,b,n,slot,...extra])
@@ -230,6 +272,7 @@ export function machine(target, image, {large=false}={}) {
     }
     try {
       const steps=(arm?runArm:runX64)(code)
+      if(options.checkMappings)assert.equal(allocations.size,0,"leaked native allocation")
       const result={status,stdout:Buffer.concat(streams[1]),stderr:Buffer.concat(streams[2]),steps,transfers,stackWritten}
       if(profile) {
         const {entrySP,stack,...counts}=profile

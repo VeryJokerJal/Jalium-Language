@@ -1,0 +1,135 @@
+module UI.GridPan {
+    use UI.GridState;
+    use UI.GridLayout;
+    use UI.ScrollViewer;
+    use UI.Bars;
+    use UI.Motion;
+    use UI.Window;
+    use UI.Widgets;
+    use UI.Layout;
+    use System;
+    // 220..243 hold two independent ScrollViewer controllers.
+    // 244..247 belong to the event queue. Do not alias those words.
+    horizontal=248;
+    vertical=249;
+    residualX=250;
+    residualY=251;
+    thickness=12;
+    hideHorizontal=256;
+    hideVertical=512;
+    _clear(edit s:[u32])? noalloc = {
+        x=s[GridState.scrollX];y=s[GridState.scrollY];
+        do ScrollViewer.stopScroll(edit s[220..232],x)?;
+        do ScrollViewer.stopScroll(edit s[232..244],y)?;
+        s[horizontal]->0;s[vertical]->0;
+        0;
+    }
+    _rails(s:[u32],w,h) noalloc = {
+        w<48 or h<48 or Bars.mode()==Bars.hidden=>0;
+        x={s[GridState.scrollLimitX]==0 and Bars.mode()!=Bars.always or (s[GridState.modeFlags]&hideHorizontal)!=0=>0;1;};
+        y={h<GridState._min(h,s[GridState.headerHeight])+16+x*thickness or s[GridState.scrollLimitY]==0 and Bars.mode()!=Bars.always or (s[GridState.modeFlags]&hideVertical)!=0=>0;2;};
+        x|y;
+    }
+    layout(edit s:[u32],b:Layout.Box)? noalloc = {
+        !GridState.ready(s) or !Layout.valid(b) or b.width>65535 or b.height>65535=>fail System.invalid;
+        pending=s[GridState.pendingReveal]!=0;
+        s[GridState.originX]->b.x;s[GridState.originY]->b.y;
+        // Row-only changes do not change column widths unless the bar
+        // policy flips. Avoid a full-width measurement before each tween.
+        when s[GridState.layoutDirty]==2 and s[GridState.colOffset]==b.width and s[GridState.rowOffset]==b.height {
+            prevWidth=s[GridState.width];prevHeight=s[GridState.height];
+            do GridLayout.arrange(edit s,prevWidth,prevHeight)?;
+        }
+        // New geometry starts with the whole box. Enabling one axis may
+        // in turn overflow the other axis. Each axis is added at most once.
+        when s[GridState.layoutDirty]!=0 or s[GridState.geometryEpoch]!=s[GridState.viewEpoch] or s[GridState.viewportWidth]+s[GridState.effectiveGutter]!=s[GridState.width]
+            or b.width!=s[GridState.colOffset] or b.height!=s[GridState.rowOffset] or s[GridState.renderEpoch]==0 {
+            s[GridState.colOffset]->b.width;s[GridState.rowOffset]->b.height;
+            do GridLayout.arrange(edit s,b.width,b.height)?;
+        }
+        flags=_rails(s,b.width,b.height);
+        w=b.width-((flags>>1)*thickness);h=b.height-(flags&1)*thickness;
+        when w!=s[GridState.width] or h!=s[GridState.height] {do GridLayout.arrange(edit s,w,h)?;}
+        more=flags|_rails(s,b.width,b.height);
+        when more!=flags {do GridLayout.arrange(edit s,b.width-(more>>1)*thickness,b.height-(more&1)*thickness)?;}
+        when pending and s[GridState.pendingReveal]==0 {
+            r=s[GridState.current];c=s[GridState.column];
+            when GridState.position(s,r)!=GridState.none and GridState.columnPosition(s,c)!=GridState.none {do GridLayout.reveal(edit s,r,c)?;}
+        }
+        more;
+    }
+    box(s:[u32],v:bool) noalloc = {
+        w=s[GridState.width];h=s[GridState.height];
+        x=s[GridState.originX];y=s[GridState.originY];
+        v=>Layout.Box(x+w,y+s[GridState.effectiveHeader],GridLayout._sub(s[GridState.colOffset],w),h-s[GridState.effectiveHeader]);
+        Layout.Box(x+s[GridState.effectiveGutter],y+h,w-s[GridState.effectiveGutter],GridLayout._sub(s[GridState.rowOffset],h));
+    }
+    _page(s:[u32],v:bool) noalloc = {v=>GridState._max(1,s[GridState.paneHeight]);GridState._max(1,s[GridState.paneWidth]);}
+    _limit(s:[u32],v:bool) noalloc = {v=>s[GridState.scrollLimitY];s[GridState.scrollLimitX];}
+    _offset(s:[u32],v:bool) noalloc = {v=>s[GridState.scrollY];s[GridState.scrollX];}
+    _rail(edit s:[u32],e:Window.Event,v:bool)? noalloc = {
+        b=box(s,v);p=_page(s,v);current=_offset(s,v);
+        i={v=>vertical;horizontal;};
+        when b.width==0 or b.height==0 or v and b.height<16 or !v and b.width<16 {s[i]->0;true=>current;}
+        r=Bars.pixelRailStep(s[i],e,b,_limit(s,v)+p,p,current,v,GridState._max(1,s[GridState.scrollStep]),s[GridState.scrollDelay]!=0)?;
+        s[i]->r.capture;
+        r.offset;
+    }
+    _pan(edit s:[u32],e:Window.Event,b:Layout.Box,v:bool)? noalloc = {
+        i={v=>232;220;};
+        last=_limit(s,v);p=_offset(s,v);step=GridState._max(1,s[GridState.scrollStep]);time=GridState._min(60000,s[GridState.scrollDelay]);
+        when v and e.kind==Window.scroll and s[GridState.scrollUnit]==GridLayout.rows and e.y!=0 {
+            old={s[i]==4=>s[i+8];p;};
+            up=e.y>=0x80000000;
+            amount={up=>0-%e.y;e.y;};
+            target=GridLayout.rowStep(s,GridState._min(last,old),GridState._clamp(amount/40,1,128),up);
+            true=>ScrollViewer.scrollTo(edit s[i..i+12],p,last,target,time)?;
+        }
+        size={v=>b.height;b.width;};
+        ScrollViewer.scrollGesture(edit s[i..i+12],e,b,last+size,p,step,v,false,time)?;
+    }
+    // Returns true only if the rail or a touch pan owns this contact.
+    input(edit s:[u32],e:Window.Event,b:Layout.Box)? noalloc = {
+        s[GridState.layoutDirty]!=0 or b.width==0 or b.height==0=>false;
+        s[residualX]->0;s[residualY]->0;
+        when e.kind==Window.pointerDown or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.keyDown {
+            do _clear(edit s)?;
+        }
+        when e.kind==Window.pointerDown and (Layout.contains(box(s,false),e.x,e.y) or Layout.contains(box(s,true),e.x,e.y)) or s[horizontal]!=0 or s[vertical]!=0 {
+            x=_rail(edit s,e,false)?;y=_rail(edit s,e,true)?;
+            do GridLayout.scroll(edit s,x,y)?;
+            true=>true;
+        }
+        when e.kind==Window.scroll {
+            col=Window.scrollColumn(e);
+            when col!=0 and (col-1<b.x or col-1>=b.x+b.width) {
+                s[residualX]->e.x;s[residualY]->e.y;
+                true=>false;
+            }
+        }
+        when e.kind==Window.tick or e.kind==Window.scroll or e.kind==Window.focusOut or Window.isTouch(e) or s[220]!=0 or s[232]!=0 {
+            a=_pan(edit s,e,b,false)?;d=_pan(edit s,e,b,true)?;
+            when e.kind==Window.scroll {s[residualX]->a.remaining;s[residualY]->d.remaining;}
+            do GridLayout.scroll(edit s,a.offset,d.offset)?;
+            true=>a.dragging or d.dragging or e.kind==Window.pointerUp and (a.handled or d.handled);
+        }
+        false;
+    }
+    _draw(edit dst:[u8],s:[u32],style:Widgets.Style,v:bool)? noalloc = {
+        b=box(s,v);
+        b.width==0 or b.height==0 or v and b.height<16 or !v and b.width<16=>0;
+        p=_page(s,v);
+        header=s[GridState.effectiveHeader];
+        viewport=Layout.Box(s[GridState.originX],s[GridState.originY]+header,s[GridState.colOffset],s[GridState.rowOffset]-header);
+        Bars.scrollBarArea(edit dst,b,viewport,style,_limit(s,v)+p,p,_offset(s,v),v)?;
+    }
+    drawRails(edit frame:[u8],s:[u32],style:Widgets.Style)? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        do _draw(edit frame,s,style,false)?;
+        do _draw(edit frame,s,style,true)?;
+        do ScrollViewer.scrollClock(edit frame,s[220..232])?;
+        do ScrollViewer.scrollClock(edit frame,s[232..244])?;
+        s[horizontal]>65535 or s[vertical]>65535=>Motion.inputClock(edit frame)?;
+        0;
+    }
+}

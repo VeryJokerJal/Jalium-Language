@@ -1,8 +1,8 @@
 // D is a check-only editor request. Ranges always refer to the UTF-8 input,
 // even in the second Q pass with a one-byte synthetic identifier.
 editorOffset(pos) = {
-    pos<Layout.source or pos>sourceEnd()=>0;
-    at=pos-Layout.source;
+    pos<applicationStart() or pos>=Layout.addressSpace or pos>sourceEnd()=>0;
+    at=pos-applicationStart();
     target()=='Q' and mem[Query.inserted]!=0 and pos>mem[Query.offset:le32]=>at-1;
     at;
 }
@@ -20,7 +20,7 @@ editorLocation() = {
 // retire the slot at scope exit, and ignore intentional _-prefixed names.
 editorLocal(id) = {
     at=mem[220:le32];
-    mem[8560]!=0 or at<Layout.source or at>=sourceEnd() or mem[at]=='_' => 0;
+    mem[8560]!=0 or at<applicationStart() or at>=sourceEnd() or mem[at]=='_' => 0;
     mem[qNamed(id):le32] -> at;
     0;
 }
@@ -32,6 +32,6 @@ editorExit(id) = {
     mem[p:le32] -> 0;
     mem[Query.rows:le32]>=256=>0;
     mem[Query.rows:le32] -> mem[Query.rows:le32]+1;
-    write 'W';do decimal(at-Layout.source);write 10;
+    write 'W';do decimal(at-applicationStart());write 10;
     0;
 }

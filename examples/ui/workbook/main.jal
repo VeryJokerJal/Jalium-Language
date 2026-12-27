@@ -1,0 +1,1262 @@
+use Std.UI.View as UI;
+use Std.UI.GridState as G;
+use Std.UI.GridTemplates as Slots;
+use Std.UI.Accessibility as A;
+use Std.UI.Widgets as W;
+use Std.UI.Window as E;
+use Std.UI.Layout as L;
+use Std.UI.Motion as M;
+use Std.UI.Animation as T;
+use Std.UI.DataGrid as D;
+use Std.UI.GridSelection as Y;
+use Std.UI.GridLayout as V;
+use Std.UI.GridPan as Pan;
+use Std.UI.GridColumns as X;
+use Std.UI.GridStyle as S;
+use Std.UI.GridHistory as H;
+use Std.UI.GridFind as Find;
+use Std.UI.GridFormat as Display;
+use Std.UI.GridPanel as P;
+use Std.UI.GridPattern as Pattern;
+use Std.UI.GridInput as I;
+use Std.UI.GridReview as Review;
+use Std.UI.GridNavigation as N;
+use Std.UI.GridMenu as Menu;
+use Std.UI.GridEdit as O;
+use Std.UI.GridEditor as Editor;
+use Std.UI.GridNumber;
+use Std.UI.GridView as Box;
+use Std.UI.GridBands as Bands;
+use Std.UI.GridBatch as B;
+use Std.UI.GridRules as R;
+use Std.UI.GridPaging as Page;
+use Std.UI.GridPager as Pager;
+use Std.UI.GridSummary as Z;
+use Std.UI.GridFilter as F;
+use Std.UI.GridSort as Q;
+use Std.UI.GridGroups as J;
+use Std.UI.GridGroupPanel as GroupPanel;
+use Std.UI.GridSource as Src;
+use Std.UI.GridMotion as Anim;
+use Std.UI.GridClipboard as Clip;
+use Std.UI.GridFill as Fill;
+use Std.UI.GridDetails as Details;
+use Std.UI.GridFiles as Files;
+use Std.UI.GridBinding as Bind;
+use Std.UI.GridTransfer as Port;
+use Std.UI.SheetReader as Reader;
+use Std.UI.SheetWriter as Writer;
+use Std.UI.GridValues as Val;
+use Std.Convert;
+use Std.Memory;
+use Std.System;
+
+// A single grid and its caller-owned transaction, query and I/O buffers.
+buffer s[12544]:u32;
+buffer cells[213824];
+buffer skin[128]:u32;
+buffer groups[49200]:u32;
+buffer buf[4096];
+buffer draft[1800];
+buffer config[13520];
+buffer history[1048576];
+buffer batch[524288];
+buffer engine[4416]:u32;
+buffer temp[4096]:u32;
+buffer a[8400]:u32;
+buffer stack[128]:i128;
+buffer stats[10]:i128;
+buffer fields[512];
+buffer filters[32768];
+buffer candidate[32768];
+buffer panel[544]:u32;
+buffer job[20]:u32;
+buffer projection[1]:i128;
+buffer file[2097152];
+buffer plain[1048576];
+buffer staged[213824];
+buffer xml[2097152];
+buffer shared[1048576];
+buffer work[32768];
+buffer order[8192]:u32;
+
+base=1000;
+groupId=300;
+today=20261226;
+capacity=256;
+columns=13;
+stride=64;
+width=832;
+sample="物料名称\t分类\t数量\t单价（元）\t状态\t到货日期\t验收\t到货进度\t供应商\t评分\t送达时间\t标记\t详情\n柔白棉纸・A3\t纸品\t260\t2.80\t已入库\t2026-12-19\t1\t100\t纸间\t5\t10:00\t1\t\n亚麻装帧布\t布料\t42\t36.00\t运输中\t2026-12-26\t0\t75\t青禾织造\t4\t11:30\t0\t\n黄铜长尾夹\t配件\t96\t5.50\t待确认\t2026-12-27\t0\t0\t宁木五金\t3\t12:00\t0\t\n棉绳・本色\t包装\t24\t18.60\t已入库\t2026-12-22\t1\t100\t青禾织造\t5\t13:30\t0\t\n银箔烫印纸\t纸品\t38\t12.00\t备货中\t2026-12-29\t0\t25\t纸间\t4\t14:00\t0\t\n灰板・2 mm\t纸品\t120\t4.25\t运输中\t2026-12-30\t0\t75\t纸间\t3\t15:30\t1\t\n方形邮寄盒\t包装\t350\t3.60\t已入库\t2026-12-19\t1\t100\t山岛包装\t5\t16:00\t0\t\n压痕刀\t工具\t12\t49.80\t待确认\t2026-12-26\t0\t0\t宁木五金\t4\t17:30\t0\t\n浅灰棉布\t布料\t30\t34.00\t运输中\t2026-12-27\t0\t70\t青禾织造\t3\t10:00\t0\t\n松木书夹\t工具\t16\t85.00\t已入库\t2026-12-22\t1\t100\t森屿木作\t5\t11:30\t0\t\n无酸背胶\t配件\t55\t11.20\t备货中\t2026-12-29\t0\t25\t山岛包装\t4\t12:00\t1\t\n牛皮纸封套\t包装\t180\t1.25\t已入库\t2026-12-24\t1\t100\t纸间\t3\t13:30\t0\t\n珍珠棉衬垫\t包装\t96\t2.40\t已入库\t2026-12-19\t1\t100\t山岛包装\t5\t14:00\t0\t\n软木垫\t配件\t80\t6.90\t运输中\t2026-12-26\t0\t75\t森屿木作\t4\t15:30\t0\t\n折页骨刀\t工具\t14\t23.00\t待确认\t2026-12-27\t0\t0\t宁木五金\t3\t16:00\t0\t\n水洗牛皮纸\t纸品\t48\t7.50\t已入库\t2026-12-22\t1\t100\t纸间\t5\t17:30\t1\t\n植鞣革边料\t布料\t32\t58.00\t备货中\t2026-12-29\t0\t25\t青禾织造\t4\t10:00\t0\t\n黄铜铆钉\t配件\t500\t0.32\t运输中\t2026-12-30\t0\t75\t宁木五金\t3\t11:30\t0\t\n衬里纸・薄荷\t纸品\t85\t3.90\t已入库\t2026-12-19\t1\t100\t纸间\t5\t12:00\t0\t\n黄麻提手带\t布料\t45\t9.00\t待确认\t2026-12-26\t0\t0\t青禾织造\t4\t13:30\t0\t\n书签丝带\t配件\t28\t13.60\t运输中\t2026-12-27\t0\t70\t青禾织造\t3\t14:00\t1\t\n缓冲蜂窝纸\t包装\t30\t32.00\t已入库\t2026-12-22\t1\t100\t山岛包装\t5\t15:30\t0\t\n胶装刷\t工具\t20\t16.25\t备货中\t2026-12-29\t0\t25\t森屿木作\t4\t16:00\t0\t\n实木裁切板\t工具\t8\t126.00\t已入库\t2026-12-24\t1\t100\t森屿木作\t3\t17:30\t0\t";
+min(x,y) noalloc={x<y=>x;y;}
+max(x,y) noalloc={x>y=>x;y;}
+append(at,value:[u8])? noalloc=Bands._append(edit buf,at,value)?;
+digits(at,n)? noalloc={
+    len=Convert.formatInto(edit buf[at..buf.size],n)?;
+    at+len;
+}
+col(c,k,size)? noalloc = {
+    options={c==0=>G.enabledColumn|G.required|S.customHeader;c==1=>G.enabledColumn|G.editableChoice;
+        c==6=>G.enabledColumn|G.triState;c==12=>G.resizable;G.enabledColumn;};
+    lo={c==0=>118;48;};
+    do G.configure(edit s,c,G.Column(k,options,G.fixed,size,lo,620))?;
+    align={k==G.number=>2;k==G.choice or k==G.date or k==G.time=>1;0;};
+    do X.appearance(edit s,c,X.Appearance(align,1,9,14,0,0,0))?;
+    i=c*stride;
+    Bind.setPath(edit work[2048..5376],c,cells[i+1..i+1+cells[i]])?;
+}
+style(id,ink)? noalloc=S.define(edit skin,id,S.Format(ink,0,0,13,6,5,S.badge|16,0,0))?;
+styling(dark:bool,contrast:bool)? noalloc = {
+    green={contrast=>0;dark=>0xff80dabe;0xff14674e;};
+    blue={contrast=>0;dark=>0xff9dc5ff;0xff235889;};
+    amber={contrast=>0;dark=>0xffffcc85;0xff87500d;};
+    grey={contrast=>0;dark=>0xffc2c2d4;0xff5b5e78;};
+    do style(1,green)?;do style(2,blue)?;do style(3,amber)?;do style(4,grey)?;
+    0;
+}
+decorate()? noalloc = {
+    each i<s[G.rowCount] {
+        r=s[G.source(s)+i];at=G.at(s,r,4);
+        v=cells[at+1..at+1+cells[at]];
+        mark={v=="已入库"=>1;v=="运输中"=>2;v=="待确认"=>3;4;};
+        do S.decorate(edit s,r,4,mark)?;
+    }
+    0;
+}
+regroup()? noalloc = {
+    when s[G.groupDepth]==0 {groups[J.count]->0;true=>0;}
+    when s[G.groupDepth]!=0 {
+        old=J.save(edit temp,groups)?;
+        n=J.build(edit s,edit groups,cells,order[0..0],true)?;
+        when old>1 {do J.restore(edit s,edit groups,temp[0..old])?;}
+        // Recompute subtotals on data, query or page changes. Expanding
+        // a group and scrolling only read the cached text.
+        each i<n {
+            range=Z.group(s,groups,i+1)?;
+            do Z.calculate(edit stats,edit stack,edit work[0..2048],edit temp,s,cells,range,2,0,projection[0..0])?;
+            at=8192+64*i;
+            start=Memory.copy(edit work[at+1..at+64],"数量合计  ")?;
+            size=Z.format(edit work[at+1+start..at+64],stats,s,cells,2,Z.sum,0,"N0")?;
+            work[at]->start+size;
+        }
+    }
+    0;
+}
+refresh(reset:bool)? noalloc = {
+    when reset or F.size(filters)>8 {do F.apply(edit s,edit temp,edit engine,cells,order[0..0],filters,today)?;}
+    when !reset and F.size(filters)<=8 {do Q.apply(edit s,edit temp,cells,order[0..0],false)?;}
+    do regroup()?;
+    decorate()?;
+}
+exportScope=23;
+exportFlags=24;
+exportColumns=25;
+exportTypes=26;
+exportDone=27;
+formatted=128;
+wideText=256;
+init()? noalloc = {
+    do G.init(edit s,D.Table(capacity,columns,stride,12),24)?;
+    do D.load(edit cells,stride,columns,sample)?;
+    do col(0,G.text,170)?;do col(1,G.choice,104)?;do col(2,G.number,90)?;
+    do col(3,G.number,122)?;do col(4,G.choice,112)?;do col(5,G.date,144)?;
+    do col(6,G.check,84)?;do col(7,G.slider,138)?;do col(8,G.text,144)?;
+    do col(9,G.rating,138)?;do col(10,G.time,126)?;do col(11,G.toggle,84)?;do col(12,G.expander,68)?;
+    do X.templates(edit s,0,X.Templates(1,0,0,0))?;
+    do X.templates(edit s,3,X.Templates(0,0,Display.fixed+2,0))?;
+    do X.templates(edit s,2,X.Templates(0,0,Display.grouped,0))?;
+    do R.set(edit config,1,R.choices,"纸品\t布料\t配件\t包装\t工具")?;
+    do R.set(edit config,4,R.choices,"待确认\t备货中\t运输中\t已入库")?;
+    do R.set(edit config,2,R.minimum,"0")?;
+    do R.set(edit config,2,R.maximum,"1000000")?;
+    do R.set(edit config,3,R.minimum,"0")?;
+    do GridNumber.step(edit config,3,1,2)?;
+    do R.set(edit config,7,R.minimum,"0")?;do R.set(edit config,7,R.maximum,"100")?;
+    do R.set(edit config,9,R.minimum,"0")?;do R.set(edit config,9,R.maximum,"5")?;
+    do F.init(edit filters)?;do H.reset(edit history)?;
+    s[G.modeFlags]->I.allowFill|I.showChecks|I.clearBlank|I.dragRows|I.groupDrop|I.reviewColumns|Menu.batchRemove|Bands.stickyHeaders|Bands.customDetails|Bands.customGroups;
+    s[G.rowHeight]->43;s[G.headerHeight]->40;s[G.gutter]->45;s[G.addHeight]->38;
+    s[G.pickerDate]->today;
+    do Y.configure(edit s,Y.mixed,Y.extended,Y.currentPage)?;
+    do V.freeze(edit s,1,0,0,0)?;
+    do X.save(edit a[256..512],s)?;
+    do Page.configure(edit s,Page.local,12,24,2)?;
+    do decorate()?;
+    a[3]->Files.xlsx;
+    a[exportFlags]->Clip.headers|Clip.hidden;
+    groups[J.duration]->210;
+    0;
+}
+
+// File operations use a preview and a second explicit confirmation.
+// A write request can span several host packets and a cut is committed
+// only after the operating system has confirmed the clipboard write.
+notice=0;
+deadline=1;
+phase=2;
+format=3;
+bytes=4;
+mapped=5;
+length=6;
+token=7;
+imports=8;
+reason=9;
+cutId=10;
+saveId=11;
+progress=12;
+home=13;
+badRow=14;
+badColumn=15;
+changed=16;
+sending=17;
+incoming=18;
+checked=19;
+failedCheck=20;
+failedItem=21;
+failedField=22;
+writeOffset=28;
+readType=29;
+readBook=1;
+readTable=2;
+preview=3;
+chooseType=4;
+writeTable=5;
+writeBook=6;
+download=7;
+problem=8;
+receiving=9;
+settings=10;
+projectTable=11;
+
+notify(status) noalloc = {
+    a[notice]->status;a[deadline]->3600;
+    0;
+}
+abortBatch()? noalloc = {
+    when B.valid(batch) and batch[B.phase:le32]!=B.done {do B.cancel(edit s,edit batch)?;}
+    a[cutId]->0;
+    0;
+}
+approve()? noalloc = {
+    B.check(edit s,edit batch,edit engine,cells,config)?=>true;
+    a[failedCheck]->batch[B.firstError:le32];a[failedField]->G.none;
+    when N.revealError(edit s)? {
+        r=s[G.current];c=s[G.column];
+        a[failedItem]->s[G.scopeFirst]+G.position(s,r)+1;
+        a[failedField]->c;a[failedCheck]->R.error(s,r,c);
+    }
+    do abortBatch()?;
+    do notify(13);
+    false;
+}
+applyChanges(id)? noalloc = {
+    n=H.commit(edit s,edit cells,edit history,edit batch)?;
+    a[changed]->n;
+    do refresh(false)?;
+    notify(id);
+}
+commit(id)? noalloc = {
+    !approve()?=>0;
+    applyChanges(id)?;
+}
+undo(back:bool)? noalloc = {
+    n={back=>H.undo(edit s,edit cells,edit history)?;H.redo(edit s,edit cells,edit history)?;};
+    n==0=>0;
+    a[changed]->n;
+    do refresh(false)?;
+    id={back=>2;3;};notify(id);
+}
+dismiss() noalloc = {
+    do Files.cancel(edit s,a[token]);
+    when a[phase]==readBook {do Reader.cancel(edit job);}
+    when a[phase]==writeBook {do Writer.cancel(edit job);}
+    a[phase]->0;a[saveId]->0;a[incoming]->0;a[sending]->0;
+    a[writeOffset]->0;a[readType]->0;
+    s[G.pendingFocus]->2;
+    0;
+}
+report(code,r,c) noalloc = {
+    do dismiss();
+    a[phase]->problem;a[reason]->code;a[badRow]->r;a[badColumn]->c;
+    0;
+}
+parse(n)? noalloc = {
+    start={a[format]==Files.xlsx=>500;0;};
+    a[length]->n;a[phase]->readTable;a[progress]->start;a[checked]->0;
+    when a[format]==Files.json {
+        t=Files.beginJson(edit s,edit fields[0..160],plain[0..n])?;
+        a[token]->t;
+        true=>0;
+    }
+    sep={a[format]==Files.csv=>44;9;};
+    count=Files.map(edit order,edit buf,s,cells,plain[0..n],sep)?;
+    a[mapped]->count;
+    id=Files.beginImport(edit s,plain[0..n],order[0..count],sep,true)?;
+    a[token]->id;
+    0;
+}
+readStep()? noalloc = {
+    when a[phase]==readBook {
+        when job[Reader.status]!=Reader.active {
+            do Reader.prepare(edit job,edit temp,edit order,edit xml,edit shared,file[0..a[length]],32768)?;
+            a[progress]->Reader.progress(job)/2;
+            true=>0;
+        }
+        state=Reader.step(edit job,edit plain,edit buf,temp,order,xml,shared,8)?;
+        a[progress]->Reader.progress(job)/2;
+        state==Reader.done=>parse(job[Reader.offset])?;
+        true=>0;
+    }
+    src=plain[0..a[length]];
+    sep={a[format]==Files.csv=>44;9;};
+    state={a[format]==Files.json=>Files.readJson(edit s,edit staged,edit order,edit fields[0..160],edit buf,src,work[2048..5376],"",a[token],8)?;
+        Files.readRows(edit s,edit staged,edit buf,src,order[0..a[mapped]],sep,a[token],8)?;};
+    result=Files.result(s);
+    state==Files.failed=>report(result.reason,result.row,result.column);
+    count=result.row;
+    checkedNow=Files.inspect(edit s,edit engine,staged,config,a[checked],count-a[checked])?;
+    when checkedNow==Files.failed {
+        issue=Files.result(s);
+        true=>report(issue.reason,issue.row,issue.column);
+    }
+    part=min(1000,result.done*1000/max(1,result.total));
+    overall={a[format]==Files.xlsx=>500+part/2;part;};
+    a[checked]->count;a[progress]->overall;
+    when state==Files.complete {
+        count==0=>report(R.missing,G.none,G.none);
+        when Files.inspectUnique(edit s,edit temp,cells,staged,count,false)?==Files.failed {
+            issue=Files.result(s);
+            true=>report(issue.reason,issue.row,issue.column);
+        }
+        a[imports]->count;a[phase]->preview;
+    }
+    0;
+}
+acceptImport(more:bool)? noalloc = {
+    n=a[imports];
+    n>capacity or more and n>capacity-s[G.rowCount]=>report(R.insufficient,G.none,G.none);
+    when more and Files.inspectUnique(edit s,edit temp,cells,staged,n,true)?==Files.failed {
+        issue=Files.result(s);
+        true=>report(issue.reason,issue.row,issue.column);
+    }
+    // App key space starts at 1. Allocate fresh order so a replacement
+    // cannot transfer selection or focus from an unrelated source.
+    last:=0;
+    each i<s[G.rowCount] {key=G.keyOf(s,s[G.source(s)+i]);when key>last {last->key;}}
+    each i<n {order[i]->last+i+1;}
+    do Src.replace(edit s,edit cells,edit temp,order[0..n],staged[0..n*width],more)?;
+    when !more {do H.reset(edit history)?;}
+    do Y.deselect(edit s)?;
+    do F.init(edit filters)?;
+    do refresh(true)?;
+    do dismiss();
+    a[changed]->n;
+    notify(7);
+}
+opts(kind) noalloc = {
+    sep={kind==Files.csv=>44;9;};
+    extra={kind==Files.csv or kind==Files.tsv=>Clip.safe;0;};
+    scope={a[exportScope]==1=>Y.currentPage;a[exportScope]==2=>Y.filtered;Y.allData;};
+    chosen={a[exportScope]==3=>Clip.selected;0;};
+    Clip.Options(scope,sep,(a[exportFlags]&127)|extra|chosen);
+}
+totalLine(value:Clip.Options)? noalloc = {
+    each c<columns {work[6144+c*stride]->0;}
+    (value.flags&Clip.totals)==0=>0;
+    area=Z.Region(value.scope,0,Y.count(s,value.scope),(value.flags&Clip.selected)!=0);
+    do Z.calculate(edit stats,edit stack,edit work[0..2048],edit temp,s,cells,area,2,0,projection[0..0])?;
+    at=6144+2*stride;
+    size=Z.format(edit work[at+1..at+stride],stats,s,cells,2,Z.sum,0,"F0")?;
+    work[at]->size;
+    when (value.flags&Clip.rowNumbers)==0 {
+        n=Memory.copy(edit work[6145..6208],"合计")?;
+        work[6144]->n;
+    }
+    size;
+}
+prepareSave(kind)? noalloc = {
+    options=opts(kind);
+    hidden=(options.flags&Clip.hidden)!=0;
+    count={hidden=>columns;s[G.shown];};
+    each i<count {
+        c={hidden=>i;G.nextColumn(s,i);};
+        order[i]->c;
+    }
+    area=Clip._bounds(s,order[0..count],options);
+    area.first==area.end=>report(R.badRange,G.none,G.none);
+    n=area.end-area.first;
+    prefix={(options.flags&Clip.rowNumbers)!=0=>1;0;};
+    order[16]->G.number;
+    each i<n {
+        c=order[area.first+i];
+        k={(a[exportFlags]&formatted)!=0 and Display.builtin(s[G.col(c)+G.cFormatter])=>G.text;G.kindOf(s,c);};
+        order[16+prefix+i]->k;
+    }
+    do totalLine(options)?;
+    a[exportColumns]->count;a[exportTypes]->n+prefix;a[exportDone]->0;
+    t=Files.beginExport(edit s,options)?;
+    phaseNow={(a[exportFlags]&formatted)!=0=>projectTable;writeTable;};
+    a[token]->t;a[phase]->phaseNow;a[format]->kind;a[progress]->0;
+    0;
+}
+encodeRows(source:[u8],kind)? noalloc = {
+    type={kind==Files.xlsx=>Files.tsv;kind;};
+    Files.exportRows(edit s,edit plain,edit fields[0..160],source,order[0..a[exportColumns]],work[6144..6976],opts(kind),type,a[token],8)?;
+}
+writeStep()? noalloc = {
+    when a[phase]==projectTable {
+        first=a[exportDone];limit=min(8,s[G.rowCount]-first);
+        end=Display.project(edit staged,s,cells,first,limit)?;
+        a[exportDone]->end;a[progress]->200*end/max(1,s[G.rowCount]);
+        when end==s[G.rowCount] {a[phase]->writeTable;}
+        true=>0;
+    }
+    when a[phase]==writeBook {
+        state=Writer.step(edit job,edit file,edit buf,plain[0..a[length]],order[16..16+a[exportTypes]],8)?;
+        a[progress]->500+min(500,job[Writer.source]*500/max(1,a[length]));
+        when state==Writer.done {a[bytes]->job[Writer.offset];a[phase]->download;}
+        true=>0;
+    }
+    kind=a[format];projected=(a[exportFlags]&formatted)!=0;
+    status={projected=>encodeRows(staged,kind)?;encodeRows(cells,kind)?;};
+    result=Files.result(s);
+    status==Files.failed=>report(result.reason,result.row,result.column);
+    scale={kind==Files.xlsx=>500;1000;};
+    before={projected=>200;0;};
+    a[progress]->before+min(scale-before,result.done*(scale-before)/max(1,result.total));
+    when status==Files.complete {
+        n=s[G.inspectColumn];a[length]->n;
+        when kind==Files.xlsx {
+            do Writer.begin(edit job,edit file,9,(a[exportFlags]&Clip.headers)!=0)?;
+            a[progress]->500;a[phase]->writeBook;
+            true=>0;
+        }
+        codec={kind!=Files.json and (a[exportFlags]&wideText)!=0=>Files.utf16LE;Files.utf8;};
+        size=Files.encode(edit file,plain[0..n],codec,kind!=Files.json)?;
+        a[bytes]->size;a[phase]->download;
+    }
+    0;
+}
+
+beginRead(type,n)? noalloc = {
+    a[format]->type;a[progress]->0;a[incoming]->0;
+    n==0=>report(R.missing,G.none,G.none);
+    when type==Files.xlsx {
+        a[length]->n;
+        do Reader.open(edit job,edit temp,edit xml,edit buf,file[0..n],0,9)?;
+        a[phase]->readBook;
+        true=>0;
+    }
+    m=Files.decode(edit plain,file[0..n],Files.auto)?;
+    parse(m)?;
+}
+onRead(e:E.Event)? noalloc = {
+    id=Port.id(e);kind=Port.format(e);
+    when Port.offset(e)==0 {
+        a[incoming]!=0 or a[saveId]!=0 or a[phase]!=0 or kind>Port.clipboard=>0;
+        a[bytes]->0;a[incoming]->id;a[readType]->kind;
+        when kind<Port.clipboard {a[phase]->receiving;}
+    }
+    id!=a[incoming] or a[readType]!=kind or a[bytes]!=Port.offset(e)=>0;
+    n=Port.receive(edit file,e,a[bytes])?;
+    a[bytes]->n;
+    !Port.last(e)=>0;
+    when Menu.visible(s) {do Menu.close(edit s);}
+    when kind==Port.clipboard {
+        a[incoming]->0;
+        do Clip.paste(edit s,edit batch,edit buf,cells,file[0..n],9,B.skipReadOnly)?;
+        true=>commit(4)?;
+    }
+    beginRead(kind,n)?;
+}
+onWrite(e:E.Event)? noalloc = {
+    id=Port.id(e);kind=Port.format(e);
+    when Port.offset(e)==0 {
+        a[saveId]!=0 or a[incoming]!=0 or kind>Port.cut=>0;
+        kind>=Port.clipboard and a[phase]!=0=>0;
+        when Menu.visible(s) {do Menu.close(edit s);}
+        when kind>=Port.clipboard {
+            n=Clip.copy(edit s,edit file,cells,9,Clip.safe)?;
+            n==0=>notify(10);
+            a[bytes]->n;
+            when kind==Port.cut {
+                do Clip.erase(edit s,edit batch,cells,B.cut|B.skipReadOnly)?;
+                !approve()?=>0;
+                a[cutId]->id;
+            }
+        }
+        kind<Port.clipboard and (a[phase]!=download or a[format]!=kind)=>0;
+        a[saveId]->id;a[sending]->kind;a[writeOffset]->0;
+    }
+    id!=a[saveId] or kind!=a[sending] or Port.offset(e)!=a[writeOffset]=>0;
+    sent=Port.send(e,file[0..a[bytes]])?;
+    a[writeOffset]->sent;
+    0;
+}
+onResult(e:E.Event)? noalloc = {
+    kind=a[sending];
+    ok=e.y==0 or e.y==3;
+    // A delayed acknowledgement from a cancelled transfer cannot open
+    // an error panel or commit a partial cut.
+    ok and (a[saveId]==0 or e.x!=a[saveId] or a[writeOffset]!=a[bytes])=>0;
+    a[saveId]!=0 and e.x!=a[saveId] or a[incoming]!=0 and e.x!=a[incoming]=>0;
+    when a[incoming]!=0 {
+        a[incoming]->0;a[readType]->0;
+        when e.y==1 and a[phase]==receiving {true=>dismiss();}
+    }
+    when Menu.visible(s) {do Menu.close(edit s);}
+    when e.x==a[cutId] and a[cutId]!=0 {
+        a[cutId]->0;a[saveId]->0;a[sending]->0;
+        ok=>applyChanges(5)?;
+        do abortBatch()?;
+        true=>notify(10);
+    }
+    when e.x==a[saveId] and a[saveId]!=0 {
+        a[saveId]->0;a[sending]->0;
+        when ok and kind==Port.clipboard {true=>notify(6);}
+        when ok {do dismiss();true=>notify(8);}
+    }
+    e.y==1=>0;
+    a[phase]==preview or a[phase]==problem=>0;
+    e.y==75=>report(R.insufficient,G.none,G.none);
+    report(R.source,G.none,G.none);
+}
+
+showRow(r,c,b:L.Box)? noalloc = {
+    do Pan.layout(edit s,b)?;
+    when G.focusable(s,r,c) {
+        do Y.choose(edit s,r,c,0)?;
+        do V.reveal(edit s,r,c)?;
+    }
+    0;
+}
+newItem(position,source,b:L.Box)? noalloc = {
+    s[G.rowCount]>=capacity=>notify(11);
+    a[home]->s[G.pageIndex];
+    when G.columnPosition(s,0)==G.none {do X.show(edit s,0,true)?;}
+    do O.insert(edit s,edit draft,edit cells,position,0,0,source)?;
+    r=s[G.editRow];
+    when source==G.none {
+        do O.set(edit s,edit draft,2,"1")?;
+        do O.set(edit s,edit draft,4,"待确认")?;
+        do O.set(edit s,edit draft,7,"0")?;
+    }
+    // Keep a new, uncommitted row visible until its required fields pass.
+    do Q.apply(edit s,edit temp,cells,order[0..0],false)?;
+    do regroup()?;
+    when s[G.groupDepth]!=0 {do J.expand(edit s,edit groups,0,true,false)?;}
+    do showRow(r,0,b)?;
+    do Anim.rowTransition(edit s,r,false)?;
+    0;
+}
+removeItem()? noalloc = {
+    r=G.find(s,s[G.rowAnimationKey]);
+    s[G.indicator]->0;s[G.rowAnimationKey]->0;
+    r==G.none=>0;
+    do H.erase(edit s,edit cells,edit history,r)?;
+    do refresh(false)?;
+    notify(9);
+}
+finishEdit(cancel:bool,b:L.Box)? noalloc = {
+    adding=(s[G.editFlags]&3)==O.newRow;
+    when cancel {
+        do Editor.discard(edit s,edit cells,edit batch,draft)?;
+        when adding {
+            s[G.pageIndex]->a[home];s[G.indicator]->0;s[G.rowAnimationKey]->0;
+            do refresh(false)?;
+        }
+        true=>false;
+    }
+    r=s[G.editRow];c=s[G.editColumn];
+    !Editor.submit(edit s,edit cells,edit history,edit batch,edit engine,draft,config)?=>false;
+    do refresh(false)?;
+    do Pan.layout(edit s,b)?;
+    when G.focusable(s,r,c) {do V.reveal(edit s,r,c)?;}
+    when adding {do notify(12);}
+    true;
+}
+editValue(cmd:I.Command,e:E.Event,b:L.Box)? noalloc = {
+    r=cmd.row;c=cmd.column;
+    !G.focusable(s,r,c)=>0;
+    kind=G.kindOf(s,c);
+    when cmd.kind==N.toggle and kind!=G.check and kind!=G.toggle {
+        do Y.choose(edit s,r,c,2)?;
+        true=>0;
+    }
+    how={cmd.kind==I.typing=>O.typing;cmd.kind==N.editCell and cmd.value<=O.f2=>cmd.value;O.f2;};
+    !Editor.open(edit s,edit draft,cells,config,r,c,how)?=>0;
+    when cmd.kind==I.typing {
+        do Editor.readDraft(edit s,edit draft,edit engine,edit buf,config,e)?;
+        true=>0;
+    }
+    when cmd.kind==N.toggle or cmd.kind==I.adjust {
+        do Editor.setValue(edit s,edit draft,edit engine,edit buf,config,cmd)?;
+        do finishEdit(false,b)?;
+    }
+    0;
+}
+onEditor(e:E.Event,b:L.Box,area:L.Box)? noalloc = {
+    cmd=UI.gridEditorInput(edit s,edit draft,edit engine,edit buf,edit stack,config,base,e,area,O.commit)?;
+    cmd==N.dismiss=>finishEdit(true,b)?;
+    cmd!=N.commit and cmd!=N.commitNext and cmd!=N.commitPrevious=>false;
+    !finishEdit(false,b)?=>false;
+    when e.kind==E.keyDown and (e.x==13 or e.x==9) {
+        moved=N.navigate(edit s,cells,e.x,e.y)?;
+        when !moved and e.x==9 {do E.exitTab();}
+    }
+    e.kind==E.pointerDown or e.kind==E.action;
+}
+filter(c)? noalloc = {
+    c>=columns=>0;
+    do P.beginFilter(edit s,edit panel,edit fields,edit temp,cells,filters,c)?;
+    0;
+}
+updateFilter()? noalloc = {
+    do F.apply(edit s,edit temp,edit engine,cells,order[0..0],candidate,today)?;
+    do F.copy(edit filters,candidate)?;
+    do regroup()?;
+    0;
+}
+onPanel(e:E.Event,area:L.Box)? noalloc = {
+    code=P.input(s,edit panel,edit fields,edit buf,cells,base,area,e)?;
+    code==0=>false;
+    when code==P.dismiss {
+        do P.close(edit s,edit skin)?;
+        true=>e.kind==E.pointerDown or e.kind==E.action and e.x<base;
+    }
+    when code==P.apply or code==P.clear {
+        do P.draft(edit candidate,s,panel,fields,cells,filters,code==P.clear)?;
+        do updateFilter()?;
+        do P.close(edit s,edit skin)?;
+        true=>false;
+    }
+    when code==P.replace or code==P.replaceAll {
+        n=P.changes(edit s,edit panel,edit batch,edit engine,edit buf,cells,fields,code==P.replaceAll,B.skipReadOnly)?;
+        when n!=0 {
+            when !approve()? {panel[P.error]->R.incompatible;true=>false;}
+            do applyChanges(1)?;
+        }
+    }
+    do P.locate(edit s,edit panel,edit skin,edit engine,cells,fields,code==P.previous)?;
+    when s[G.groupDepth]!=0 and panel[P.matches]!=0 {
+        when !J.valid(s,groups) {do regroup()?;}
+        do Find.focusGrouped(edit s,edit groups,P.hit(panel))?;
+    }
+    false;
+}
+details(r)? noalloc = {
+    !G.live(s,r)=>0;
+    state=Details.phase(s,r);
+    when state==Details.closed or state==Details.closing {do Details.show(edit s,r,68,false)?;true=>0;}
+    do Details.close(edit s,r,false)?;
+    0;
+}
+changeGroup(c)? noalloc = {
+    c>=columns=>0;
+    level={s[G.col(c)+G.cGroupLevel]==0=>s[G.groupDepth]+1;0;};
+    do Q.group(edit s,c,level,0)?;
+    refresh(false)?;
+}
+expand(cmd:I.Command)? noalloc = {
+    id={cmd.row==G.none=>cmd.value;J.headerAt(s,groups,cmd.row,cmd.value);};
+    id==0 or id>groups[J.count]=>0;
+    opening=groups[J.node(id)+J.target]==0;
+    do J.expand(edit s,edit groups,id,opening,true)?;
+    0;
+}
+clearSelection()? noalloc = {
+    do Clip.erase(edit s,edit batch,cells,B.skipReadOnly)?;
+    commit(1)?;
+}
+onMenu(cmd,e:E.Event,b:L.Box)? noalloc = {
+    cmd==0 or cmd==Menu.outside or cmd==Menu.choose=>0;
+    r=s[G.menuRow];c=s[G.menuColumn];
+    cmd==Menu.filter=>filter(c)?;
+    when cmd==Menu.clearFilter or cmd==Menu.filterValue {
+        do F.copy(edit candidate,filters)?;
+        do F.remove(edit candidate,c)?;
+        when cmd==Menu.filterValue {
+            pos=G.at(s,r,c);
+            do F.add(edit candidate,c,F.equals,0,cells[pos+1..pos+1+cells[pos]],"")?;
+        }
+        true=>updateFilter()?;
+    }
+    cmd==Menu.clear=>clearSelection()?;
+    cmd==Menu.editCell=>editValue(I.Command(N.editCell,r,c,O.byCode,0),e,b)?;
+    cmd==Menu.undo or cmd==Menu.redo=>undo(cmd==Menu.undo)?;
+    cmd==Menu.find or cmd==Menu.replace=>P.beginFind(edit s,edit panel,edit fields)?;
+    cmd==Menu.add=>newItem(s[G.rowCount],G.none,b)?;
+    when cmd==Menu.insert or cmd==Menu.duplicate {
+        pos=s[G.row(s,r)+G.rSourceIndex];
+        cmd==Menu.duplicate=>newItem(pos+1,r,b)?;
+        true=>newItem(pos,G.none,b)?;
+    }
+    when cmd==Menu.removeRows {
+        n=H.eraseSelected(edit s,edit cells,edit history,edit temp,Y.currentPage,false)?;
+        n==0=>0;
+        do refresh(false)?;
+        true=>notify(9);
+    }
+    when cmd==Menu.remove {do Anim.rowTransition(edit s,r,true)?;true=>0;}
+    cmd==Menu.details=>details(r)?;
+    changedLayout=Menu.apply(edit s,cells,a[256..512],cmd)?;
+    when cmd==Menu.custom or cmd==Menu.rowAction {
+        true=>editValue(I.Command(N.toggle,r,11,0,0),e,b)?;
+    }
+    when changedLayout and (cmd<=Menu.clearSort or cmd==Menu.group or cmd==Menu.ungroup) {do refresh(false)?;}
+    0;
+}
+onGrid(cmd:I.Command,e:E.Event,b:L.Box)? noalloc = {
+    k=cmd.kind;r=cmd.row;c=cmd.column;
+    k==0=>0;
+    k==N.find or k==N.replace=>P.beginFind(edit s,edit panel,edit fields)?;
+    k==N.undo or k==N.redo=>undo(k==N.undo)?;
+    when k==I.sort or k==I.resize or k==I.reorder or k==I.groupBy or k==I.rowDrop {
+        k==I.groupBy and cmd.value==0=>0;
+        request=Review.command(s,cmd,Review.source(e))?;
+        allow=s[G.editMode]==O.idle and s[G.pendingJob]==0;
+        accepted={k==I.rowDrop=>Review.drop(edit s,edit temp,request,allow)?;
+            Review.resolve(edit s,request,allow)?;};
+        accepted and (k==I.sort or k==I.groupBy or k==I.rowDrop)=>refresh(false)?;
+        true=>0;
+    }
+    when k==I.filter {
+        header=V.columnBand(s,c);
+        s[G.menuX]->b.x+header.start;s[G.menuY]->b.y+s[G.effectiveHeader];
+        true=>filter(c)?;
+    }
+    k==I.group=>expand(cmd)?;
+    k==I.details or k==I.invoke=>details(r)?;
+    k==I.add=>newItem(s[G.rowCount],G.none,b)?;
+    k==N.editCell or k==N.toggle or k==I.typing or k==I.adjust=>editValue(cmd,e,b)?;
+    k==N.erase=>clearSelection()?;
+    when k==I.fill {
+        plan=I.plan(s,Fill.automatic,B.skipReadOnly);area=I.selected(s);
+        do Fill.stage(edit s,edit batch,edit buf,edit stack,edit work[0..2048],cells,area,plan)?;
+        true=>commit(1)?;
+    }
+    when k==I.menu and (r!=G.none or c!=G.none) {do Menu.open(edit s,cmd)?;}
+    0;
+}
+
+bounds(e:E.Event,b:L.Box) noalloc = {
+    when s[G.editMode]!=0 {true=>L.Box(6,6,e.width-12,e.height-12);}
+    when e.height>=510 and b.width>=568 {true=>L.Box(b.x+4,b.y+4,b.width-8,b.height-8);}
+    L.Box(8,8,e.width-16,e.height-16);
+}
+popup(e:E.Event,b:L.Box) noalloc = {
+    area=bounds(e,b);
+    when a[phase]!=0 {
+        w=min(432,e.width-28);h={a[phase]==settings=>292;a[phase]==preview=>260;a[phase]==chooseType=>242;212;};
+        true=>L.Box((e.width-w)/2,(e.height-h)/2,w,h);
+    }
+    s[G.editMode]!=0=>Editor.region(s,config,area);
+    P.visible(s)=>P.fit(s,panel,area);
+    Menu.visible(s)=>Menu.region(s,area);
+    L.Box(0,0,0,0);
+}
+exportBit(id) noalloc = {
+    id==234=>Clip.headers;id==235=>Clip.rowNumbers;id==236=>Clip.hidden;
+    id==237=>Clip.totals;id==238=>formatted;wideText;
+}
+onFile(e:E.Event)? noalloc = {
+    f=a[phase];
+    when f==settings {
+        when e.kind==E.keyDown and e.x==27 or e.kind==E.action and e.x==209 {a[phase]->chooseType;true=>0;}
+        when e.kind==E.action and e.x>=230 and e.x<=233 {a[exportScope]->e.x-230;}
+        when e.kind==E.action and e.x>=234 and e.x<=239 {
+            bit=exportBit(e.x);a[exportFlags]->a[exportFlags]^bit;
+        }
+        true=>0;
+    }
+    e.kind==E.keyDown and e.x==27 or e.kind==E.action and e.x==205=>dismiss();
+    when f==chooseType and e.kind==E.action and e.x==209 {a[phase]->settings;true=>0;}
+    when e.kind==E.action {
+        f==chooseType and e.x>=201 and e.x<=204=>prepareSave(e.x-200)?;
+        f==preview and (e.x==206 or e.x==207)=>acceptImport(e.x==206)?;
+    }
+    e.kind!=E.tick=>0;
+    f==readBook or f==readTable=>readStep()?;
+    f==writeBook or f==writeTable or f==projectTable=>writeStep()?;
+    0;
+}
+onAction(id,b:L.Box)? noalloc = {
+    when id>=groupId and id<groupId+28 {
+        when GroupPanel.action(edit s,groupId,id)? {true=>refresh(false)?;}
+        true=>0;
+    }
+    when id==11 {a[phase]->chooseType;true=>0;}
+    id==12=>newItem(s[G.rowCount],G.none,b)?;
+    id==20=>P.beginFind(edit s,edit panel,edit fields)?;
+    when id==21 {
+        s[G.menuX]->b.x+58;s[G.menuY]->b.y;
+        c={s[G.column]<columns and (s[G.col(s[G.column])+G.cFlags]&G.filterable)!=0=>s[G.column];4;};
+        true=>filter(c)?;
+    }
+    id==22=>changeGroup(1)?;
+    when id==23 {
+        s[G.overlay]->Menu.chooser;s[G.menuRow]->G.none;s[G.menuColumn]->G.none;
+        s[G.menuX]->b.x+204;s[G.menuY]->b.y;s[G.choiceStart]->0;s[G.focusPart]->0;s[G.pendingFocus]->3;
+        true=>0;
+    }
+    when id==24 {
+        n={s[G.frozenLeft]!=0 or s[G.frozenRight]!=0=>0;1;};
+        do V.freeze(edit s,n,0,0,0)?;
+        true=>0;
+    }
+    id==25 or id==26=>undo(id==25)?;
+    when id==27 {do F.init(edit filters)?;true=>refresh(true)?;}
+    when id==28 and s[G.groupDepth]!=0 {
+        open=groups[J.count]!=0 and groups[J.node(1)+J.target]==0;
+        do J.expand(edit s,edit groups,0,open,true)?;
+        true=>0;
+    }
+    when id>=30 and id<=33 {
+        do Page.navigate(edit s,id-29)?;
+        do regroup()?;
+        true=>0;
+    }
+    when id==35 {do Pager.begin(edit work[5800..5832],s)?;true=>0;}
+    when id==34 {
+        size={s[G.pageSize]==12=>24;s[G.pageSize]==24=>6;12;};
+        do Page.resize(edit s,size)?;
+        do regroup()?;
+        true=>0;
+    }
+    id>=400 and id<400+capacity=>details(id-400)?;
+    0;
+}
+pageBox(b:L.Box) noalloc = {
+    size=min(b.width,378);
+    L.Box(b.x+b.width-size,b.y,size,b.height);
+}
+dispatch(e:E.Event,b:L.Box)? noalloc = {
+    when e.kind==E.tick and a[deadline]!=0 {
+        amount=min(a[deadline],e.x);a[deadline]->a[deadline]-amount;
+        when a[deadline]==0 {a[notice]->0;}
+    }
+    when Anim.readyToRemove(s) {do removeItem()?;}
+    when Port.reading(e) or Port.writing(e) {
+        busy=a[phase]!=0 and a[phase]!=receiving and a[phase]!=download;
+        busy or a[cutId]!=0 and Port.offset(e)==0 or s[G.editMode]!=0 or P.visible(s)=>0;
+        Port.reading(e)=>onRead(e)?;
+        true=>onWrite(e)?;
+    }
+    e.kind==E.documentResult=>onResult(e)?;
+    a[cutId]!=0 or s[G.indicator]==Anim.leaving=>0;
+    a[phase]!=0=>onFile(e)?;
+    when Pager.active(work[5800..5832]) {
+        bottom={e.height>=510=>54;44;};
+        foot=L.Box(b.x,e.height-bottom+(bottom-32)/2,b.width,32);
+        status=Pager.input(edit s,edit work[5800..5832],edit buf,80,pageBox(foot),e)?;
+        when status==Pager.submitted {do regroup()?;}
+        status!=Pager.ignored=>0;
+    }
+    do Pan.layout(edit s,b)?;
+    area=popup(e,b);
+    when s[G.editMode]!=0 {
+        !onEditor(e,b,area)?=>0;
+    }
+    when P.visible(s) {
+        !onPanel(e,area)?=>0;
+    }
+    when Menu.visible(s) {
+        cmd=Menu.input(edit s,history,base,area,e)?;
+        cmd!=Menu.outside=>onMenu(cmd,e,b)?;
+        e.kind!=E.pointerDown and e.kind!=E.action=>0;
+    }
+    e.kind==E.action=>onAction(e.x,b)?;
+    cmd=Box.input(edit s,cells,e,b,base)?;
+    onGrid(cmd,e,b)?;
+}
+update(e:E.Event,b:L.Box)? noalloc = {
+    err=dispatch(e,b) catch code=>code;
+    err==0=>0;
+    when P.visible(s) {
+        panelError={err<=R.incompatible or err==Pattern.syntax=>err;err==System.exhausted or err==Pattern.capacity=>R.insufficient;R.wrongFormat;};
+        panel[P.error]->panelError;
+        true=>0;
+    }
+    when s[G.editMode]!=0 {
+        code={err<=R.incompatible=>err;R.invalidText;};
+        s[G.editError]->code;s[G.pendingFocus]->1;
+        true=>0;
+    }
+    do abortBatch()?;
+    when a[phase]!=0 or Port.reading(e) or Port.writing(e) {
+        why={err==System.exhausted=>R.insufficient;err<=R.incompatible=>err;R.incompatible;};
+        true=>report(why,G.none,G.none);
+    }
+    notify(10);
+}
+
+theme(flags)? noalloc = {
+    (flags&(E.contrast|E.darkMode))!=0=>W.miniStyle(0,flags)?;
+    W.Style(0xff192d31,0xff526668,0xffffffff,0xfff4f7f6,0xff006e58,0xffffffff,0xffc3d0ce,0xffdce7e3);
+}
+caption(id,b:L.Box,pt,ink,title:[u8])? noalloc = UI.labelIn(id,1,A.label,0,b,pt,ink,title)?;
+fileButton(id,parent,area:L.Box,w:W.Style,type,save:bool,flags,label:[u8])? noalloc = {
+    tint={save=>w.accent;M.pointer(area)=>w.track;w.control;};
+    outline={M.focused()==id=>w.accent;save=>w.accent;w.border;};
+    ink={save=>w.onAccent;w.text;};
+    do UI.panel(area,9,outline,tint)?;
+    UI.fileButtonIn(id,parent,flags,area,14,ink,label,type,save)?;
+}
+symbol(x,y,w:W.Style)? noalloc = {
+    do UI.rounded(x,y,36,36,10,w.accent)?;
+    do UI.outline(x+8,y+9,20,18,2,2,w.onAccent)?;
+    do UI.rect(x+9,y+14,18,2,w.onAccent)?;
+    do UI.rect(x+14,y+15,2,11,w.onAccent)?;
+    do UI.rect(x+15,y+20,11,1,w.onAccent)?;
+    0;
+}
+titleBar(b:L.Box,w:W.Style)? noalloc = {
+    tight=b.width<426;mark=b.width>=376;
+    offset={mark=>48;0;};end=b.x+b.width;
+    when mark {do symbol(b.x,b.y,w)?;}
+    font={tight=>18;22;};
+    do UI.labelIn(2,1,A.heading,A.bold,L.Box(b.x+offset,b.y,102,36),font,w.text,"采购清单")?;
+    when b.width>=690 {
+        do UI.rect(b.x+160,b.y+9,1,18,w.border)?;
+        do caption(3,L.Box(b.x+178,b.y,242,36),14,w.secondary,"纸品工坊   /   2026 冬季")?;
+    }
+    add={tight=>56;104;};
+    bw={tight=>46;66;};
+    gap={tight=>4;8;};
+    left=end-add-bw*2-gap*2;
+    do fileButton(10,1,L.Box(left,b.y,bw,36),w,Port.any,false,0,"导入")?;
+    disabled={!Port.supported()=>A.disabled;0;};
+    do UI.buttonIn(11,1,disabled,L.Box(left+bw+gap,b.y,bw,36),false,"导出","")?;
+    lock={s[G.rowCount]>=capacity=>A.disabled;0;};
+    when tight {true=>UI.buttonIn(12,1,lock,L.Box(end-add,b.y,add,36),true,"新增","")?;}
+    UI.buttonIn(12,1,lock,L.Box(end-add,b.y,add,36),true,"＋ 新增条目","")?;
+}
+tool(id,b:L.Box,w:W.Style,on:bool,disabled:bool,title:[u8])? noalloc = {
+    back={on=>T.color(w.control,w.accent,142)?;M.pointer(b) and !disabled=>w.track;w.base;};
+    ink={disabled=>T.color(w.secondary,w.base,380)?;on=>w.accent;w.text;};
+    when back!=w.base {do UI.rounded(b.x,b.y,b.width,b.height,8,back)?;}
+    when M.focused()==id {do UI.outline(b.x,b.y,b.width,b.height,8,2,w.accent)?;}
+    flags={disabled=>A.disabled;0;};
+    do UI.addIn(id,1,A.button,flags|A.centered,b)?;
+    UI.emit(id,14,ink,title,"")?;
+}
+toolbar(b:L.Box,w:W.Style)? noalloc = {
+    compact=b.width<564;
+    step={b.width<348=>48;compact=>56;66;};
+    x=b.x;y=b.y;right=b.x+b.width;
+    grouped=s[G.col(1)+G.cGroupLevel]!=0;active=F.size(filters)>8;
+    when compact {
+        do tool(20,L.Box(x,y,step,32),w,false,false,"查找")?;
+        do tool(21,L.Box(x+step,y,step,32),w,active,false,"筛选")?;
+        do tool(22,L.Box(x+step*2,y,step,32),w,grouped,false,"分组")?;
+        do tool(23,L.Box(x+step*3,y,step,32),w,false,false,"列")?;
+        when active {do tool(27,L.Box(x+step*4,y,step,32),w,true,false,"清除")?;}
+        when b.width>=410 {do tool(25,L.Box(right-108,y,54,32),w,false,!H.canUndo(history),"撤销")?;}
+        when b.width>=410 {do tool(26,L.Box(right-54,y,54,32),w,false,!H.canRedo(history),"重做")?;}
+        true=>0;
+    }
+    do tool(20,L.Box(x,y,82,32),w,false,false,"查找替换")?;
+    do tool(21,L.Box(x+86,y,56,32),w,active,false,"筛选")?;
+    do tool(22,L.Box(x+146,y,96,32),w,grouped,false,"按分类分组")?;
+    do UI.rect(x+252,y+8,1,16,w.border)?;
+    do tool(23,L.Box(x+262,y,82,32),w,false,false,"显示列")?;
+    do tool(24,L.Box(x+346,y,88,32),w,s[G.frozenLeft]!=0 or s[G.frozenRight]!=0,false,"冻结首列")?;
+    when active and b.width>=674 {do tool(27,L.Box(x+438,y,86,32),w,true,false,"清除筛选")?;}
+    when s[G.groupDepth]!=0 and b.width>=768 {
+        when groups[J.count]!=0 and groups[J.node(1)+J.target]==0 {do tool(28,L.Box(x+532,y,88,32),w,false,false,"全部展开")?;}
+        when groups[J.count]==0 or groups[J.node(1)+J.target]!=0 {do tool(28,L.Box(x+532,y,88,32),w,false,false,"全部折叠")?;}
+    }
+    do tool(25,L.Box(right-118,y,56,32),w,false,!H.canUndo(history),"撤销")?;
+    tool(26,L.Box(right-56,y,56,32),w,false,!H.canRedo(history),"重做")?;
+}
+summary()? noalloc = {
+    when a[phase]==0 and (a[30]!=s[G.viewEpoch] or a[31]!=s[G.revision] or a[32]==0) {
+        do Z.calculate(edit stats,edit stack,edit work[0..2048],edit temp,s,cells,Z.filtered(s),2,0,projection[0..0])?;
+        n=Z.format(edit work[5500..5800],stats,s,cells,2,Z.sum,0,"N0")?;
+        a[30]->s[G.viewEpoch];a[31]->s[G.revision];a[32]->n;
+    }
+    a[32];
+}
+message(id)? noalloc = {
+    id==1=>append(0,"已更新单元格")?;
+    id==2=>append(0,"已撤销")?;
+    id==3=>append(0,"已重做")?;
+    id==4=>append(0,"已粘贴")?;
+    id==5=>append(0,"已剪切")?;
+    id==6=>append(0,"已复制")?;
+    id==7=>append(0,"已导入")?;
+    id==8=>append(0,"已导出")?;
+    id==9=>append(0,"已删除，可撤销")?;
+    id==10=>append(0,"请检查数据和选区")?;
+    id==11=>append(0,"清单已满")?;
+    id==12=>append(0,"已新增")?;
+    when id==13 {
+        target:=0;
+        when a[failedField]<columns {
+            i=append(0,"第 ")?;n=digits(i,a[failedItem])?;
+            label=append(n," 行 · ")?;p=a[failedField]*stride;
+            end=append(label,cells[p+1..p+1+cells[p]])?;
+            pos=append(end,"  ")?;target->pos;
+        }
+        count=R.message(edit buf[target..buf.size],a[failedCheck])?;
+        true=>target+count;
+    }
+    0;
+}
+footer(b:L.Box,w:W.Style)? noalloc = {
+    when Pager.active(work[5800..5832]) {
+        true=>UI.gridPageEntryIn(edit work[5800..5832],edit buf,s,80,1,0,pageBox(b))?;
+    }
+    x=b.x;y=b.y;right=b.x+b.width;
+    wide=b.width>=738;
+    n=max(1,Page.pages(s));p=min(n,s[G.pageIndex]+1);
+    prev={p<=1=>A.disabled;0;};nextPage={p>=n=>A.disabled;0;};
+    when wide {
+        do tool(30,L.Box(right-248,y,48,32),w,false,p==1,"首页")?;
+        do tool(33,L.Box(right-48,y,48,32),w,false,p>=n,"末页")?;
+        part=digits(0,s[G.pageSize])?;stop=append(part," 条 / 页")?;
+        do tool(34,L.Box(right-340,y,82,32),w,false,false,buf[0..stop])?;
+    }
+    back={wide=>right-198;right-148;};end={wide=>right-82;right-32;};
+    do UI.iconButtonIn(31,1,prev,L.Box(back,y,32,32),W.left,"上一页")?;
+    do UI.iconButtonIn(32,1,nextPage,L.Box(end,y,32,32),W.right,"下一页")?;
+    z=Pager.label(edit buf,s)?;
+    do tool(35,L.Box(back+32,y,84,32),w,false,Page.pages(s)==0,buf[0..z])?;
+    start=digits(0,s[G.matched])?;total=append(start," 条记录")?;
+    room={wide=>b.width-354;b.width-154;};
+    when a[notice]!=0 and room<400 {
+        size=message(a[notice])?;
+        color={a[notice]==10 or a[notice]==11 or a[notice]==13=>W.errorInk(w);w.accent;};
+        true=>UI.labelIn(37,1,A.status,0,L.Box(x,y,room,32),13,color,buf[0..size])?;
+    }
+    do caption(36,L.Box(x,y,min(96,room),32),14,w.text,buf[0..total])?;
+    when room>=268 {
+        len=summary()?;
+        title=append(0,"数量合计   ")?;
+        value=append(title,work[5500..5500+len])?;
+        do UI.rect(x+90,y+8,1,16,w.border)?;
+        do caption(38,L.Box(x+108,y,158,32),14,w.secondary,buf[0..value])?;
+    }
+    when room>=400 and a[notice]!=0 {
+        size=message(a[notice])?;
+        color={a[notice]==10 or a[notice]==11 or a[notice]==13=>W.errorInk(w);w.accent;};
+        do UI.labelIn(37,1,A.status,0,L.Box(x+268,y,room-268,32),13,color,buf[0..size])?;
+    }
+    0;
+}
+
+templates(w:W.Style)? noalloc = {
+    // One header, detail regions and nested group headers and footers.
+    nSlots=Slots.collect(edit a[512..8400],s,skin,groups)?;
+    each i<nSlots {
+        part=Slots.at(a[512..8400],i)?;
+        when part.kind==Slots.columnHeader and part.template==1 {
+            selected=s[G.column]==part.column or s[G.col(part.column)+G.cPriority]!=0;
+            ink={selected=>w.accent;w.text;};
+            do UI.gridTemplateLabel(s,skin,part,14,ink,S.bold,4,cells[1..1+cells[0]])?;
+        }
+        when part.kind==Slots.groupHeader or part.kind==Slots.groupFooter {
+            at=8192+64*(part.group-1);
+            do UI.gridGroupTotal(edit buf,s,groups,skin,cells,part,work[at+1..at+1+work[at]])?;
+        }
+        when part.kind==Slots.details {
+            r=part.row;
+            area=Slots.bounds(part);
+            when area.height>=60 and area.width>=176 and !S.covered(skin,area) {
+                x=area.x+14;y=area.y+6;
+                p=G.at(s,r,8);q=G.at(s,r,5);
+                head=append(0,"供应商   ")?;n=append(head,cells[p+1..p+1+cells[p]])?;
+                do UI.gridDetailText(edit s,skin,part,700+r,14,w.text,L.Thickness(14,6,64,38),68,buf[0..n])?;
+                sub=append(0,"预计到货   ")?;m=append(sub,cells[q+1..q+1+cells[q]])?;
+                do caption(2000+r,L.Box(x,area.y+area.height-38,area.width-78,24),13,w.secondary,buf[0..m])?;
+                do UI.iconButtonIn(400+r,base,0,L.Box(area.x+area.width-46,y+8,32,32),W.up,"收起详情")?;
+            }
+        }
+    }
+    0;
+}
+showType(id,b:L.Box,w:W.Style,label:[u8])? noalloc = {
+    focus={id==204 and a[36]!=a[phase]=>A.focus;0;};
+    UI.buttonIn(id,200,focus,b,id==204,label,"")?;
+}
+previewLine(i,b:L.Box,w:W.Style)? noalloc = {
+    p=i*width;
+    n=append(0,staged[p+1..p+1+staged[p]])?;
+    split=append(n,"   ·   ")?;q=p+stride*2;
+    total=append(split,staged[q+1..q+1+staged[q]])?;
+    do UI.labelIn(220+i,200,A.label,0,b,14,w.text,buf[0..total])?;
+    0;
+}
+issue()? noalloc = {
+    a[reason]==R.badRange=>append(0,"没有可导出的列，请检查选区")?;
+    a[reason]==R.incompatible=>append(0,"格式或表头不匹配")?;
+    a[reason]==R.source=>append(0,"读写失败，请检查权限")?;
+    a[reason]==R.insufficient=>append(0,"超出文件或行数限制")?;
+    a[reason]==R.missing=>append(0,"没有可导入的记录")?;
+    R.message(edit buf,a[reason])?;
+}
+modalHead(b:L.Box,w:W.Style,name:[u8])? noalloc = {
+    do UI.addIn(200,1,A.dialog,A.modal,b)?;
+    do UI.emit(200,16,w.text,name,"")?;
+    UI.labelIn(210,200,A.heading,A.bold,L.Box(b.x+18,b.y+14,b.width-36,34),18,w.text,name)?;
+}
+scopeTitle(id)? noalloc = {
+    id==1=>append(0,"当前页")?;
+    id==2=>append(0,"筛选结果")?;
+    id==3=>append(0,"已选区域")?;
+    append(0,"全部记录")?;
+}
+saveSettings(box:L.Box,w:W.Style)? noalloc = {
+    do modalHead(box,w,"导出选项")?;
+    x=box.x+18;y=box.y+54;part=(box.width-44)/2;right=x+part+8;
+    each i<4 {
+        n=scopeTitle(i)?;
+        focus={a[36]!=settings and i==a[exportScope]=>A.focus;0;};
+        do UI.toggleButtonIn(230+i,200,focus,L.Box(x+(part+8)*(i%2),y+(i/2)*36,part,32),i==a[exportScope],buf[0..n])?;
+    }
+    p=y+78;
+    do UI.rect(x+part+4,p+3,1,94,w.border)?;
+    do UI.checkBoxIn(234,200,0,L.Box(x,p,part,32),(a[exportFlags]&Clip.headers)!=0,"列标题")?;
+    do UI.checkBoxIn(235,200,0,L.Box(right,p,part,32),(a[exportFlags]&Clip.rowNumbers)!=0,"行号")?;
+    do UI.checkBoxIn(236,200,0,L.Box(x,p+34,part,32),(a[exportFlags]&Clip.hidden)!=0,"含隐藏列")?;
+    do UI.checkBoxIn(237,200,0,L.Box(right,p+34,part,32),(a[exportFlags]&Clip.totals)!=0,"数量合计")?;
+    do UI.checkBoxIn(238,200,0,L.Box(x,p+68,part,32),(a[exportFlags]&formatted)!=0,"显示格式")?;
+    do UI.checkBoxIn(239,200,0,L.Box(right,p+68,part,32),(a[exportFlags]&wideText)!=0,"UTF-16")?;
+    do UI.labelIn(216,200,A.label,0,L.Box(x,box.y+238,part,36),12,w.secondary,"仅限 CSV/TSV")?;
+    UI.buttonIn(209,200,0,L.Box(right,box.y+238,part,36),true,"返回","")?;
+}
+filePanel(box:L.Box,w:W.Style)? noalloc = {
+    f=a[phase];x=box.x+18;y=box.y+54;bw=box.width-36;
+    bottom=box.y+box.height-54;part=(bw-8)/2;right=x+bw-part;
+    do UI.shield(box,true)?;
+    do UI.panel(box,14,w.border,w.control)?;
+    focus={a[36]!=f and f!=chooseType and f!=download=>A.focus;0;};
+    f==settings=>saveSettings(box,w)?;
+    when f==chooseType {
+        do modalHead(box,w,"导出采购清单")?;
+        p=scopeTitle(a[exportScope])?;
+        mid={(a[exportFlags]&Clip.hidden)!=0=>append(p,"  ·  全部列")?;append(p,"  ·  可见列")?;};
+        full={(a[exportFlags]&formatted)!=0=>append(mid,"  ·  显示格式")?;append(mid,"  ·  原值")?;};
+        do UI.labelIn(211,200,A.label,0,L.Box(x,y,bw,26),14,w.secondary,buf[0..full])?;
+        do UI.buttonIn(209,200,0,L.Box(x,bottom,part,36),false,"导出选项","")?;
+        do showType(204,L.Box(x,y+32,part,38),w,"Excel")?;
+        do showType(201,L.Box(right,y+32,part,38),w,"CSV")?;
+        do showType(202,L.Box(x,y+78,part,38),w,"TSV")?;
+        do showType(203,L.Box(right,y+78,part,38),w,"JSON")?;
+    }
+    when f==preview {
+        do modalHead(box,w,"确认导入")?;
+        p=digits(0,a[imports])?;total=append(p," 条记录，预览前几条")?;
+        do UI.labelIn(211,200,A.label,0,L.Box(x,y,bw,28),14,w.secondary,buf[0..total])?;
+        each i<min(3,a[imports]) {do previewLine(i,L.Box(x,y+32+i*24,bw,24),w)?;}
+        do UI.labelIn(215,200,A.label,0,L.Box(x,bottom-40,bw,30),13,W.errorInk(w),"替换将清除现有数据和撤销记录")?;
+        span=(bw-12)/3;
+        off={a[imports]+s[G.rowCount]>capacity=>A.disabled;0;};
+        do UI.buttonIn(206,200,off,L.Box(x+bw-span,bottom,span,36),true,"追加","")?;
+        do UI.buttonIn(207,200,0,L.Box(x+span+6,bottom,span,36),false,"替换","")?;
+        true=>UI.buttonIn(205,200,focus,L.Box(x,bottom,span,36),false,"取消","")?;
+    }
+    when f==problem {
+        do modalHead(box,w,"操作未完成")?;
+        m=issue()?;
+        do UI.labelIn(211,200,A.status,0,L.Box(x,y,bw,32),14,W.errorInk(w),buf[0..m])?;
+        when a[badRow]!=G.none {
+            start=append(0,"数据行  ")?;rowNumber=digits(start,a[badRow]+1)?;
+            when a[badColumn]!=G.none {
+                part2=append(rowNumber,"    列  ")?;full=digits(part2,a[badColumn]+1)?;
+                do UI.labelIn(212,200,A.label,0,L.Box(x,y+40,bw,26),14,w.secondary,buf[0..full])?;
+            }
+            when a[badColumn]==G.none {do UI.labelIn(212,200,A.label,0,L.Box(x,y+40,bw,26),14,w.secondary,buf[0..rowNumber])?;}
+        }
+        true=>UI.buttonIn(205,200,focus,L.Box(right,bottom,part,36),false,"关闭","")?;
+    }
+    when f==download {
+        do modalHead(box,w,"文件已就绪")?;
+        head=digits(0,s[G.rowCount])?;
+        mid=append(head," 条记录   ·   ")?;
+        n=digits(mid,a[bytes])?;end=append(n," 字节")?;
+        do UI.labelIn(211,200,A.label,0,L.Box(x,y,bw,36),14,w.secondary,buf[0..end])?;
+        saveFocus={a[36]!=f=>A.focus;0;};
+        do fileButton(208,200,L.Box(right,bottom,part,36),w,a[format],true,saveFocus,"保存文件")?;
+        true=>UI.buttonIn(205,200,0,L.Box(x,bottom,part,36),false,"取消","")?;
+    }
+    when f!=chooseType {
+        when f==writeBook or f==writeTable or f==projectTable {do modalHead(box,w,"正在生成文件")?;}
+        when f!=writeBook and f!=writeTable and f!=projectTable {do modalHead(box,w,"正在读取和校验")?;}
+        pct=digits(0,a[progress]/10)?;full=append(pct,"%")?;
+        do UI.progressBarIn(211,200,0,L.Box(x,y+24,bw,12),a[progress],1000,"处理进度",buf[0..full])?;
+        do UI.labelIn(212,200,A.label,0,L.Box(x,y+44,bw,24),14,w.secondary,buf[0..full])?;
+        do UI.inputClock()?;
+    }
+    UI.buttonIn(205,200,focus,L.Box(right,bottom,part,36),false,"取消","")?;
+}
+draw(e:E.Event,w:W.Style,b:L.Box,bar:L.Box,tools:L.Box,foot:L.Box)? noalloc = {
+    area=popup(e,b);
+    do UI.styled(w,1)?;
+    do UI.label(1,A.group,L.Box(0,0,e.width,e.height),14,w.text,"纸品工坊采购清单")?;
+    do titleBar(bar,w)?;
+    drag=s[G.dragMode]==I.movingColumn;
+    when !drag or s[G.groupDepth]!=0 {do toolbar(tools,w)?;}
+    when drag or s[G.groupDepth]!=0 {do UI.gridGroupPanelIn(edit buf,s,cells,groupId,1,0)?;}
+    do footer(foot,w)?;
+    do S.occlude(edit skin,area)?;
+    c=s[G.pointerColumn];
+    when c==7 {
+        do UI.gridViewWithTipIn(edit s,edit groups,edit skin,edit buf,cells,base,1,0,b,68,"采购明细","拖动调整进度，范围为 0 到 100")?;
+    }
+    when c!=7 {do UI.gridViewIn(edit s,edit groups,edit skin,edit buf,cells,base,1,0,b,68,"采购明细")?;}
+    do templates(w)?;
+    when a[phase]!=0 {
+        do UI.rect(0,0,e.width,e.height,0x56091821)?;
+        do filePanel(area,w)?;
+    }
+    a[36]->a[phase];
+    when s[G.editMode]!=0 {
+        p=s[G.editColumn]*stride;
+        do UI.shield(area,false)?;
+        do UI.gridEditor(edit s,edit buf,draft,config,base,area,cells[p+1..p+1+cells[p]])?;
+    }
+    when Menu.visible(s) {
+        do UI.shield(area,false)?;
+        do UI.gridMenu(edit s,cells,history,base,area)?;
+    }
+    when P.visible(s) {
+        do UI.shield(area,s[G.overlay]==P.filter)?;
+        do UI.gridPanel(edit panel,edit buf,s,fields,cells,base,area)?;
+    }
+    when a[deadline]!=0 {do UI.inputClock()?;}
+    UI.present()?;
+}
+tableBox(tools:L.Box,start,end)? noalloc = {
+    grouped=s[G.groupDepth]!=0;
+    panelY={grouped=>start;tools.y-3;};
+    offset={grouped=>44;0;};
+    do GroupPanel.arrange(edit s,L.Box(tools.x,panelY,tools.width,38))?;
+    L.Box(tools.x,start+offset,tools.width,end-start-offset);
+}
+paint(e:E.Event)? noalloc = {
+    when e.state==0 {do init()?;}
+    when e.width<280 or e.height<306 {do UI.begin(e)?;true=>UI.present()?;}
+    wide=e.width>=820;high=e.height>=510;
+    margin={wide=>24;e.width>=450=>16;8;};
+    widthBox=e.width-margin*2;top={high and wide=>22;high=>16;8;};
+    gap={high=>14;6;};bottom={high=>54;44;};
+    bar=L.Box(margin,top,widthBox,36);
+    tools=L.Box(margin,top+36+gap,widthBox,32);
+    start=tools.y+32+min(10,gap);
+    b=tableBox(tools,start,e.height-bottom)?;
+    foot=L.Box(margin,e.height-bottom+(bottom-32)/2,widthBox,32);
+    w=theme(e.flags)?;
+    do styling((e.flags&E.darkMode)!=0,(e.flags&E.contrast)!=0)?;
+    do update(e,b)?;
+    now=tableBox(tools,start,e.height-bottom)?;
+    draw(e,w,now,bar,tools,foot)?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do E.allowCompact();
+    do paint(e)?;
+    next 1;
+}

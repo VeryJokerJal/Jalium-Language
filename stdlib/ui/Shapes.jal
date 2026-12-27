@@ -1,0 +1,241 @@
+module UI.Shapes {
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Components;
+    use UI.Panels;
+    use System;
+
+    _box(b:Layout.Box) noalloc = b.x<=65535 and b.y<=65535 and b.width!=0 and b.height!=0 and b.width<=4096 and b.height<=4096 and b.width<=65536-b.x and b.height<=65536-b.y;
+    _inside(b:Layout.Box,xy:[u32]) noalloc = {
+        !_box(b) or xy.size%2!=0 or xy.size<4=>false;
+        each i<xy.size/2 {xy[2*i]>b.width or xy[2*i+1]>b.height=>false;}
+        true;
+    }
+    // Input and output are x,y pairs in local coordinates. Fit this
+    // materialized path before repeated painting or hit testing.
+    scale(edit out:[u32],b:Layout.Box,xy:[u32],width,height,stretch:bool)? noalloc = {
+        !_box(b) or width==0 or height==0 or width>65535 or height>65535 or xy.size%2!=0=>fail System.invalid;
+        out.size<xy.size=>fail System.exhausted;
+        c=Panels.fit(Layout.Box(0,0,b.width,b.height),width,height,stretch)?;
+        each i<xy.size/2 {
+            x=xy[i*2];y=xy[i*2+1];
+            x>width or y>height=>fail System.invalid;
+            out[2*i] -> c.x+(x*c.width+width/2)/width;
+            out[2*i+1] -> c.y+(y*c.height+height/2)/height;
+        }
+        xy.size;
+    }
+    _center(origin,local) noalloc = {
+        n=origin*64+local;
+        n>=4194304=>4194303;
+        n;
+    }
+    _lerp(a,b,i,n) noalloc = (a*(n-i)+b*i+n/2)/n;
+    _curve(first,u,v,last,cubic:bool,i,n) noalloc = {
+        a=_lerp(first*64,u*64,i,n);
+        b=_lerp(u*64,v*64,i,n);
+        ab=_lerp(a,b,i,n);
+        !cubic=>ab;
+        c=_lerp(v*64,last*64,i,n);
+        _lerp(ab,_lerp(b,c,i,n),i,n);
+    }
+    _axis(xy:[u32],j,i,n) noalloc =
+        _curve(xy[j],xy[j+2],xy[j+4],xy[xy.size-2+j],xy.size==8,i,n);
+    // Quadratic (three points) or cubic (four points) Bézier stroke.
+    // Evaluate with de Casteljau interpolation directly in 1/64 DIP.
+    bezier(edit frame:[u8],b:Layout.Box,xy:[u32],steps,weight,ink)? noalloc = {
+        (xy.size!=6 and xy.size!=8) or !_inside(b,xy) or steps==0 or steps>512 or weight==0 or weight>12=>fail System.invalid;
+        do Drawing.clip(edit frame,b.x,b.y,b.width,b.height)?;
+        x:=_center(b.x,xy[0]*64);y:=_center(b.y,xy[1]*64);
+        each i in 1..steps+1 {
+            u=_center(b.x,_axis(xy,0,i,steps));
+            v=_center(b.y,_axis(xy,1,i,steps));
+            do Drawing.stroke64(edit frame,x,y,u,v,weight,ink)?;
+            x -> u;y -> v;
+        }
+        Drawing.restore(edit frame)?;
+    }
+    polyline(edit frame:[u8],b:Layout.Box,xy:[u32],closed:bool,weight,ink)? noalloc = {
+        !_inside(b,xy) or weight==0 or weight>512=>fail System.invalid;
+        n=xy.size/2;
+        count={closed=>n;n-1;};
+        do Drawing.clip(edit frame,b.x,b.y,b.width,b.height)?;
+        each i<count {
+            a=2*i;z=2*((i+1)%n);
+            x=b.x+xy[a];y=b.y+xy[a+1];u=b.x+xy[z];v=b.y+xy[z+1];
+            when weight<=12 {
+                do Drawing.stroke64(edit frame,_center(x,0),_center(y,0),_center(u,0),_center(v,0),weight,ink)?;
+            }
+            when weight>12 {
+                inset=weight/2;
+                do Drawing.smoothLine(edit frame,Layout.constrain(x,b.x+inset,b.x+b.width)?-inset,
+                    Layout.constrain(y,b.y+inset,b.y+b.height)?-inset,Layout.constrain(u,b.x+inset,b.x+b.width)?-inset,
+                    Layout.constrain(v,b.y+inset,b.y+b.height)?-inset,weight,ink)?;
+            }
+        }
+        Drawing.restore(edit frame)?;
+    }
+    // Intersect a horizontal ray at the scanline center. The upper endpoint
+    // is open so shared vertices and horizontal edges are counted once.
+    _cross(a,y0,b,y1,y) noalloc = {
+        y0==y1 or y<y0 and y<y1 or y>=y0 and y>=y1=>0xffffffff;
+        h={y0<y1=>y1-y0;y0-y1;};
+        pos={y0<y1=>2*(y-y0)+1;2*(y0-y)-1;};
+        (a*(2*h-pos)+b*pos)*64/(2*h);
+    }
+    contains(b:Layout.Box,xy:[u32],x,y)? noalloc = {
+        !_inside(b,xy) or xy.size<6=>fail System.invalid;
+        !Layout.contains(b,x,y)=>false;
+        crossings:=0;
+        each i<xy.size/2 {
+            a=i*2;z=(a+2)%xy.size;
+            p=_cross(xy[a],xy[a+1],xy[z],xy[z+1],y-b.y);
+            when p!=0xffffffff and p>(x-b.x)*64+32 {crossings -> crossings+1;}
+        }
+        crossings%2!=0;
+    }
+    _ink(ink,area) noalloc = (ink&0xffffff)|(((ink>>24)*area+32)/64)<<24;
+    _span(edit frame:[u8],x,y,start,end,ink)? noalloc = {
+        start>=end=>0;
+        a=start/64;z=end/64;
+        a==z=>Drawing.rect(edit frame,x+a,y,1,1,_ink(ink,end-start))?;
+        first={start%64==0=>a;a+1;};
+        when first>a {do Drawing.rect(edit frame,x+a,y,1,1,_ink(ink,64-start%64))?;}
+        when first<z {do Drawing.rect(edit frame,x+first,y,z-first,1,ink)?;}
+        when end%64!=0 {do Drawing.rect(edit frame,x+z,y,1,1,_ink(ink,end%64))?;}
+        0;
+    }
+    polygon(edit frame:[u8],edit scratch:[u32],b:Layout.Box,xy:[u32],ink)? noalloc = {
+        !_inside(b,xy) or xy.size<6=>fail System.invalid;
+        n=xy.size/2;
+        scratch.size<n=>fail System.exhausted;
+        each y<b.height {
+            count:=0;
+            each i<n {
+                a=i*2;z=(a+2)%xy.size;
+                value=_cross(xy[a],xy[a+1],xy[z],xy[z+1],y);
+                when value!=0xffffffff {
+                    position [j=count] = {
+                        j==0 or scratch[j-1]<=value=>j;
+                        scratch[j] -> scratch[j-1];
+                        next j-1;
+                    };
+                    scratch[position] -> value;
+                    count -> count+1;
+                }
+            }
+            each j<count/2 {do _span(edit frame,b.x,b.y+y,scratch[2*j],scratch[2*j+1],ink)?;}
+        }
+        n;
+    }
+    // A quadratic Bezier can feed either the stroke or the filled path.
+    quadratic(edit xy:[u32],x,y,cx,cy,ex,ey,steps)? noalloc = {
+        steps==0 or steps>512 or x>4096 or y>4096 or cx>4096 or cy>4096 or ex>4096 or ey>4096=>fail System.invalid;
+        xy.size/2<=steps=>fail System.exhausted;
+        each i<steps+1 {
+            t=steps-i;den=steps*steps;
+            xy[i*2] -> (x*t*t+2*cx*t*i+ex*i*i+den/2)/den;
+            xy[i*2+1] -> (y*t*t+2*cy*t*i+ey*i*i+den/2)/den;
+        }
+        (steps+1)*2;
+    }
+    _skip(src:[u8],at) noalloc [i=at] = {
+        i>=src.size=>i;
+        c=src[i];
+        c==32 or c==9 or c==10 or c==13 or c==44=>next i+1;
+        i;
+    }
+    // SVG path data, never XML or executable attributes. Store one
+    // contour in a local 1024-unit square to preserve fractional points
+    // through the button's own motion and any device-pixel scaling.
+    _coordinate(src:[u8],at,origin,size)? noalloc = {
+        p=_skip(src,at);
+        p==src.size=>fail System.invalid;
+        neg=src[p]==45;
+        start={neg or src[p]==43=>p+1;p;};
+        number [i=start,value=0,scale=0,digits=0] = {
+            i<src.size and src[i]==46 and scale==0=>next i+1,value,100,digits;
+            i<src.size and src[i]>=48 and src[i]<=57=>{
+                d=src[i]-48;
+                scale==0 and value>409000=>fail System.invalid;
+                scale==0=>next i+1,value*10+d*1000,0,digits+1;
+                scale==1=>next i+1,value+d,1000,digits+1;
+                scale==1000=>next i+1,value,scale,digits+1;
+                next i+1,value+d*scale,scale/10,digits+1;
+            }
+            digits==0 or value>size*1000=>fail System.invalid;
+            v=(value*1024+size*500)/(size*1000);
+            neg and v>origin or !neg and v+origin>1024=>fail System.invalid;
+            pos={neg=>origin-v;origin+v;};
+            Layout.Range(pos,i);
+        };
+        number;
+    }
+    _contour(edit xy:[u32],src:[u8],width,height)? noalloc = {
+        loop [at=0,n=0,repeat=0] = {
+            p=_skip(src,at);
+            p==src.size and n>=6=>n;
+            p==src.size=>fail System.invalid;
+            token=src[p];
+            letter=token>=65 and token<=90 or token>=97 and token<=122;
+            cmd={letter=>token;repeat;};
+            kind=cmd&223;
+            kind==90 and n>=6 and _skip(src,p+1)==src.size=>n;
+            (n==0)!=(kind==77)=>fail System.invalid;
+            kind!=77 and kind!=76 and kind!=72 and kind!=86 and kind!=81 and kind!=67=>fail System.invalid;
+            count={kind==67=>6;kind==81=>4;kind==72 or kind==86=>1;2;};
+            steps={count>2=>10;1;};
+            n+steps*2>xy.size or n+steps*2>256=>fail System.exhausted;
+            cursor:={letter=>p+1;p;};
+            when count==1 {xy[n]->xy[n-2];xy[n+1]->xy[n-1];}
+            each i<count {
+                j={kind==86=>1;i;};
+                origin={cmd>=97 and n!=0=>xy[n-2+j%2];0;};
+                size={j%2==0=>width;height;};
+                pos=_coordinate(src,cursor,origin,size)?;
+                xy[n+j]->pos.first;cursor->pos.end;
+            }
+            when steps>1 {
+                each j<2 {
+                    first=xy[n-2+j];u=xy[n+j];v=xy[n+2+j];last=xy[n+count-2+j];
+                    each k<steps {
+                        z=_curve(first,u,v,last,count==6,k+1,steps);
+                        xy[n+2*k+j]->(z+32)/64;
+                    }
+                }
+            }
+            again={kind==77=>cmd-1;cmd;};
+            next cursor,n+steps*2,again;
+        };
+        loop;
+    }
+    svgPath(edit frame:[u8],edit xy:[u32],b:Layout.Box,width,height,data:[u8],ink)? noalloc = {
+        !_box(b) or b.width<4 or b.height<4 or b.x>32767 or b.y>32767
+            or width==0 or height==0 or width>4096 or height>4096 or data.size>8192=>fail System.invalid;
+        n=_contour(edit xy,data,width,height)?;
+        frame.size<16 or frame[0:le32]>frame.size or frame.size-frame[0:le32]<160+2*n=>fail System.exhausted;
+        do Drawing.pushTransform(edit frame,f32.cast(b.x),f32.cast(b.y),f32.cast(b.width)/1024.0,f32.cast(b.height)/1024.0)?;
+        do Drawing.clipPolygon(edit frame,0,0,1024,1024,xy[0..n],false)?;
+        do Drawing.rect(edit frame,0,0,1024,1024,ink)?;
+        do Drawing.restore(edit frame)?;
+        Drawing.restore(edit frame)?;
+    }
+    pathIcon(edit tree:[u32],edit frame:[u8],edit scratch:[u32],edit edges:[u32],id,parent,b:Layout.Box,xy:[u32],size,ink,filled:bool,title:[u8])? noalloc = {
+        xy.size>scratch.size or filled and xy.size/2>edges.size=>fail System.exhausted;
+        n=scale(edit scratch[0..xy.size],b,xy,size,size,false)?;
+        do Widgets.label(edit tree,edit frame,id,parent,Accessibility.image,0,b,14,ink,title)?;
+        (Controls.flagsOf(tree,id)?&Accessibility.hidden)!=0=>0;
+        filled=>polygon(edit frame,edit edges,b,scratch[0..n],ink)?;
+        polyline(edit frame,b,scratch[0..n],false,2,ink)?;
+    }
+    image(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,pixels:[u32],columns,stretch:bool,title:[u8])? noalloc = {
+        columns==0 or pixels.size==0 or pixels.size%columns!=0 or !_box(b)=>fail System.invalid;
+        c=Panels.fit(b,columns,pixels.size/columns,stretch)?;
+        do Widgets.label(edit tree,edit frame,id,parent,Accessibility.image,0,c,14,0xff000000,title)?;
+        (Controls.flagsOf(tree,id)?&Accessibility.hidden)!=0=>0;
+        Components.bitmap(edit frame,c,columns,pixels)?;
+    }
+}

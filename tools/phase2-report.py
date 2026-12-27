@@ -129,7 +129,7 @@ def collect(folder):
         "unassisted180sPerApp":"unverified",
         "sizeLimit":"failed" if any(r["installed"]>data["limitBytes"] or r["deliveryZip"]>data["limitBytes"]
                                     for r in data["images"] if r["type"]=="release") else "unverified",
-        "zeroIntermediateFiles":"failed-mobile-wasm2c",
+        "zeroIntermediateFiles":"failed-mobile-object-files",
         "deviceSignaturesAndHardware":"unverified",
         "allProcessTreeMemory":"unverified",
         "compilerProcessOnly":"passed" if all(r["accepted"]>=95 and r["peak_bytes"]<=32*1024**2 and

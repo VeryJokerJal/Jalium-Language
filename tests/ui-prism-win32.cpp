@@ -58,7 +58,7 @@ static int verify(HANDLE process){
     if(!click(33)||!caption(41,L"8"))return 10;
     UINT dpi=GetDpiForWindow(window);
     RECT r{0,0,MulDiv(375,dpi,96),MulDiv(640,dpi,96)};
-    r.bottom+=MulDiv(36,dpi,96);
+    if(!AdjustWindowRectExForDpi(&r,WS_OVERLAPPEDWINDOW,FALSE,0,dpi))return 11;
     if(!SetWindowPos(window,nullptr,0,0,r.right-r.left,r.bottom-r.top,SWP_NOMOVE|SWP_NOZORDER))return 11;
     for(int n=0;n<100&&GetDlgItem(window,4);++n)Sleep(50);
     RECT one{},two{};
@@ -66,14 +66,24 @@ static int verify(HANDLE process){
        !GetWindowRect(GetDlgItem(window,30),&two)||one.bottom>=two.top)return 12;
     if(!click(12))return 13;
     state("compact");
-    // Use the drawn action, not ShowWindow. A pending resize must never
-    // produce a client area larger than the window manager actually granted.
+    // Exercise the default window manager maximize and restore commands.
+    auto style=GetWindowLongPtrW(window,GWL_STYLE);
+    if((style&WS_OVERLAPPEDWINDOW)!=WS_OVERLAPPEDWINDOW)return 15;
+    // The OS caption must expose HTMAXBUTTON for the Windows 11 Snap flyout.
+    RECT outerBounds{};
+    POINT clientOrigin{};
+    if(!GetWindowRect(window,&outerBounds)||!ClientToScreen(window,&clientOrigin))return 17;
+    int y=(outerBounds.top+clientOrigin.y)/2;
+    bool foundMax=false;
+    for(int x=outerBounds.right-1;x>=outerBounds.right-MulDiv(160,dpi,96);x-=3){
+        DWORD_PTR hit=0;
+        if(!SendMessageTimeoutW(window,WM_NCHITTEST,0,MAKELPARAM(x,y),SMTO_ABORTIFHUNG,2000,&hit))return 17;
+        if(hit==HTMAXBUTTON){foundMax=true;break;}
+    }
+    if(!foundMax)return 17;
     for(int zoom:{1,0}){
         RECT client{},outer{};
-        GetClientRect(window,&client);
-        LPARAM pt=MAKELPARAM(client.right-MulDiv(69,dpi,96),MulDiv(18,dpi,96));
-        PostMessageW(window,WM_LBUTTONDOWN,MK_LBUTTON,pt);
-        PostMessageW(window,WM_LBUTTONUP,0,pt);
+        PostMessageW(window,WM_SYSCOMMAND,zoom?SC_MAXIMIZE:SC_RESTORE,0);
         for(int i=0;i<100&&bool(IsZoomed(window))!=bool(zoom);++i)Sleep(50);
         if(bool(IsZoomed(window))!=bool(zoom))return 15;
         Sleep(200);

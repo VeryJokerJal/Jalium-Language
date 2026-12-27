@@ -1,0 +1,56 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridColumns as C;
+use Std.UI.Workspace as W;
+buffer s[1650]:u32;
+buffer cells[1728];
+buffer saved[40]:u32;
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(8,6,32,8),3)?;
+    do G.configure(edit s,0,G.Column(G.text,G.enabledColumn,G.fixed,95,60,200))?;
+    do G.configure(edit s,1,G.Column(G.text,G.enabledColumn,G.star,2,50,400))?;
+    do G.configure(edit s,2,G.Column(G.number,G.enabledColumn,G.fill,0,60,130))?;
+    do G.configure(edit s,3,G.Column(G.date,G.enabledColumn,G.toHeader,0,40,200))?;
+    do G.configure(edit s,4,G.Column(G.text,G.enabledColumn,G.toCells,0,40,200))?;
+    do G.configure(edit s,5,G.Column(G.text,G.enabledColumn,G.auto,0,40,200))?;
+    do W.editCell(edit cells,32,3,"交付日期")?;
+    do W.editCell(edit cells,32,5,"A")?;
+    do G.put(edit s,edit cells,0,4,"产品设计")?;
+    do G.put(edit s,edit cells,1,5,"可访问性测试")?;
+    each i in 3..6 {do C.measure(edit s,cells,i,0,3,true)?;}
+    do C.distribute(edit s,738)?;
+    a=s[G.col(3)+G.cActual];b=s[G.col(4)+G.cActual];c=s[G.col(5)+G.cActual];
+    a<=b or b<60 or c<=b or s[G.contentWidth]!=738=>1;
+    fixed=95+a+b+c;
+    C.distribute(edit s,fixed+300)?!=fixed+300 or s[G.col(1)+G.cActual]!=200 or s[G.col(2)+G.cActual]!=100=>2;
+    C.distribute(edit s,fixed+500)?!=fixed+500 or s[G.col(1)+G.cActual]!=370 or s[G.col(2)+G.cActual]!=130=>3;
+    C.distribute(edit s,fixed+75)?!=fixed+110=>4;
+    each i<421 {C.distribute(edit s,fixed+110+i)?!=fixed+110+i=>5;}
+    do C.distribute(edit s,fixed+300)?;
+    C.save(edit saved,s)?!=40=>6;
+    C.resize(edit s,0,0,true)?!=60 or s[G.col(1)+G.cActual]!=235 or s[G.col(2)+G.cActual]!=100=>7;
+    C.resize(edit s,0,326,false)?!=200 or s[G.col(1)+G.cActual]!=235=>8;
+    s[G.frozenLeft]->1;
+    C.mayMove(s,1,0)=>9;
+    s[G.freezePolicy]->C.freezeByPosition;
+    s[G.col(4)+G.cFlags]->G.enabledColumn^G.movable;
+    C.mayMove(s,4,0)=>16;
+    s[G.col(4)+G.cFlags]->G.enabledColumn;
+    s[G.current]->0;s[G.column]->4;s[G.editRow]->0;s[G.editColumn]->4;
+    s[G.row(s,0)+G.rSelected0]->16;
+    !C.show(edit s,2,false)? or s[G.shown]!=5=>10;
+    !C.move(edit s,4,0)? or G.nextColumn(s,0)!=4 or G.nextColumn(s,1)!=0=>11;
+    s[G.current]!=0 or s[G.column]!=4 or s[G.editColumn]!=4 or s[G.row(s,0)+G.rSelected0]!=16 or cells[G.at(s,0,4)]!=12=>17;
+    !C.show(edit s,2,true)? or G.columnPosition(s,2)!=3=>12;
+    do C.restore(edit s,saved)?;
+    s[G.shown]!=6 or G.nextColumn(s,4)!=4 or s[G.col(1)+G.cSizing]!=G.star or s[G.frozenLeft]!=0=>13;
+    saved[10]->saved[15];
+    bad=C.restore(edit s,saved) catch e=>e;
+    bad!=System.invalid or G.nextColumn(s,0)!=0=>14;
+    do C.appearance(edit s,5,C.Appearance(C.end,C.middle,10,16,1,2,3))?;
+    do C.templates(edit s,5,C.Templates(10,11,12,13))?;
+    C.autoFit(edit s,cells,G.none)?!=6 or s[G.col(5)+G.cActual]<=c or s[G.col(5)+G.cEditorId]!=11=>15;
+    0;
+}

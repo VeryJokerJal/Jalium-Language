@@ -1,0 +1,299 @@
+module UI.GridPattern {
+    use UI.GridState;
+    use UI.GridValues;
+    use Text;
+    use System;
+
+    sensitive=4;
+    exact=128;
+    regex=256;
+    prefix=512;
+    suffix=1024;
+    words=4416;
+    syntax=2401;
+    capacity=2402;
+    record Match(start,end);
+    record Token(kind,value,end);
+    record Repeat(min,max,end);
+    _char=1;
+    _class=2;
+    _dot=3;
+    _category=4;
+    _start=5;
+    _end=6;
+    _split=7;
+    _accept=8;
+    _boundary=9;
+    _notBoundary=10;
+    _pass=11;
+    _max=511;
+    _first=2100;
+    _second=2612;
+    _stack=3124;
+    _pattern=4160;
+    _none() noalloc = Match(GridState.none,GridState.none);
+    _fold(v,flags) noalloc = {(flags&sensitive)!=0=>v;GridValues.fold(v);}
+    _word(cp) noalloc = cp==95 or GridValues.digit(cp) or cp>=65 and cp<=90 or cp>=97 and cp<=122;
+    _special(cp,mode) noalloc = {
+        group=mode|32;
+        matches={group==100=>GridValues.digit(cp);group==119=>_word(cp);
+            cp==32 or cp>=9 and cp<=13 or cp==160 or cp==12288;};
+        matches==(mode==group);
+    }
+    _token(src:[u8],at,inClass:bool)? noalloc = {
+        at>=src.size=>fail syntax;
+        cp=Text.scalarAt(src,at)?;
+        cp!=92=>Token(_char,cp,at+Text.width(cp));
+        pos=at+1;pos>=src.size=>fail syntax;
+        ch=Text.scalarAt(src,pos)?;
+        ch==100 or ch==68 or ch==119 or ch==87 or ch==115 or ch==83=>Token(_category,ch,pos+1);
+        !inClass and ch==98=>Token(_boundary,0,pos+1);
+        !inClass and ch==66=>Token(_notBoundary,0,pos+1);
+        GridValues.digit(ch)=>fail syntax;
+        escaped={ch==110=>10;ch==116=>9;ch==114=>13;ch==98=>8;ch;};
+        Token(_char,escaped,pos+Text.width(ch));
+    }
+    _inside(src:[u8],begin,scalar,flags)? noalloc = {
+        neg=begin<src.size and src[begin]==94;
+        offset={neg=>begin+1;begin;};
+        cp=_fold(scalar,flags);
+        result [i=offset,found=false] = {
+            i>=src.size or i==offset and src[i]==93=>fail syntax;
+            src[i]==93=>{accepted={found!=neg=>1;0;};Token(_class,i+1,accepted);}
+            a=_token(src,i,true)?;
+            a.end+1<src.size and src[a.end]==45 and src[a.end+1]!=93=>{
+                b=_token(src,a.end+1,true)?;
+                a.kind!=_char or b.kind!=_char or b.value<a.value=>fail syntax;
+                next b.end,found or cp>=_fold(a.value,flags) and cp<=_fold(b.value,flags);
+            }
+            match={a.kind==_char=>cp==_fold(a.value,flags);_special(scalar,a.value);};
+            next a.end,found or match;
+        };
+        result;
+    }
+    _atom(src:[u8],at)? noalloc = {
+        ch=src[at];
+        ch==46=>Token(_dot,0,at+1);
+        ch==94=>Token(_start,0,at+1);
+        ch==36=>Token(_end,0,at+1);
+        ch==91=>{v=_inside(src,at+1,0,0)?;Token(_class,at+1,v.value);}
+        ch==43 or ch==42 or ch==63 or ch==123 or ch==125 or ch==93=>fail syntax;
+        _token(src,at,false)?;
+    }
+    _count(src:[u8],start)? noalloc [at=start,n=0] = {
+        n>_max=>fail capacity;
+        at>=src.size or !GridValues.digit(src[at])=>{at==start=>fail syntax;Token(0,n,at);}
+        next at+1,n*10+src[at]-48;
+    }
+    _repeat(src:[u8],at)? noalloc = {
+        at==src.size=>Repeat(1,1,at);
+        ch=src[at];
+        ch==42=>Repeat(0,GridState.none,at+1);
+        ch==43=>Repeat(1,GridState.none,at+1);
+        ch==63=>Repeat(0,1,at+1);
+        ch!=123=>Repeat(1,1,at);
+        a=_count(src,at+1)?;
+        a.end>=src.size=>fail syntax;
+        src[a.end]==125=>Repeat(a.value,a.value,a.end+1);
+        src[a.end]!=44 or a.end+1>=src.size=>fail syntax;
+        src[a.end+1]==125=>Repeat(a.value,GridState.none,a.end+2);
+        b=_count(src,a.end+1)?;
+        b.end>=src.size or src[b.end]!=125 or b.value<a.value=>fail syntax;
+        Repeat(a.value,b.value,b.end+1);
+    }
+    // Thompson NFA. Each four-word instruction has an opcode, argument
+    // and two outgoing edges. Unpatched edges are relative to an atom
+    // until its quantifier and concatenation have been resolved.
+    _emit(edit w:[u32],kind,arg,a,b)? noalloc = {
+        w[0]>=_max=>fail capacity;
+        n=w[0]+1;w[0]->n;
+        p=n*4;w[p]->kind;w[p+1]->arg;w[p+2]->a;w[p+3]->b;
+        n;
+    }
+    _link(edit w:[u32],first,end,to) noalloc = {
+        each i in first..end {
+            p=i*4;
+            when w[p+2]==0 {w[p+2]->to;}
+            when w[p]==_split and w[p+3]==0 {w[p+3]->to;}
+        }
+        to;
+    }
+    _clone(edit w:[u32],first,size)? noalloc = {
+        delta=w[0]+1-first;
+        each i<size {
+            p=(first+i)*4;kind=w[p];arg=w[p+1];
+            a={w[p+2]==0=>0;w[p+2]+delta;};b={w[p+3]==0=>0;w[p+3]+delta;};
+            do _emit(edit w,kind,arg,a,b)?;
+        }
+        delta;
+    }
+    _quantify(edit w:[u32],base,entry,q:Repeat)? noalloc = {
+        when q.max==0 {
+            w[0]->base-1;
+            true=>_emit(edit w,_pass,0,0,0)?;
+        }
+        size=w[0]+1-base;
+        total={q.max==GridState.none=>GridState._max(q.min,1);q.max;};
+        // Make copies before patching the original fragment.
+        each i<total-1 {do _clone(edit w,base,size)?;}
+        head:=entry;
+        each i<total {
+            at=base+i*size;begin=entry+i*size;
+            when q.max==GridState.none and i+1==total {
+                branch=_emit(edit w,_split,0,begin,0)?;
+                do _link(edit w,at,at+size,branch);
+                when q.min==0 {head->branch;}
+            }
+            when q.max!=GridState.none and i>=q.min {
+                branch=_emit(edit w,_split,0,begin,0)?;
+                when i==0 {head->branch;}
+                when i>0 {
+                    do _link(edit w,at-size,at,branch);
+                    when i>q.min {w[(branch-1)*4+3]->branch;}
+                }
+            }
+            when i>0 and i<q.min {do _link(edit w,at-size,at,begin);}
+        }
+        head;
+    }
+    _open(edit w:[u32],depth) noalloc = {
+        p=_first+depth*4;
+        w[p]->w[0]+1;w[p+1]->0;w[p+2]->0;w[p+3]->w[0]+1;
+        0;
+    }
+    _combine(edit w:[u32],depth)? noalloc = {
+        p=_first+depth*4;alternate=w[p+2];head=w[p+1];
+        head==0=>fail syntax;
+        start={alternate==0=>head;_emit(edit w,_split,0,alternate,head)?;};
+        w[p+1]->0;w[p+2]->start;w[p+3]->w[0]+1;
+        start;
+    }
+    _sequence(edit w:[u32],depth,first,entry) noalloc = {
+        p=_first+depth*4;
+        when w[p+1]==0 {w[p+1]->entry;true=>entry;}
+        previous=w[p+3];
+        do _link(edit w,previous,first,entry);
+        w[p+1];
+    }
+    compile(edit w:[u32],src:[u8])? noalloc = {
+        w.size<words=>fail System.exhausted;
+        src.size>255=>fail capacity;
+        !Text.validateUtf8(src)=>fail syntax;
+        w[0]->0;w[1]->0;w[2]->GridState.none;
+        do _open(edit w,0);
+        entry [at=0,level=0] = {
+            when at==src.size {
+                level!=0=>fail syntax;
+                src.size==0=>_emit(edit w,_pass,0,0,0)?;
+                true=>_combine(edit w,0)?;
+            }
+            ch=src[at];
+            ch==40=>{
+                level>=63=>fail capacity;
+                do _open(edit w,level+1);
+                skip={at+2<src.size and src[at+1]==63 and src[at+2]==58=>3;1;};
+                next at+skip,level+1;
+            }
+            ch==124=>{do _combine(edit w,level)?;next at+1,level;}
+            ch==41=>{
+                level==0=>fail syntax;
+                node=_combine(edit w,level)?;
+                first=w[_first+level*4];q=_repeat(src,at+1)?;
+                head=_quantify(edit w,first,node,q)?;
+                do _sequence(edit w,level-1,first,head);
+                next q.end,level-1;
+            }
+            token=_atom(src,at)?;
+            q=_repeat(src,token.end)?;
+            token.kind>=_start and q.end!=token.end=>fail syntax;
+            id=_emit(edit w,token.kind,token.value,0,0)?;
+            head=_quantify(edit w,id,id,q)?;
+            do _sequence(edit w,level,id,head);
+            next q.end,level;
+        };
+        accept=_emit(edit w,_accept,0,0,0)?;
+        do _link(edit w,1,accept,accept);
+        w[1]->entry;w[2]->src.size;w[3]->accept;
+        each i<src.size {w[_pattern+i]->src[i];}
+        accept;
+    }
+    _cached(w:[u32],src:[u8]) noalloc = {
+        w.size<words or w[0]==0 or w[0]>_max or w[2]!=src.size or w[1]==0 or src.size>255=>false;
+        each i<src.size {w[_pattern+i]!=src[i]=>false;}
+        true;
+    }
+    _closure(edit w:[u32],set,pc,origin,at,len,boundary:bool) noalloc = {
+        w[_stack]->pc;
+        result [n=1] = {
+            n==0=>0;
+            id=w[_stack+n-1];
+            w[set+id]<=origin=>next n-1;
+            w[set+id]->origin;
+            p=id*4;op=w[p];
+            op==_split=>{
+                w[_stack+n-1]->w[p+2];w[_stack+n]->w[p+3];
+                next n+1;
+            }
+            op==_pass or op==_start and at==0 or op==_end and at==len or op==_boundary and boundary or op==_notBoundary and !boundary=>{
+                w[_stack+n-1]->w[p+2];
+                next n;
+            }
+            next n-1;
+        };
+        result;
+    }
+    _matches(op,arg,cp,pattern:[u8],flags)? noalloc = {
+        op==_char=>_fold(cp,flags)==_fold(arg,flags);
+        op==_dot=>cp!=10 and cp!=13;
+        op==_category=>_special(cp,arg);
+        op==_class=>_inside(pattern,arg,cp,flags)?.end!=0;
+        false;
+    }
+    _run(edit w:[u32],value:[u8],pattern:[u8],flags,offset)? noalloc = {
+        n=w[0];start=w[1];finish=w[3];
+        each i<n+1 {w[_first+i]->GridState.none;}
+        result [at=0,set=_first,other=_second,prev=false,left=GridState.none,right=0] = {
+            cp={at<value.size=>Text.scalarAt(value,at)?;0;};
+            when at>=offset and (at==0 or (flags&(exact|prefix))==0) {
+                do _closure(edit w,set,start,at,at,value.size,prev!=_word(cp));
+            }
+            hit=w[set+finish];
+            take=hit!=GridState.none and hit<=left and (at==value.size or (flags&(exact|suffix))==0);
+            first={take=>hit;left;};last={take=>at;right;};
+            at>=value.size=>{first==GridState.none=>_none();Match(first,last);}
+            end=at+Text.width(cp);
+            nextCp={end<value.size=>Text.scalarAt(value,end)?;0;};
+            each i<n+1 {w[other+i]->GridState.none;}
+            each id in 1..n+1 {
+                origin=w[set+id];
+                when origin!=GridState.none and origin<=first {
+                    p=id*4;op=w[p];arg=w[p+1];target=w[p+2];
+                    when op<_start and _matches(op,arg,cp,pattern,flags)? {
+                        do _closure(edit w,other,target,origin,end,value.size,_word(cp)!=_word(nextCp));
+                    }
+                }
+            }
+            next end,other,set,_word(cp),first,last;
+        };
+        result;
+    }
+    literal(value:[u8],needle:[u8],flags,offset) noalloc = {
+        offset>value.size or needle.size>value.size=>_none();
+        stop=value.size-needle.size;
+        first={(flags&(suffix|exact))!=0=>stop;offset;};
+        first<offset or (flags&(prefix|exact))!=0 and first!=0=>_none();
+        end={(flags&(prefix|exact))!=0=>1;stop+1;};
+        each i in first..end {
+            when i==value.size or (value[i]&192)!=128 {
+                part=value[i..i+needle.size];
+                part==needle or (flags&sensitive)==0 and GridValues.text(part,needle,0)==GridValues.same=>Match(i,i+needle.size);
+            }
+        }
+        _none();
+    }
+    search(edit w:[u32],value:[u8],pattern:[u8],flags,offset)? noalloc = {
+        (flags&regex)==0=>literal(value,pattern,flags,offset);
+        when !_cached(w,pattern) {do compile(edit w,pattern)?;}
+        _run(edit w,value,pattern,flags,offset)?;
+    }
+}

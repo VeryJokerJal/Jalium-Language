@@ -1,0 +1,78 @@
+// All boxes below are half-open in device pixels. Clip in floating point
+// first, and take integer bounds only for damage and work distribution.
+record Box(l,t,r,b);
+emptyBox()=Box(0,0,0,0);
+empty(v:Box)=v.l>=v.r or v.t>=v.b;
+min(a,b)={a<b=>a;b;}
+max(a,b)={a>b=>a;b;}
+sub(a,b)={a>b=>a-b;0;}
+intersect(a:Box,b:Box)=Box(max(a.l,b.l),max(a.t,b.t),min(a.r,b.r),min(a.b,b.b));
+unionBox(a:Box,b:Box)={
+    empty(a)=>b;
+    empty(b)=>a;
+    Box(min(a.l,b.l),min(a.t,b.t),max(a.r,b.r),max(a.b,b.b));
+}
+screen()=Box(0,0,state[0],state[1]);
+expand(v:Box,x,y)={
+    empty(v)=>emptyBox();
+    Box(sub(v.l,x),sub(v.t,y),min(state[0],v.r+x),min(state[1],v.b+y));
+}
+putBox(edit dst:[u32],i,v:Box)={
+    dst[i]->v.l;dst[i+1]->v.t;dst[i+2]->v.r;dst[i+3]->v.b;0;
+}
+getBox(src:[u32],i)=Box(src[i],src[i+1],src[i+2],src[i+3]);
+mark(v:Box)={nextArea=unionBox(v,getBox(damage,0));putBox(edit damage,0,nextArea);}
+fl(n)=f32.cast(n);
+lo(a:f32,b:f32)={a<b=>a;b;}
+hi(a:f32,b:f32)={a>b=>a;b;}
+absf(a:f32)={a<0.0=>f32.cast(0.0)-a;a;}
+ceilPos(v:f32)={
+    v<=0.0=>0;
+    n=u32.cast(v);
+    v>fl(n)=>n+1;
+    n;
+}
+edge(v:f32)=ceilPos(v-0.5);
+word(i)=packet[i:le32];
+tx(x:f32)=transforms[state[10]*4]+x*transforms[state[10]*4+2];
+ty(y:f32)=transforms[state[10]*4+1]+y*transforms[state[10]*4+3];
+sx(x)=tx(fl(x));
+sy(y)=ty(fl(y));
+widthOf(w)=fl(w)*transforms[state[10]*4+2];
+heightOf(h)=fl(h)*transforms[state[10]*4+3];
+unit()=lo(transforms[state[10]*4+2],transforms[state[10]*4+3]);
+channel(c)=fl(c&255)/255.0;
+alpha(c)=channel(c>>24);
+red(c)=fl((c>>16)&255)*alpha(c)/255.0;
+green(c)=fl((c>>8)&255)*alpha(c)/255.0;
+blue(c)=fl(c&255)*alpha(c)/255.0;
+pack(c)=u32.cast(red(c)*255.0+0.5)|(u32.cast(green(c)*255.0+0.5)<<8)|
+    (u32.cast(blue(c)*255.0+0.5)<<16)|(c&0xff000000);
+
+// state 0..3 = extent, clear colour, retained. 4..6 = quad/layer/stop
+// counts, 7..9 = previous counts. 10..15 = depth, emitted, controls,
+// animation, full damage, metadata only. 16..18 = packet size, layer
+// budget and base change. 19 = vertex expansion. 20 = work stream size.
+startFrame(n,w,h,pw,ph,metadata:bool,reset:bool)={
+    n<16 or n>262144 or word(0)!=n or word(4)!=0x3149554a=>false;
+    w==0 or h==0 or pw==0 or ph==0 or pw>8192 or ph>8192 or pw*ph>16777216=>false;
+    clear=word(12);
+    full=reset or state[3]==0 or state[0]!=pw or state[1]!=ph or state[2]!=clear;
+    state[0]->pw;state[1]->ph;state[2]->clear;state[3]->0;
+    each i<3 {state[7+i]->state[4+i];state[4+i]->0;}
+    each i in 10..21 {state[i]->0;}
+    state[16]->n;
+    state[28]->maskStart;state[29]->0;state[30]->0;
+    maskHead[0]->0;maskDirty[0]->0;inkHead[0]->0;state[32]->0;
+    when metadata {state[15]->1;}
+    do putBox(edit damage,0,emptyBox());
+    when full {
+        do putBox(edit damage,0,screen());
+        state[14]->1;state[18]->1;
+    }
+    scale[0]->fl(pw)/fl(w);scale[1]->fl(ph)/fl(h);
+    transforms[0]->0.0;transforms[1]->0.0;
+    transforms[2]->scale[0];transforms[3]->scale[1];
+    clips[0]->0.0;clips[1]->0.0;clips[2]->fl(pw);clips[3]->fl(ph);
+    true;
+}

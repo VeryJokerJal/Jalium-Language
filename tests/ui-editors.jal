@@ -1,0 +1,60 @@
+use Std.UI.Reader as R;
+use Std.UI.DiffViewer as V;
+use Std.UI.HexEditor as H;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Controls as C;
+use Std.UI.Widgets as W;
+use Std.UI.Input as I;
+use Std.System;
+buffer rows[200]:u32;
+buffer work[128]:u32;
+buffer x[32]:u32;
+buffer y[32]:u32;
+buffer bytes[56];
+buffer scratch[128];
+buffer tree[1201]:u32;
+buffer frame[32768];
+left="导言\r\n1\n2\n3\n4\n5\n6\n尾声";
+right="导言\n1\n新\n2\n3\n四\n5\n尾声";
+diff(a:[u8],b:[u8],size)? noalloc = {
+    n=R.lines(edit x,a)?;
+    m=R.lines(edit y,b)?;
+    view=V.compare(edit rows,edit work[0..size],a,x[0..n],b,y[0..m])?;
+    view.rows;
+}
+typeBad(ch)? noalloc = {
+    r=H.type(edit bytes,H.Cursor(0,0),ch)?;
+    r.index;
+}
+main noalloc = {
+    n=R.lines(edit x,left)?;
+    m=R.lines(edit y,right)?;
+    v=V.compare(edit rows,edit work,left,x[0..n],right,y[0..m])?;
+    v.rows!=9 or v.added!=1 or v.deleted!=1 or v.changed!=1=>1;
+    rows[8]!=V.inserted or rows[6]!=0 or rows[7]!=3 or rows[11]!=V.same=>2;
+    V.nextChange(rows[0..v.rows*3],2,false)?!=5 or V.nextChange(rows[0..v.rows*3],1,true)?!=7=>3;
+    s=W.miniStyle(2,0)?;
+    do D.beginFrame(edit frame,0,s.base)?;
+    do C.begin(edit tree)?;
+    do V.draw(edit tree,edit frame,1,0,L.Box(0,0,500,320),s,left,x[0..n],right,y[0..m],rows[0..v.rows*3],0,3)?;
+    C.count(tree)?!=16=>4;
+    diff(left,left,0)?!=8 or diff("","",0)?!=0 or diff(left,"",0)?!=8 or rows[2]!=V.removed=>5;
+    diff("A\nB\nA\nC","B\nA\nC",0)?!=4 or rows[5]!=V.same=>6;
+    overflow=diff(left,right,2) catch e=>e;
+    overflow!=System.exhausted=>7;
+    a=H.type(edit bytes,H.Cursor(0,0),'c')?;
+    b=H.type(edit bytes,a,'9')?;
+    b.index!=1 or b.low!=0 or bytes[0]!=201=>8;
+    bad=typeBad('g') catch e=>e;
+    bad!=System.invalid or bytes[0]!=201=>9;
+    c=H.type(edit bytes,H.Cursor(55,1),'F')?;
+    c.index!=55 or c.low!=0 or bytes[55]!=15=>10;
+    do H.address(edit scratch,0xabcdef34)?;
+    scratch[0..8]!="ABCDEF34"=>11;
+    H.move(9,56,8,4,I.upKey)?!=1 or H.move(42,56,8,4,I.pageDown)?!=55=>12;
+    panel=L.Box(8,12,440,120);
+    H.columns(panel)?!=8 or H.draw(edit tree,edit frame,edit scratch,90,0,panel,s,bytes,0,b)?!=32=>13;
+    !C.accepts(tree,91)? or C.hit(tree,124,16)?!=91=>14;
+    0;
+}

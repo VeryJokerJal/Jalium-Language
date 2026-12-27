@@ -1,0 +1,829 @@
+module UI.DataGrid {
+    use UI.Controls;
+    use UI.Delimited;
+    use UI.Layout;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Drawing;
+    use UI.Motion;
+    use UI.Animation;
+    use UI.Workspace;
+    use UI.Panels;
+    use UI.Input;
+    use UI.Window;
+    use Text;
+    use Memory;
+    use System;
+    use Convert;
+
+    // One length-prefixed UTF-8 field per cell. Row zero stores headings,
+    // data rows have zero-based model IDs. Views never move the source.
+    text = 0;
+    number = 1;
+    check = 2;
+    choice = 3;
+    link = 4;
+    readOnly = 5;
+    custom = 6;
+    none = 0xffffffff;
+    descending = 0x80000000;
+    record Table(rows,columns,stride,page);
+    record View(first,row,column,focus,action);
+    idle = 0;
+    sortColumn = 1;
+    selectCell = 2;
+    editText = 3;
+    toggle = 4;
+    choose = 5;
+    follow = 6;
+    commit = 7;
+    cancel = 8;
+
+    // CSV and TSV use the same two-pass reader. Validate the entire
+    // rectangle before replacing any cells, including quoted CR/LF, tabs
+    // and doubled quotes. A final line break does not create a phantom row.
+    _decode(edit cells:[u8],stride,columns,src:[u8],sep,header:bool,save:bool)? noalloc = {
+        quoted:=false;ended:=false;skip:=0;len:=0;fields:=0;start:=0;
+        each i<src.size+1 {
+            when i>=skip {
+                eof=i==src.size;
+                c={eof=>10;src[i];};
+                eof and quoted or c==0=>fail System.invalid;
+                eof and start==i and fields>0 and fields%columns==0=>fields/columns;
+                separator=!quoted and (c==sep or c==10 or c==13);
+                when separator {
+                    c==13 and (i+1>=src.size or src[i+1]!=10)=>fail System.invalid;
+                    header and fields<columns and len==0 or (c!=sep)!=(fields%columns==columns-1)=>fail System.invalid;
+                    fields>=cells.size/stride=>fail System.exhausted;
+                    when save {cells[fields*stride] -> len;}
+                    fields -> fields+1;
+                    extra={c==13=>2;1;};
+                    start -> i+extra;skip -> start;len -> 0;ended -> false;
+                }
+                when !separator {
+                    ended=>fail System.invalid;
+                    escape=quoted and c==34 and i+1<src.size and src[i+1]==34;
+                    when c==34 and !escape {
+                        !quoted and i!=start=>fail System.invalid;
+                        ended -> quoted;quoted -> !quoted;
+                    }
+                    when c!=34 or escape {
+                        fields>=cells.size/stride or len+1>=stride=>fail System.exhausted;
+                        when save {cells[fields*stride+1+len] -> c;}
+                        len -> len+1;
+                        when escape {skip -> i+2;}
+                    }
+                }
+            }
+        }
+        fields/columns;
+    }
+    decode(edit cells:[u8],stride,columns,src:[u8],separator,header:bool)? noalloc = {
+        stride<2 or stride>256 or columns==0 or columns>128 or separator!=9 and separator!=44 and separator!=59
+            or !Text.validateUtf8(src)=>fail System.invalid;
+        n=_decode(edit cells,stride,columns,src,separator,header,false)?;
+        n==0=>fail System.invalid;
+        do _decode(edit cells,stride,columns,src,separator,header,true)?;
+        header=>n-1;
+        n;
+    }
+    load(edit cells:[u8],stride,columns,src:[u8])? noalloc = decode(edit cells,stride,columns,src,9,true)?;
+    _valid(t:Table) noalloc = t.columns>0 and t.columns<=128 and t.stride>=2 and t.stride<=256
+        and t.page>0 and t.page<=510 and t.rows<0xffffffff/t.columns/t.stride;
+    _cell(t:Table,row,column)? noalloc = {
+        !_valid(t) or row>=t.rows or column>=t.columns => fail System.invalid;
+        (row+1)*t.columns+column;
+    }
+    readInto(edit dst:[u8],cells:[u8],t:Table,row,column)? noalloc =
+        Workspace.cellText(edit dst,cells,t.stride,_cell(t,row,column)?)?;
+    set(edit cells:[u8],t:Table,row,column,kind,value:[u8])? noalloc = {
+        field=_cell(t,row,column)?;
+        kind>custom or kind==readOnly or kind==link => fail System.invalid;
+        when kind==number {do Convert.parseU32(value)?;}
+        kind==check and (value.size!=1 or value[0]!=48 and value[0]!=49) => fail System.invalid;
+        Workspace.editCell(edit cells,t.stride,field,value)?;
+    }
+    flip(edit cells:[u8],t:Table,row,column)? noalloc = {
+        at=_cell(t,row,column)?*t.stride;
+        at+2>cells.size or cells[at]!=1 or cells[at+1]<48 or cells[at+1]>49 => fail System.invalid;
+        cells[at+1] -> cells[at+1]^1;
+        cells[at+1]-48;
+    }
+    identity(edit rows:[u32],count)? noalloc = {
+        rows.size<count => fail System.exhausted;
+        each i<count {rows[i] -> i;}
+        count;
+    }
+    _compare(cells:[u8],a,b,stride,numeric:bool)? noalloc = {
+        a>=cells.size/stride or b>=cells.size/stride => fail System.invalid;
+        p=a*stride;q=b*stride;
+        m=cells[p];n=cells[q];
+        m>=stride or n>=stride => fail System.invalid;
+        numeric => {
+            x=Convert.parseU32(cells[p+1..p+m+1])?;
+            y=Convert.parseU32(cells[q+1..q+n+1])?;
+            x<y=>0;x==y=>1;2;
+        }
+        length={m<n=>m;n;};
+        each i<length {
+            x=cells[p+1+i];y=cells[q+1+i];
+            x<y=>0;x>y=>2;
+        }
+        m<n=>0;m==n=>1;2;
+    }
+    // Stable bottom-up merge over any filtered subset. Validate the complete
+    // input column before writing the first sorted row.
+    sort(edit rows:[u32],edit scratch:[u32],cells:[u8],t:Table,column,numeric:bool,reverse:bool)? noalloc = {
+        !_valid(t) or column>=t.columns or rows.size>t.rows => fail System.invalid;
+        scratch.size<rows.size => fail System.exhausted;
+        each row in rows {
+            field=_cell(t,row,column)?;
+            do _compare(cells,field,field,t.stride,numeric)?;
+        }
+        n=rows.size;
+        passes [width=1] = {
+            width>=n => n;
+            each pair<(n+2*width-1)/(2*width) {
+                first=pair*2*width;
+                mid=Layout.constrain(first+width,first,n)?;
+                end=Layout.constrain(first+2*width,mid,n)?;
+                left:=first;right:=mid;
+                each i in first..end {
+                    takeLeft={
+                        left==mid=>false;
+                        right==end=>true;
+                        cmp=_compare(cells,(rows[left]+1)*t.columns+column,(rows[right]+1)*t.columns+column,t.stride,numeric)?;
+                        reverse=>cmp>=1;
+                        cmp<=1;
+                    };
+                    when takeLeft {scratch[i] -> rows[left];left -> left+1;}
+                    when !takeLeft {scratch[i] -> rows[right];right -> right+1;}
+                }
+            }
+            each i<n {rows[i] -> scratch[i];}
+            next width*2;
+        };
+        passes;
+    }
+    location(rows:[u32],modelId) noalloc = {
+        each i,id in rows {id==modelId=>i;}
+        none;
+    }
+    select(rows:[u32],t:Table,first,modelId,column)? noalloc = {
+        !_valid(t) or column>=t.columns or rows.size>t.rows => fail System.invalid;
+        rows.size==0 => View(0,none,column,0,idle);
+        pos=location(rows,modelId);
+        index={pos==none=>0;pos;};
+        rows[index]>=t.rows => fail System.invalid;
+        View(Input.reveal(first,index,rows.size,t.page)?,rows[index],column,0,idle);
+    }
+    // A pane describes frozen bands and the horizontal window. The first
+    // offset skips only scrolling columns. View.first does the same for rows.
+    record Pane(top,bottom,left,right,first,count);
+    record PaneView(first,row,column,focus,action,horizontal);
+    _whole(t:Table) noalloc = Pane(0,0,0,0,0,t.columns);
+    _visible(base,t:Table,v:View,n,p:Pane)? noalloc = {
+        !_valid(t) or base==0 or base>65533 or n>t.rows or v.column>=t.columns or v.first>n => fail System.invalid;
+        n>t.page and v.first>n-t.page or n<=t.page and v.first!=0 => fail System.invalid;
+        p.count==0 or p.count>t.columns or p.first>t.columns-p.count
+            or p.left>p.count or p.right>p.count-p.left or p.count<t.columns and p.left+p.right==p.count
+            or p.top>t.page or p.bottom>t.page-p.top or n>t.page and p.top+p.bottom==t.page=>fail System.invalid;
+        count={n<t.page=>n;t.page;};
+        total=1+(count+1)*(p.count+1);
+        total>512 or total>65536-base => fail System.exhausted;
+        count;
+    }
+    _index(slot,offset,total,visible,lead,tail) noalloc = {
+        total<=visible or slot<lead=>slot;
+        slot>=visible-tail=>total-visible+slot;
+        offset+slot;
+    }
+    _slot(index,offset,total,visible,lead,tail) noalloc = {
+        total<=visible or index<lead=>index;
+        index>=total-tail=>index-(total-visible);
+        index-offset;
+    }
+    _reveal(index,offset,total,visible,lead,tail) noalloc = {
+        total<=visible=>0;
+        index<lead or index>=total-tail=>offset;
+        index<offset+lead=>index-lead;
+        index>=offset+visible-tail=>index-(visible-tail)+1;
+        offset;
+    }
+    _column(slot,order:[u32],total,p:Pane) noalloc = {
+        p.count==total=>slot;
+        at=_index(slot,p.first,total,p.count,p.left,p.right);
+        order.size==0=>at;
+        order[at];
+    }
+    _scroll(offset,delta,end) noalloc = {
+        back=delta>0x7fffffff;
+        distance={back=>0-%delta;delta;};
+        amount=(distance+31)/32;
+        back and amount>=offset=>0;
+        back=>offset-amount;
+        amount>=end-offset=>end;
+        offset+amount;
+    }
+    // Convert display-order widths to the visible subset used by Panels.
+    paneWidths(edit visible:[u32],weights:[u32],p:Pane)? noalloc = {
+        p.count==0 or p.count>weights.size or weights.size>128 or p.first>weights.size-p.count
+            or p.left>p.count or p.right>p.count-p.left=>fail System.invalid;
+        visible.size<p.count=>fail System.exhausted;
+        each slot<p.count {
+            index=_index(slot,p.first,weights.size,p.count,p.left,p.right);
+            visible[slot] -> weights[index];
+        }
+        p.count;
+    }
+    _action(kind) noalloc = {
+        kind==check=>toggle;kind==choice=>choose;kind==link=>follow;
+        kind==text or kind==number=>editText;
+        selectCell;
+    }
+    // A permutation maps visible slots to model columns. Stable semantic
+    // IDs use model columns, so editors and sort state survive a move.
+    _permutation(order:[u32],count) noalloc = {
+        order.size==0=>true;
+        order.size!=count or count>128=>false;
+        each i,c in order {
+            c>=count or location(order[0..i],c)!=none=>false;
+        }
+        true;
+    }
+    moveColumn(edit order:[u32],edit widths:[u32],from,to)? noalloc = {
+        !_permutation(order,widths.size) or from>=order.size or to>=order.size=>fail System.invalid;
+        do Workspace.reorder(edit order,from,to)?;
+        do Workspace.reorder(edit widths,from,to)?;
+        to;
+    }
+    _travel(order:[u32],col,count,key)? noalloc = {
+        key!=Input.left and key!=Input.right=>col;
+        order.size==0=>Input.travel(col,count,count,key)?;
+        i=location(order,col);
+        at=Input.travel(i,count,count,key)?;
+        order[at];
+    }
+    updatePane(tree:[u32],base,t:Table,rows:[u32],kinds:[u32],order:[u32],v:View,p:Pane,e:Window.Event,focused,editing:bool)? noalloc = {
+        !_permutation(order,t.columns)=>fail System.invalid;
+        n=_visible(base,t,v,rows.size,p)?;
+        kinds.size!=t.columns => fail System.invalid;
+        same=PaneView(v.first,v.row,v.column,0,idle,p.first);
+        !Controls.enabled(tree,base)? => same;
+        when e.kind==Window.action and Controls.accepts(tree,e.x)? and Controls.belongsTo(tree,e.x,base)? {
+            e.x<base+2 => same;
+            editing and e.x!=focused=>PaneView(v.first,v.row,v.column,focused,commit,p.first);
+            offset=e.x-base-2;
+            slot=offset/(p.count+1);handle=offset%(p.count+1);
+            slot>n or handle==p.count=>same;
+            col=_column(handle,order,t.columns,p);
+            slot==0=>PaneView(v.first,v.row,col,0,sortColumn,p.first);
+            row=rows[_index(slot-1,v.first,rows.size,n,p.top,p.bottom)];
+            row>=t.rows=>fail System.invalid;
+            true=>PaneView(v.first,row,col,e.x,_action(kinds[col]),p.first);
+        }
+        inside=Controls.accepts(tree,focused)? and Controls.belongsTo(tree,focused,base)?;
+        editing=>{
+            e.kind==Window.keyDown and inside and e.x==Input.escape=>PaneView(v.first,v.row,v.column,focused,cancel,p.first);
+            e.kind==Window.keyDown and inside and e.x==Input.enter=>PaneView(v.first,v.row,v.column,focused,commit,p.first);
+            same;
+        }
+        when e.kind==Window.scroll and (rows.size>n or t.columns>p.count) {
+            box=Controls.bounds(tree,base)?;
+            x=Window.scrollColumn(e);
+            x==0 and !inside or x!=0 and (x-1<box.x or x-1>=box.x+box.width)=>same;
+            top=_scroll(v.first,e.y,rows.size-n);
+            left=_scroll(p.first,e.x,t.columns-p.count);
+            true=>PaneView(top,v.row,v.column,0,idle,left);
+        }
+        n==0 or !inside or e.kind!=Window.keyDown or focused<base+2=>same;
+        when e.y==Input.control and (e.x==Input.home or e.x==Input.endKey) {
+            bottom=e.x==Input.endKey;
+            index={bottom=>rows.size-1;0;};
+            display={bottom=>t.columns-1;0;};
+            col={order.size==0=>display;order[display];};
+            top={bottom=>rows.size-n;0;};
+            left={bottom=>t.columns-p.count;0;};
+            handle={p.count==t.columns=>col;bottom=>p.count-1;0;};
+            id=base+2+(index-top+1)*(p.count+1)+handle;
+            true=>PaneView(top,rows[index],col,id,selectCell,left);
+        }
+        e.y!=0=>same;
+        off=focused-base-2;
+        slot=off/(p.count+1);handle=off%(p.count+1);
+        handle>=p.count or slot>n=>same;
+        col=_column(handle,order,t.columns,p);
+        index={slot==0=>0;_index(slot-1,v.first,rows.size,n,p.top,p.bottom);};
+        slot>0 and rows[index]>=t.rows=>fail System.invalid;
+        e.x==32 and slot>0 and kinds[col]==check=>PaneView(v.first,rows[index],col,focused,toggle,p.first);
+        e.x==113 and slot>0=>PaneView(v.first,rows[index],col,focused,_action(kinds[col]),p.first);
+        !Input.forward(e.x) and !Input.backward(e.x)=>same;
+        column=_travel(order,col,t.columns,e.x)?;
+        display={order.size==0=>column;location(order,column);};
+        left=_reveal(display,p.first,t.columns,p.count,p.left,p.right);
+        x={t.columns==p.count=>column;_slot(display,left,t.columns,p.count,p.left,p.right);};
+        slot==0 and e.x!=Input.downKey=>PaneView(v.first,v.row,column,base+2+x,idle,left);
+        pageSize={n<=p.top+p.bottom=>n;n-p.top-p.bottom;};
+        to={slot==0=>_index(0,v.first,rows.size,n,p.top,p.bottom);
+            e.x==Input.left or e.x==Input.right=>index;Input.travel(index,rows.size,pageSize,e.x)?;};
+        rows[to]>=t.rows=>fail System.invalid;
+        first=_reveal(to,v.first,rows.size,n,p.top,p.bottom);
+        y=_slot(to,first,rows.size,n,p.top,p.bottom);
+        PaneView(first,rows[to],column,base+2+(y+1)*(p.count+1)+x,selectCell,left);
+    }
+    updateColumns(tree:[u32],base,t:Table,rows:[u32],kinds:[u32],order:[u32],v:View,e:Window.Event,focused,editing:bool)? noalloc = {
+        result=updatePane(tree,base,t,rows,kinds,order,v,_whole(t),e,focused,editing)?;
+        View(result.first,result.row,result.column,result.focus,result.action);
+    }
+    update(tree:[u32],base,t:Table,rows:[u32],kinds:[u32],v:View,e:Window.Event,focused,editing:bool)? noalloc = {
+        updateColumns(tree,base,t,rows,kinds,kinds[0..0],v,e,focused,editing)?;
+    }
+    _cellView(edit tree:[u32],edit frame:[u8],motionKey,id,parent,flags,b:Layout.Box,s:Widgets.Style,kind,title:[u8],header:bool,sorted,editMode:bool,draft:[u8])? noalloc = {
+        b.width<48 or b.height<36 or !Layout.valid(b) or flags>255 or kind>custom or sorted>2=>fail System.invalid;
+        inherited={parent==0=>0;Controls.flagsOf(tree,parent)?;};
+        (inherited&Accessibility.hidden)!=0 or (flags&Accessibility.hidden)!=0=>Controls.add(edit tree,id,parent,Accessibility.item,flags,b)?;
+        flags2=flags&(Accessibility.focus|Accessibility.disabled);
+        header => {
+            title.size==0 => fail System.invalid;
+            order={sorted==1=>Accessibility.selected;sorted==2=>Accessibility.selected|Accessibility.selectable;0;};
+            // Inset the text, not the control. A header's hover, focus and
+            // hit target must span the same width as every cell below it.
+            align={kind==text or kind==link or kind==readOnly=>Accessibility.padded;Accessibility.centered;};
+            do Controls.add(edit tree,id,parent,Accessibility.item,flags2|align|Accessibility.bold|order,b)?;
+            when sorted!=0 {
+                arrow={sorted==1=>Widgets.up;Widgets.down;};
+                when b.width>=72 {do Widgets.icon(edit frame,Layout.Box(b.x+b.width-19,b.y,16,b.height),arrow,s.accent)?;}
+                when b.width<72 {
+                    x=b.x+b.width-7;y=b.y+b.height/2;
+                    a={sorted==1=>y+2;y-2;};z={sorted==1=>y-1;y+1;};
+                    do Drawing.smoothLine(edit frame,x-3,a,x,z,1,s.accent)?;
+                    do Drawing.smoothLine(edit frame,x,z,x+3,a,1,s.accent)?;
+                }
+            }
+            ink={sorted!=0=>s.accent;s.secondary;};
+            Controls.emit(tree,edit frame,id,13,ink,title,"")?;
+        }
+        editMode and (kind==text or kind==number) => {
+            extra={kind==number=>Accessibility.numeric;0;};
+            Widgets.textBox(edit tree,edit frame,id,parent,flags2|extra,Layout.inset(b,2)?,s,"编辑单元格",draft)?;
+        }
+        kind==check => {
+            title.size!=1 or title[0]!=48 and title[0]!=49 => fail System.invalid;
+            on=title[0]==49;
+            active={on=>Accessibility.selected;0;};
+            do Controls.add(edit tree,id,parent,Accessibility.button,flags2|Accessibility.selectable|active,b)?;
+            chosen={on=>1;0;};
+            disabled=((inherited|flags)&Accessibility.disabled)!=0;
+            motion=Motion.sample(edit frame,motionKey,b,disabled,chosen,false)?;
+            do Widgets._markGlyph(edit frame,b.x+b.width/2,b.y+b.height/2,s,disabled,motion,false,940)?;
+            Controls.emit(tree,edit frame,id,14,s.text," ","JAL:check")?;
+        }
+        kind>custom => fail System.invalid;
+        ink={kind==link=>s.accent;s.text;};
+        when kind==choice {
+            do Widgets.icon(edit frame,Layout.Box(b.x+b.width-20,b.y,16,b.height),Widgets.down,s.secondary)?;
+        }
+        align={kind==text or kind==link or kind==readOnly=>Accessibility.padded;Accessibility.centered;};
+        do Controls.add(edit tree,id,parent,Accessibility.item,flags|align,b)?;
+        title.size==0 => Controls.emit(tree,edit frame,id,14,s.secondary,"—","")?;
+        Controls.emit(tree,edit frame,id,14,ink,title,"")?;
+    }
+    cellView(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,kind,title:[u8],header:bool,sorted,editMode:bool,draft:[u8])? noalloc =
+        _cellView(edit tree,edit frame,id,id,parent,flags,b,s,kind,title,header,sorted,editMode,draft)?;
+
+    // Semantic IDs are viewport slots. A reused slot must not inherit
+    // another model row's selection or in-progress checkbox animation.
+    _motionKey(base,row,column) noalloc = 0x20000000|(((row*%131+%column)*%65537+%base)&0x1fffffff);
+    // weights is one positive integer per column. The active editor uses
+    // the same ID as the cell it replaces so focus can return on commit.
+    drawPane(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,t:Table,cells:[u8],rows:[u32],kinds:[u32],weights:[u32],order:[u32],v:View,p:Pane,sortKey,editing:bool,draft:[u8],title:[u8])? noalloc = {
+        !_permutation(order,t.columns)=>fail System.invalid;
+        count=_visible(base,t,v,rows.size,p)?;
+        t.columns!=kinds.size or weights.size!=p.count or b.height/(t.page+1)<36 or b.width>65535 or b.height>65535 => fail System.invalid;
+        cells.size/t.stride/t.columns<=t.rows => fail System.exhausted;
+        each i<p.count {
+            col=Panels.track(b,weights,i,0,false)?;
+            col.width<48 => fail System.invalid;
+        }
+        each kind in kinds {kind>custom=>fail System.invalid;}
+        do Controls.reserve(tree,base,parent,1+(count+1)*(p.count+1))?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,flags|Accessibility.dataGrid,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0 => 0;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,"")?;
+        each slot<count+1 {
+            header=slot==0;
+            row={header=>none;rows[_index(slot-1,v.first,rows.size,count,p.top,p.bottom)];};
+            !header and row>=t.rows => fail System.invalid;
+            selected=!header and v.row==row;
+            strip=Layout.column(b,t.page+1,slot,0)?;
+            group=base+1+slot*(p.count+1);
+            bits={header=>Accessibility.gridRow|Accessibility.tabList;Accessibility.gridRow;};
+            do Controls.add(edit tree,group,base,Accessibility.group,bits,strip)?;
+            do Controls.emit(tree,edit frame,group,13,s.secondary,title,"")?;
+            when header {do Drawing.rounded(edit frame,strip.x,strip.y,strip.width,strip.height,8,s.track)?;}
+            when !header {
+                chosen={selected=>1;0;};
+                motion=Motion.sample(edit frame,_motionKey(base,row,128),strip,(flags&Accessibility.disabled)!=0,chosen,false)?;
+                alpha=(27*motion.check+13*motion.hover)/1000;
+                when alpha!=0 {do Drawing.rounded(edit frame,strip.x,strip.y,strip.width,strip.height,8,(s.accent&0xffffff)|(alpha<<24))?;}
+            }
+            when !header and !selected {do Drawing.rect(edit frame,strip.x+4,strip.y+strip.height-1,strip.width-8,1,s.track)?;}
+            when count==t.page and slot>0 and (p.top!=0 and slot==p.top+1 or p.bottom!=0 and slot==count-p.bottom+1) {
+                do Drawing.rect(edit frame,strip.x,strip.y,strip.width,1,s.border)?;
+            }
+            each display<p.count {
+                atColumn=_index(display,p.first,t.columns,p.count,p.left,p.right);
+                column={order.size==0=>atColumn;order[atColumn];};
+                handle={p.count==t.columns=>column;display;};
+                id=group+handle+1;
+                cell=Panels.track(strip,weights,display,0,false)?;
+                when display>0 and (display==p.left or display==p.count-p.right) {
+                    do Drawing.rect(edit frame,cell.x,cell.y,1,cell.height,s.border)?;
+                }
+                index={header=>column;(row+1)*t.columns+column;};
+                at=index*t.stride;
+                len=cells[at];
+                len>=t.stride => fail System.invalid;
+                focus={id==v.focus=>Accessibility.focus;0;};
+                on={selected and v.column==column=>Accessibility.selected;0;};
+                sorted={sortKey==column+1=>1;sortKey==((column+1)|descending)=>2;0;};
+                do _cellView(edit tree,edit frame,_motionKey(base,row,column),id,group,focus|on,cell,s,kinds[column],cells[at+1..at+1+len],header,sorted,editing and on!=0,draft)?;
+            }
+        }
+        count;
+    }
+    drawColumns(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,t:Table,cells:[u8],rows:[u32],kinds:[u32],weights:[u32],order:[u32],v:View,sortKey,editing:bool,draft:[u8],title:[u8])? noalloc = {
+        drawPane(edit tree,edit frame,base,parent,flags,b,s,t,cells,rows,kinds,weights,order,v,_whole(t),sortKey,editing,draft,title)?;
+    }
+    draw(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,t:Table,cells:[u8],rows:[u32],kinds:[u32],weights:[u32],v:View,sortKey,editing:bool,draft:[u8],title:[u8])? noalloc = {
+        drawColumns(edit tree,edit frame,base,parent,flags,b,s,t,cells,rows,kinds,weights,weights[0..0],v,sortKey,editing,draft,title)?;
+    }
+    // Column resize keeps the two adjacent widths and total extent stable.
+    resize(edit widths:[u32],column,position,minWidth)? noalloc = {
+        widths.size<2 or column>=widths.size-1 or minWidth==0 or minWidth>65535 => fail System.invalid;
+        widths[column]>65535 or widths[column+1]>65535=>fail System.invalid;
+        total=widths[column]+widths[column+1];
+        total<2*minWidth or total>65535 => fail System.invalid;
+        nextWidth=Layout.constrain(position,minWidth,total-minWidth)?;
+        widths[column] -> nextWidth;
+        widths[column+1] -> total-nextWidth;
+        nextWidth;
+    }
+    record Move(from,to,active,commit);
+    // The caller can supply a drag-grip band above the headings. Sorting
+    // stays on the heading buttons, independent of pointer capture.
+    dragColumn(edit capture:[u32],e:Window.Event,header:Layout.Box,widths:[u32])? noalloc = {
+        capture.size<3 or widths.size==0 or widths.size>128 or !Layout.valid(header) or header.width<widths.size or header.height==0=>fail System.invalid;
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.closing or e.kind==Window.keyDown and e.x==Input.escape or capture[2]!=widths.size or e.kind==Window.pointerDown {
+            capture[0] -> 0;capture[1] -> 0;capture[2] -> widths.size;
+        }
+        down=e.kind==Window.pointerDown and Layout.contains(header,e.x,e.y);
+        capture[0]==0 and !down=>Move(none,none,0,0);
+        capture[0]>widths.size or capture[1]>=widths.size=>fail System.invalid;
+        when down or e.kind==Window.pointerMove or e.kind==Window.pointerUp {
+            pos=Layout.constrain(e.x,header.x,header.x+header.width-1)?;
+            each i<widths.size {
+                col=Panels.track(header,widths,i,0,false)?;
+                when pos>=col.x and pos<col.x+col.width {
+                    when down {capture[0] -> i+1;}
+                    capture[1] -> i;
+                }
+            }
+        }
+        capture[0]==0=>Move(none,none,0,0);
+        from=capture[0]-1;to=capture[1];
+        when e.kind==Window.pointerUp {
+            capture[0] -> 0;
+            from==to or !Layout.contains(header,e.x,e.y)=>Move(from,to,0,0);
+            true=>Move(from,to,0,1);
+        }
+        Move(from,to,1,0);
+    }
+    indicator(edit frame:[u8],b:Layout.Box,color,dragging:bool,after:bool)? noalloc = {
+        !Layout.valid(b) or b.width<8 or b.height<8 or b.x>65535 or b.width>65535-b.x or b.y>65535 or b.height>65535-b.y=>fail System.invalid;
+        dragging=>{
+            radius=Layout.constrain(8,0,b.height/2)?;
+            do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,radius,(color&0xffffff)|0x18000000)?;
+            Drawing.outline(edit frame,b.x,b.y,b.width,b.height,Layout.constrain(radius,0,b.width/2)?,2,color)?;
+        }
+        x={after=>b.x+b.width-4;b.x+2;};
+        do Drawing.rounded(edit frame,x,b.y,2,b.height,1,color)?;
+        do Drawing.rounded(edit frame,x-2,b.y,6,4,2,color)?;
+        Drawing.rounded(edit frame,x-2,b.y+b.height-4,6,4,2,color)?;
+    }
+    // Row subsets contain model IDs, including filtered and sorted pages.
+    // Encode also measures before writing, so a short output is untouched.
+    _encode(edit dst:[u8],cells:[u8],t:Table,rows:[u32],columns:[u32],sep,header:bool,safe:bool,save:bool)? noalloc = {
+        first={header=>1;0;};
+        total:=0;
+        each i<rows.size+first {
+            r={i<first=>0;rows[i-first]+1;};
+            r>t.rows=>fail System.invalid;
+            each j,column in columns {
+                column>=t.columns=>fail System.invalid;
+                at=(r*t.columns+column)*t.stride;
+                n=cells[at];
+                n>=t.stride=>fail System.invalid;
+                textValue=cells[at+1..at+1+n];
+                cursor=Delimited.emit(edit dst,total,textValue,sep,safe,save)?;
+                tail={j+1<columns.size=>1;i+1<rows.size+first=>2;0;};
+                tail>dst.size-cursor=>fail System.exhausted;
+                when save and tail==1 {dst[cursor] -> sep;}
+                when save and tail==2 {dst[cursor] -> 13;dst[cursor+1] -> 10;}
+                total->cursor+tail;
+            }
+        }
+        total;
+    }
+    encode(edit dst:[u8],cells:[u8],t:Table,rows:[u32],columns:[u32],sep,header:bool,safe:bool)? noalloc = {
+        !_valid(t) or columns.size==0 or columns.size>t.columns or rows.size>t.rows or cells.size/t.stride/t.columns<=t.rows
+            or sep!=9 and sep!=44 and sep!=59=>fail System.invalid;
+        each row in rows {row>=t.rows=>fail System.invalid;}
+        do _encode(edit dst,cells,t,rows,columns,sep,header,safe,false)?;
+        _encode(edit dst,cells,t,rows,columns,sep,header,safe,true)?;
+    }
+    contains=0;
+    equals=1;
+    prefix=2;
+    suffix=3;
+    empty=4;
+    between=5;
+    outside=6;
+    _case(ch,fold:bool) noalloc = {fold and ch>=65 and ch<=90=>ch+32;ch;}
+    matches(value:[u8],query:[u8],mode,fold:bool) noalloc = {
+        mode==empty=>value.size==0;
+        query.size>value.size or mode>suffix or mode==equals and query.size!=value.size=>false;
+        last=value.size-query.size;
+        start={mode==suffix=>last;0;};
+        end={mode==prefix=>1;last+1;};
+        each i in start..end {
+            hit [j=0] = {
+                j==query.size=>true;
+                _case(value[i+j],fold)!=_case(query[j],fold)=>false;
+                next j+1;
+            };
+            hit=>true;
+        }
+        false;
+    }
+    filterRows(edit result:[u32],rows:[u32],cells:[u8],t:Table,column,mode,query:[u8],fold:bool,low,high)? noalloc = {
+        !_valid(t) or rows.size>t.rows or column>=t.columns or mode>outside or mode>=between and low>high or !Text.validateUtf8(query)=>fail System.invalid;
+        result.size<rows.size or cells.size/t.stride/t.columns<=t.rows=>fail System.exhausted;
+        total:=0;
+        each row in rows {
+            at=_cell(t,row,column)?*t.stride;
+            len=cells[at];
+            len>=t.stride=>fail System.invalid;
+            v=cells[at+1..at+1+len];
+            include={
+                mode<between=>matches(v,query,mode,fold);
+                len==0=>false;
+                n=Convert.parseU32(v)?;
+                (n>=low and n<=high)==(mode==between);
+            };
+            when include {result[total] -> row;total -> total+1;}
+        }
+        total;
+    }
+    record Summary(count,sum,min,max,average,missing);
+    summary(rows:[u32],cells:[u8],t:Table,column)? noalloc = {
+        !_valid(t) or rows.size>t.rows or column>=t.columns or cells.size/t.stride/t.columns<=t.rows=>fail System.invalid;
+        count:=0;sum:=0;min:=0;max:=0;
+        each row in rows {
+            at=_cell(t,row,column)?*t.stride;
+            n=cells[at];
+            n>=t.stride=>fail System.invalid;
+            when n!=0 {
+                value=Convert.parseU32(cells[at+1..at+1+n])?;
+                value>0xffffffff-sum=>fail System.exhausted;
+                when count==0 or value<min {min -> value;}
+                when value>max {max -> value;}
+                count -> count+1;sum -> sum+value;
+            }
+        }
+        average={count==0=>0;sum/count;};
+        Summary(count,sum,min,max,average,rows.size-count);
+    }
+    record Page(first,end,count);
+    page(total,size,index)? noalloc = {
+        size==0=>fail System.invalid;
+        count={total==0=>0;(total-1)/size+1;};
+        count==0=>Page(0,0,0);
+        first={index>=count=>(count-1)*size;index*size;};
+        end={total-first<size=>total;first+size;};
+        Page(first,end,count);
+    }
+    cycleSort(key,column)? noalloc = {
+        column>=128=>fail System.invalid;
+        key==column+1=>(column+1)|descending;
+        key==((column+1)|descending)=>0;
+        column+1;
+    }
+    // One bit per model cell. Rectangle coordinates are in the current
+    // display order, so a new sort or filter leaves the selection intact.
+    rectangle(edit selected:[u32],rows:[u32],columns:[u32],t:Table,first,last,left,right,toggleCells:bool)? noalloc = {
+        !_valid(t) or first>last or last>=rows.size or left>right or right>=columns.size or rows.size>t.rows or columns.size>t.columns=>fail System.invalid;
+        selected.size<(t.rows*t.columns+31)/32=>fail System.exhausted;
+        each i in first..last+1 {rows[i]>=t.rows=>fail System.invalid;}
+        each i in left..right+1 {columns[i]>=t.columns=>fail System.invalid;}
+        each i in first..last+1 {
+            each j in left..right+1 {
+                index=rows[i]*t.columns+columns[j];
+                bit=1<<(index%32);at=index/32;
+                nextBits={toggleCells=>selected[at]^bit;selected[at]|bit;};
+                selected[at] -> nextBits;
+            }
+        }
+        (last-first+1)*(right-left+1);
+    }
+    // Insert or remove model rows in the caller's buffer. Input contains
+    // complete length-prefixed data rows (no header). Check capacity, UTF-8
+    // and every field before moving the tail. Return the new model count.
+    splice(edit cells:[u8],t:Table,first,removeCount,incoming:[u8])? noalloc = {
+        !_valid(t) or first>t.rows or removeCount>t.rows-first=>fail System.invalid;
+        width=t.columns*t.stride;
+        incoming.size%width!=0=>fail System.invalid;
+        add=incoming.size/width;
+        capacity=cells.size/width;
+        t.rows>=capacity or add>capacity-1-(t.rows-removeCount)=>fail System.exhausted;
+        each i<incoming.size/t.stride {
+            p=i*t.stride;n=incoming[p];n>=t.stride=>fail System.invalid;
+            textValue=incoming[p+1..p+1+n];
+            !Text.validateUtf8(textValue)=>fail System.invalid;
+            each c in textValue {c==0=>fail System.invalid;}
+        }
+        length=(t.rows-first-removeCount)*width;
+        offset=(first+1)*width;
+        from=offset+removeCount*width;
+        to=offset+incoming.size;
+        when from<to {
+            each i<length {
+                pos=length-1-i;
+                cells[to+pos] -> cells[from+pos];
+            }
+        }
+        when from>to {
+            each i<length {cells[to+i] -> cells[from+i];}
+            each i in to+length..from+length {cells[i] -> 0;}
+        }
+        do Memory.copy(edit cells[offset..to],incoming)?;
+        t.rows-removeCount+add;
+    }
+    // Keys are in priority order, encoded just like cycleSort. Perform
+    // every fallible comparison before mutating the caller's row index.
+    sortBy(edit rows:[u32],edit scratch:[u32],cells:[u8],t:Table,kinds:[u32],keys:[u32])? noalloc = {
+        !_valid(t) or rows.size>t.rows or kinds.size!=t.columns or keys.size>t.columns=>fail System.invalid;
+        scratch.size<rows.size=>fail System.exhausted;
+        each i,key in keys {
+            index=key&0x7fffffff;
+            index==0 or index>t.columns=>fail System.invalid;
+            each j<i {(keys[j]&0x7fffffff)==index=>fail System.invalid;}
+            col=index-1;
+            each row in rows {
+                at=_cell(t,row,col)?;
+                do _compare(cells,at,at,t.stride,kinds[col]==number)?;
+            }
+        }
+        each i<keys.size {
+            key=keys[keys.size-1-i];col=(key&0x7fffffff)-1;
+            do sort(edit rows,edit scratch,cells,t,col,kinds[col]==number,(key&descending)!=0)?;
+        }
+        rows.size;
+    }
+    // Group a sorted view. Adjacent entries in offsets delimit a half-open
+    // slice suitable for summary(), collapsed sections and detail pages.
+    groups(edit offsets:[u32],rows:[u32],cells:[u8],t:Table,column)? noalloc = {
+        !_valid(t) or rows.size>t.rows or column>=t.columns=>fail System.invalid;
+        offsets.size==0=>fail System.exhausted;
+        count:=0;prior:=0;
+        each i,row in rows {
+            at=_cell(t,row,column)?;
+            when i==0 {do _compare(cells,at,at,t.stride,false)?;}
+            when i==0 or _compare(cells,prior,at,t.stride,false)?!=1 {
+                count+1>=offsets.size=>fail System.exhausted;
+                offsets[count] -> i;count -> count+1;
+            }
+            prior -> at;
+        }
+        offsets[count] -> rows.size;
+        count;
+    }
+    // Find in the displayed order. Start is inclusive. Pass the next
+    // position to continue, using a wrapped search in either direction.
+    record Match(position,row,column);
+    search(rows:[u32],columns:[u32],cells:[u8],t:Table,start,back:bool,query:[u8],mode,fold:bool)? noalloc = {
+        !_valid(t) or rows.size>t.rows or columns.size>t.columns or mode>empty or !Text.validateUtf8(query)=>fail System.invalid;
+        total=rows.size*columns.size;
+        total==0=>Match(none,none,none);
+        cells.size/t.stride/t.columns<=t.rows=>fail System.exhausted;
+        first={start>=total and back=>total-1;start>=total=>0;start;};
+        each i<total {
+            index={back and i>first=>total-(i-first);back=>first-i;(first+i)%total;};
+            r=rows[index/columns.size];c=columns[index%columns.size];
+            at=_cell(t,r,c)?*t.stride;
+            n=cells[at];n>=t.stride=>fail System.invalid;
+            matches(cells[at+1..at+1+n],query,mode,fold)=>Match(index,r,c);
+        }
+        Match(none,none,none);
+    }
+    // Stage a replacement into a separate rectangular block. exchange()
+    // checks types and permissions before publishing and creates the undo.
+    replaceBlock(edit block:[u8],cells:[u8],t:Table,rows:[u32],columns:[u32],query:[u8],replacement:[u8],fold:bool,whole:bool)? noalloc = {
+        !_valid(t) or rows.size>t.rows or columns.size>t.columns or query.size==0
+            or !Text.validateUtf8(query) or !Text.validateUtf8(replacement)=>fail System.invalid;
+        block.size/t.stride<rows.size*columns.size or cells.size/t.stride/t.columns<=t.rows=>fail System.exhausted;
+        each ch in replacement {ch==0=>fail System.invalid;}
+        hits:=0;
+        each i,row in rows {
+            each j,col in columns {
+                at=_cell(t,row,col)?*t.stride;
+                size=cells[at];size>=t.stride=>fail System.invalid;
+                source=cells[at+1..at+1+size];
+                !Text.validateUtf8(source)=>fail System.invalid;
+                dst=(i*columns.size+j)*t.stride;
+                skip:=0;used:=0;
+                each p<size {
+                    when p>=skip {
+                        found=(!whole or query.size==size) and query.size<=size-p and matches(source[p..p+query.size],query,equals,fold);
+                        when found {
+                            replacement.size>=t.stride-used=>fail System.exhausted;
+                            do Memory.copy(edit block[dst+1+used..dst+t.stride],replacement)?;
+                            skip -> p+query.size;used -> used+replacement.size;hits -> hits+1;
+                        }
+                        when !found {
+                            used+1>=t.stride=>fail System.exhausted;
+                            block[dst+1+used] -> source[p];used -> used+1;
+                        }
+                    }
+                }
+                block[dst] -> used;
+            }
+        }
+        hits;
+    }
+    // Fill one column. Derive an ascending, descending or constant
+    // sequence from two seeds. Reject overflow before writing to the block.
+    fillSeries(edit block:[u8],stride,count,first,second)? noalloc = {
+        stride<2 or stride>256=>fail System.invalid;
+        count>block.size/stride=>fail System.exhausted;
+        count==0=>0;
+        back=second<first;
+        step={back=>first-second;second-first;};
+        limit={back=>first;0xffffffff-first;};
+        step!=0 and count-1>limit/step=>fail System.invalid;
+        each i<count {
+            value={back=>first-i*step;first+i*step;};
+            pos=i*stride;
+            size=Convert.formatInto(edit block[pos+1..pos+stride],value)?;
+            block[pos] -> size;
+        }
+        count;
+    }
+    _numeric(v:[u8]) noalloc = {
+        v.size==0=>false;
+        x:=0;
+        each c in v {
+            d=c-%48;
+            d>9 or x>(0xffffffff-d)/10=>false;
+            x -> x*10+d;
+        }
+        true;
+    }
+    // Swap a validated rectangle with the clipboard buffer. The buffer
+    // becomes the undo record. Keep the same model IDs for undo and redo.
+    // A nonzero return is the one-based failing cell in display order.
+    exchange(edit cells:[u8],edit block:[u8],rows:[u32],columns:[u32],kinds:[u32],t:Table)? noalloc = {
+        !_valid(t) or rows.size>t.rows or columns.size>t.columns or kinds.size!=t.columns=>fail System.invalid;
+        cells.size/t.stride/t.columns<=t.rows or block.size/t.stride<rows.size*columns.size=>fail System.exhausted;
+        each i,col in columns {col>=t.columns or location(columns[0..i],col)!=none=>fail System.invalid;}
+        each i,row in rows {
+            row>=t.rows=>fail System.invalid;
+            each j,col in columns {
+                index=i*columns.size+j;
+                at=index*t.stride;size=block[at];
+                kind=kinds[col];
+                kind==link or kind==readOnly or kind>custom or size>=t.stride=>index+1;
+                value=block[at+1..at+1+size];
+                !Text.validateUtf8(value)=>index+1;
+                each c in value {c==0=>index+1;}
+                when kind==number {
+                    valid=_numeric(value);
+                    !valid=>index+1;
+                }
+                kind==check and (size!=1 or value[0]!=48 and value[0]!=49)=>index+1;
+            }
+        }
+        each i,row in rows {
+            each j,col in columns {
+                a=((row+1)*t.columns+col)*t.stride;
+                b=(i*columns.size+j)*t.stride;
+                each k<t.stride {
+                    old=cells[a+k];
+                    cells[a+k] -> block[b+k];
+                    block[b+k] -> old;
+                }
+            }
+        }
+        0;
+    }
+}

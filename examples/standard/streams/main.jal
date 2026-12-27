@@ -1,0 +1,41 @@
+use Std.IO.Stream;
+use Std.Memory.Heap;
+
+// Run in a writable directory. Never truncate an earlier copy.
+buffer page[16];
+buffer header[4];
+save()? = {
+    bytes="Jalium 流\n";
+    meta=Heap.allocate(4)?;
+    defer Heap.dispose(meta);
+    do Heap.put32(meta,0,bytes.size)?;
+    do Heap.readInto(meta,0,edit header)?;
+
+    body=Stream.memory(0)?;
+    defer Stream.dispose(body);
+    do Stream.writeAll(body,header)?;
+    do Stream.writeAll(body,bytes)?;
+    do Stream.seek(body,0)?;
+
+    dst=Stream.create("example.stream")?;
+    defer Stream.dispose(dst);
+    do Stream.setBufferSize(dst,4096)?;
+    do Stream.copyTo(body,dst,edit page)?;
+    do Stream.flush(dst)?;
+    Stream.close(dst)?;
+}
+load()? noalloc = {
+    src=Stream.open("example.stream")?;
+    defer Stream.dispose(src);
+    do Stream.readExactly(src,edit header)?;
+    n=header[0:le32];
+    n>page.size => fail 75;
+    do Stream.readExactly(src,edit page[0..n])?;
+    write page[0..n];
+    0;
+}
+main={
+    do save()?;
+    do load()?;
+    Heap.count();
+}

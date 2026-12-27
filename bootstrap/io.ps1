@@ -79,12 +79,16 @@ function Set-JaliumProduct([string]$Path, [byte[]]$Bytes, [bool]$Replace) {
     }
 }
 
-function Get-JaliumProjectSource([string]$Directory) {
+function Get-JaliumProjectSource([string]$Directory, [switch]$UI) {
     [string[]]$pieces = @([IO.Directory]::GetFiles($Directory) | Where-Object {
         $name = [IO.Path]::GetFileName($_)
         !$name.StartsWith('.') -and $name.EndsWith('.jal', [StringComparison]::Ordinal)
     })
-    if (!$pieces.Length) { throw "No .jal files in $Directory" }
+    if (!$pieces.Length) {
+        $manifest = $Directory.TrimEnd([char[]]'\/') + '.jalproj'
+        if ($UI -and [IO.File]::Exists($manifest)) { return ,(Get-JaliumManifestSource $manifest) }
+        throw "No .jal files in $Directory"
+    }
     [Array]::Sort($pieces, [StringComparer]::Ordinal)
     return ,(Join-JaliumSourceFiles $pieces)
 }

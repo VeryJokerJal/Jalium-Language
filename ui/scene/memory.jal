@@ -1,0 +1,210 @@
+    // Private to the UI package. The application allocator ends before
+    // these words. They belong to this instance for the window's lifetime.
+    // 16 control words, 4 KiB of text, then 256 KiB of frame commands.
+    _window = 262144;
+    _input = _window+16;
+    _frame = _input+1024;
+    // Animation cache after the published frame. Does not consume an
+    // application buffer slot or change any host-visible byte offset.
+    _motions = _frame+65536;
+    _motion(index) noalloc = storageArena[_motions+index];
+    _motionSet(index,value) noalloc = {
+        storageArena[_motions+index] -> value;
+        value;
+    }
+    _event(index) noalloc = storageArena[_window+index];
+    // One cached natural line size for each of up to 512 fitted labels.
+    // Only the offsets of cache misses cross the host boundary. A host
+    // without a text measurer leaves the original slot intact.
+    _lines = _motions+16448;
+    // Default text box geometry and brushes, scoped to this window.
+    _fieldDefaults = _lines+2049;
+    _fieldWord(i) noalloc = storageArena[_fieldDefaults+i];
+    _fieldSet(i,value) noalloc = {
+        storageArena[_fieldDefaults+i]->value;
+        value;
+    }
+    _lineBegin() noalloc = {
+        storageArena[_lines]->0;
+        0;
+    }
+    _lineInfo(i,field) noalloc = storageArena[_lines+1+i*4+field];
+    _lineCount() noalloc = storageArena[_lines];
+    _lineRequest(id,role,flags,pt,offset,text:[u8]) noalloc = {
+        i=_lineCount();
+        i>=512=>0;
+        storageArena[_lines]->i+1;
+        at=_lines+1+i*4;
+        key:=role|(flags<<8)|(pt<<16);
+        each c in text {key->(key^c)*%16777619;}
+        when storageArena[at]==id and storageArena[at+1]==key and storageArena[at+3]!=0 {
+            storageArena[at+2]->0;
+            true=>storageArena[at+3];
+        }
+        storageArena[at]->id;
+        storageArena[at+1]->key;
+        storageArena[at+2]->offset;
+        storageArena[at+3]->0;
+        storageArena[_window+11]->storageArena[_window+11]|0x40000;
+        0;
+    }
+    // Word eleven is a window-scoped hint. Older hosts safely ignore it.
+    _allowCompact() noalloc = {
+        storageArena[_window+11]->storageArena[_window+11]|1;
+        0;
+    }
+    // Keep the persistent text mode above the transient window hints.
+    _textRendering(mode) noalloc = {
+        storageArena[_window+11]->(storageArena[_window+11]&0xfffcffff)|(mode<<16);
+        0;
+    }
+    // Request one wall-clock wake for holds, debouncing or a deferred action.
+    _inputClock() noalloc = {
+        storageArena[_window+11]->storageArena[_window+11]|2;
+        0;
+    }
+    // One-shot invalidation from the inspector. The next _takeEvent clears
+    // it, just like the clock hint. No pointer input is sent to the app.
+    _cursor(shape) noalloc = {
+        storageArena[_window+11]->(storageArena[_window+11]&0xfffffc3f)|((shape&15)<<6);
+        0;
+    }
+    _forwardShortcuts() noalloc = {
+        storageArena[_window+11]->storageArena[_window+11]|0x200000;
+        0;
+    }
+    _guardClose() noalloc = {
+        storageArena[_window+11]->storageArena[_window+11]|0x80000;
+        0;
+    }
+    _finishClose() noalloc = {
+        storageArena[_window+11]->storageArena[_window+11]|0x100000;
+        0;
+    }
+    _exitTab() noalloc = {
+        storageArena[_window+11]->storageArena[_window+11]|32;
+        0;
+    }
+    _redrawTarget() noalloc = {
+        storageArena[_window+11]->storageArena[_window+11]|4;
+        0;
+    }
+    // Opt-in from a debug scene. Independent of the input/event payload.
+    _useDeveloperTools() noalloc = {
+        storageArena[_window+12]->1;
+        0;
+    }
+    // Host-visible debug view state. Only input routing and sample clocks
+    // need this information. The view itself is part of the JAL frame.
+    _debugMode(mode) noalloc = {
+        storageArena[_window+12]->mode;
+        0;
+    }
+    _takeEvent() noalloc = {
+        kind=storageArena[_window];
+        storageArena[_window]->0;
+        when kind!=0 {
+            storageArena[_window+10]->kind;
+            storageArena[_window+11]->storageArena[_window+11]&0x3f030001;
+        }
+        kind;
+    }
+    // An IME commit may contain unmasked input. Release the current text
+    // even when a reader rejects it or publishes without consuming it.
+    _clearInput(n) noalloc = {
+        count={n>4096=>1024;(n+3)/4;};
+        each i<count {storageArena[_input+i]->0;}
+        storageArena[_window+10]->0;
+        0;
+    }
+    _takeText(kind,edit dst:[u8])? noalloc = {
+        n=storageArena[_window+7];
+        kind!=storageArena[_window+10] => fail 65;
+        n>4096 => {do _clearInput(n);fail 65;}
+        n>dst.size => {do _clearInput(n);fail 75;}
+        each i<n {
+            c=(storageArena[_input+i/4]>>((i%4)*8))&255;
+            c==0 => {do _clearInput(n);do fill(edit dst[0..i],0)?;fail 65;}
+            dst[i]->c;
+        }
+        do _clearInput(n);
+        n;
+    }
+    // Opt-in, window-scoped spreadsheet transfers. The document host
+    // requests each block. No path, handle or retained grant enters JAL.
+    _takeBlock(edit dst:[u8])? noalloc = {
+        n=storageArena[_window+7];
+        storageArena[_window+10]!=20 or (storageArena[_window+3]&0x80000000)==0=>fail 65;
+        n>4096 or n>dst.size=>{do _clearInput(n);fail 75;}
+        each i<n {dst[i]->(storageArena[_input+i/4]>>((i%4)*8))&255;}
+        do _clearInput(n);
+        storageArena[_window+11]->storageArena[_window+11]|8;
+        n;
+    }
+    _sendBlock(src:[u8],last:bool)? noalloc = {
+        storageArena[_window+10]!=21 or (storageArena[_window+3]&0x80000000)==0=>fail 65;
+        src.size>4096 or !last and src.size!=4096=>fail 75;
+        each i<(src.size+3)/4 { storageArena[_input+i]->0; }
+        each i,b in src {
+            pos=_input+i/4;
+            storageArena[pos]->storageArena[pos]|(b<<((i%4)*8));
+        }
+        storageArena[_window+7]->src.size;
+        storageArena[_window+10]->0;
+        status={last=>24;8;};
+        storageArena[_window+11]->storageArena[_window+11]|status;
+        src.size;
+    }
+    // Independent of both IME / clipboard input and the published frame.
+    // Only copy slices, never expose arena pointers to the host.
+    _local = _fieldDefaults+28;
+    _localWord(i) noalloc = storageArena[_local+i];
+    _localPut(at,src:[u8]) noalloc = {
+        n=src.size/4;
+        each i<n {storageArena[at+i]->src[i*4:le32];}
+        tail:=0;
+        each i in n*4..src.size {tail->tail|(src[i]<<((i&3)*8));}
+        when n*4!=src.size {storageArena[at+n]->tail;}
+        0;
+    }
+    _localPost(op,scope,version,tag,path:[u8],data:[u8],offset,total)? noalloc = {
+        (_event(11)&0x10000000)==0 or (_event(11)&0x400000)!=0=>fail 65;
+        path.size>4096 or data.size>262144=>fail 75;
+        storageArena[_local]->op;
+        storageArena[_local+1]->scope;
+        storageArena[_local+2]->version;
+        storageArena[_local+3]->tag;
+        storageArena[_local+4]->offset;
+        storageArena[_local+5]->total;
+        storageArena[_local+6]->path.size;
+        storageArena[_local+7]->data.size;
+        do _localPut(_local+16,path);
+        do _localPut(_local+1040,data);
+        storageArena[_window+11]->storageArena[_window+11]|0x400000;
+        0;
+    }
+    _localCopy(edit dst:[u8])? noalloc = {
+        n=_localWord(7);
+        _event(10)!=24 or n>262144 or n>dst.size=>fail 75;
+        at=_local+1040;
+        each i<n/4 {dst[i*4:le32]->storageArena[at+i];}
+        each i in n/4*4..n {dst[i]->(storageArena[at+i/4]>>((i&3)*8))&255;}
+        n;
+    }
+    _publish(src:[u8],n)? noalloc = {
+        storageArena[_window]!=0 or storageArena[_window+9]!=0 => fail 65;
+        when storageArena[_window+10]!=0 and storageArena[_window+7]!=0 {
+            do _clearInput(storageArena[_window+7]);
+        }
+        // Preserve unaligned UTF-8 tails without reading past the view.
+        words=n/4;
+        each i<words {storageArena[_frame+i]->src[i*4:le32];}
+        when (n&3)!=0 {
+            tail:=0;
+            each i in words*4..n {tail->tail|(src[i]<<((i&3)*8));}
+            storageArena[_frame+words]->tail;
+        }
+        storageArena[_window+8]->src[8:le32];
+        storageArena[_window+9]->n;
+        n;
+    }

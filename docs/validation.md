@@ -96,7 +96,18 @@ python3 -IB tests/readonly.py  # macOS，已有自举产物和对象示例时
 ## 统一语法
 
 - 机器码恢复 J0，J0 汇编 JAS，JAS 生成种子编译器 `bin/jalc.j0`。Jalium 写的自托管编译器随后重建五个工具。两轮重建逐字节比较，原生和 Wasm 直接编译器的输出也分别与种子交叉核对。
-- [源码检查](../tests/sources.mjs)读取 README 和文档中标为 `jalium` 的完整程序，校验 Wasm 并比较两种编译宿主。检查示例、自举语言源码和 Gallery 作品。对后者另用独立算式逐项核对参数最小值、默认值和最大值产生的数据。
+- [源码检查](../tests/sources.mjs)读取 README 和文档中标为 `jalium` 的完整程序，校验 Wasm 并比较两种编译宿主。检查示例、自举语言源码和 [Gallery 工程](../gallery.jalproj)的多目标编译结果。运行 `node tests/gallery-project.mjs` 可检查清单顺序、共享源码、独立入口和 UI 目录简写。运行 `node tests/gallery.mjs` 可验证控件交互、不同窗口尺寸和九个可导出示例的编译与渲染。运行 `node tools/pack-gallery.mjs --check` 核对内嵌示例、课程、语法数据和手册。运行 `node tests/gallery-library.mjs` 可用基础标准库逐一运行 24 节语言课的原例和练习版，比较调试与发布配置的实际输出。在四种窗口尺寸下复测章节导航、改动行定位、查词返回和导出源码，并逐项检索 268 个控件，检查示例响应、两个代码页、边界和控件编号。运行 `node tests/gallery-grammar.mjs` 可编译运行 160 个语法示例，并在七种尺寸下检查主题导航、检索、讲解、练习、源码、输入、输出和翻页。另用 `node tests/gallery-syntax.mjs` 检查 16 类词法着色、UTF-8、转义、关键字边界及等长源码的缓存更新。
+- `node tests/ui-render.mjs` 检查两个离线 Wasm 模块的公开接口、独立实例、错误帧恢复以及原生渲染器的窗口隔离、局部重绘和开关几何。Linux 与 macOS 还检查提交失败和重试。依赖见 [JAL 渲染器](ui-render.md)。
+- Windows 上该命令还会编译并运行 [DirectWrite 文字检查](../tests/ui-text-win32.cpp)。覆盖中英文混排、代码着色、位置复用、截断、四种 DPI、图集用满后的分批上传、选区和焦点环。该测试检查 CPU 端图元和上传数据。
+- [Windows Gallery 检查](../tests/ui-gallery-win32.cpp)链接 user32 和 dwmapi，运行时传入已打包的 Gallery EXE。测试在虚拟桌面外启动不抢焦点的窗口，让帧时钟正常运行，检查静止长按和移动中长按，再检查系统最大化按钮、圆角偏好、120 次连续尺寸消息、100 次强制重绘请求、窄窗口切换及控件交互。测试还在 48 次交替调整大小时穿插 24 次点击，核对计数和最终客户区尺寸。计时覆盖窗口消息与绘制请求入队。渲染线程可以合并未取走的请求。
+- [场景测试](../tests/ui.mjs)直接在六个指令模拟器中执行 `JSC2` 的入口，按事件核对每一帧和 Wasm 输出。[原生检查](../tests/ui-scene.cpp)在同一进程里加载两次场景，检查中文编辑、状态隔离、超长输入和关闭行为。
+- Windows 检查以挂起方式启动 Gallery，加入作业对象后恢复。进程退出后核对作业的累计进程数为 1、活动进程数为 0。
+- 在空闲 Windows 桌面用同一个检查程序运行 `check.exe --startup JaliumGallery.exe`，验证启动中关闭、普通显示、最大化和最小化后还原。检查程序不会主动发送首条绘制消息。首次可见时检查标题、绘制面和页签。普通显示时还会在启动阶段连续调整大小并切换代码页，检查布局恢复后绘制面覆盖客户区、代码仍可访问。
+- 设置 `JALIUM_UI_TRACE` 后，`Jalium hardware` 记录厂商与设备 ID。`direct=1` 表示通过显示路径定位了硬件并行准备 DXGI，`direct=0` 表示使用 DXGI 枚举。最后一次 `D3D12CreateDevice` 调用耗时为 `created_us - adapter_us`。设备和工厂、命令队列、绘制面就绪的时间戳分别为 `device_us`、`queue_ready_us`、`surface_us`。`Jalium startup` 记录启动渲染线程前的 `start_us`、收到首帧围栏完成通知的 `ready_us` 和显示调用返回后的 `show_us`。时间戳均为单调时钟微秒值。检查原生开窗过渡和白屏还需采样桌面合成后的画面，分别记录窗口首次可见与首次采到场景内容的时间。
+- [Windows 实拖检查](../tests/ui-gallery-drag-win32.cpp)链接 user32 和 winmm。只在空闲且解锁的测试桌面手动运行 `drag.exe --interactive JaliumGallery.exe chart.log` 或 `drag.exe --interactive-code JaliumGallery.exe code.log`。测试会把自己的窗口临时置顶，移动真实鼠标并按住左键，依次拖动右下角和左边缘。代码页测试需要足够的桌面空间向外扩展。日志文件名可省略，提供时必须是新文件。测试通过 `GUI_INMOVESIZE` 确认系统循环，记录边缘跟随误差和绘制面尺寸变化，松手时比对绘制面与客户区。绘制面会预留空间，`surface_changes` 是子窗口尺寸变更数。`uncovered` 是绘制面小于客户区的采样次数。
+- 使用同一程序运行 `drag.exe --benchmark JaliumGallery.exe resize.log` 可在隐藏窗口中依次测试图表、绘制代码和事件代码。每页按 6 毫秒目标间隔发出 240 次尺寸请求，第一项是起始尺寸。设置 `JALIUM_UI_TRACE` 时，`total_us` 从进入尺寸处理的绘制函数计到 `Present` 返回并提交围栏信号。相邻的 `present_us` 差值表示同一段拖动中两次提交返回的间隔。比较时记录 DPI、图形设备和样本数。此计时不包含显示器扫描输出，也不能直接换算成显示帧率。
+- 运行 `drag.exe --tabs JaliumGallery.exe tabs.log` 在隐藏窗口内测试 13 轮切页。用 `--tabs-visible` 显示窗口但不主动激活它。每轮从预览切到绘制代码、事件处理、绘制代码，再回到预览。`click_us` 覆盖同步按钮消息，包括焦点处理和子窗口同步。把第一轮和后续轮次分开统计。
+- 仅在空闲测试桌面运行 `drag.exe --interactive-tabs JaliumGallery.exe pointer.log`。它会移动鼠标并实际点击自己的窗口 12 次。按顺序配对测试输出中的 `tab` 和日志里 `Jalium action` 的 `action`，确认样本齐全后用 `present_us - release_us` 衡量发送松键输入到提交画面的耗时。日志中 `update_us` 包含 JAL 更新和窗口端解码。`Jalium providers` 的 `widgets_us` 从更新结束计到系统控件同步完毕，可能与渲染重叠，不能与 `total_us` 相加。
 - [基础语法测试](../tests/answers.mjs)包含 53 个语义用例和 27 个分隔、排版、作用域用例。单行、换行、Tab、注释及混合空白版本对七种目标逐字节比较。局部状态和函数参数分别运行 100 万轮 `next`，这与编译 100 万行是两项实验。
 - [编译器测试](../tests/verify.mjs)包含 177 个诊断用例和 21 个专门验证语法淘汰的反例。另把每个反例分别置于已实例化和未实例化的泛型模块，改名入口以免混淆错误原因。两种编译宿主都必须拒绝这些混写或错误程序，J0 引导路径还要检查编译失败时标准输出为空。
 - 两个字节的全部 65,536 组输入与独立求最大公约数算法比较。[帧校验](../examples/frames.jal)和[数据包计数](../examples/packets.jal)覆盖长度 0 至 255、合法帧、损坏校验、缺失校验、截断和多帧混合，共 1,280 组输入。

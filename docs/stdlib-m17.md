@@ -37,7 +37,7 @@ printf '\001\177\000\000\001\000\000' | ../my-orders
 2. Std 核心 API 里程碑仍是 M13，实际库为 176,608 字节。历史 M13 清单固定的是 176,284 字节，原发布脚本会拒绝当前库。在临时副本重测后通过 24 份独立重建，原 M13 记录未覆盖。Std.UI 里程碑是 M16，库为 207,332 字节。21 份 UI 样例完成独立重建。历史 M8 至 M16 数据仅用于回看。
 3. 保留工程级 `use Std.Math;` 等显式导入，按模块名访问成员。界面程序使用 `./jal ui`。用 `node tools/phase2-build.mjs [--ui] 工程 --target 目标 [--release] -o 新路径` 获取编译器原始诊断、构建模式、工程路径、清单对应的源文件、行号与源码节选。仅能为带行号的编译诊断回溯，系统错误、运行时退出码和无行号陷阱没有源码栈。
 4. 桌面沿用原生窗口及控件适配器。Apple 使用 Metal，Windows 使用 DirectX 12，Linux 使用 Vulkan，带控件的 Linux 示例需要 GTK 4。浏览器使用自研 Wasm 软件光栅器和 Canvas 2D。macos-system 是调用系统 osascript、JavaScriptCore 与 Foundation 的脚本路径，不能当作另一种 CPU 或完整原生 UI。
-5. 保留 `stdlib/unicode/LICENSE.txt`、`ui/resources/FontLicense.txt`、`ui/mobile/LICENSE-WABT.txt` 和 `benchmarks/benchlang/LICENSE`。移动安装包内含 WABT 运行库、声明和字体许可。网页 UI 示例需随附字体许可。SDK 不分发 Xcode、Android SDK、NDK、JDK、WABT 工具、Node、Playwright、浏览器、容器和驱动。未见项目整体再分发许可或面向商店的发布签名，本候选仅供本地验证。
+5. 保留 `stdlib/unicode/LICENSE.txt`、`ui/resources/FontLicense.txt` 和 `benchmarks/benchlang/LICENSE`。移动安装包静态链接 JAL 场景。网页 UI 示例需随附字体许可。SDK 不分发 Xcode、Android SDK、NDK、JDK、Node、Playwright、浏览器、容器和驱动。未见项目整体再分发许可或面向商店的发布签名，本候选仅供本地验证。
 
 ## 功能验证及约束
 
@@ -74,7 +74,7 @@ printf '\001\177\000\000\001\000\000' | ../my-orders
 | Linux x64 | 3287 | 2849 | 1451 | 3489 |
 | Wasm 加必要脚本 | 11842 | 11524 | 9835 | 20224 |
 
-四个 macOS ARM64 原生应用的压缩包分别为 2,926、2,685、1,817、2,707 字节，安装均超标。包小不能抵销安装超标。手写计时需独立人员无 AI 从空白文件完成，每项不超过 180 秒。本轮未验证此项。移动端通过 WABT 产生临时 C 源、目标文件和签名暂存，未达零中间文件。桌面只读沙箱、文件列表对照不足以判定整个进程树从未瞬时写盘。
+四个 macOS ARM64 原生应用的压缩包分别为 2,926、2,685、1,817、2,707 字节，安装均超标。包小不能抵销安装超标。手写计时需独立人员无 AI 从空白文件完成，每项不超过 180 秒。本轮未验证此项。当时的移动构建通过 WABT 产生临时 C 源、目标文件和签名暂存。当前版本直接链接 JAL 机器码，仍会生成临时目标文件。桌面只读沙箱、文件列表对照不足以判定整个进程树从未瞬时写盘。
 
 ## 性能测量
 
@@ -93,7 +93,7 @@ printf '\001\177\000\000\001\000\000' | ../my-orders
 
 macOS ARM64 发布版分层安装字节依次为无库 16,676、仅核心 16,676、文件程序 33,188、空窗口 432,854、完整材质 483,947。相邻增量为 0、16,512、399,666 和 51,093。窗口包括场景、启动器、宿主、字形图集、许可及着色器。其他平台的明细见 `runtime.layers`。`runtime.runtime` 分列应用每项 10 次启动及峰值 RSS，命令行测到输出结束，库存测到首次库存查询回复。Metal 读回测试另列，包含 PNG 写入，不用于推断首帧。
 
-**实际窗口** 使用同版 Metal 源码临时插入计时点，显示模式 165 Hz，900 × 560，倍率 1，预算约 6.06 ms。新进程启动前到首个有效 drawable 呈现时间，10 次 P50 / P95 为 243.13 / 491.20 ms。模拟方向键分派至呈现为 10.21 / 13.72 ms，30 次中 29 次有有效呈现时间。以同一 QuartzCore 时钟为准。动画主线程 CPU 为 0.228 / 0.316 ms，GPU 为 0.735 / 0.998 ms，315 帧。CPU 不含场景子进程。相邻呈现间隔 314 次，P50 / P95 为 6.07 / 12.14 ms。以显示模式和间隔四舍五入估算漏过 46 个刷新时隙，不是硬件掉帧计数。空闲 2.10 秒无重绘，主进程中断唤醒 28 次。Metal 分配采样峰值 43,646,976 字节，不等于物理显存峰值。连续 6 次开关副窗口，主窗口数、文件描述符、子进程均回到 1、9、1。原始包另做 10 次验证，含读回的 195 帧 GPU 为 0.801 / 1.198 ms。
+**实际窗口** 下述测量记录的是迁移到进程内调用之前的版本。使用同版 Metal 源码临时插入计时点，显示模式 165 Hz，900 × 560，倍率 1，预算约 6.06 ms。新进程启动前到首个有效 drawable 呈现时间，10 次 P50 / P95 为 243.13 / 491.20 ms。模拟方向键分派至呈现为 10.21 / 13.72 ms，30 次中 29 次有有效呈现时间。以同一 QuartzCore 时钟为准。动画主线程 CPU 为 0.228 / 0.316 ms，GPU 为 0.735 / 0.998 ms，315 帧。CPU 不含场景子进程。相邻呈现间隔 314 次，P50 / P95 为 6.07 / 12.14 ms。以显示模式和间隔四舍五入估算漏过 46 个刷新时隙，不是硬件掉帧计数。空闲 2.10 秒无重绘，主进程中断唤醒 28 次。Metal 分配采样峰值 43,646,976 字节，不等于物理显存峰值。连续 6 次开关副窗口，主窗口数、文件描述符、子进程均回到 1、9、1。原始包另做 10 次验证，含读回的 195 帧 GPU 为 0.801 / 1.198 ms。
 
 **浏览器与移动** 离线 Edge 下 900 × 560、倍率 1，Prism 场景、光栅与提交分段之和为 3.8 / 4.0 ms，倍率 2 为 15.3 / 16.0 ms，不含 OS 呈现。iOS 27.3 模拟器的 iPhone 17 Pro、iPad Pro 11 英寸 M5 均安装三个样例，XCTest 各验证明信片取消打开、拖动、播放暂停、恢复与旋转。Android API 36 ARM64 模拟器使用 Vulkan SwiftShader，触控、挂起恢复与旋转有记录。11 次时钟帧宿主工作 P50 / P95 达 544.8 / 904.5 ms，4 次输入宿主完成为 220 / 460 ms，不能当作流畅或真机性能证据。Android x64 只做打包和签名检查，iOS 设备 ZIP 缺分发描述文件及正式签名。无真机、商店验收或物理触控到显示的证明。
 
@@ -117,4 +117,4 @@ node tests/phase2-web.mjs "$PWD/../new-web" ../new-shots
 
 完整复测使用 `python3 -IB tools/verify-phase2.py ../fresh --arm-image 本机ARM镜像 --x64-image 本机x64镜像`，需本地已有 Docker 镜像、Node、Edge 和 Playwright Core。指定 `JALIUM_PLAYWRIGHT` 为 index.mjs 绝对路径、`JALIUM_BROWSER` 为 Edge 可执行文件。脚本将测试工作区与日志隔离，按 6 个桌面种子分别运行深度自举。测量不应覆盖历史清单。报告需对照新 JSON 更新后再打包。
 
-加入 `--mobile` 还要求 WABT 1.0.42 的 `WABT` 目录、Xcode 与 iOS 模拟器、Android NDK r27c、JDK 和本地 Android SDK。沿用 M16 的 `ANDROID_HOME`、`ANDROID_NDK_HOME`、`JALIUM_BUILD_TOOLS`。本轮使用 JDK 21、Build Tools 36.0.0、`JALIUM_ANDROID_PLATFORM=android-36`，清单目标仍是 35。未设置时继续使用 android-35。iOS 用 `tests/phase2-ios.py` 创建并回收独立模拟器。Android 另行在专用模拟器安装，启用 `log.tag.Jalium=DEBUG` 后操作并按 `tests/ui-mobile-profile.py` 处理日志。APK 使用临时测试证书，无法保证覆盖旧版本，重建也不保证签名字节相同。请使用独立测试设备，保留旧数据。
+加入 `--mobile` 还要求 Xcode 与 iOS 模拟器、Android NDK r27c、JDK 和本地 Android SDK。沿用 M16 的 `ANDROID_HOME`、`ANDROID_NDK_HOME`、`JALIUM_BUILD_TOOLS`。本轮使用 JDK 21、Build Tools 36.0.0、`JALIUM_ANDROID_PLATFORM=android-36`，清单目标仍是 35。未设置时继续使用 android-35。iOS 用 `tests/phase2-ios.py` 创建并回收独立模拟器。Android 另行在专用模拟器安装，启用 `log.tag.Jalium=DEBUG` 后操作并按 `tests/ui-mobile-profile.py` 处理日志。APK 使用临时测试证书，无法保证覆盖旧版本，重建也不保证签名字节相同。请使用独立测试设备，保留旧数据。

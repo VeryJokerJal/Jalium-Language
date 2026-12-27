@@ -4,6 +4,8 @@ module IO.File {
     use Encoding;
 
     record Handle(key);
+    record Info(position,positionHigh,length,lengthHigh);
+    buffer _control[16];
     _validate(path:[u8])? noalloc = {
         path.size == 0 or path.size > 1023 or !Text.validateUtf8(path) => fail System.invalid;
         each i < path.size { path[i] == 0 => fail System.invalid; }
@@ -19,8 +21,20 @@ module IO.File {
     update(path:[u8])? noalloc = _open(path,4)?;
     readInto(file:Handle,edit dst:[u8])? noalloc = {
         n = System.checked(host(17,file.key,edit dst))?;
+        n > dst.size => fail System.ioError;
         n == 0 and dst.size != 0 => fail System.ended;
         n;
+    }
+    // Both 64-bit fields are little-endian pairs. The small convenience
+    // methods fail instead of silently truncating a high word.
+    _request(file:Handle,command,low,high)? noalloc = {
+        high>=0x80000000 => fail System.invalid;
+        _control[0:le32] -> command;
+        _control[4:le32] -> 0;
+        _control[8:le32] -> low;
+        _control[12:le32] -> high;
+        do System.checked(host(31,file.key,edit _control))?;
+        0;
     }
     close(file:Handle)? noalloc = System.checked(host(18,file.key))?;
     dispose(file:Handle) noalloc = close(file) catch code => code;
@@ -30,6 +44,23 @@ module IO.File {
         n;
     }
     seek(file:Handle,offset)? noalloc = System.checked(host(27,file.key,offset))?;
+    info(file:Handle)? noalloc = {
+        do _request(file,0,0,0)?;
+        Info(_control[0:le32],_control[4:le32],_control[8:le32],_control[12:le32]);
+    }
+    position(file:Handle)? noalloc = {
+        state=info(file)?;
+        state.positionHigh!=0 => fail System.exhausted;
+        state.position;
+    }
+    length(file:Handle)? noalloc = {
+        state=info(file)?;
+        state.lengthHigh!=0 => fail System.exhausted;
+        state.length;
+    }
+    setLength64(file:Handle,low,high)? noalloc = _request(file,1,low,high)?;
+    setLength(file:Handle,size)? noalloc = setLength64(file,size,0)?;
+    seek64(file:Handle,low,high)? noalloc = _request(file,2,low,high)?;
     flush(file:Handle)? noalloc = System.checked(host(28,file.key))?;
     writeAll(file:Handle,src:[u8])? noalloc [at=0] = {
         at==src.size => at;

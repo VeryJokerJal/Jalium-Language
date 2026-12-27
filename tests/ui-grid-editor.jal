@@ -1,0 +1,134 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridEditor as F;
+use Std.UI.GridNumber as U;
+use Std.UI.GridEdit as O;
+use Std.UI.GridInput as I;
+use Std.UI.GridHistory as H;
+use Std.UI.GridLayout as V;
+use Std.UI.GridRules as R;
+use Std.UI.GridNavigation as N;
+use Std.UI.Drawing as D;
+use Std.UI.Controls as C;
+use Std.UI.Window as T;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+buffer s[2048]:u32;
+buffer draft[520];
+buffer cells[1152];
+buffer log[4096];
+buffer data[2048];
+buffer config[8320];
+buffer engine[4416]:u32;
+buffer buf[4096];
+buffer stack[128]:i128;
+buffer nodes[6145]:u32;
+buffer frame[65536];
+bounds() noalloc = L.Box(0,0,416,420);
+render()? noalloc = {
+    do C.begin(edit nodes)?;
+    do D.beginFrame(edit frame,1,0)?;
+    do C.add(edit nodes,100,0,1,16,bounds())?;
+    do C.emit(nodes,edit frame,100,14,0,"表格","")?;
+    style=W.miniStyle(0,0)?;
+    region=F.region(s,config,bounds());
+    F.gridEditor(edit nodes,edit frame,edit s,edit buf,draft,config,100,region,style,"编辑")?;
+}
+fire(kind,x,y)? noalloc = {
+    region=F.region(s,config,bounds());
+    F.gridEditorInput(nodes,edit s,edit draft,edit engine,edit buf,edit stack,config,100,T.Event(kind,416,420,x,y,1000,0,0),region,O.commit)?;
+}
+editField(c)? noalloc = {
+    !F.open(edit s,edit draft,cells,config,0,c,O.f2)?=>false;
+    render()?==102;
+}
+save()? noalloc = F.submit(edit s,edit cells,edit log,edit data,edit engine,draft,config)?;
+cancel()? noalloc = F.discard(edit s,edit cells,edit data,draft)?;
+isValue(c,v:[u8]) noalloc = {
+    a=G.at(s,0,c);
+    cells[a+1..a+1+cells[a]]==v;
+}
+isDraft(v:[u8]) noalloc = draft[33..33+draft[32]]==v;
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(3,8,32,3),1)?;
+    do DataGrid.load(edit cells,32,8,"Item\tPrice\tOption\tDate\tTime\tStamp\tOK\tRate\nA\t3.7\tblue\t2024-02-29\t23:58\t2025-01-31 01:02\t1\t2")?;
+    do H.reset(edit log)?;
+    each i<8 {
+        k={i==2=>G.choice;i==3=>G.date;i==4=>G.time;i==5=>G.dateTime;i==6=>G.check;i==7=>G.rating;i;};
+        do G.configure(edit s,i,G.Column(k,G.enabledColumn|G.triState,G.fixed,100,32,168))?;
+    }
+    do R.set(edit config,2,R.choices,"red\tblue\tgreen")?;
+    do V.arrange(edit s,416,420)?;
+    !editField(1)? or fire(T.keyDown,38,0)?!=0 or !save()? or !isValue(1,"4.7")=>1;
+    !editField(2)? or s[G.focusPart]!=1 or fire(T.focusIn,660,0)?!=0=>2;
+    fire(T.keyDown,40,0)?!=0 or fire(T.keyDown,13,0)?!=N.commit or !save()? or !isValue(2,"green")=>3;
+    !editField(3)? or fire(T.action,646,0)?!=0=>4;
+    do render()?;
+    fire(T.action,655,0)?!=N.commit or !save()? or !isValue(3,"2024-03-01")=>5;
+    !editField(4)? or fire(T.action,692,0)?!=0 or !save()? or !isValue(4,"00:58")=>6;
+    !editField(5)? or fire(T.action,646,0)?!=0 or fire(T.action,694,0)?!=0 or !save()? or !isValue(5,"2025-02-28 01:03")=>7;
+    !editField(6)?=>8;
+    do F.setValue(edit s,edit draft,edit engine,edit buf,config,I.Command(N.toggle,0,6,0,0))?;
+    !save()? or !isValue(6,"")=>9;
+    !editField(7)?=>10;
+    do F.setValue(edit s,edit draft,edit engine,edit buf,config,I.Command(I.adjust,0,7,921,0))?;
+    !save()? or !isValue(7,"5")=>11;
+    !editField(3)? or fire(T.keyDown,27,0)?!=0 or s[G.overlay]!=0 or fire(T.keyDown,27,0)?!=N.dismiss or !cancel()?=>12;
+    !editField(1)?=>13;
+    do O.set(edit s,edit draft,1,"bad")?;
+    save()? or s[G.editError]!=R.notNumber or !isValue(1,"4.7")=>14;
+    do render()?;
+    C.roleOf(nodes,108)?!=7 or fire(T.keyDown,9,1)?!=N.commitPrevious=>15;
+    do O.set(edit s,edit draft,1,"5")?;
+    !save()? or !isValue(1,"5") or s[G.errorCount]!=0=>16;
+    !editField(2)?=>17;
+    do F._write(edit s,edit draft,edit engine,config,"other")?;
+    fire(T.keyDown,13,0)?!=N.commit or save()? or s[G.editError]!=R.notChoice or !cancel()?=>18;
+    s[G.col(2)+G.cFlags]->G.enabledColumn|G.editableChoice;
+    !editField(2)?=>19;
+    do F._write(edit s,edit draft,edit engine,config,"其他")?;
+    do render()?;
+    s[G.focusPart]!=G.none or fire(T.keyDown,13,0)?!=N.commit or !save()? or !isValue(2,"其他")=>20;
+    !editField(2)? or fire(T.keyDown,40,0)?!=0 or fire(T.keyDown,13,0)?!=N.commit or !save()? or !isValue(2,"red")=>21;
+    do U.step(edit config,1,25,2)?;
+    do R.set(edit config,1,R.minimum,"-1.625")?;
+    do R.set(edit config,1,R.maximum,"6")?;
+    !editField(1)? or fire(T.keyDown,38,0)?!=0 or !isDraft("5.25")=>22;
+    fire(T.keyDown,40,4)?!=0 or !isDraft("5.225")=>23;
+    fire(T.keyDown,33,0)?!=0 or !isDraft("6")=>24;
+    do render()?;
+    C.accepts(nodes,106)? or !C.accepts(nodes,105)?=>25;
+    fire(T.keyDown,36,2)?!=0 or !isDraft("-1.625")=>26;
+    do render()?;
+    C.accepts(nodes,105)? or !C.accepts(nodes,106)?=>27;
+    fire(T.scroll,0,0-%15)?!=0 or !isDraft("-1.625")=>28;
+    fire(T.scroll,0,0-%25)?!=0 or !isDraft("-1.375")=>29;
+    fire(T.scroll,0,0-%120)?!=0 or !isDraft("-0.625")=>30;
+    fire(T.action,106,0)?!=0 or !isDraft("-0.375") or !isValue(1,"5")=>31;
+    !cancel()? or !isValue(1,"5")=>32;
+    !editField(1)?=>33;
+    do O.set(edit s,edit draft,1,"4.00000000000000009")?;
+    fire(T.action,105,0)?!=0 or !isDraft("3.75000000000000009")=>34;
+    do O.set(edit s,edit draft,1,"2.5001E-1")?;
+    fire(T.keyDown,40,0)?!=0 or !isDraft("0.00001")=>35;
+    !save()? or !isValue(1,"0.00001")=>36;
+    invalid=U.step(edit config,1,0,1) catch code=>code;
+    invalid!=System.invalid=>37;
+    !editField(1)?=>38;
+    do O.set(edit s,edit draft,1,"0")?;
+    fire(T.keyDown,35,2)?!=0 or !isDraft("6") or !save()?=>39;
+    do G.configure(edit s,6,G.Column(G.toggle,G.enabledColumn|G.triState,G.fixed,100,32,168))?;
+    !editField(6)?=>40;
+    do F.setValue(edit s,edit draft,edit engine,edit buf,config,I.Command(N.toggle,0,6,0,0))?;
+    !save()? or !isValue(6,"1")=>41;
+    !editField(6)?=>42;
+    do F.setValue(edit s,edit draft,edit engine,edit buf,config,I.Command(N.toggle,0,6,0,0))?;
+    !save()? or !isValue(6,"0")=>43;
+    !editField(0)? or fire(T.suspended,0,0)?!=N.commit or !cancel()?=>44;
+    !editField(4)? or fire(T.focusIn,692,0)?!=0 or fire(T.focusIn,1234,0)?!=N.commit or !cancel()?=>45;
+    !editField(1)? or fire(T.keyDown,40,0)?!=0 or !isDraft("5.75")=>46;
+    !cancel()? or s[G.repeatDelay]!=0 or s[G.focusPart]!=0=>47;
+    0;
+}

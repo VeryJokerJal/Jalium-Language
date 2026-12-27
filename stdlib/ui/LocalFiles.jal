@@ -1,0 +1,223 @@
+module UI.LocalFiles {
+    use UI.Window;
+    use UI.Accessibility;
+    use UI.Controls;
+    use UI.Layout;
+    use Text;
+    use Memory;
+
+    // An explicit picker creates a window-local scope. Directories take
+    // relative UTF-8 paths, a single-file scope accepts only an empty path.
+    // Scopes and file versions must never be serialized into a project.
+    folder=1;
+    file=2;
+    saveAs=3;
+    refresh=4;
+    readFile=5;
+    writeFile=6;
+    createFile=7;
+    createFolder=8;
+    rename=9;
+    remove=10;
+    copyFile=11;
+    _more=12;
+    _release=13;
+    _retain=14;
+    readBatch=15;
+    _keepVersions=16;
+    watchStart=17;
+    watchChanges=18;
+    watchStop=19;
+    structureChanged=1;
+    rescan=2;
+    watchLost=4;
+    ok=0;
+    cancelled=1;
+    denied=2;
+    conflict=3;
+    missing=4;
+    exists=5;
+    invalid=65;
+    exhausted=75;
+    writing=100;
+    blockSize=262144;
+    supported() noalloc = (Memory._event(11)&0x10000000)!=0;
+    watchSupported() noalloc = (Memory._event(11)&0x30000000)==0x30000000;
+    record ChangeSet(flags,count,first);
+    record FileChange(version,status,path,nextOffset);
+    record Result(op,status,scope,version,tag,offset,total,size);
+    record Index(nameBytes,count,skipped,first);
+    record Entry(parent,directory,bytes,path,length,nextOffset);
+    record Document(tag,status,version,start,nextOffset);
+    _part(src:[u8]) noalloc = {
+        src.size==0 or src[src.size-1]==32 or src[src.size-1]==46 or !Text.validateUtf8(src)=>false;
+        each c in src {c<32 or c==34 or c==42 or c==47 or c==58 or c==60 or c==62 or c==63 or c==92 or c==124=>false;}
+        true;
+    }
+    pathValid(src:[u8]) noalloc = {
+        src.size==0 or src.size>4096=>false;
+        at:=0;
+        each i,c in src {
+            when c==47 {
+                !_part(src[at..i])=>false;
+                at->i+1;
+            }
+        }
+        _part(src[at..src.size]);
+    }
+    // A keyboard command or a menu action may invoke the native picker
+    // directly. An idle frame, timer or file result cannot create a grant.
+    // Prefer an existing directory scope for paths beneath it. On success
+    // file/saveAs return UTF-8 name, NUL, then (file only) the document.
+    // Name is relative when the returned scope is the preferred directory.
+    pickFromVersion(op,preferred,tag,suggestedName:[u8],budget,origin)? noalloc = {
+        origin!=0 and op!=saveAs=>fail invalid;
+        event=Memory._event(10);
+        event!=Window.action and event!=Window.keyDown and event!=Window.click and event!=Window.pointerUp=>fail denied;
+        op<folder or op>saveAs or budget==0 or suggestedName.size>1024=>fail invalid;
+        suggestedName.size!=0 and (op!=saveAs or !_part(suggestedName))=>fail invalid;
+        Memory._localPost(op,preferred,origin,tag,suggestedName,"",0,budget)?;
+    }
+    // A new Save As destination inherits the original UTF-8 signature when
+    // an origin version is supplied. An existing target keeps its own.
+    pick(op,preferred,tag,suggestedName:[u8],budget)? noalloc =
+        pickFromVersion(op,preferred,tag,suggestedName,budget,0)?;
+    // Only user activation of these semantic controls opens a picker.
+    openButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,size,color,label:[u8],directory:bool)? noalloc = {
+        block={supported()=>0;Accessibility.disabled;};
+        do Controls.add(edit tree,id,parent,Accessibility.openText,flags|Accessibility.centered|128|block,b)?;
+        directory=>Controls.emit(tree,edit frame,id,size,color,label,"local-folder")?;
+        Controls.emit(tree,edit frame,id,size,color,label,"local-file")?;
+    }
+    saveButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,size,color,label:[u8],edit scratch:[u8],name:[u8])? noalloc = {
+        block={supported()=>0;Accessibility.disabled;};
+        name.size>1024 or scratch.size<name.size+11=>fail exhausted;
+        name.size!=0 and !_part(name)=>fail invalid;
+        do Memory.copy(edit scratch,"local-save:")?;
+        do Memory.copy(edit scratch[11..11+name.size],name)?;
+        do Controls.add(edit tree,id,parent,Accessibility.saveText,flags|Accessibility.centered|128|block,b)?;
+        Controls.emit(tree,edit frame,id,size,color,label,scratch[0..11+name.size])?;
+    }
+    result(e:Window.Event)? noalloc = {
+        e.kind!=Window.localResult or !supported() or Memory._event(10)!=Window.localResult or
+            e.x!=Memory._localWord(0) or e.y!=Memory._localWord(8)=>fail invalid;
+        Result(e.x,e.y,Memory._localWord(1),Memory._localWord(2),Memory._localWord(3),
+            Memory._localWord(4),Memory._localWord(5),Memory._localWord(7));
+    }
+    receive(edit dst:[u8],r:Result,expected)? noalloc = {
+        r.status!=ok or r.offset!=expected or r.offset>r.total or r.size>r.total-r.offset or
+            r.size!=Memory._localWord(7) or r.size==0 and r.offset!=r.total=>fail invalid;
+        r.total>dst.size=>fail exhausted;
+        n=Memory._localCopy(edit dst[r.offset..r.offset+r.size])?;
+        end=r.offset+n;
+        when end!=r.total {do Memory._localPost(_more,r.scope,r.version,r.tag,"","",end,r.total)?;}
+        end;
+    }
+    list(scope,tag)? noalloc = Memory._localPost(refresh,scope,0,tag,"","",0,0)?;
+    requestRead(scope,path:[u8],tag)? noalloc = {
+        scope==0 or path.size!=0 and !pathValid(path)=>fail invalid;
+        Memory._localPost(readFile,scope,0,tag,path,"",0,0)?;
+    }
+    requestReadWithin(scope,path:[u8],tag,budget)? noalloc = {
+        scope==0 or budget==0 or path.size!=0 and !pathValid(path)=>fail invalid;
+        Memory._localPost(readFile,scope,0,tag,path,"",0,budget)?;
+    }
+    // Coalesce small file reads for indexing. Every item has an independent
+    // status and version. A rejected item never contributes partial text.
+    addRead(edit requests:[u8],at,tag,path:[u8])? noalloc = {
+        !pathValid(path)=>fail invalid;
+        at>requests.size or requests.size-at<8+path.size or at+8+path.size>blockSize=>fail exhausted;
+        requests[at:le32]->tag;
+        requests[at+4:le32]->path.size;
+        do Memory.copy(edit requests[at+8..at+8+path.size],path)?;
+        at+8+path.size;
+    }
+    requestBatch(scope,requests:[u8],budget,tag)? noalloc = {
+        scope==0 or requests.size==0 or budget<20=>fail invalid;
+        Memory._localPost(readBatch,scope,0,tag,"",requests,0,budget)?;
+    }
+    document(data:[u8],at)? noalloc = {
+        at<4 or at>data.size or data.size-at<16 or data[0..4]!="JLB1"=>fail invalid;
+        p=at+16;n=data[at+12:le32];code=data[at+4:le32];version=data[at+8:le32];
+        n>data.size-p or code==ok and version==0 or code!=ok and (version!=0 or n!=0)=>fail invalid;
+        Document(data[at:le32],code,version,p,p+n);
+    }
+    // After a writing reply, pass its offset and the SAME immutable source.
+    // Nothing is committed until the entire UTF-8 payload has arrived.
+    requestWrite(scope,version,path:[u8],src:[u8],offset,tag)? noalloc = {
+        scope==0 or version==0 or offset>src.size or path.size!=0 and !pathValid(path)=>fail invalid;
+        n={src.size-offset>blockSize=>blockSize;src.size-offset;};
+        Memory._localPost(writeFile,scope,version,tag,path,src[offset..offset+n],offset,src.size)?;
+    }
+    change(op,scope,version,path:[u8],destination:[u8],tag)? noalloc = {
+        op<createFile or op>copyFile or scope==0 or !pathValid(path)=>fail invalid;
+        when op==rename or op==copyFile {
+            !pathValid(destination)=>fail invalid;
+            true=>Memory._localPost(op,scope,version,tag,path,destination,0,destination.size)?;
+        }
+        destination.size!=0=>fail invalid;
+        Memory._localPost(op,scope,version,tag,path,"",0,0)?;
+    }
+    release(scope)? noalloc = Memory._localPost(_release,scope,0,0,"","",0,0)?;
+    // Retain just this scope after replacing a workspace. Zero closes all.
+    retain(scope)? noalloc = Memory._localPost(_retain,scope,0,0,"","",0,0)?;
+
+    // Release cached baselines in a folder without changing its access.
+    // Pass the versions still in use as consecutive little-endian u32s.
+    // Like release and retain this posts no response on success.
+    keepVersions(scope,versions:[u8])? noalloc = {
+        scope==0 or versions.size%4!=0=>fail invalid;
+        Memory._localPost(_keepVersions,scope,0,0,"",versions,0,versions.size)?;
+    }
+
+    // A window watches one selected directory at a time. The initial
+    // result includes a rescan so changes during selection cannot be lost.
+    // localChanged carries only a scope: wait until the transfer mailbox
+    // is idle, then call changes once to drain the coalesced notifications.
+    _monitor(op,scope,tag)? noalloc = {
+        !watchSupported()=>fail denied;
+        scope==0=>fail invalid;
+        Memory._localPost(op,scope,0,tag,"","",0,0)?;
+    }
+    watch(scope,tag)? noalloc = _monitor(watchStart,scope,tag)?;
+    changes(scope,tag)? noalloc = _monitor(watchChanges,scope,tag)?;
+    unwatch(scope,tag)? noalloc = _monitor(watchStop,scope,tag)?;
+
+    // A changed path is supplied only for a verified rename. Status ok
+    // means that the previous baseline still matches. conflict and missing
+    // never advance the baseline: a caller must explicitly read a new one.
+    fileChange(data:[u8],at)? noalloc = {
+        at<12 or at>data.size or data.size-at<12 or data[0..4]!="JLC1"=>fail invalid;
+        version=data[at:le32];status=data[at+4:le32];n=data[at+8:le32];p=at+12;
+        version==0 or n>data.size-p or n!=0 and !pathValid(data[p..p+n])=>fail invalid;
+        status!=ok and status!=conflict and status!=missing and status!=denied=>fail invalid;
+        FileChange(version,status,p,p+n);
+    }
+    changeSet(data:[u8])? noalloc = {
+        data.size<12 or data[0..4]!="JLC1"=>fail invalid;
+        flags=data[4:le32];n=data[8:le32];
+        flags>7 or n>(data.size-12)/12=>fail invalid;
+        pos:=12;
+        each i<n {
+            item=fileChange(data,pos)?;
+            pos -> item.nextOffset;
+        }
+        pos!=data.size=>fail invalid;
+        ChangeSet(flags,n,12);
+    }
+
+    // Folder indexes contain metadata only. Parent ordinals start at one
+    // and precede their children. Zero denotes the explicitly selected root.
+    index(data:[u8])? noalloc = {
+        data.size<16 or data[0..4]!="JLD2"=>fail invalid;
+        n=data[12:le32];count=data[4:le32];
+        n>data.size-16 or !_part(data[16..16+n]) or count>(data.size-16-n)/17=>fail invalid;
+        Index(n,count,data[8:le32],16+n);
+    }
+    entry(data:[u8],at)? noalloc = {
+        at>data.size or data.size-at<16=>fail invalid;
+        n=data[at+12:le32];p=at+16;
+        n>data.size-p or !pathValid(data[p..p+n]) or data[at+4:le32]>1=>fail invalid;
+        Entry(data[at:le32],data[at+4:le32],data[at+8:le32],p,n,p+n);
+    }
+}

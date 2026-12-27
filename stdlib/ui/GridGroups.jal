@@ -1,0 +1,287 @@
+module UI.GridGroups {
+    use UI.GridEvents;
+    use UI.GridState;
+    use UI.GridRows;
+    use UI.GridSort;
+    use UI.GridPaging;
+    use UI.GridValues;
+    use UI.Animation;
+    use UI.Motion;
+    use Text;
+    use System;
+
+    // Preorder nodes describe half-open ranges in GridState.result.
+    // A row keeps its innermost node even while an ancestor is closed.
+    // No synthetic row ID can escape through selection or editing.
+    count=0;
+    depth=1;
+    epoch=2;
+    transitioning=3;
+    clock=4;
+    duration=5;
+    height=6;
+    footer=7;
+    _base=24;
+    nodeWords=12;
+    level=0;
+    column=1;
+    first=2;
+    end=3;
+    parent=4;
+    identity=5;
+    path=6;
+    phase=7;
+    target=8;
+    from=9;
+    progress=10;
+    templateId=11;
+    node(id) noalloc = _base+(id-1)*nodeWords;
+    words(s:[u32]) noalloc = _base+(s[GridState.scopeEnd]-s[GridState.scopeFirst])*s[GridState.groupDepth]*nodeWords;
+    valid(s:[u32],groups:[u32]) noalloc = GridState.ready(s) and groups.size>=_base and groups[count]<=(groups.size-_base)/nodeWords
+        and groups[epoch]==s[GridState.viewEpoch] and groups[depth]==s[GridState.groupDepth];
+    _hashNumber(value:[u8],d:GridValues.Number,h,mult) noalloc = {
+        d.sign==1=>h*%mult;
+        start=d.first;
+        last [j=d.end] = {j<=start or value[j-1]!=48 and value[j-1]!=46=>j;next j-1;};
+        code:=(h^d.power^d.sign)*%mult;
+        each j in start..last {when value[j]!=46 {code->(code^value[j])*%mult;}}
+        code;
+    }
+    _hashValue(value:[u8],rule,kind,flags,h,mult) noalloc = {
+        len=value.size;
+        rule==GridSort.initial=>(h^GridValues.fold(GridValues.scalar(value,0)))*%mult;
+        when rule>=GridSort.year and rule<=GridSort.day or kind==GridState.date {
+            d=GridValues.date(value);
+            div={rule==GridSort.year=>10000;rule==GridSort.month=>100;1;};
+            true=>(h^(d/div))*%mult;
+        }
+        kind==GridState.check or kind==GridState.toggle=>(h^GridValues.boolean(value))*%mult;
+        kind==GridState.time=>(h^GridValues.time(value))*%mult;
+        kind==GridState.dateTime=>((h^GridValues.date(value))*%mult^GridValues.time(value))*%mult;
+        when GridValues.numeric(kind) {
+            number=GridValues.decimal(value);
+            number.sign!=3=>_hashNumber(value,number,h,mult);
+        }
+        result [i=0,k=h] = {
+            i>=len=>k;
+            cp=GridValues.scalar(value,i);
+            v={(flags&GridValues.sensitive)!=0=>cp;GridValues.fold(cp);};
+            next i+Text.width(cp),(k^v)*%mult;
+        };
+        result;
+    }
+    _hash(s:[u32],cells:[u8],keys:[u32],r,c,seed,mult) noalloc = {
+        a=GridState.at(s,r,c);len=cells[a];p=GridState.col(c);flags=s[p+GridState.cSortFlags];
+        rule=s[p+GridState.cGroupLevel]>>8;
+        h=((seed^s[p+GridState.cStableId])*%mult)^rule;
+        rule==GridSort.custom or (flags&GridValues.customRank)!=0 and rule==GridSort.value=>(h^keys[r*s[GridState.columns]+c])*%mult;
+        len==0=>h;
+        _hashValue(cells[a+1..a+1+len],rule,GridState.kindOf(s,c),flags,h,mult);
+    }
+    _append(edit groups:[u32],s:[u32],cells:[u8],keys:[u32],rank,c,i,r)? noalloc = {
+        id=groups[count]+1;p=node(id);
+        p+nodeWords>groups.size=>fail System.exhausted;
+        owner={rank==1=>0;groups[6+rank];};
+        a={owner==0=>2166136261;groups[node(owner)+identity];};
+        b={owner==0=>5381;groups[node(owner)+path];};
+        sig=_hash(s,cells,keys,r,c,a,16777619);code=_hash(s,cells,keys,r,c,b,33);
+        groups[count]->id;groups[7+rank]->id;
+        groups[p+level]->rank;groups[p+column]->c;groups[p+first]->i;groups[p+end]->i+1;groups[p+parent]->owner;
+        groups[p+identity]->sig;groups[p+path]->code;
+        groups[p+phase]->1000;groups[p+target]->1000;groups[p+from]->1000;groups[p+progress]->0;
+        groups[p+templateId]->s[GridState.col(c)+GridState.cTemplateId];
+        id;
+    }
+    _index(edit s:[u32],edit groups:[u32],cells:[u8],keys:[u32])? noalloc = {
+        n=s[GridState.groupDepth];start=s[GridState.scopeFirst];stop=s[GridState.scopeEnd];a=GridState.result(s);
+        each j<n {
+            c=GridSort.groupColumn(s,j+1);c==GridState.none=>fail System.invalid;
+            p=GridState.col(c);
+            (s[p+GridState.cGroupLevel]>>8==GridSort.custom or (s[p+GridState.cSortFlags]&GridValues.customRank)!=0)
+                and keys.size<s[GridState.capacity]*s[GridState.columns]=>fail System.exhausted;
+        }
+        groups[count]->0;groups[depth]->n;groups[transitioning]->0;groups[duration]->Motion.detailTime();groups[clock]->0;
+        each i in start..stop {
+            r=s[a+i];newGroup:=i==start;
+            each j<n {
+                c=GridSort.groupColumn(s,j+1);
+                when !newGroup and GridSort.compare(s,cells,keys,s[a+i-1],r,c,true)!=1 {newGroup->true;}
+                when newGroup {do _append(edit groups,s,cells,keys,j+1,c,i,r)?;}
+                p=node(groups[8+j]);groups[p+end]->i+1;
+            }
+            pr=GridState.row(s,r);
+            when n!=0 {s[pr+GridState.rGroupId]->groups[7+n];}
+            when n==0 {s[pr+GridState.rGroupId]->0;}
+        }
+        groups[count];
+    }
+    ancestor(groups:[u32],id,rank) noalloc [current=id] = {
+        current==0 or current>groups[count]=>0;
+        p=node(current);
+        groups[p+level]==rank=>current;
+        next groups[p+parent];
+    }
+    _faces(groups:[u32],id,i,showFooters:bool) noalloc = {
+        bits [current=id,above=0,below=0,scale=1000] = {
+            current==0=>{scale==1000=>above|(below<<8);above|(below<<8)|((scale+1)<<16);}
+            p=node(current);open=groups[p+phase];
+            open==0 and groups[p+first]!=i=>GridState.none;
+            head={open==0=>1;groups[p+first]==i=>above+1;above;};
+            tail={open==0=>0;showFooters and groups[p+end]==i+1=>below+1;below;};
+            next groups[p+parent],head,tail,GridState._min(scale,open);
+        };
+        bits;
+    }
+    _present(edit s:[u32],edit groups:[u32],refresh:bool) noalloc = {
+        when refresh {do GridPaging._leave(edit s);}
+        total:=0;start=s[GridState.scopeFirst];stop=s[GridState.scopeEnd];a=GridState.result(s);v=GridState.view(s);
+        each i in start..stop {
+            r=s[a+i];p=GridState.row(s,r);
+            mask=_faces(groups,s[p+GridState.rGroupId],i,groups[footer]!=0);
+            when mask==GridState.none {s[p+GridState.rGroupLevel]->0;s[p+GridState.rViewIndex]->GridState.none;}
+            when mask!=GridState.none {
+                s[p+GridState.rGroupLevel]->mask;s[p+GridState.rViewIndex]->total;s[v+total]->r;
+                total->total+1;
+            }
+        }
+        s[GridState.visible]->total;s[GridState.layoutDirty]->1;s[GridState.reflowFrom]->0;
+        when refresh {s[GridState.viewEpoch]->GridState._bump(s[GridState.viewEpoch]);}
+        groups[epoch]->s[GridState.viewEpoch];
+        total;
+    }
+    build(edit s:[u32],edit groups:[u32],cells:[u8],keys:[u32],footers:bool)? noalloc = {
+        !GridState.dataFits(s,cells) or s[GridState.groupDepth]>16 or s[GridState.scopeFirst]>s[GridState.scopeEnd] or s[GridState.scopeEnd]>s[GridState.matched]=>fail System.invalid;
+        groups.size<words(s)=>fail System.exhausted;
+        visible={footers=>1;0;};
+        groups[footer]->visible;
+        n=_index(edit s,edit groups,cells,keys)?;
+        do _present(edit s,edit groups,true);
+        do GridState.post(edit s,GridEvents.grouped,GridState.none,GridState.none,n);
+        n;
+    }
+    // id=0 addresses all groups. Large result sets take the final
+    // state immediately to keep group changes off the per-frame hot path.
+    expand(edit s:[u32],edit groups:[u32],id,open:bool,animate:bool)? noalloc = {
+        !valid(s,groups) or id>groups[count]=>fail System.invalid;
+        goal={open=>1000;0;};
+        firstId={id==0=>1;id;};stop={id==0=>groups[count]+1;id+1;};
+        smooth=animate and groups[duration]>0 and groups[count]<=512 and s[GridState.scopeEnd]-s[GridState.scopeFirst]<=4096;
+        changed:=0;
+        each current in firstId..stop {
+            p=node(current);
+            when groups[p+target]!=goal or !smooth and groups[p+phase]!=goal {
+                groups[p+target]->goal;groups[p+from]->groups[p+phase];groups[p+progress]->0;
+                when smooth {
+                    when open and groups[p+phase]==0 {groups[p+phase]->1;}
+                    groups[transitioning]->1;
+                }
+                when !smooth {groups[p+phase]->goal;}
+                changed->changed+1;
+            }
+        }
+        when changed!=0 {
+            do _present(edit s,edit groups,true);
+            do GridState.post(edit s,GridEvents.groupChanged,GridState.none,id,goal);
+        }
+        changed;
+    }
+    // Reveal only the ancestors of a lookup result. The first physical
+    // row of a collapsed group may already have a visible header.
+    reveal(edit s:[u32],edit groups:[u32],r)? noalloc = {
+        !valid(s,groups) or !GridState.live(s,r)=>false;
+        id=s[GridState.row(s,r)+GridState.rGroupId];
+        id==0 or id>groups[count]=>false;
+        p=node(id);source=GridState.result(s);
+        firstAt=groups[p+first];limit=groups[p+end];
+        firstAt<s[GridState.scopeFirst] or limit>s[GridState.scopeEnd] or firstAt>=limit=>false;
+        found [i=firstAt]={i==limit=>false;s[source+i]==r=>true;next i+1;};
+        !found=>false;
+        changed [current=id,n=0]={
+            current==0=>n;
+            current>groups[count] or n>16=>fail System.invalid;
+            a=node(current);up=groups[a+parent];
+            up>=current=>fail System.invalid;
+            groups[a+phase]==1000 and groups[a+target]==1000=>next up,n;
+            groups[a+phase]->1000;groups[a+target]->1000;groups[a+progress]->0;
+            do GridState.post(edit s,GridEvents.groupChanged,GridState.none,current,1000);
+            next up,n+1;
+        };
+        when changed!=0 {do _present(edit s,edit groups,true);}
+        changed!=0;
+    }
+    tick(edit s:[u32],edit groups:[u32],elapsed)? noalloc = {
+        !valid(s,groups) or groups[transitioning]==0=>false;
+        duration=GridState._clamp(groups[duration],1,60000);
+        active:=0;finished:=false;
+        each i<groups[count] {
+            p=node(i+1);
+            when groups[p+phase]!=groups[p+target] {
+                ms=GridState._min(duration,groups[p+progress]+GridState._min(elapsed,duration));
+                step=Animation.ease(ms*1000/duration,Animation.inOutCubic)?;
+                nextHeight=Animation.mix(groups[p+from],groups[p+target],step)?;
+                groups[p+progress]->ms;
+                when ms>=duration {
+                    groups[p+phase]->groups[p+target];
+                    when groups[p+target]==0 {finished->true;}
+                }
+                when ms<duration {
+                    value=GridState._clamp(nextHeight,1,999);
+                    groups[p+phase]->value;active->1;
+                }
+            }
+        }
+        groups[transitioning]->active;
+        do _present(edit s,edit groups,finished);
+        active!=0;
+    }
+    save(edit dst:[u32],groups:[u32])? noalloc = {
+        groups.size<_base or groups[count]>(groups.size-_base)/nodeWords=>fail System.invalid;
+        n:=0;
+        each i<groups[count] {when groups[node(i+1)+target]==0 {n->n+1;}}
+        dst.size<1+n*3=>fail System.exhausted;
+        dst[0]->n;index:=1;
+        each i<groups[count] {
+            p=node(i+1);
+            when groups[p+target]==0 {
+                dst[index]->groups[p+identity];dst[index+1]->groups[p+path];dst[index+2]->groups[p+level];
+                index->index+3;
+            }
+        }
+        index;
+    }
+    restore(edit s:[u32],edit groups:[u32],saved:[u32])? noalloc = {
+        !valid(s,groups) or saved.size==0 or saved[0]>(saved.size-1)/3=>fail System.invalid;
+        n:=0;
+        each i<groups[count] {
+            p=node(i+1);
+            closed [j=0] = {
+                j==saved[0]=>false;
+                at=1+j*3;
+                groups[p+identity]==saved[at] and groups[p+path]==saved[at+1] and groups[p+level]==saved[at+2]=>true;
+                next j+1;
+            };
+            v={closed=>0;1000;};
+            when closed {n->n+1;}
+            groups[p+target]->v;groups[p+phase]->v;
+        }
+        groups[transitioning]->0;
+        do _present(edit s,edit groups,true);
+        n;
+    }
+    // For a stacked group header choose the ancestor at the hit offset.
+    headerAt(s:[u32],groups:[u32],r,line) noalloc = {
+        !valid(s,groups) or !GridState.live(s,r)=>0;
+        p=GridState.row(s,r);heads=s[p+GridState.rGroupLevel]&255;
+        line>=heads=>0;
+        i=GridState.position(s,r);i==GridState.none=>0;
+        result [id=s[p+GridState.rGroupId],n=0,found=0] = {
+            id==0=>found;
+            a=node(id);row=s[GridState.result(s)+groups[a+first]];
+            row!=r=>found;
+            rank={groups[a+phase]==0=>1;n+1;};
+            candidate={heads==line+rank=>id;groups[a+phase]==0=>0;found;};
+            next groups[a+parent],rank,candidate;
+        };
+        result;
+    }
+}

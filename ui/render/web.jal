@@ -1,0 +1,144 @@
+// Web has no native ABI. The linker binds each write to the local Wasm
+// kernel entry. No bytes leave the module. call[8..12] is a device box,
+// [12] the primitive index and [13] the first mesh word.
+// Frame planes: 0 straight output, 1 colour, 2/3 convolution, 4/5 cache.
+dispatch(op,v:Box,index,offset)={
+    empty(v)=>0;
+    do putBox(edit call,8,v);
+    call[12]->index;call[13]->offset;
+    write op;
+    0;
+}
+blit(v:Box,from,to)=dispatch(6,v,from,to);
+// An 8x8 block's sample centres lie within 4.95 px of its centre. In
+// normalized ellipse space the shorter radius never expands this bound.
+// Reserve another half pixel for the antialiased fringe. Only uncertain
+// blocks run the per-pixel shader, including the two rays of a sector.
+sectorBlock(x:f32,y:f32,r:f32,h:f32,first:f32,after:f32)={
+    d=(x*x+y*y)*r*r;
+    d>=(r+5.6)*(r+5.6) or (h>5.6 and d<=(h-5.6)*(h-5.6))=>0;
+    when first!=0.0 or after!=4000.0 {
+        a=sectorAngle(x,y);
+        k=absf(a-first);z=absf(a-after);
+        delta=lo(lo(k,z),f32.cast(4000.0)-hi(k,z));
+        // sin(theta) >= 2*theta/pi on the nearest quadrant. The shorter
+        // distance to a ray in the opposite direction is the radius itself.
+        s=lo(delta,1000.0)*0.001;
+        d*s*s<32.0=>1;
+        a<first or a>=after=>0;
+    }
+    d>=(r-5.6)*(r-5.6) or (h>0.0 and d<=(h+5.6)*(h+5.6))=>1;
+    7;
+}
+paintSector(v:Box,index,slot)={
+    p=sectorAt[index];
+    p==0=>dispatch(1,v,index,0);
+    x0=word(p+4);y0=word(p+8);ink=word(p+20);
+    l=sx(x0);t=sy(y0);r=sx(x0+word(p+12));b=sy(y0+word(p+16));
+    radius=lo(r-l,b-t)*0.5;
+    clipData[index]!=0 or radius<24.0 or ink>>24!=255=>dispatch(1,v,index,0);
+    old=call[5];
+    call[5]->pack(ink);
+    first=fl(slot&4095);after=fl((slot>>12)&4095);
+    inner=radius*fl(word(p+28)&127)*0.01;
+    cols=(v.r-v.l+7)/8;
+    each j<(v.b-v.t+7)/8 {
+        top=v.t+8*j;bottom=min(top+8,v.b);
+        y=(fl(top+bottom)-(t+b))/(b-t);
+        start:=v.l;op:=0;
+        each i<cols+1 {
+            left=min(v.l+8*i,v.r);right=min(left+8,v.r);
+            x=(fl(left+right)-(l+r))/(r-l);
+            action={i==cols=>0;sectorBlock(x,y,radius,inner,first,after);};
+            when action!=op {
+                when op!=0 {do dispatch(op,Box(start,top,left,bottom),index,0);}
+                start->left;op->action;
+            }
+        }
+    }
+    call[5]->old;
+    0;
+}
+paintQuads(from,to,v:Box)={
+    each i in from..to {
+        b=intersect(getBox(boxes,i*4),v);
+        when !empty(b) {
+            slot=quad[i*18+17];
+            arc=(slot&0xfe000000)==0x08000000;
+            when arc {do paintSector(b,i,slot);}
+            when !arc {do dispatch(1,b,i,0);}
+        }
+    }
+    0;
+}
+blurBand(i,v:Box,limits:Box)={
+    empty(v)=>0;
+    h=intersect(limits,expand(v,1,layer[24*i+20]));
+    do dispatch(2,h,i,0);
+    do dispatch(3,v,i,0);
+    blit(v,3,5);
+}
+cachedBlur(i,h:Box,v:Box)={
+    at=i*121;
+    changed=call[16]==0 or material[at+8]!=saved[0] or material[at+33]!=saved[1]
+        or !sameWords(material,at+56,saved,2,65);
+    saved[0]->material[at+8];saved[1]->material[at+33];
+    copy material[at+56..at+121] into saved[2];
+    common={changed=>emptyBox();intersect(v,getBox(damage,8));};
+    do putBox(edit damage,8,v);
+    empty(common)=>blurBand(i,v,h);
+    do blit(common,5,3);
+    do blurBand(i,Box(v.l,v.t,v.r,common.t),h);
+    do blurBand(i,Box(v.l,common.b,v.r,v.b),h);
+    do blurBand(i,Box(v.l,common.t,common.l,common.b),h);
+    blurBand(i,Box(common.r,common.t,v.r,common.b),h);
+}
+paintLayer(i,reuse:bool)={
+    row=i*24;
+    out=getBox(layer,row+4);
+    empty(out)=>0;
+    layer[row+18]!=0=>dispatch(5,out,i,layer[row+17]);
+    h=getBox(layer,row+8);v=getBox(layer,row+12);
+    when reuse {do cachedBlur(i,h,v);}
+    when !reuse {do dispatch(2,h,i,0);do dispatch(3,v,i,0);}
+    dispatch(4,out,i,0);
+}
+main={
+    n=call[0];pw=call[3];ph=call[4];
+    !decode(n,call[1],call[2],pw,ph,0)=>{state[3]->0;0;}
+    state[5]!=0 and call[7]!=0=>{state[3]->0;0;}
+    cache=state[5]!=0 and layer[18]!=0 and layer[16]==0 and pw*ph<=4194304;
+    when !cache or state[18]!=0 {call[15]->0;}
+    reuse=cache and state[5]>1 and layer[40]==0 and layer[43]<=4;
+    when !reuse or call[15]==0 {call[16]->0;}
+    planes={reuse=>6;cache=>5;state[5]!=0=>4;2;};
+    call[5]->pack(state[2]);call[6]->planes;
+    write 0;
+    call[6]==0=>{state[3]->0;0;}
+    dirty=getBox(damage,0);
+    empty(dirty)=>call[6];
+    source=getBox(damage,4);
+    when cache {
+        when call[15]!=0 {do blit(source,4,1);}
+        when call[15]==0 {
+            do dispatch(7,screen(),0,0);
+            do dispatch(5,getBox(layer,0),0,0);
+            do blit(screen(),1,4);
+            call[15]->1;
+        }
+    }
+    when !cache {do dispatch(7,source,0,0);}
+    first={cache=>1;0;};
+    at:=0;
+    each i in first..state[5] {
+        end=layer[i*24+16];
+        do paintQuads(at,end,source);
+        do paintLayer(i,reuse and i==1);
+        at->end;
+    }
+    when reuse {call[16]->1;}
+    do paintQuads(at,state[4],source);
+    when state[2]>>24==255 {do blit(dirty,1,0);}
+    when state[2]>>24!=255 {do dispatch(8,dirty,0,0);}
+    call[6];
+}

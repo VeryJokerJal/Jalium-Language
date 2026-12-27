@@ -1,0 +1,210 @@
+module UI.GridClipboard {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.GridSelection;
+    use UI.GridBatch;
+    use UI.GridRules;
+    use UI.GridValues;
+    use UI.Delimited;
+    use Convert;
+    use Text;
+    use System;
+
+    selected=1;
+    headers=2;
+    rowNumbers=4;
+    hidden=8;
+    safe=16;
+    totals=32;
+    bom=64;
+    record Options(scope,separator,flags);
+    record Columns(first,end);
+    _columns(s:[u32],order:[u32],flags) noalloc = {
+        order.size!=0=>order.size;
+        (flags&hidden)!=0=>s[GridState.columns];
+        s[GridState.shown];
+    }
+    _column(s:[u32],order:[u32],i) noalloc = {
+        order.size!=0=>order[i];
+        s[GridState.col(i)+GridState.cOrder];
+    }
+    _selected(s:[u32],r,c) noalloc = {
+        s[GridState.selectionCount]==0=>r==s[GridState.current] and c==s[GridState.column];
+        GridSelection.contains(s,r,c);
+    }
+    _extend(s:[u32],order:[u32],opts:Options,prior:Columns,first,end) noalloc = {
+        size=_columns(s,order,opts.flags);
+        a:={prior.end==0=>size;prior.first;};b:=prior.end;
+        each i in first..end {
+            r=GridSelection.slot(s,opts.scope,i);
+            when GridSelection.any(s,r) or r==s[GridState.current] {
+                each j<size {
+                    c=_column(s,order,j);
+                    when _selected(s,r,c) {
+                        when j<a {a->j;}
+                        when j>=b {b->j+1;}
+                    }
+                }
+            }
+        }
+        a>=b=>Columns(0,0);
+        Columns(a,b);
+    }
+    _bounds(s:[u32],order:[u32],opts:Options) noalloc = {
+        (opts.flags&selected)==0=>Columns(0,_columns(s,order,opts.flags));
+        _extend(s,order,opts,Columns(0,0),0,GridSelection.count(s,opts.scope));
+    }
+    _included(s:[u32],order:[u32],box:Columns,r,flags) noalloc = {
+        (flags&selected)==0=>true;
+        !GridSelection.any(s,r) and r!=s[GridState.current]=>false;
+        each j in box.first..box.end {_selected(s,r,_column(s,order,j))=>true;}
+        false;
+    }
+    _separator(edit out:[u8],at,ch,save:bool)? noalloc = {
+        width={ch==10=>2;1;};
+        at>out.size or width>out.size-at=>fail System.exhausted;
+        when save and ch==10 {out[at]->13;out[at+1]->10;}
+        when save and ch!=10 {out[at]->ch;}
+        at+width;
+    }
+    _number(edit out:[u8],at,num,save:bool)? noalloc = {
+        size [n=num,d=1] = {n<10=>d;next n/10,d+1;};
+        at>out.size or size>out.size-at=>fail System.exhausted;
+        when save {do Convert.formatInto(edit out[at..at+size],num)?;}
+        at+size;
+    }
+    _value(edit out:[u8],at,s:[u32],src:[u8],r,c,opts:Options,save:bool)? noalloc = {
+        a={r==GridState.none=>c*s[GridState.stride];GridState.at(s,r,c);};
+        n=src[a];
+        n>=s[GridState.stride]=>fail System.invalid;
+        value=src[a+1..a+1+n];
+        number=r!=GridState.none and GridValues.numeric(GridState.kindOf(s,c)) and GridValues.decimal(value).sign!=3;
+        Delimited.emit(edit out,at,value,opts.separator,(opts.flags&safe)!=0 and !number,save)?;
+    }
+    _line(edit out:[u8],offset,s:[u32],cells:[u8],order:[u32],opts:Options,box:Columns,r,num,save:bool)? noalloc = {
+        at:=offset;
+        when (opts.flags&rowNumbers)!=0 {
+            n={r!=GridState.none=>_number(edit out,at,num,save)?;
+                num==0=>Delimited.emit(edit out,at,"#",opts.separator,false,save)?;
+                Delimited.emit(edit out,at,"合计",opts.separator,false,save)?;};
+            offset2=_separator(edit out,n,opts.separator,save)?;
+            at->offset2;
+        }
+        each j in box.first..box.end {
+            c=_column(s,order,j);
+            when j!=box.first {nextValue=_separator(edit out,at,opts.separator,save)?;at->nextValue;}
+            origin=GridState.origin(s,r,c);
+            when r==GridState.none or ((opts.flags&selected)==0 or _selected(s,r,c)) and origin.row==r and origin.column==c {
+                end=_value(edit out,at,s,cells,r,c,opts,save)?;at->end;
+            }
+        }
+        at;
+    }
+    _encode(edit out:[u8],s:[u32],cells:[u8],order:[u32],summary:[u8],opts:Options,box:Columns,save:bool)? noalloc = {
+        box.first==box.end=>0;
+        at:=0;rows:=0;
+        when (opts.flags&bom)!=0 {
+            out.size<3=>fail System.exhausted;
+            when save {out[0]->239;out[1]->187;out[2]->191;}
+            at->3;
+        }
+        when (opts.flags&headers)!=0 {
+            n=_line(edit out,at,s,cells,order,opts,box,GridState.none,0,save)?;
+            at->n;rows->1;
+        }
+        each i<GridSelection.count(s,opts.scope) {
+            r=GridSelection.slot(s,opts.scope,i);
+            when _included(s,order,box,r,opts.flags) {
+                when rows!=0 {n=_separator(edit out,at,10,save)?;at->n;}
+                num={opts.scope==GridSelection.currentPage=>s[GridState.scopeFirst]+i+1;i+1;};
+                end=_line(edit out,at,s,cells,order,opts,box,r,num,save)?;
+                at->end;rows->rows+1;
+            }
+        }
+        when (opts.flags&totals)!=0 {
+            when rows!=0 {n=_separator(edit out,at,10,save)?;at->n;}
+            true=>_line(edit out,at,s,summary,order,opts,box,GridState.none,1,save)?;
+        }
+        at;
+    }
+    encode(edit out:[u8],s:[u32],cells:[u8],order:[u32],summary:[u8],opts:Options)? noalloc = {
+        !GridState.dataFits(s,cells) or !Delimited.valid(opts.separator) or opts.scope>GridSelection.allData or order.size>s[GridState.columns]
+            or (opts.flags&totals)!=0 and summary.size<s[GridState.columns]*s[GridState.stride]=>fail System.invalid;
+        each i,c in order {
+            c>=s[GridState.columns]=>fail System.invalid;
+            each j<i {order[j]==c=>fail System.invalid;}
+        }
+        box=_bounds(s,order,opts);
+        do _encode(edit out,s,cells,order,summary,opts,box,false)?;
+        _encode(edit out,s,cells,order,summary,opts,box,true)?;
+    }
+    copy(edit s:[u32],edit out:[u8],cells:[u8],separator,flags)? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        r=s[GridState.current];c=s[GridState.column];
+        do GridState.post(edit s,GridEvents.copying,r,c,flags);
+        encode(edit out,s,cells,s[0..0],cells[0..0],Options(GridSelection.currentPage,separator,selected|flags))?;
+    }
+    _fill(edit s:[u32],edit data:[u8],cells:[u8],value:[u8])? noalloc = {
+        each i<s[GridState.visible] {
+            r=GridState.item(s,i);
+            when GridSelection.any(s,r) or s[GridState.current]==r {
+                each j<s[GridState.shown] {
+                    c=GridState.nextColumn(s,j);anchor=GridState.origin(s,r,c);
+                    when anchor.row==r and anchor.column==c and _selected(s,r,c) {
+                        do GridBatch.add(edit s,edit data,cells,r,c,value)?;
+                    }
+                }
+            }
+        }
+        data[GridBatch.count:le32];
+    }
+    fillSelection(edit s:[u32],edit data:[u8],cells:[u8],value:[u8],policy)? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        do GridBatch.begin(edit s,edit data,policy)?;
+        _fill(edit s,edit data,cells,value)?;
+    }
+    erase(edit s:[u32],edit data:[u8],cells:[u8],policy)? noalloc =
+        fillSelection(edit s,edit data,cells,"",policy|GridBatch.clear)?;
+    _scan(src:[u8],separator)? noalloc [at=Delimited.start(src),n=0] = {
+        f=Delimited.field(src,at,separator)?;
+        f.rowEnd and f.after==src.size=>n+1;
+        next f.after,n+1;
+    }
+    // Parse delimiters, escaped quotes and embedded line breaks before
+    // starting the batch. A single value repeats over disjoint selections.
+    paste(edit s:[u32],edit data:[u8],edit scratch:[u8],cells:[u8],src:[u8],separator,policy)? noalloc = {
+        !GridState.dataFits(s,cells) or !Text.validateUtf8(src) or scratch.size<255=>fail System.invalid;
+        first=GridState.position(s,s[GridState.current]);left=GridState.columnPosition(s,s[GridState.column]);
+        first==GridState.none or left==GridState.none=>fail System.invalid;
+        n=_scan(src,separator)?;
+        do GridBatch.begin(edit s,edit data,policy|GridBatch.paste)?;
+        when n==1 and s[GridState.selectionCount]>1 {
+            f=Delimited.field(src,Delimited.start(src),separator)?;
+            when f.length>255 {do GridBatch.failure(edit s,edit data,GridState.none,GridState.none,GridRules.tooLong);true=>0;}
+            len=Delimited.readInto(edit scratch,src,f)?;
+            true=>_fill(edit s,edit data,cells,scratch[0..len])?;
+        }
+        result [at=Delimited.start(src),i=first,j=left] = {
+            f=Delimited.field(src,at,separator)?;
+            r=GridState.item(s,i);c=GridState.nextColumn(s,j);
+            when r==GridState.none or c==GridState.none {do GridBatch.failure(edit s,edit data,r,c,GridRules.missing);}
+            when r!=GridState.none and c!=GridState.none {
+                anchor=GridState.origin(s,r,c);
+                when r!=anchor.row or c!=anchor.column {
+                    when f.length!=0 {do GridBatch.failure(edit s,edit data,r,c,GridRules.incompatible);}
+                }
+                when r==anchor.row and c==anchor.column {
+                    when f.length>255 {do GridBatch.failure(edit s,edit data,r,c,GridRules.tooLong);}
+                    when f.length<=255 {
+                        len=Delimited.readInto(edit scratch,src,f)?;
+                        do GridBatch.add(edit s,edit data,cells,r,c,scratch[0..len])?;
+                    }
+                }
+            }
+            f.rowEnd and f.after==src.size=>data[GridBatch.count:le32];
+            f.rowEnd=>next f.after,i+1,left;
+            next f.after,i,j+1;
+        };
+        result;
+    }
+}

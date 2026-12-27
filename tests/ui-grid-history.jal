@@ -1,0 +1,70 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridRules as R;
+use Std.UI.GridBatch as B;
+use Std.UI.GridHistory as H;
+buffer grid[1600]:u32;
+buffer cells[704];
+buffer cfg[64];
+buffer batch[1024];
+buffer log[256];
+buffer engine[4416]:u32;
+start(flags)? noalloc = B.begin(edit grid,edit batch,flags)?;
+put(r,c,v:[u8])? noalloc = B.add(edit grid,edit batch,cells,r,c,v)?;
+check()? noalloc = B.check(edit grid,edit batch,edit engine,cells,cfg)?;
+commit()? noalloc = H.commit(edit grid,edit cells,edit log,edit batch)?;
+undo()? noalloc = H.undo(edit grid,edit cells,edit log)?;
+redo()? noalloc = H.redo(edit grid,edit cells,edit log)?;
+isValue(r,c,v:[u8]) noalloc = {p=G.at(grid,r,c);cells[p+1..p+1+cells[p]]==v;}
+main noalloc = {
+    do G.init(edit grid,DataGrid.Table(10,4,16,5),3)?;
+    do DataGrid.load(edit cells,16,4,"编号\t分值\t日期\t启用\nA\t1\t2024-03-10\t1\nB\t2\t2024-02-01\t0\nC\t7\t2026-04-01\t0")?;
+    do G.configure(edit grid,1,G.Column(G.number,G.enabledColumn,G.fixed,100,48,200))?;
+    do G.configure(edit grid,2,G.Column(G.date,G.enabledColumn,G.fixed,100,48,200))?;
+    do G.configure(edit grid,3,G.Column(G.check,G.enabledColumn,G.fixed,100,48,200))?;
+    do G.setFlags(edit grid,2,1,G.readOnly)?;
+    do start(0)?;do put(0,1,"31")?;do put(2,1,"9")?;
+    check()? or !isValue(0,1,"1") or H.canUndo(log)=>1;
+    do start(B.skipReadOnly|B.paste)?;do put(0,1,"31")?;do put(2,1,"9")?;do put(1,2,"2024-2-29")?;do put(0,3,"否")?;
+    !check()? or batch[B.skipped:le32]!=1=>2;
+    commit()?!=3 or !isValue(0,1,"31") or !isValue(1,2,"2024-02-29") or !isValue(0,3,"0") or !isValue(2,1,"7")=>3;
+    undo()?!=3 or !isValue(0,1,"1") or !isValue(1,2,"2024-02-01") or !H.canRedo(log)=>4;
+    do start(0)?;do put(1,2,"2025-02-29")?;
+    check()? or !H.canRedo(log)=>5;
+    redo()?!=3 or !isValue(1,2,"2024-02-29") or H.canRedo(log)=>6;
+    do start(B.partial)?;do put(0,1,"77")?;do put(1,3,"wrong")?;
+    !check()? or commit()?!=1 or !isValue(0,1,"77") or !isValue(1,3,"0") or R.error(grid,1,3)!=R.notBoolean=>7;
+    undo()?!=1 or !isValue(0,1,"31")=>8;
+    do start(0)?;do put(1,0,"D")?;
+    !check()? or commit()?!=1 or H.canRedo(log)=>9;
+    do G.put(edit grid,edit cells,1,0,"E")?;
+    refused=undo() catch e=>e;
+    refused!=R.conflict or !isValue(1,0,"E") or !H.canUndo(log)=>10;
+    do G.put(edit grid,edit cells,1,0,"D")?;
+    undo()?!=1 or !isValue(1,0,"B")=>11;
+    do start(0)?;do put(0,1,"2")?;do put(1,1,"4")?;
+    do check()?;
+    tooSmall=H.commit(edit grid,edit cells,edit log[0..50],edit batch) catch err=>err;
+    tooSmall!=System.exhausted or !isValue(0,1,"31")=>12;
+    do commit()?;
+    do G.setFlags(edit grid,1,1,G.readOnly)?;
+    ro=undo() catch err=>err;
+    ro!=R.readOnly or !isValue(0,1,"2") or !isValue(1,1,"4")=>13;
+    do G.setFlags(edit grid,1,1,0)?;
+    do undo()?;
+    each i<12 {
+        do start(0)?;
+        when i%2==0 {do put(0,1,"9")?;}
+        when i%2==1 {do put(0,1,"8")?;}
+        do check()?;do commit()?;
+    }
+    undo()?!=1 or undo()?!=1 or undo()?!=1 or undo()?!=0=>14;
+    redo()?!=1 or redo()?!=1 or redo()?!=1 or redo()?!=0 or !isValue(0,1,"8")=>15;
+    do start(0)?;do put(0,1,"42")?;do check()?;
+    do G.put(edit grid,edit cells,0,1,"11")?;
+    stale=commit() catch e=>e;
+    stale!=R.conflict or !isValue(0,1,"11")=>16;
+    0;
+}

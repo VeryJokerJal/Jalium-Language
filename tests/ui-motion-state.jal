@@ -1,0 +1,128 @@
+use Std.UI.Motion as M;
+use Std.UI.Animation as T;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Window as E;
+use Std.UI.Inspector as Inspector;
+buffer frame[4096];
+buffer stats[14]:u32;
+
+sample(k,x,y,phase,off:bool,state,track:bool)? noalloc = {
+    do E._observe(k,x,y,0,phase);
+    do D.beginFrame(edit frame,0,0)?;
+    M.sample(edit frame,41,L.Box(40,50,140,40),off,state,track)?;
+}
+step(ms)? noalloc = sample(E.tick,ms,0,0,false,0,false)?;
+pointer(x,y,phase)? noalloc = sample(E.redraw,x,y,phase,false,0,false)?;
+movement()? noalloc = {
+    do M.configure(true,100,22,2,850)?;
+    do M.timing(160,72,210,165,230,300,240,380,55)?;
+    do M.scales(1030,1080,1220,1400)?;
+    M.holdDelay()!=380 or M.holdInterval()!=55 or M.detailTime()!=240=>1;
+    T.spring(540)?!=1085 or T.spring(1000)?!=1000 or T.outBack(650)?<=1000 or T.outBack(0)?!=0=>2;
+    T.bezier(500,500,0,500,1000)?!=500 or T.bezier(1000,420,0,500,500)?!=1000=>3;
+    do pointer(17,60,1)?;
+    a=step(180)?;
+    a.dx!=8000 or a.hover!=0 or frame[0:le32]!=16=>4;
+    do pointer(27,60,1)?;
+    b=step(60)?;
+    b.dx>=8000 or b.dx<6000 or b.hover!=0=>5;
+    do pointer(39,60,1)?;
+    c=step(50)?;
+    c.dx>=b.dx or c.dx<6000 or c.hover!=0=>6;
+    do pointer(41,61,1)?;
+    d=step(80)?;
+    d.hover!=500 or d.dx<6000=>7;
+    do M.pause();
+    paused=step(600)?;
+    !M.paused() or paused.hover!=d.hover or paused.dx!=d.dx or frame[0:le32]!=16=>8;
+    do M.resume();
+    do pointer(0,0,4)?;
+    back=step(20)?;
+    back.hover==0 or back.hover>=d.hover=>9;
+    do pointer(80,79,1)?;
+    entry=step(24)?;
+    entry.hover<=back.hover or entry.hover>=1000=>10;
+    0;
+}
+presses()? noalloc = {
+    down=pointer(83,82,2)?;
+    down.x!=43 or down.y!=32 or down.age!=1=>11;
+    press=step(75)?;
+    press.press!=1000 or press.fade!=1000 or press.age!=76=>12;
+    area=L.Box(40,50,140,40);
+    token=M.project(edit frame,area,press)?;
+    token==0 or frame[token-32:le32]!=16=>13;
+    do M.bloom(edit frame,area,press,20,0xffcc9900)?;
+    frame[token:le32]!=17 or frame[token+4:le32]>>16!=43 or frame[token+8:le32]>>16!=32=>14;
+    do M.finish(edit frame,token)?;
+    Inspector.profile(edit stats,frame)?!=4 or stats[13]!=1=>15;
+    do pointer(270,40,1)?;
+    do step(110)?;
+    do pointer(83,82,1)?;
+    long=step(220)?;
+    long.press!=1000 or long.age<381=>16;
+    do pointer(240,120,3)?;
+    fade=step(450)?;
+    fade.fade!=500 or fade.age!=long.age or fade.wall!=long.wall+450 or fade.press!=0=>17;
+    rest=step(450)?;
+    rest.fade!=0 or rest.age!=0 or rest.dx!=8000 or rest.dy!=8000=>18;
+    0;
+}
+transitions()? noalloc = {
+    key=sample(E.action,41,0,0,false,0,false)?;
+    key.x!=70 or key.y!=20 or key.age!=1=>19;
+    click=step(40)?;
+    click.press==0 or click.fade==0=>20;
+    off=sample(E.tick,1,0,0,true,1,false)?;
+    off.press!=0 or off.hover!=0 or off.fade!=0 or off.check!=1000=>21;
+    do pointer(58,68,2)?;
+    do step(65)?;
+    do pointer(59,70,3)?;
+    quick=step(150)?;
+    quick.age!=216 or quick.wall!=215 or quick.fade==0=>22;
+    do M.configure(false,100,20,3,800)?;
+    still=sample(E.redraw,80,65,2,false,2,false)?;
+    still.fade!=0 or still.mixed!=1000 or still.dx!=8000 or frame[0:le32]!=16=>23;
+    0;
+}
+trackSteps()? noalloc = {
+    do M.configure(true,100,20,3,800)?;
+    do sample(E.cancelled,0,0,0,false,0,true)?;
+    do sample(E.redraw,64,61,1,false,0,true)?;
+    hover=sample(E.tick,200,0,0,false,0,true)?;
+    hover.track!=0=>24;
+    do sample(E.redraw,64,61,2,false,0,true)?;
+    drag=sample(E.tick,200,0,0,false,0,true)?;
+    drag.track!=1000 or drag.press!=1000=>25;
+    do sample(E.redraw,0,0,1,false,0,true)?;
+    outside=sample(E.tick,1300,0,0,false,0,true)?;
+    outside.track!=1000 or outside.press!=1000=>26;
+    do sample(E.redraw,0,0,3,false,0,true)?;
+    wait=sample(E.tick,790,0,0,false,0,true)?;
+    wait.track!=1000=>27;
+    hiding=sample(E.tick,55,0,0,false,0,true)?;
+    hiding.track==0 or hiding.track==1000=>28;
+    do sample(E.redraw,60,60,1,false,0,true)?;
+    visible=sample(E.tick,180,0,0,false,0,true)?;
+    visible.track!=1000=>29;
+    do sample(E.redraw,0,0,4,false,0,true)?;
+    gone=sample(E.tick,1200,0,0,false,0,true)?;
+    gone.track!=0=>30;
+    0;
+}
+main noalloc = {
+    a=movement()?;a!=0=>a;
+    b=presses()?;b!=0=>b;
+    c=transitions()?;c!=0=>c;
+    d=trackSteps()?;d!=0=>d;
+    theme=W.miniStyle(1,0)?;
+    dark=W.miniStyle(2,0)?;
+    W.buttonInk(theme,0xff000000)?==W.buttonInk(theme,0xffffffff)?=>31;
+    W._contrast(0xff7c7c7c,W.buttonInk(dark,0xff7c7c7c)?)<45=>32;
+    do D.beginFrame(edit frame,0,0)?;
+    do D.pushTransform(edit frame,-0.25,0.375,1.25,0.75)?;
+    frame[20:le32]!=0xffffc000 or frame[24:le32]!=24576 or frame[28:le32]!=81920 or frame[32:le32]!=49152=>33;
+    0;
+}

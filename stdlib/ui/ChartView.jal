@@ -1,0 +1,547 @@
+module UI.ChartView {
+    use System;
+    use Convert;
+    use UI.Motion;
+    use UI.Animation;
+    use UI.Window;
+    use UI.Input;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Plots;
+    use UI.Charts;
+    use UI.Choices;
+    use UI.RichText;
+
+    // Stable per-series table. Each keyed row owns displayed, start and
+    // target triples (normalised position, signed value, opacity), local
+    // time, selection, stamp and validity. One extra generation is reserved
+    // so replacing an entire dataset can animate both groups at once.
+    header=32;
+    stride=14;
+    extent=1000000;
+    bias=1000000000;
+    missing() noalloc = i64(-9223372036854775807);
+    record Timing(duration,delay,stagger,curve);
+    timing() noalloc = Timing(Motion.chartTime(),Motion.chartDelay(),0,Motion.chartCurve());
+    words(maxItems)? noalloc = {maxItems==0 or maxItems>512=>fail System.invalid;header+2*stride*maxItems;}
+    _ready(t:[u32]) noalloc = t.size>=header and t[0]>=2 and t[0]<=1024 and header+t[0]*stride<=t.size;
+    _min(a,b) noalloc = {a<b=>a;b;}
+    _max(a,b) noalloc = {a>b=>a;b;}
+    _encode(v:i64) noalloc = {
+        v<i64(-1000000000)=>0;
+        v>i64(1000000000)=>2000000000;
+        u32.cast(v+1000000000);
+    }
+    _decode(v) noalloc = i64.cast(v)-1000000000;
+    reset(edit t:[u32])? noalloc = {
+        t.size<header+2*stride=>fail System.exhausted;
+        n=_min(1024,(t.size-header)/stride);
+        each i<header+n*stride {t[i]->0;}
+        t[0]->n;t[11]->extent;
+        0;
+    }
+    // Probe from the stable key. A tombstone cannot break the chain.
+    _slot(t:[u32],key,insert:bool) noalloc = {
+        first=((key*%2654435769)>>16)%t[0];
+        empty:=0;oldest:=0;
+        each i<t[0] {
+            a=header+(first+i)%t[0]*stride;
+            t[a]==key=>a;
+            when t[a]==0 {
+                when empty==0 {empty->a;}
+                t[a+12]==0=>{insert=>empty;0;}
+            }
+            when t[a+12]!=t[1] and t[a+9]==0 and (oldest==0 or t[a+3]<t[oldest+3]) {oldest->a;}
+        }
+        !insert=>0;
+        empty!=0=>empty;
+        oldest;
+    }
+    _row(t:[u32],key)? noalloc = {
+        !_ready(t) or key==0=>fail System.invalid;
+        a=_slot(t,key,false);
+        a==0=>fail System.missing;
+        a;
+    }
+    contains(t:[u32],key) noalloc = _ready(t) and key!=0 and _slot(t,key,false)!=0;
+    // Keep the public table size unchanged. The validity word holds bit
+    // zero and two ten-bit fractional parts (current and start, in 1/1000).
+    _validPoint(t:[u32],a) noalloc = (t[a+13]&1)!=0;
+    _units(whole,fraction) noalloc = i64.cast(whole)*1000+i64.cast(fraction);
+    _value(t:[u32],a) noalloc = _units(t[a+2],(t[a+13]>>1)&1023);
+    _round(value:i64) noalloc = u32.cast((value+500)/1000);
+    displayed(t:[u32],key)? noalloc = _decode(_round(_value(t,_row(t,key)?)));
+    position(t:[u32],key)? noalloc = t[_row(t,key)?+1];
+    opacity(t:[u32],key)? noalloc = t[_row(t,key)?+3];
+    selected(t:[u32],key)? noalloc = t[_row(t,key)?+11]!=0;
+    moving(t:[u32]) noalloc = _ready(t) and t[19]!=0;
+    axisLow(t:[u32])? noalloc = {!_ready(t)=>fail System.invalid;_decode(t[3]);}
+    axisHigh(t:[u32])? noalloc = {!_ready(t)=>fail System.invalid;_decode(t[4]);}
+    // The biased signed range is 0..2e9. Interpolating in thousandths
+    // with a millionth phase keeps all intermediate products within i64.
+    _blend(start:i64,target,p) noalloc =
+        (start*i64.cast(extent-p)+_units(target,0)*i64.cast(p)+500000)/1000000;
+    _axes(edit t:[u32],low,high,opt:Timing,dt) noalloc = {
+        when t[7]==t[8] {
+            t[3]->low;t[4]->high;
+        }
+        when t[7]!=low or t[8]!=high or t[31]!=0 {
+            t[5]->t[3];t[6]->t[4];t[7]->low;t[8]->high;t[9]->0;
+            t[29]->t[27];t[30]->t[28];
+        }
+        t[9]->_min(opt.duration,t[9]+dt);
+        p=Animation._phase(t[9],opt.duration,0,opt.curve);
+        each i<2 {
+            start=_units(t[5+i],t[29+i]);
+            value=_blend(start,t[7+i],p);
+            t[3+i]->u32.cast(value/1000);
+            t[27+i]->u32.cast(value%1000);
+            when p<extent and start!=_units(t[7+i],0) {t[19]->1;}
+        }
+        0;
+    }
+    _target(edit t:[u32],a,x,y,alpha) noalloc = {
+        when t[a+7]!=x or t[a+8]!=y or t[a+9]!=alpha or t[31]!=0 {
+            each j<3 {t[a+4+j]->t[a+1+j];}
+            t[a+13]->(t[a+13]&2047)|(((t[a+13]>>1)&1023)<<16);
+            t[a+7]->x;t[a+8]->y;t[a+9]->alpha;t[a+10]->0;
+        }
+        0;
+    }
+    _advance(edit t:[u32],a,opt:Timing,dt) noalloc = {
+        t[a+10]->_min(opt.duration,t[a+10]+dt);
+        p=Animation._phase(t[a+10],opt.duration,0,opt.curve);
+        t[a+1]->Animation._blend(t[a+4],t[a+7],p);
+        t[a+3]->Animation._blend(t[a+6],t[a+9],p);
+        start=_units(t[a+5],t[a+13]>>16);
+        // A retired point fades at exactly the position it occupied.
+        when t[a+12]==t[1] {
+            y=_blend(start,t[a+8],p);
+            t[a+2]->u32.cast(y/1000);
+            t[a+13]->(t[a+13]&0xffff0001)|(u32.cast(y%1000)<<1);
+        }
+        when p<extent and (t[a+4]!=t[a+7] or start!=_units(t[a+8],0) or t[a+6]!=t[a+9]) {t[19]->1;}
+        0;
+    }
+    _input(edit t:[u32],key,index,n,value:i64,visible:bool,opt:Timing,dt)? noalloc = {
+        a=_slot(t,key,true);
+        a==0=>fail System.exhausted;
+        x=(index*2+1)*extent/(2*n);
+        fresh=t[a]!=key;
+        valid=value!=missing() and value>=i64(-1000000000) and value<=i64(1000000000);
+        y={valid=>_encode(value);bias;};
+        alpha={visible and valid=>1000;0;};
+        when fresh {
+            each j<stride {t[a+j]->0;}
+            t[a]->key;t[a+1]->x;t[a+2]->bias;
+            t[a+4]->x;t[a+5]->bias;
+        }
+        t[a+12]->t[1];
+        ok={valid=>1;0;};t[a+13]->(t[a+13]&0xfffffffe)|ok;
+        do _target(edit t,a,x,y,alpha);
+        delay={t[17]>=opt.delay+index*opt.stagger=>0;opt.delay+index*opt.stagger-t[17];};
+        // Delay is measured once against the series clock. Do not restart
+        // it when a high-frequency feed changes the target.
+        part={dt<=delay=>0;dt-delay;};
+        _advance(edit t,a,opt,part);
+    }
+    // Missing points leave a gap. Invalid ranges and duplicate IDs are
+    // rejected before mutating the last committed graph.
+    sync(edit t:[u32],ids:[u32],data:[i64],low:i64,high:i64,visible:bool,opt:Timing,ms)? noalloc = {
+        t.size<header+2*stride or ids.size>512 or ids.size*2>(t.size-header)/stride=>fail System.exhausted;
+        ids.size!=data.size or low>=high or low<i64(-1000000000) or high>i64(1000000000)
+            or opt.duration>60000 or opt.delay>60000 or opt.stagger>1000 or opt.curve>Animation.outQuint
+            or ms>3600000=>fail System.invalid;
+        each i,key in ids {
+            key==0=>fail System.invalid;
+            each j<i {ids[j]==key=>fail System.invalid;}
+        }
+        when !_ready(t) {do reset(edit t)?;}
+        generation=t[1]+%1;
+        stamp={generation==0=>1;generation;};
+        t[1]->stamp;t[2]->ids.size;t[19]->0;
+        // Commit the clocks as well as the values on reduced motion. A
+        // later preference change must never replay a completed transition.
+        dt={Motion.reduced()=>700000;Motion.paused()=>0;ms;};
+        // Changing the curve or duration rebases active geometry. A
+        // longer duration must not rewind an already completed series.
+        timingKey=opt.duration|(opt.curve<<16);
+        restart={t[21]!=timingKey=>1;0;};
+        t[31]->restart;t[21]->timingKey;
+        do _axes(edit t,_encode(low),_encode(high),opt,dt);
+        each i,key in ids {
+            do _input(edit t,key,i,ids.size,data[i],visible,opt,dt)?;
+        }
+        each i<t[0] {
+            a=header+i*stride;
+            when t[a]!=0 and t[a+12]!=stamp {
+                x=t[a+1];y=t[a+2];
+                when t[a+9]!=0 or restart!=0 {do _target(edit t,a,x,y,0);}
+                do _advance(edit t,a,opt,dt);
+                when t[a+3]==0 {
+                    when t[12]==t[a] {t[12]->0;}
+                    when t[13]==t[a] {t[13]->0;}
+                    when t[23]==t[a] {t[23]->0;}
+                    t[a]->0;t[a+11]->0;
+                }
+            }
+        }
+        t[17]->_min(700000,t[17]+dt);
+        reveal=Animation._phase(t[17],opt.duration,opt.delay,opt.curve);
+        t[20]->_max(t[20],reveal);
+        when t[20]<extent and visible and ids.size>0 {t[19]->1;}
+        t[19];
+    }
+    resetView(edit t:[u32])? noalloc = {
+        !_ready(t)=>fail System.invalid;
+        t[10]->0;t[11]->extent;t[14]->0;
+        0;
+    }
+    // Keep the data coordinate under the cursor stationary during zoom.
+    zoom(edit t:[u32],factor,anchor)? noalloc = {
+        !_ready(t) or factor<1 or factor>10000 or anchor>1000=>fail System.invalid;
+        size=u32.cast(i64.cast(t[11])*i64.cast(factor)/1000);
+        len=_min(extent,_max(31250,size));
+        pivot=t[10]+t[11]*anchor/1000;
+        left=len*anchor/1000;
+        start={left>=pivot=>0;_min(extent-len,pivot-left);};
+        t[10]->start;t[11]->len;
+        len;
+    }
+    panView(edit t:[u32],amount,back:bool)? noalloc = {
+        !_ready(t)=>fail System.invalid;
+        at=t[10];
+        start={back and amount>=at=>0;back=>at-amount;_min(extent-t[11],at+_min(extent,amount));};
+        t[10]->start;
+        start;
+    }
+    clearSelection(edit t:[u32])? noalloc = {
+        !_ready(t)=>fail System.invalid;
+        each i<t[0] {t[header+i*stride+11]->0;}
+        t[12]->0;
+        0;
+    }
+    selectItem(edit t:[u32],key,multiple:bool)? noalloc = {
+        a=_row(t,key)?;
+        !_validPoint(t,a) or t[a+9]==0 or t[a+12]!=t[1]=>0;
+        nextFlag=t[a+11]^1;
+        when !multiple {do clearSelection(edit t)?;}
+        t[a+11]->nextFlag;
+        t[12]->0;
+        when nextFlag!=0 {t[12]->key;}
+        nextFlag;
+    }
+    selection(t:[u32],edit out:[u32])? noalloc = {
+        !_ready(t)=>fail System.invalid;
+        count:=0;
+        each i<t[0] {
+            a=header+i*stride;
+            when t[a]!=0 and t[a+11]!=0 and t[a+12]==t[1] {
+                count>=out.size=>fail System.exhausted;
+                out[count]->t[a];count->count+1;
+            }
+        }
+        count;
+    }
+    // Convert the interpolated domain and camera to device-independent
+    // geometry. Coordinate clipping is kept separate from value validity.
+    _validBox(b:Layout.Box) noalloc = Layout.valid(b) and b.width>=32 and b.width<=4096 and b.height>=32 and b.height<=4096;
+    _visible(t:[u32],x) noalloc = x>=t[10] and x<=t[10]+t[11];
+    _x1000(t:[u32],b:Layout.Box,x) noalloc = {
+        p=_min(t[11],_max(t[10],x)-t[10]);
+        (b.x+7)*1000+u32.cast((i64.cast(p)*i64.cast(b.width-14)*1000+i64.cast(t[11])/2)/i64.cast(t[11]));
+    }
+    _y1000(t:[u32],b:Layout.Box,y:i64) noalloc = {
+        lo=_units(t[3],t[27]);hi=_units(t[4],t[28]);
+        y<=lo=>(b.y+b.height-7)*1000;
+        y>=hi=>(b.y+7)*1000;
+        range=hi-lo;
+        (b.y+b.height-7)*1000-u32.cast((i64.cast(b.height-14)*1000*(y-lo)+range/2)/range);
+    }
+    _x(t:[u32],b:Layout.Box,x) noalloc = (_x1000(t,b,x)+500)/1000;
+    _y(t:[u32],b:Layout.Box,y) noalloc = (_y1000(t,b,_units(y,0))+500)/1000;
+    _pointY(t:[u32],b:Layout.Box,a) noalloc = (_y1000(t,b,_value(t,a))+500)/1000;
+    point(t:[u32],b:Layout.Box,key)? noalloc = {
+        !_validBox(b)=>fail System.invalid;
+        a=_row(t,key)?;
+        Charts.Point(_x(t,b,t[a+1]),_pointY(t,b,a));
+    }
+    // A linked legend need not be adjacent to or share IDs with its series.
+    hotLegend(tree:[u32],base,count)? noalloc = {
+        count>32 or base==0 or base>65535-count=>fail System.invalid;
+        each i<count {
+            when Controls.accepts(tree,base+i)? {
+                Motion.pointer(Controls.visibleBox(tree,base+i)?) or Motion.focused()==base+i and Motion.keyboard()=>base+i;
+            }
+        }
+        0;
+    }
+    nearest(t:[u32],b:Layout.Box,x,y,radius)? noalloc = {
+        !_ready(t) or !_validBox(b) or radius>4096=>fail System.invalid;
+        !Layout.contains(b,x,y)=>0;
+        best:=0;distance:=0xffffffff;
+        each i<t[0] {
+            a=header+i*stride;
+            when t[a]!=0 and t[a+12]==t[1] and _validPoint(t,a) and t[a+3]!=0 and t[a+9]!=0 and _visible(t,t[a+1]) {
+                dx=Motion._diff(x,_x(t,b,t[a+1]));dy=Motion._diff(y,_pointY(t,b,a));
+                score={radius==0=>dx*4097+dy;dx*dx+dy*dy;};
+                when score<distance and (radius==0 or score<=radius*radius) {distance->score;best->t[a];}
+            }
+        }
+        best;
+    }
+    _focus(edit t:[u32],ids:[u32],back:bool) noalloc = {
+        ids.size==0=>0;
+        start:={back=>0;ids.size-1;};
+        each i,key in ids {when t[23]==key {start->i;}}
+        each n<ids.size {
+            index={back=>(start+ids.size-n-1)%ids.size;(start+n+1)%ids.size;};
+            key=ids[index];
+            a=_slot(t,key,false);
+            when a!=0 and _validPoint(t,a) and t[a+9]!=0 {
+                t[23]->key;
+                when !_visible(t,t[a+1]) {
+                    left=_max(t[a+1],t[11]/2)-t[11]/2;
+                    t[10]->_min(extent-t[11],left);
+                }
+                true=>key;
+            }
+        }
+        0;
+    }
+    chartInput(tree:[u32],edit t:[u32],ids:[u32],id,focused,multiple:bool,e:Window.Event)? noalloc = {
+        !_ready(t) or ids.size>512=>fail System.invalid;
+        when !Controls.accepts(tree,id)? or e.kind==Window.suspended or e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.closing {
+            t[14]->0;t[13]->0;true=>0;
+        }
+        b=Controls.bounds(tree,id)?;
+        !_validBox(b)=>fail System.invalid;
+        when e.kind==Window.keyDown and id==focused {
+            e.x==Input.escape=>{do clearSelection(edit t)?;t[23]->0;0;}
+            e.x==Input.home or e.y==0 and (e.x==48 or e.x==96)=>resetView(edit t)?;
+            (e.y&14)==0 and (e.x==187 or e.x==107)=>zoom(edit t,800,500)?;
+            e.y==0 and (e.x==189 or e.x==109)=>zoom(edit t,1250,500)?;
+            when e.x==Input.left or e.x==Input.right {
+                distance=t[11]/5;
+                (e.y&Input.shift)!=0=>panView(edit t,distance,e.x==Input.left)?;
+                true=>_focus(edit t,ids,e.x==Input.left);
+            }
+            when (e.x==Input.enter or e.x==32) and t[23]!=0 and contains(t,t[23]) {
+                key=t[23];true=>selectItem(edit t,key,multiple)?;
+            }
+        }
+        when e.kind==Window.action and e.x==id {
+            key={t[23]==0=>_focus(edit t,ids,false);t[23];};
+            key!=0 and contains(t,key)=>selectItem(edit t,key,multiple)?;
+        }
+        when e.kind==Window.scroll and (Motion.pointer(b) or focused==id) and e.y!=0 {
+            focus={Motion.pointer(b)=>(Motion.pointerX()-b.x)*1000/b.width;500;};
+            amount={e.y>=0x80000000=>800;1250;};
+            true=>zoom(edit t,amount,focus)?;
+        }
+        when e.kind==Window.pointerDown {
+            t[14]->0;
+            when Layout.contains(Controls.visibleBox(tree,id)?,e.x,e.y) {
+                t[14]->1;t[15]->e.x;t[16]->t[10];t[18]->e.y;
+            }
+        }
+        t[14]==0 or e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>0;
+        distance=Motion._diff(e.x,t[15]);
+        when distance>=5 or Motion._diff(e.y,t[18])>=5 {t[14]->2;}
+        drag=t[14]==2;
+        when e.kind==Window.pointerUp {t[14]->0;}
+        when drag {
+            shift=u32.cast(i64.cast(_min(distance,b.width))*i64.cast(t[11])/i64.cast(b.width));
+            t[10]->t[16];
+            backwards=e.x>=t[15];
+            true=>panView(edit t,shift,backwards)?;
+        }
+        e.kind!=Window.pointerUp=>0;
+        key=nearest(t,b,e.x,e.y,0)?;
+        key==0=>0;
+        t[23]->key;
+        selectItem(edit t,key,multiple)?;
+    }
+    _number(edit out:[u8],v)? noalloc = {
+        v>=bias=>Convert.formatInto(edit out,v-bias)?;
+        out.size<2=>fail System.exhausted;
+        n=Convert.formatInto(edit out[1..out.size],bias-v)?;
+        out[0]->45;n+1;
+    }
+    // Duplicate grid labels are suppressed as the domain passes through a
+    // narrow range. The baseline is derived from the current animated axis.
+    chartAxes(edit tree:[u32],edit frame:[u8],edit text:[u8],base,parent,b:Layout.Box,s:Widgets.Style,t:[u32],steps)? noalloc = {
+        !_ready(t) or steps<1 or steps>16 or t[4]<=t[3]=>fail System.invalid;
+        g=Charts.area(b)?;
+        do Controls.reserve(tree,base,parent,steps+1)?;
+        last:=0xffffffff;
+        each i<steps+1 {
+            y=Animation.mix(t[3],t[4],i*1000/steps)?;
+            when last!=y {
+                at=_y(t,g,y);
+                do Drawing.rect(edit frame,g.x,at,g.width,1,s.track)?;
+                n=_number(edit text,y)?;
+                do Widgets.label(edit tree,edit frame,base+i,parent,Accessibility.label,Accessibility.centered,
+                    Layout.Box(b.x,at-10,40,20),12,s.secondary,text[0..n])?;
+                last->y;
+            }
+        }
+        when t[3]<=bias and t[4]>=bias {do Drawing.rect(edit frame,g.x,_y(t,g,bias),g.width,1,s.border)?;}
+        g;
+    }
+    linkCamera(edit dst:[u32],src:[u32])? noalloc = {
+        !_ready(dst) or !_ready(src)=>fail System.invalid;
+        dst[10]->src[10];dst[11]->src[11];
+        dst[23]->src[23];
+        0;
+    }
+    _category(g:Layout.Box,pos,label:[u8])? noalloc = {
+        run=RichText.measure(label,12,0,_min(g.width,65535))?;
+        width=_min(g.width,_max(16,run.width+4));
+        x=Layout.constrain(_max(pos,width/2)-width/2,g.x,g.x+g.width-width)?;
+        Layout.Box(x,g.y+g.height+2,width,22);
+    }
+    chartCategories(edit tree:[u32],edit frame:[u8],base,parent,g:Layout.Box,s:Widgets.Style,t:[u32],ids:[u32],names:[u8],rows:[u32])? noalloc = {
+        !_ready(t) or !_validBox(g) or ids.size!=t[2]=>fail System.invalid;
+        n=Choices.count(rows)?;
+        n==0 or ids.size==0=>0;
+        do Controls.reserve(tree,base,parent,ids.size)?;
+        // Keep space for the rightmost visible label. A one-character
+        // weekday should not need the same width as a month or a date.
+        last:=0;right:=0;
+        each key in ids {
+            a=_slot(t,key,false);
+            when a!=0 and key<=n and _visible(t,t[a+1]) and (last==0 or t[a+1]>right) {
+                last->key;right->t[a+1];
+            }
+        }
+        last==0=>0;
+        tail=Choices.item(rows,last-1,names.size)?;
+        finalBox=_category(g,_x(t,g,right),names[tail.first..tail.end])?;
+        end:=g.x;
+        each i,key in ids {
+            a=_slot(t,key,false);
+            when a!=0 and key<=n and _visible(t,t[a+1]) {
+                label=Choices.item(rows,key-1,names.size)?;
+                text=names[label.first..label.end];
+                b={key==last=>finalBox;_category(g,_x(t,g,t[a+1]),text)?;};
+                when b.x>=end and (key==last or b.x+b.width<=finalBox.x) {
+                    color={t[13]==key or t[a+11]!=0=>s.accent;s.secondary;};
+                    do Widgets.label(edit tree,edit frame,base+i,parent,Accessibility.label,Accessibility.centered,b,12,color,text)?;
+                    end->b.x+b.width;
+                }
+            }
+        }
+        0;
+    }
+    _area(edit frame:[u8],x,y,p,q,base,ink)? noalloc = {
+        x>=p or y==base and q==base=>0;
+        // A straight signed area is one primitive. Both halves share the
+        // line's subpixel zero crossing, even when a segment is only 1 DIP.
+        Drawing.command(edit frame,14,x,y,p-x,q,ink,0x80000000,base)?;
+    }
+    _line(edit frame:[u8],t:[u32],g:Layout.Box,ids:[u32],ink,kind)? noalloc = {
+        prior:=0;
+        base=_y(t,g,bias);
+        each key in ids {
+            a=_slot(t,key,false);
+            when a==0 or !_validPoint(t,a) or t[a+3]==0 or !_visible(t,t[a+1]) {prior->0;}
+            when a!=0 and _validPoint(t,a) and t[a+3]!=0 and _visible(t,t[a+1]) {
+                when prior!=0 {
+                    x=_x1000(t,g,t[prior+1]);y=_y1000(t,g,_value(t,prior));
+                    p=_x1000(t,g,t[a+1]);q=_y1000(t,g,_value(t,a));
+                    alpha=_min(t[prior+3],t[a+3]);
+                    color=Animation.color(ink&0xffffff,ink,alpha)?;
+                    when kind==Plots.area {
+                        fill=(color&0xffffff)|(((color>>24)/4)<<24);
+                        l=(x+500)/1000;r=(p+500)/1000;
+                        u=(y+500)/1000;v=(q+500)/1000;
+                        when l<r {do _area(edit frame,l,u,r,v,base,fill)?;}
+                        when r<l {do _area(edit frame,r,v,l,u,base,fill)?;}
+                    }
+                    do Drawing.stroke64(edit frame,(x*64+500)/1000,(y*64+500)/1000,
+                        (p*64+500)/1000,(q*64+500)/1000,3,color)?;
+                }
+                prior->a;
+            }
+        }
+        0;
+    }
+    _glyph(edit frame:[u8],t:[u32],a,g:Layout.Box,s:Widgets.Style,kind,ink,emphasis)? noalloc = {
+        x=_x1000(t,g,t[a+1]);y=_y1000(t,g,_value(t,a));
+        selected=t[a+11]!=0 or t[13]==t[a] or t[23]==t[a] and Motion.keyboard();
+        full={selected=>emphasis;ink;};
+        color=Animation.color(full&0xffffff,full,t[a+3])?;
+        when kind==Plots.bars {
+            space=u32.cast(i64.cast(g.width-14)*1000000/i64.cast(t[11])/i64.cast(_max(t[2],1)));
+            w=_max(2,_min(42,space*2/3));
+            left=_max(x/1000,w/2)-w/2;
+            base=_y1000(t,g,_units(bias,0));h=Motion._diff(y,base);
+            when x%1000!=0 {do Drawing.pushOffset(edit frame,f32.cast(x%1000)/1000.0,0.0)?;}
+            do Plots._bar(edit frame,_min(y,base),_max(1000,h),left,w,true,5,color)?;
+            when x%1000!=0 {do Drawing.restore(edit frame)?;}
+            true=>0;
+        }
+        r={selected=>6;4;};
+        radius=_max(1000,r*t[a+3]);
+        when selected {
+            do Plots._dot(edit frame,_max(x,10000),_max(y,10000),10000,(color&0xffffff)|(((color>>24)/5)<<24))?;
+        }
+        do Plots._dot(edit frame,x,y,radius,color)?;
+        when kind!=Plots.scatter and radius>2000 {
+            mid=Animation.color(s.control&0xffffff,s.control,t[a+3])?;
+            do Plots._dot(edit frame,x,y,radius-2000,mid)?;
+        }
+        0;
+    }
+    // Call after chartAxes and before the transparent chartCursor. Retired
+    // marks remain addressable until opacity reaches zero.
+    chartSeries(edit frame:[u8],edit t:[u32],ids:[u32],g:Layout.Box,s:Widgets.Style,kind,ink,emphasis,dim:bool)? noalloc = {
+        !_ready(t) or !_validBox(g) or ids.size!=t[2] or kind<1 or kind>5=>fail System.invalid;
+        when moving(t) {do Motion._wake(edit frame)?;}
+        hot={Motion.keyboard() or t[14]==2 or dim=>0;nearest(t,g,Motion.pointerX(),Motion.pointerY(),0)?;};
+        active={Motion.pointer(g)=>hot;0;};
+        t[13]->active;
+        tint={dim=>Animation.color(ink&0xffffff,ink,355)?;ink;};
+        reveal=kind==Plots.line or kind==Plots.area or kind==Plots.sparkline;
+        w={reveal and t[20]<extent=>_max(1,(g.width*t[20]+extent/2)/extent);g.width;};
+        do Drawing.clip(edit frame,g.x,g.y,w,g.height)?;
+        when reveal {do _line(edit frame,t,g,ids,tint,kind)?;}
+        when kind!=Plots.sparkline {
+            each i<t[0] {
+                a=header+i*stride;
+                when t[a]!=0 and t[a+3]!=0 and _visible(t,t[a+1]) {
+                    do _glyph(edit frame,t,a,g,s,kind,tint,emphasis)?;
+                }
+            }
+        }
+        Drawing.restore(edit frame)?;
+    }
+    chartTip(edit tree:[u32],edit frame:[u8],edit text:[u8],edit t:[u32],id,parent,g:Layout.Box,s:Widgets.Style)? noalloc = {
+        !_ready(t) or !_validBox(g) or g.width<48 or text.size<14=>fail System.invalid;
+        key={t[13]!=0=>t[13];Motion.keyboard()=>t[23];t[12];};
+        a={key==0=>0;_slot(t,key,false);};
+        shown=a!=0 and t[a+3]!=0 and t[a+9]!=0 and _visible(t,t[a+1]);
+        when shown {
+            t[24]->_x(t,g,t[a+1]);t[25]->_pointY(t,g,a);t[26]->_round(_value(t,a));
+        }
+        target={shown=>1000;0;};
+        alpha=Motion.tween(edit frame,0x17000000|id,0,target,140,0,Animation.smooth)?;
+        alpha==0=>0;
+        n=_number(edit text,t[26])?;
+        width=_min(g.width,_max(48,20+n*9));
+        x=Layout.constrain(_max(t[24],width/2)-width/2,g.x,g.x+g.width-width)?;
+        y={t[25]>=g.y+44=>t[25]-44;_min(t[25]+10,g.y+g.height-30);};
+        xx=Motion.tween(edit frame,0x18000000|id,x,x,130,0,Animation.outCubic)?;
+        yy=Motion.tween(edit frame,0x19000000|id,y,y,130,0,Animation.outCubic)?;
+        box=Layout.Box(Layout.constrain(xx,g.x,g.x+g.width-width)?,Layout.constrain(yy,g.y,g.y+g.height-30)?,width,30);
+        ink=Animation.color(s.text&0xffffff,s.text,alpha)?;
+        do Drawing.rounded(edit frame,box.x,box.y,width,30,7,ink)?;
+        // Defer the text until its plate has adequate contrast.
+        alpha<480=>0;
+        Widgets.label(edit tree,edit frame,id,parent,Accessibility.status,Accessibility.centered|Accessibility.bold,box,14,s.base,text[0..n])?;
+    }
+}

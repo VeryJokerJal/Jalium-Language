@@ -1,0 +1,229 @@
+module UI.Terminal {
+    use System;
+    use Text;
+    use Memory;
+    use UI.Widgets;
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Syntax;
+    use UI.RichText;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Window;
+
+    // Caller-owned UTF-8 scrollback. Each physical row has stride text
+    // bytes followed by stride palette indices. The circular index stores
+    // capacity, stride, oldest, count, cursor byte, ink, escape parser and
+    // one committed byte count per row. No process or input device is opened.
+    header=16;
+    record Row(at,size);
+    _current(log:[u32]) noalloc = (log[2]+log[3]-1)%log[0];
+    _valid(log:[u32],store:[u8]) noalloc = {
+        log.size<=header or log[0]==0 or log[0]>65535 or log[0]>log.size-header or log[1]<4 or log[1]>3996=>false;
+        store.size<log[0]*log[1]*2 or log[2]>=log[0] or log[3]==0 or log[3]>log[0]=>false;
+        n=log[header+_current(log)];
+        n<=log[1] and log[4]<=n and log[5]<=15 and log[6]<=5 and log[7]<=9999 and log[8]<=1;
+    }
+    init(edit log:[u32],edit store:[u8],stride)? noalloc = {
+        stride<4 or stride>3996 or log.size<=header=>fail System.invalid;
+        capacity=Layout.constrain(store.size/(2*stride),0,log.size-header)?;
+        capacity==0 or capacity>65535=>fail System.exhausted;
+        each i<header+capacity {log[i] -> 0;}
+        log[0] -> capacity;log[1] -> stride;log[3] -> 1;log[5] -> 7;
+        do Memory.fill(edit store[0..capacity*stride*2],0)?;
+        capacity;
+    }
+    row(log:[u32],store:[u8],index)? noalloc = {
+        !_valid(log,store) or index>=log[3]=>fail System.invalid;
+        slot=(log[2]+index)%log[0];
+        size=log[header+slot];
+        size>log[1]=>fail System.invalid;
+        Row(slot*2*log[1],size);
+    }
+    // Copy complete logical rows in display order, omitting ANSI controls.
+    copyText(edit dst:[u8],log:[u32],store:[u8],first,count)? noalloc = {
+        !_valid(log,store) or first>log[3] or count>log[3]-first=>fail System.invalid;
+        out:=0;
+        each i<count {
+            r=row(log,store,first+i)?;
+            gap={i==0=>0;1;};
+            gap+r.size>dst.size-out=>fail System.exhausted;
+            when gap!=0 {dst[out] -> 10;out -> out+1;}
+            do Memory.copy(edit dst[out..out+r.size],store[r.at..r.at+r.size])?;
+            out -> out+r.size;
+        }
+        out;
+    }
+    _new(edit log:[u32]) noalloc = {
+        when log[3]==log[0] {log[2] -> (log[2]+1)%log[0];}
+        when log[3]<log[0] {log[3] -> log[3]+1;}
+        i=_current(log);
+        log[header+i] -> 0;
+        log[4] -> 0;
+        0;
+    }
+    _put(edit log:[u32],edit store:[u8],part:[u8])? noalloc = {
+        stride=log[1];
+        part.size>stride=>fail System.exhausted;
+        r=row(log,store,log[3]-1)?;
+        p=log[4];
+        end=Text.nextBoundary(store[r.at..r.at+r.size],p)?;
+        when r.size-(end-p)+part.size>stride {do _new(edit log);}
+        idx=_current(log);
+        base=idx*2*stride;
+        n=log[header+idx];pos=log[4];
+        tail={pos==n=>0;n-end;};
+        nextPos=pos+part.size;
+        when tail!=0 and nextPos!=end {
+            do Memory.move(edit store,base+nextPos,base+end,tail)?;
+            do Memory.move(edit store,base+stride+nextPos,base+stride+end,tail)?;
+        }
+        do Memory.copy(edit store[base+pos..base+nextPos],part)?;
+        color={log[8]==1=>log[5]|8;log[5];};
+        do Memory.fill(edit store[base+stride+pos..base+stride+nextPos],65+color)?;
+        log[header+idx] -> nextPos+tail;
+        log[4] -> nextPos;
+        nextPos;
+    }
+    _move(edit log:[u32],store:[u8],op,amount)? noalloc = {
+        r=row(log,store,log[3]-1)?;
+        text=store[r.at..r.at+r.size];
+        total=Text.length(text)?;
+        column=Text.length(text[0..log[4]])?;
+        n={amount==0=>1;amount;};
+        target={op=='G'=>n-1;op=='C'=>column+n;n>=column=>0;column-n;};
+        pos=Text.offset(text,Layout.constrain(target,0,total)?)?;
+        log[4] -> pos;
+        pos;
+    }
+    _style(edit log:[u32],code) noalloc = {
+        when code==0 or code==39 {log[5] -> 7;}
+        when code==0 or code==22 {log[8] -> 0;}
+        when code==1 {log[8] -> 1;}
+        when code>=30 and code<=37 {log[5] -> code-30;}
+        when code>=90 and code<=97 {log[5] -> code-90+8;}
+        0;
+    }
+    // CSI and string controls persist across writes. Only complete SGR
+    // sequences change colour. Escape strings (including OSC links) stay inert.
+    _escape(edit log:[u32],store:[u8],c)? noalloc = {
+        mode=log[6];
+        mode==3 or mode==4=>{
+            log[6] -> 3;
+            when c==27 {log[6] -> 4;}
+            when c==7 or mode==4 and c==92 {log[6] -> 0;}
+            0;
+        }
+        c==27=>{log[6] -> 1;0;}
+        mode==1=>{
+            log[6] -> 0;
+            when c=='[' {log[6] -> 2;log[7] -> 0;log[15] -> 0;}
+            when c==']' or c=='P' or c=='^' or c=='_' {log[6] -> 3;}
+            0;
+        }
+        finish=c>=64 and c<=126;
+        mode==5=>{when finish {log[6] -> 0;}0;}
+        n=log[7];count=log[15];
+        count>6=>fail System.invalid;
+        c>=48 and c<=57=>{
+            when n>=1000 {log[6] -> 5;}
+            when n<1000 {log[7] -> n*10+c-48;}
+            0;
+        }
+        c==59 and count<6=>{
+            log[9+count] -> n;log[15] -> count+1;log[7] -> 0;0;
+        }
+        !finish=>{log[6] -> 5;0;}
+        log[6] -> 0;
+        when c=='m' {
+            each i<count {
+                code=log[9+i];
+                code==38 or code==48=>0;
+                do _style(edit log,code);
+            }
+            do _style(edit log,n);
+        }
+        count!=0=>0;
+        when c=='K' and (n==0 or n==2) {
+            index=_current(log);
+            when n==2 {log[4] -> 0;}
+            log[header+index] -> log[4];
+        }
+        when c=='J' and (n==2 or n==3) {
+            log[2] -> 0;log[3] -> 1;log[4] -> 0;log[header] -> 0;
+        }
+        when c=='C' or c=='D' or c=='G' {do _move(edit log,store,c,n)?;}
+        0;
+    }
+    // Input chunks must contain valid UTF-8, but an escape can be
+    // incomplete. Split long lines only between full graphemes.
+    feed(edit log:[u32],edit store:[u8],src:[u8])? noalloc = {
+        !_valid(log,store) or !Text.validateUtf8(src)=>fail System.invalid;
+        loop [i=0] = {
+            i==src.size=>log[3];
+            c=src[i];
+            c==27 or log[6]!=0=>{
+                do _escape(edit log,store,c)?;
+                next i+1;
+            }
+            c==10=>{do _new(edit log);next i+1;}
+            c==13=>{log[4] -> 0;next i+1;}
+            c==8=>{do _move(edit log,store,'D',1)?;next i+1;}
+            c==9=>{
+                r=row(log,store,log[3]-1)?;
+                col=Text.length(store[r.at..r.at+log[4]])?;
+                each j<8-col%8 {do _put(edit log,edit store," ")?;}
+                next i+1;
+            }
+            c<32 or c==127=>next i+1;
+            end=Text.nextBoundary(src,i)?;
+            do _put(edit log,edit store,src[i..end])?;
+            next end;
+        };
+        loop;
+    }
+    // Offset zero follows the newest text. The caller can keep a different
+    // offset while inspecting history and return with End.
+    scroll(log:[u32],store:[u8],visible,offset,e:Window.Event)? noalloc = {
+        !_valid(log,store) or visible==0=>fail System.invalid;
+        maxOffset={log[3]>visible=>log[3]-visible;0;};
+        now=Layout.constrain(offset,0,maxOffset)?;
+        key=e.kind==Window.keyDown;
+        key and e.x==35=>0;
+        key and e.x==36=>maxOffset;
+        wheel=e.kind==Window.scroll and e.y!=0;
+        !wheel and (!key or e.x!=33 and e.x!=34 and e.x!=38 and e.x!=40)=>now;
+        up={wheel=>e.y>=0x80000000;e.x==33 or e.x==38;};
+        amount={wheel=>3;e.x==33 or e.x==34=>visible;1;};
+        up and amount>=maxOffset-now=>maxOffset;
+        up=>now+amount;
+        amount>=now=>0;
+        now-amount;
+    }
+    palette="JAL1718190FF878779D9ACF4CE878DBCFFDDA4FF78DFE6DCE9F298AABFFFA6A6A6F2BDFFE593B9D6FFF3C0FF95F6EFFFFFFF";
+    draw(edit tree:[u32],edit frame:[u8],edit styles:[u8],base,parent,b:Layout.Box,log:[u32],store:[u8],offset,pt,title:[u8])? noalloc = {
+        !_valid(log,store) or b.width<40 or b.height<pt+24 or pt<8 or pt>72 or b.width>65535 or !Layout.valid(b)=>fail System.invalid;
+        styles.size<100+log[1]=>fail System.exhausted;
+        area=Layout.inset(b,8)?;
+        height=pt+8;
+        rows=Layout.constrain(area.height/height,1,log[3])?;
+        start=log[3]-rows-Layout.constrain(offset,0,log[3]-rows)?;
+        do Controls.reserve(tree,base,parent,rows+1)?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,0,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        do Controls.emit(tree,edit frame,base,pt,0xffdce9f2,title,"")?;
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,10,0xff101c27)?;
+        do Memory.copy(edit styles,palette)?;
+        each i<rows {
+            r=row(log,store,start+i)?;
+            part=RichText.measure(store[r.at..r.at+r.size],pt,RichText.code,area.width)?;
+            when part.end>0 {
+                from=r.at+log[1];
+                do Memory.copy(edit styles[100..100+part.end],store[from..from+part.end])?;
+                line=Layout.Box(area.x,area.y+i*height,area.width,height);
+                do Syntax.label(edit tree,edit frame,base+1+i,base,line,pt,0xffdce9f2,store[r.at..r.at+part.end],styles[0..100+part.end])?;
+            }
+        }
+        rows;
+    }
+}

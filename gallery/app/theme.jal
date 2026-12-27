@@ -1,0 +1,49 @@
+// The Gallery owns its surface hierarchy. Std.UI receives the same opaque
+// foreground/background pairs for the live examples and their native text.
+nightMode() noalloc = hub[tourBase+1]!=0;
+tone(day,night) noalloc = pick(nightMode(),night,day);
+pageColor() noalloc = tone(0xfff3f4f1,0xff101113);
+chromeColor() noalloc = tone(0xfffcfcfb,0xff18191b);
+panelColor() noalloc = tone(0xffffffff,0xff1e2023);
+controlColor() noalloc = tone(0xfff8f9f7,0xff2b2d31);
+selectedColor() noalloc = tone(0xffe5e8e4,0xff35383d);
+textColor() noalloc = tone(0xff17191c,0xfff6f7f5);
+secondaryColor() noalloc = tone(0xff474f59,0xffbec2c6);
+dividerColor() noalloc = tone(0xffd6d9d5,0xff36383c);
+outlineColor() noalloc = tone(0xff838982,0xff797f86);
+trackColor() noalloc = tone(0xffdee0de,0xff393c40);
+accentColor() noalloc = tone(0xff325c09,0xffc1f45a);
+onAccentColor() noalloc = tone(0xffffffff,0xff18220b);
+galleryStyle() noalloc = W.Style(textColor(),secondaryColor(),controlColor(),
+    pageColor(),accentColor(),onAccentColor(),outlineColor(),trackColor());
+
+// Source panes have a separate pair of surfaces for each syntax palette.
+codePaper() noalloc = tone(0xffffffff,0xff141619);
+codeBar() noalloc = tone(0xfff0f1ef,0xff242629);
+codeRule() noalloc = tone(0xffd9dce0,0xff383b40);
+codeLine() noalloc = tone(0xfff1f4ec,0xff242931);
+codeInk() noalloc = tone(0xff18293c,0xffe3ebf7);
+lineNumberInk() noalloc = tone(0xff535d66,0xffa7b0bb);
+
+tourBox(x,y,w,h,r,c)? noalloc = UI.rounded(x,y,w,h,r,c)?;
+galleryPanelFrame(b:L.Box)? noalloc = UI.panel(b,14,dividerColor(),panelColor())?;
+// Draw the two fills through one inner clip. Restore before emitting the
+// platform controls, which are a separate overlay in the host.
+gallerySplitPanel(b:L.Box,split,edge,upperFill,lowerFill)? noalloc = {
+    do pill(b,14,edge)?;
+    inner=L.inset(b,1)?;
+    do UI.clipRounded(inner.x,inner.y,inner.width,inner.height,13)?;
+    // Let the clip shader own the fractional pixels on all four edges.
+    do rect(b.x,b.y,b.width,split,upperFill)?;
+    do rect(b.x,b.y+split+1,b.width,b.height-split-1,lowerFill)?;
+    UI.restore()?;
+}
+tourPanel(x,y,w,h)? noalloc = galleryPanelFrame(L.Box(x,y,w,h))?;
+
+// The current tab is also recognizable by its reversed contrast and heavier type.
+segmentTrack(b:L.Box)? noalloc = UI.panel(b,11,dividerColor(),chromeColor())?;
+tourSelected(on:bool) noalloc = A.selectable|pick(on,A.selected|A.bold,0);
+gallerySegment(id,b:L.Box,s:W.Style,on:bool,title:[u8])? noalloc = {
+    catalogueButton(id,A.centered|tourSelected(on),b,8,pick(on,s.text,chromeColor()),
+        pick(on,s.base,s.secondary),14,title,"")?;
+}

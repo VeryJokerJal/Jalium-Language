@@ -180,8 +180,8 @@ export function runArm(m) {
       else write(dst,Number(bits))
     } else if((w&0xffe0fc00)>>>0===0x8b202000) {
       writeSP(dst,r[a]+(read(b)&65535)) // ADD Xd, Xn, Wm, UXTH
-    } else if((w&0xffe0fc00)>>>0===0x8b204000) {
-      writeSP(dst,r[a]+(read(b)>>>0)) // ADD Xd, Xn, Wm, UXTW
+    } else if((w&0xffe0e000)>>>0===0x8b204000&&(w>>>10&7)<=4) {
+      writeSP(dst,r[a]+(read(b)>>>0)*2**(w>>>10&7)) // ADD Xd, Xn, Wm, UXTW #shift
     } else if((w&0xffe0e000)>>>0===0x8b200000 && (w>>>10&7)<=4) {
       // ADD Xd, Xn, Wm, UXTB #shift
       writeSP(dst,r[a]+((read(b)&255)<<(w>>>10&7)))
@@ -301,6 +301,10 @@ export function runArm(m) {
     } else if((w&0xfffffc00)===0x5ac00400 || (w&0xfffffc00)===0x5ac00800) {
       const x=read(a)>>>0, swapped=((x&0xff00ff)<<8 | (x>>>8&0xff00ff))>>>0
       write(dst,w&0x800 ? (swapped<<16|swapped>>>16)>>>0 : swapped)
+    } else if((w&0xffff0000)>>>0===0x92400000) { // AND Xd, Xn, low contiguous bit mask
+      const n=(w>>>10&63)+1
+      if(n===64)throw Error("invalid logical immediate")
+      writeX(dst,BigInt.asUintN(n,readX(a)))
     } else if(top===0x33) { // BFM, including BFI and BFXIL
       const high=w>>>10&63, low=w>>>16&63
       if(high>31 || low>31)throw Error("unsupported bitfield move")
@@ -314,6 +318,10 @@ export function runArm(m) {
       write(dst,value>>>0)
     } else if((w&0xfffffc00)===0x5ac01000) { // CLZ Wd, Wn
       write(dst,Math.clz32(read(a)))
+    } else if((w&0xffc00000)>>>0===0xd3400000) { // UBFM Xd, Xn, #immr, #imms
+      const high=w>>>10&63,low=w>>>16&63
+      const clipped=BigInt.asUintN(high+1,readX(a))
+      writeX(dst,high<low?clipped<<BigInt(64-low):clipped>>BigInt(low))
     } else if(top===0x53) {
       const high=w>>>10&63, low=w>>>16&63
       if(high>31 || low>31)throw Error("unsupported bitfield")
@@ -333,6 +341,16 @@ export function runArm(m) {
       write(dst,(read(a)-read(b)-(carry?0:1))>>>0)
     } else if((w&0xffe00c00)>>>0===0x5a800400) { // CSNEG Wd,Wn,Wm,cond
       write(dst,(condition(w>>>12&15)?read(a):-read(b))>>>0)
+    } else if((w&0xffe00410)>>>0===0xfa400000) { // CCMP Xn, Xm or #imm5, #nzcv, cond
+      if(condition(w>>>12&15)){
+        const lhs=readX(a),rhs=w&0x800?BigInt(b):readX(b)
+        const signed=BigInt.asIntN(64,lhs)-BigInt.asIntN(64,rhs)
+        zero=lhs===rhs;carry=lhs>=rhs
+        negative=BigInt.asIntN(64,signed)<0n
+        overflow=signed!==BigInt.asIntN(64,signed)
+      }else{
+        negative=!!(w&8);zero=!!(w&4);carry=!!(w&2);overflow=!!(w&1)
+      }
     } else if((w&0xffe00c10)>>>0===0xba400800) { // CCMN Xn, #imm5, #nzcv, cond
       if(condition(w>>>12&15)) {
         const operand=readX(a),total=operand+BigInt(b)
@@ -343,8 +361,8 @@ export function runArm(m) {
       } else {
         negative=!!(w&8);zero=!!(w&4);carry=!!(w&2);overflow=!!(w&1)
       }
-    } else if((w&0xffe00410)>>>0===0x7a400000) { // CCMP Wn, Wm or #imm5, #nzcv, cond
-      if(condition(w>>>12&15))arithmetic(false,true,true,read(a),w&0x800 ? b : read(b))
+    } else if((w&0xbfe00410)>>>0===0x3a400000) { // CCMP/CCMN Wn, Wm or #imm5, #nzcv, cond
+      if(condition(w>>>12&15))arithmetic(false,!!(w&0x40000000),true,read(a),w&0x800 ? b : read(b))
       else {
         negative=!!(w&8);zero=!!(w&4);carry=!!(w&2);overflow=!!(w&1)
       }

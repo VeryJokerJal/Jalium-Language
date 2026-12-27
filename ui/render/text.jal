@@ -1,0 +1,108 @@
+// DirectWrite binds shaping, caret metrics and mask output. The control
+// geometry, interaction state and painter order are shared by the first
+// (pre-shaped) frame and every subsequent frame on the render thread.
+extern "C++" textItem(ctx:u64,index,edit data:[u32]):void;
+extern "C++" textClip(ctx:u64,l:f32,t:f32,r:f32,b:f32):void;
+extern "C++" textShape(ctx:u64,l:f32,t:f32,r:f32,b:f32,radius:f32,rgb,opacity:f32,stroke:f32):void;
+extern "C++" textLayout(ctx:u64,size:f32,w:f32,h:f32):void;
+extern "C++" textCaret(ctx:u64,index):f32;
+extern "C++" textGlyphs(ctx:u64,x:f32,y:f32,cache:bool):void;
+
+px(n,dpi)=fl(n)*fl(dpi)/96.0;
+ring(ctx:u64,x:f32,y:f32,w:f32,h:f32,r:f32,stroke:f32,inset:f32,rgb)={
+    d=inset+stroke*0.5;
+    when w>d*2.0 and h>d*2.0 {
+        do textShape(ctx,x+inset,y+inset,x+w-inset,y+h-inset,hi(0.0,r-inset),rgb,1.0,stroke);
+    }
+    0;
+}
+selection(ctx:u64,x:f32,y:f32,w:f32,h:f32,pt:f32,u:f32,ink,active:bool,first,last,scroll)={
+    custom=call[13]!=0;
+    pad={custom=>f32.cast(0.0);u*10.0;};limit=lo(pad,w*0.5);
+    do textClip(ctx,x+limit,y,x+w-limit,y+h);
+    !active=>x+pad;
+    // Low word: visible UTF-16 index. High word: signed pixel offset
+    // between that glyph and the field's content edge.
+    bias={scroll>>16>=32768=>fl(scroll>>16)-65536.0;fl(scroll>>16);};
+    left=x+pad+bias-textCaret(ctx,scroll&65535);
+    start=left+textCaret(ctx,first);
+    bar=lo(h*0.45,pt*0.67);mid=y+h*0.5;
+    when first==last {
+        stroke={custom=>hi(1.0,u*fl(call[13]&255));hi(1.0,u);};
+        pos=hi(x+limit,lo(start,x+w-limit-stroke));
+        do textShape(ctx,pos,mid-bar,pos+stroke,mid+bar,0.0,ink,1.0,0.0);
+        // GDI and DirectWrite can disagree by a few pixels on advances.
+        // Shift the text together with a clamped caret at either edge.
+        true=>left+(pos-start);
+    }
+    end=left+textCaret(ctx,last);
+    color={custom=>call[12];0x458dec;};
+    opacity={custom=>f32.cast(1.0);f32.cast(0.48);};
+    do textShape(ctx,lo(start,end),mid-bar,hi(start,end),mid+bar,0.0,color,opacity,0.0);
+    left;
+}
+paintItem(ctx:u64,dpi,focused,hovered,first,last,scroll,down:bool,keyboard:bool,dark:bool)={
+    id=call[4];role=call[5];flags=call[6];
+    (flags&64)!=0 or role==1 or role==8 or role==13=>0;
+    x=px(call[0],dpi);y=px(call[1],dpi);
+    w=px(call[0]+call[2],dpi)-x;h=px(call[1]+call[3],dpi)-y;
+    w<1.0 or h<1.0=>0;
+    u=fl(dpi)/96.0;pt=fl(call[7])*u;
+    field=role==5;active=focused==id;
+    // The Jal template owns all chrome, including feedback. Only the text,
+    // caret and selected range are painted over its exact content rectangle.
+    field and call[13]!=0=>{
+        l=x+px(call[9]&65535,dpi);t=y+px(call[10]&65535,dpi);
+        cw=x+w-l-px(call[9]>>16,dpi);ch=y+h-t-px(call[10]>>16,dpi);
+        cw<=0.0 or ch<=0.0=>0;
+        do textLayout(ctx,pt,1048576.0,ch);
+        pen=selection(ctx,l,t,cw,ch,pt,u,call[11],active and (flags&1)==0,first,last,scroll);
+        do textGlyphs(ctx,pen,t,false);
+        0;
+    }
+    interactive=(role>=3 and role<=5) or (role>=9 and role<=12) or (role>=14 and role<=23);
+    choiceMark=role==3 and (flags&136)==128;
+    pressed=active and !field and interactive and down and !choiceMark;
+    do textClip(ctx,x,y,x+w,y+h);
+    icon=role==3 and (flags&32)!=0;
+    centeredIcon=icon and (flags&8)!=0;
+    branch=role==11 and (flags&128)!=0;
+    padded=role==10 and (flags&32)!=0;
+    inset={branch=>u*22.0;padded=>u*12.0;centeredIcon=>u*26.0;icon and choiceMark=>u*32.0;icon=>u*42.0;f32.cast(0.0);};
+    corner={icon or padded or branch=>u*9.0;u*8.0;};
+    radius=lo(lo(w,h)*0.5,corner);
+    when (pressed or hovered==id) and (flags&1)==0 and interactive and role!=3 {
+        shade={dark=>0xffffff;0x121820;};
+        opacity={pressed=>f32.cast(0.115);f32.cast(0.063);};
+        do textShape(ctx,x,y,x+w,y+h,radius,shade,opacity,0.0);
+    }
+    when role==4 {
+        end=x+w-u*2.0;cy=y+h*0.5;half=u*13.0;
+        on=(flags&2)!=0;
+        color={on=>0x18784d;0x66737b;};
+        do textShape(ctx,end-u*44.0,cy-half,end,cy+half,half,color,1.0,0.0);
+        cx={on=>end-half;end-u*31.0;};rad=u*10.0;
+        do textShape(ctx,cx-rad,cy-rad,cx+rad,cy+rad,rad,0xffffff,1.0,0.0);
+    }
+    width={choiceMark=>hi(1.0,w-u*32.0);field=>f32.cast(1048576.0);role==4=>hi(1.0,w-u*52.0);centeredIcon=>hi(1.0,w-inset);icon or padded or branch=>hi(1.0,w-inset-u*4.0);w;};
+    do textLayout(ctx,pt,width,h);
+    l={field=>selection(ctx,x,y,w,h,pt,u,call[8],active,first,last,scroll);x+inset;};
+    t={pressed and role!=3=>y+u;y;};
+    do textGlyphs(ctx,l,t,!field and !pressed);
+    // Scrollbars paint keyboard focus on their moving thumb in UI.Bars.
+    when active and (keyboard or field) and call[14]==0 {
+        do textClip(ctx,x,y,x+w,y+h);
+        stroke=hi(1.0,u*1.5);
+        outer={dark=>0xecfff8;0x144c37;};inner={dark=>0x10201d;0xffffff;};
+        do ring(ctx,x,y,w,h,radius,stroke,0.0,outer);
+        do ring(ctx,x,y,w,h,radius,stroke,stroke,inner);
+    }
+    0;
+}
+export jalUiText(ctx:u64,count,dpi,focused,hovered,first,last,scroll,down:bool,keyboard:bool,dark:bool)={
+    each i<count {
+        do textItem(ctx,i,edit call[0..15]);
+        do paintItem(ctx,dpi,focused,hovered,first,last,scroll,down,keyboard,dark);
+    }
+    1;
+}

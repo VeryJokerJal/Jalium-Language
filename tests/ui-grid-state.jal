@@ -1,0 +1,37 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as Events;
+use Std.UI.DataGrid;
+use Std.System;
+buffer grid[1712]:u32;
+buffer cells[4032];
+main noalloc = {
+    t=DataGrid.Table(12,4,64,8);
+    G.words(t)?!=1560=>1;
+    do G.init(edit grid,t,5)?;
+    G.item(grid,2)!=2 or G.find(grid,4)!=3 or G.find(grid,10)!=G.none=>2;
+    do G.configure(edit grid,1,G.Column(G.number,G.enabledColumn,G.star,2,40,330))?;
+    do G.configure(edit grid,2,G.Column(G.date,G.enabledColumn,G.toCells,90,48,400))?;
+    !G.editable(grid,3,1) or G.kindOf(grid,2)!=G.date=>3;
+    do G.setFlags(edit grid,G.none,1,G.hidden)?;
+    G.nextColumn(grid,1)!=2 or G.columnPosition(grid,1)!=G.none or grid[G.shown]!=3=>4;
+    do G.setFlags(edit grid,G.none,1,G.enabledColumn)?;
+    G.nextColumn(grid,1)!=1 or grid[G.shown]!=4=>5;
+    do G.setFlags(edit grid,3,1,G.readOnly)?;
+    G.editable(grid,3,1) or !G.selectable(grid,3,1)=>6;
+    do G.setFlags(edit grid,2,G.none,G.disabled)?;
+    G.editable(grid,2,1) or G.selectable(grid,2,0)=>7;
+    do G.setFlags(edit grid,4,G.none,G.unselectable)?;
+    G.selectable(grid,4,2)=>8;
+    !G.put(edit grid,edit cells,3,1,"-5.20")? or G.put(edit grid,edit cells,3,1,"-5.20")?=>9;
+    grid[G.revision]!=1 or grid[G.firstDirty]!=3 or grid[G.dirtyColumn]!=1=>10;
+    Events.count(grid)!=2 or Events.take(edit grid)?.kind!=Events.itemsSourceChanged=>11;
+    item=Events.take(edit grid)?;
+    item.kind!=Events.propertyChanged or item.row!=3 or item.column!=1 or item.key!=4=>12;
+    each i<80 {do G.post(edit grid,Events.scrollChanged,2,1,i);}
+    Events.dropped(grid)!=16 or Events.count(grid)!=64 or Events.peek(grid,0)?.detail!=16 or Events.peek(grid,63)?.detail!=79=>13;
+    do Events.clear(edit grid)?;
+    Events.count(grid)!=0 or Events.dropped(grid)!=0=>14;
+    invalid=G.configure(edit grid,1,G.Column(200,0,G.star,1,40,200)) catch e=>e;
+    invalid!=System.invalid or G.kindOf(grid,1)!=G.number=>15;
+    0;
+}

@@ -1,0 +1,42 @@
+use Std.System;
+use Std.UI.Calendar as K;
+use Std.UI.Controls as C;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Window;
+buffer frame[32768];
+buffer tree[769]:u32;
+buffer text[32];
+event(k,x) noalloc = Window.Event(k,320,440,x,0,1000,0,0);
+main noalloc = {
+    K.parseDate("1-1-1")?!=K.firstDate or K.parseDate("2024-02-29")?!=20240229 => 1;
+    a=K.parseDate("1900-02-29") catch err=>err;
+    b=K.parseDate("2024-03-") catch err=>err;
+    c=K.parseDate("2000--3") catch err=>err;
+    a!=System.invalid or b!=a or c!=a => 2;
+    K.shiftMonth(20240131,1,false)?!=20240229 or K.shiftMonth(20240229,12,false)?!=20250228 => 3;
+    K.shiftDay(20240301,1,true)?!=20240229 or K.shiftDay(20240102,7,true)?!=20231226 => 4;
+    K.shiftDay(20240229,146097,false)?!=24240229 or K.shiftDay(20000229,146097,true)?!=16000229 => 5;
+    K.shiftDay(K.firstDate,1,true)?!=K.firstDate or K.shiftDay(K.lastDate,1,false)?!=K.lastDate => 6;
+    K.shiftDay(20260101,0xffffffff,false)?!=K.lastDate or K.shiftDay(20260101,0xffffffff,true)?!=K.firstDate => 7;
+    K.formatDate(edit text,10101)?!=10 or K.parseDate(text[0..10])?!=10101 => 8;
+    invalid=K.parseTime("24:00") catch err=>err;
+    invalid!=System.invalid or K.parseTime("9:07")?!=547 => 9;
+    each i<1440 {
+        K.formatTime(edit text,i)?!=5 or K.parseTime(text[0..5])?!=i => 10;
+    }
+    do D.beginFrame(edit frame,0,0xffffffff)?;
+    do C.begin(edit tree)?;
+    s=W.miniStyle(1,0)?;
+    do K.datePicker(edit tree,edit frame,edit text,100,0,0,L.Box(0,0,280,254),s,20240229,20240210,20240315,"日期")?;
+    C.accepts(tree,101)? or !C.accepts(tree,102)? or C.accepts(tree,119)? or !C.accepts(tree,120)? => 11;
+    K.pickDate(tree,100,20240229,20240210,20240315,event(6,102),0)?!=20240315 => 12;
+    K.pickDate(tree,100,20240229,20240210,20240315,event(10,39),139)?!=20240301 => 13;
+    K.pickDate(tree,100,20240229,20240210,20240315,event(6,119),119)?!=20240229 => 14;
+    do K.timePicker(edit tree,edit frame,edit text,200,0,0,L.Box(0,260,270,40),s,1439,"时间")?;
+    K.pickTime(tree,200,1439,5,event(6,204),0)?!=4 => 15;
+    K.pickTime(tree,200,0,5,event(6,201),0)?!=1380 => 16;
+    K.datePickerTextBox(edit tree,edit frame,210,0,0,L.Box(10,310,250,40),s,"年-月-日","2026-2-29")?!=0 => 17;
+    0;
+}

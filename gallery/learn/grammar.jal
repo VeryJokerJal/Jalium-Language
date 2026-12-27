@@ -1,0 +1,158 @@
+studyTabs(b:L.Box,s:W.Style)? noalloc = {
+    step=pick(b.width<250,86,104);
+    do gallerySegment(1100,L.Box(b.x,b.y,step,36),s,hub[20]==0,"入门课程")?;
+    gallerySegment(1101,L.Box(b.x+step+4,b.y,b.width-step-4,36),s,hub[20]==1,"关键字与符号")?;
+}
+grammarLabel(id,i,part,b:L.Box,pt,ink,flags)? noalloc =
+    node(id,A.label,flags,b,pt,ink,grammarData[grammarAt(i,part)..grammarAt(i,part+1)-1],"")?;
+grammarIndex(b:L.Box,s:W.Style)? noalloc = {
+    x=b.x;y=b.y;w=b.width;h=b.height;
+    do tourPanel(x,y,w,h)?;
+    do UI.textBoxHintIn(1102,catalogueParent(),0,L.Box(x+10,y+10,w-136,38),"查关键字、符号或分组",
+        excerpt[30100..30100+hub[21]],"查词或分组")?;
+    do catalogueIconButton(1103,catalogueParent(),0,L.Box(x+w-120,y+10,36,38),W.close,"清空检索")?;
+    topics=hub[30]!=0;
+    topicButton=L.Box(x+w-78,y+10,68,38);
+    when topics {do button(1112,topicButton,s,false,"返回词表")?;}
+    when !topics {do button(1112,topicButton,s,false,"主题")?;}
+    height=h-66;
+    count=pick(topics,sectionCount,hub[22]);
+    slot=pick(topics,31,19);
+    view=reflowView(count,1,grammarStride(height),3,height,hub[slot],1,grammarStride(hub[24]),hub[24])?;
+    when height!=hub[24] {
+        other=pick(topics,19,31);
+        alt=reflowView(pick(topics,hub[22],sectionCount),1,grammarStride(height),3,height,
+            hub[other],1,grammarStride(hub[24]),hub[24])?;
+        hub[other] -> alt.offset;
+    }
+    hub[24] -> height;
+    hub[slot] -> view.offset;
+    hub[grammarFirst] -> view.first;
+    scrolling=view.extent>height;
+    list=L.Box(x+9,y+56,w-pick(scrolling,33,18),height);
+    when scrolling {
+        do contentClock(2)?;
+        do UI.scrollTrackAreaIn(grammarTrack,catalogueParent(),0,L.Box(x+w-20,list.y,18,height),list,
+            view.extent,height,view.offset,true,"语法目录滚动条",catalogueParent())?;
+    }
+    count==0=>caption(1121,list,14,s.secondary,"没有匹配项，请换个词")?;
+    each j<view.end-view.first {
+        pos=view.first+j;
+        row=rowBox(view,list,pos,0,3)?;
+        when topics {
+            i=sectionStart(pos);
+            do UI.clippedRowIn(1140+j,catalogueParent(),A.item,A.padded,row,list,15,s.text,
+                grammarData[grammarAt(i,2)..grammarAt(i,3)-1],"筛选主题")?;
+            n=Convert.formatInto(edit digits,sectionStart(pos+1)-i)?;
+            do UI.clippedLabelIn(1160+j,catalogueParent(),A.centered,L.Box(row.x+row.width-56,row.y,48,row.height),
+                list,0,0,14,s.secondary,digits[0..n])?;
+        }
+        when !topics {
+            i=hub[resultBase+pos];
+            on=pos==hub[23];
+            when on {
+                do UI.clip(list.x,list.y,list.width,list.height)?;
+                do pill(row,8,selectedColor())?;
+                do pill(L.Box(row.x,row.y+row.height/2-9,3,18),1,s.accent)?;
+                do UI.restore()?;
+            }
+            len=grammarAt(i,1)-grammarAt(i,0)-1;
+            col=pick(len>8,114,82);
+            do UI.clippedRowIn(1140+j,catalogueParent(),A.item,A.padded|tourSelected(on),row,list,
+                pick(len>8,13,15),pick(on,s.accent,s.text),grammarData[grammarAt(i,0)..grammarAt(i,1)-1],
+                grammarData[grammarAt(i,1)..grammarAt(i,2)-1])?;
+            do UI.clippedLabelIn(1160+j,catalogueParent(),0,L.Box(row.x+col,row.y,row.width-col-3,row.height),
+                list,0,0,13,s.secondary,grammarData[grammarAt(i,1)..grammarAt(i,2)-1])?;
+        }
+    }
+    0;
+}
+grammarParagraph(id,i,part,b:L.Box,pt,ink)? noalloc = {
+    studyParagraph(id,grammarData[grammarAt(i,part)..grammarAt(i,part+1)-1],b,pt,ink)?;
+}
+grammarDetails(b:L.Box,s:W.Style,flags)? noalloc = {
+    x=b.x;w=b.width;y=b.y;h=b.height;
+    hub[22]==0=>caption(1123,b,16,s.secondary,"输入 main、-> 或中文分类查找语法")?;
+    i=hub[resultBase+hub[23]];
+    full=h>=404 and w>=380;
+    small=w<365 or h<320;
+    large=full and w>=560 and h>=470;
+    titleWidth=w-92;
+    do node(1180,A.heading,A.bold,L.Box(x,y,titleWidth,40),pick(large,30,pick(small,19,25)),s.text,grammarData[grammarAt(i,0)..grammarAt(i,1)-1],"")?;
+    do pageArrow(1105,1,pick(hub[23]==0,A.disabled,0),
+        L.Box(x+w-86,y+1,40,36),false,"上一词条")?;
+    do pageArrow(1106,1,pick(hub[23]+1>=hub[22],A.disabled,0),
+        L.Box(x+w-40,y+1,40,36),true,"下一词条")?;
+    when !full {
+        when hub[28]==0 {do button(1108,L.Box(x+w-92,y+45,92,34),s,false,"看代码")?;}
+        when hub[28]!=0 {do button(1108,L.Box(x+w-92,y+45,92,34),s,false,"看讲解")?;}
+    }
+    when large {
+        do grammarLabel(1181,i,1,L.Box(x,y+42,w,36),20,s.text,A.bold)?;
+        do rect(x,y+84,w,1,dividerColor())?;
+    }
+    when !large {do grammarLabel(1181,i,1,L.Box(x,y+42,w-pick(full,0,96),36),pick(small,15,19),s.text,A.bold)?;}
+    dy:=pick(large,98,86);
+    when full or hub[28]==0 {
+        do pill(L.Box(x,y+dy,86,24),6,selectedColor())?;
+        do grammarLabel(1182,i,8,L.Box(x,y+dy,86,24),13,s.text,A.bold|A.centered)?;
+        do grammarLabel(1183,i,2,L.Box(x+100,y+dy,w-100,24),13,s.secondary,0)?;
+        pt=pick(small,13,15);lineH=pick(small,19,24);
+        n=grammarParagraph(1200,i,3,L.Box(x,y+dy+29,w,lineH),pt,s.text)?;
+        t=y+dy+36+n;
+        m=grammarParagraph(1210,i,4,L.Box(x+12,t,w-12,lineH),pt,s.secondary)?;
+        do pill(L.Box(x,t+3,3,m-6),1,s.accent)?;
+        dy -> dy+48+n+m;
+    }
+    when full or hub[28]!=0 {
+        n=Memory.copy(edit excerpt[0..24576],grammarData[grammarAt(i,5)..grammarAt(i,6)-1])?;
+        hub[9] -> 1;
+        do studySource(L.Box(x,y+dy,w,h-dy-48),s,n,1109,flags,hub[27]!=0)?;
+        py=y+h-38;
+        shown=hub[27]!=0;
+        when !shown {do button(1107,L.Box(x,py,96,38),s,true,"查看输出")?;}
+        when shown {
+            do button(1107,L.Box(x,py,96,38),s,false,"隐藏输出")?;
+            do grammarLabel(1184,i,6,L.Box(x+108,py,w-108,38),15,s.accent,A.bold)?;
+        }
+        when !shown and grammarAt(i,8)>grammarAt(i,7)+1 {
+            do label(1185,L.Box(x+106,py,40,38),13,s.secondary,"输入")?;
+            do grammarLabel(1186,i,7,L.Box(x+146,py,min(w-224,40),38),14,s.text,0)?;
+        }
+    }
+    0;
+}
+studyPage(b:L.Box,s:W.Style,flags,short:bool)? noalloc = {
+    x=b.x;y=b.y;w=b.width;h=b.height;
+    head=pick(short,0,pick(h>=560,68,pick(h>=480,58,48)));
+    when !short {
+        switcher=L.Box(x,y,min(w,pick(hub[20]==0,260,276)),42);
+        do segmentTrack(switcher)?;
+        do studyTabs(L.inset(switcher,3)?,s)?;
+        when w>=520 {
+            when hub[20]==0 {
+                do lessonProgress(x+w,y,s)?;
+            }
+            when hub[20]!=0 {
+                do label(1130,L.Box(x+w-114,y,66,42),14,s.secondary,"语法条目")?;
+                do num(1131,L.Box(x+w-48,y,48,42),16,s.text,grammarCount)?;
+            }
+        }
+    }
+    area=L.Box(x,y+head,w,h-head);
+    hub[20]==0=>coursePage(area,s,flags)?;
+    wide=w>=716 and area.height>=340;
+    when wide or hub[25]!=0 {
+        do grammarIndex(L.Box(x,area.y,pick(wide,276,w),area.height-pick(wide,0,42)),s)?;
+    }
+    when !wide {
+        when hub[25]==0 {do button(1104,L.Box(x,area.y,w,36),s,false,"查找关键字或符号")?;}
+        when hub[25]!=0 {do button(1104,L.Box(x,area.y+area.height-36,w,36),s,false,"返回讲解")?;}
+    }
+    when wide or hub[25]==0 {
+        left=pick(wide,300,0);
+        top=pick(wide,0,42);
+        do grammarDetails(L.Box(x+left,area.y+top,w-left,area.height-top),s,flags)?;
+    }
+    0;
+}

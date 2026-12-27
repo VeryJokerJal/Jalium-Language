@@ -1,0 +1,235 @@
+module UI.Reader {
+    use Text;
+    use System;
+    use UI.Widgets;
+    use UI.Layout;
+    use UI.Panels;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Editing;
+    use UI.Controls;
+    use UI.ScrollViewer;
+    use UI.Window;
+    use UI.Bars;
+    use UI.Motion;
+
+    // Byte offsets point to the first character after each line ending.
+    // Preserve a final empty paragraph. An empty editor also has a caret row.
+    lines(edit starts:[u32],src:[u8])? noalloc = {
+        !Text.validateUtf8(src)=>fail System.invalid;
+        starts.size==0=>fail System.exhausted;
+        starts[0] -> 0;
+        n:=1;
+        each i,c in src {
+            when c==10 or c==13 and (i+1==src.size or src[i+1]!=10) {
+                n==starts.size=>fail System.exhausted;
+                starts[n] -> i+1;
+                n -> n+1;
+            }
+        }
+        n;
+    }
+    line(starts:[u32],src:[u8],i)? noalloc = {
+        i>=starts.size=>fail System.invalid;
+        a=starts[i];
+        end={i+1<starts.size=>starts[i+1];src.size;};
+        a>end or end>src.size=>fail System.invalid;
+        z={end>a and src[end-1]==10=>end-1;end;};
+        b={z>a and src[z-1]==13=>z-1;z;};
+        Layout.Range(a,b);
+    }
+    // Used after a reflow, search or bookmark. Both sides of a spread
+    // can use the same offset table.
+    locate(starts:[u32],offset)? noalloc [lo=0,hi=starts.size] = {
+        starts.size==0 or starts[0]>offset=>fail System.invalid;
+        hi-lo<=1=>lo;
+        mid=lo+(hi-lo)/2;
+        starts[mid]>offset=>next lo,mid;
+        next mid,hi;
+    }
+    // Page references map a global page index to a document and local index.
+    reference(counts:[u32],page)? noalloc = {
+        at:=page;
+        each i,n in counts {
+            at<n=>Layout.Range(i,at);
+            at -> at-n;
+        }
+        fail System.missing;
+    }
+    sheet(b:Layout.Box,width,height,count,index,gap)? noalloc = {
+        width==0 or height==0 or count==0 or index>=count=>fail System.invalid;
+        slot=Layout.row(b,count,index,gap)?;
+        Panels.fit(slot,width,height,false)?;
+    }
+    // Scale shared edges, so adjacent fixed-page items never leave a gap.
+    fixed(b:Layout.Box,width,height,item:Layout.Box)? noalloc = {
+        !Layout.valid(b) or !Layout.valid(item) or b.width>65535 or b.height>65535 or width==0 or height==0 or width>65535 or height>65535=>fail System.invalid;
+        item.x+item.width>width or item.y+item.height>height=>fail System.invalid;
+        x=item.x*b.width/width;
+        y=item.y*b.height/height;
+        Layout.Box(b.x+x,b.y+y,(item.x+item.width)*b.width/width-x,(item.y+item.height)*b.height/height-y);
+    }
+    float(b:Layout.Box,width,height,gap,right:bool,part)? noalloc = {
+        !Layout.valid(b) or width>b.width or gap>b.width-width or height>b.height or part>2=>fail System.invalid;
+        step=width+gap;
+        side={right=>b.width-width;0;};
+        margin={right=>0;step;};
+        part==0=>Layout.Box(b.x+side,b.y,width,height);
+        part==1=>Layout.Box(b.x+margin,b.y,b.width-step,height);
+        down=height+Layout.constrain(gap,0,b.height-height)?;
+        Layout.Box(b.x,b.y+down,b.width,b.height-down);
+    }
+
+    // Reuse the same grapheme boundaries for page breaks, scroll views
+    // and selection. Newlines are included in the consumed source range.
+    wrap(edit starts:[u32],src:[u8],columns)? noalloc = {
+        columns==0 or !Text.validateUtf8(src)=>fail System.invalid;
+        loop [at=0,n=0] = {
+            n==starts.size=>fail System.exhausted;
+            starts[n] -> at;
+            at==src.size=>n+1;
+            z=Editing.lineEnd(src,at,columns)?;
+            z==src.size=>n+1;
+            src[z]==13 and z+1<src.size and src[z+1]==10=>next z+2,n+1;
+            src[z]==10 or src[z]==13=>next z+1,n+1;
+            z>at=>next z,n+1;
+            fail System.invalid;
+        };
+        loop;
+    }
+    pageIndex(edit pages:[u32],starts:[u32],height,lineHeight)? noalloc = {
+        lineHeight==0 or lineHeight>height or starts.size==0=>fail System.invalid;
+        rows=height/lineHeight;
+        count=1+(starts.size-1)/rows;
+        pages.size<count=>fail System.exhausted;
+        each i<count {pages[i] -> starts[i*rows];}
+        count;
+    }
+    view(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],starts:[u32],first,pt,current)? noalloc = {
+        first>starts.size or pt<8 or pt>128 or b.width<pt or !Layout.valid(b)=>fail System.invalid;
+        h=pt+10;
+        n=Layout.constrain(starts.size-first,0,b.height/h)?;
+        each j<n {
+            i=first+j;
+            r=line(starts,src,i)?;
+            y=b.y+j*h;
+            when current==i {do Drawing.rounded(edit frame,b.x,y,b.width,h,4,s.track)?;}
+            when r.end>r.first {
+                ink={current==i=>s.accent;s.text;};
+                do Widgets.label(edit tree,edit frame,base+j,parent,Accessibility.label,0,Layout.Box(b.x,y,b.width,h),pt,ink,src[r.first..r.end])?;
+            }
+        }
+        first+n;
+    }
+
+    // Ten words preserve the immediate, line-based API. A 19-word view
+    // also retains an independent gesture clock and renders partial lines.
+    documentWords=19;
+    record Document(first,end,total);
+    seek(edit state:[u32],byteOffset)? noalloc = {
+        state.size<10=>fail System.exhausted;
+        size={state.size>=documentWords=>documentWords;10;};
+        each i<size {state[i] -> 0;}
+        state[1] -> byteOffset;
+        0;
+    }
+    _linesInView(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],starts:[u32],first,count,cut,pt)? noalloc = {
+        h=pt+10;
+        each j<count {
+            r=line(starts,src,first+j)?;
+            when r.end>r.first {
+                cell=Layout.Box(b.x,b.y,b.width,h);
+                do Controls.clippedLabel(edit tree,edit frame,base+j,parent,0,cell,b,0,j*h-%cut,pt,s.text,src[r.first..r.end])?;
+            }
+        }
+        0;
+    }
+    scrollDocument(edit tree:[u32],edit frame:[u8],edit starts:[u32],edit state:[u32],base,parent,flags,b:Layout.Box,s:Widgets.Style,src:[u8],pt,title:[u8])? noalloc = {
+        state.size<10=>fail System.exhausted;
+        pt<8 or pt>128 or b.width<pt*2+28 or b.height<pt+10 or b.width>65535 or b.height>65535
+            or b.x>65536-b.width or b.y>65536-b.height or title.size==0=>fail System.invalid;
+        step=pt+10;
+        rows=b.height/step;
+        page=rows*step;
+        width={Bars.mode()==Bars.hidden=>b.width;b.width-28;};
+        n=wrap(edit starts,src,2*(width/pt-1))?;
+        n>0xffffffff/step=>fail System.exhausted;
+        extent=n*step;
+        count=Layout.constrain(n,0,rows)?;
+        // After reflow, keep the last line in view for a reader at the
+        // end. Otherwise use the top line's byte offset or explicit seek.
+        changed=state[2]!=width or state[3]!=step;
+        last=extent-count*step;
+        bottom=state[5]>state[4] and state[0]==state[5]-state[4];
+        requested={bottom and (changed or page!=state[4])=>last;changed=>locate(starts[0..n],state[1])?*step;state[0];};
+        offset=Layout.constrain(requested,0,last)?;
+        first=offset/step;
+        smooth=state.size>=documentWords and width<=16384;
+        cut={smooth=>offset%step;0;};
+        shown={cut!=0 and first+count<n=>count+1;count;};
+        do Controls.reserve(tree,base,parent,shown+2)?;
+        when changed or page!=state[4] or extent!=state[5] or (flags&65)!=0 {
+            state[6] -> 0;state[7] -> 0;
+            when smooth {do ScrollViewer.stopScroll(edit state[7..documentWords],offset)?;}
+        }
+        state[0] -> offset;state[1] -> starts[first];
+        state[2] -> width;state[3] -> step;state[4] -> page;state[5] -> extent;
+        panel=Layout.Box(b.x,b.y,b.width,page);
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,flags&65,panel,pt,s.text,title)?;
+        when (Controls.flagsOf(tree,base)?&Accessibility.hidden)==0 {
+            track=Layout.Box(b.x+b.width-24,b.y,24,page);
+            do ScrollViewer.track(edit tree,edit frame,base+1,base,flags&4,track,s,extent,page,offset,true,title)?;
+            area=Layout.Box(b.x,b.y,width,page);
+            when smooth {
+                do _linesInView(edit tree,edit frame,base+2,base,area,s,src,starts[0..n],first,shown,cut,pt)?;
+                do ScrollViewer.scrollClock(edit frame,state[7..documentWords])?;
+            }
+            when !smooth {do view(edit tree,edit frame,base+2,base,area,s,src,starts[0..n],first,pt,0xffffffff)?;}
+        }
+        Document(first,first+shown,n);
+    }
+    // The remainder can be forwarded to an enclosing scroll viewer at
+    // either boundary. A hidden rail never disables wheel or touch input.
+    documentGesture(tree:[u32],edit state:[u32],base,e:Window.Event,focused,duration)? noalloc = {
+        state.size<10=>fail System.exhausted;
+        base==0 or base>65534 or duration>60000=>fail System.invalid;
+        page=state[4];extent=state[5];old=state[0];step=state[3];
+        raw={e.kind==Window.scroll=>e.y;0;};
+        empty=ScrollViewer.Travel(old,raw,false,false,false);
+        when page==0 or page>=extent or step==0 or !Controls.enabled(tree,base)?
+            or Controls.roleOf(tree,base)?!=Accessibility.group {
+            state[6] -> 0;state[7] -> 0;
+            true=>empty;
+        }
+        box=Controls.bounds(tree,base)?;
+        when e.kind==Window.closing or e.kind==Window.pointerDown and !Layout.contains(Controls.visibleBox(tree,base)?,e.x,e.y) {
+            state[6] -> 0;state[7] -> 0;
+            true=>empty;
+        }
+        rail=Bars.mode()!=Bars.hidden and Controls.accepts(tree,base+1)?
+            and (Controls.flagsOf(tree,base+1)?&40)==Accessibility.dragHandle;
+        when !rail {state[6]->0;}
+        when rail and (state[6]!=0 or e.kind==Window.pointerDown and Layout.contains(Controls.visibleBox(tree,base+1)?,e.x,e.y)) {
+            track=Controls.bounds(tree,base+1)?;
+            move=Bars.pixelRailStep(state[6],e,track,extent,page,old,true,step,duration!=0)?;
+            state[6]->move.capture;
+            p=move.offset;
+            state[0]->p;state[7]->0;
+            true=>ScrollViewer.Travel(p,raw,true,state[6]!=0 and state[6]<=65535,false);
+        }
+        keys=focused==base+1 and rail and e.y==0;
+        when state.size>=documentWords and state[2]<=16384 {
+            move=ScrollViewer.scrollGesture(edit state[7..documentWords],e,box,extent,old,step,true,keys,duration)?;
+            state[0]->move.offset;
+            true=>move;
+        }
+        a=ScrollViewer.update(e,box,extent,old,step,true,keys)?;
+        body=Layout.Box(box.x,box.y,state[2],page);
+        offset=ScrollViewer.pan(edit state[7..10],e,body,extent,a,true)?;
+        state[0] -> offset;
+        left={e.kind==Window.scroll=>raw-%(offset-%old);0;};
+        ScrollViewer.Travel(offset,left,offset!=old,state[7]==2,false);
+    }
+    documentInput(tree:[u32],edit state:[u32],base,e:Window.Event,focused)? noalloc =
+        documentGesture(tree,edit state,base,e,focused,Motion.hoverTime())?.offset;
+}

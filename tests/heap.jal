@@ -1,0 +1,57 @@
+use Std.Memory.Heap;
+use Std.System;
+buffer text[16];
+list ordinary:u32;
+
+main={
+    ordinary[] -> 0x12345678;
+    zero=Heap.allocate(0)?;
+    do Heap.writeAt(zero,0,"")?;
+    do Heap.readInto(zero,0,edit text[0..0])?;
+    bad=Heap.put(zero,0,0) catch e=>e;
+    bad!=System.invalid => 1;
+    a=Heap.allocate(16)?;
+    b=Heap.allocate(16)?;
+    c=Heap.allocate(16)?;
+    do Heap.writeAt(a,0,"0123456789abcdef")?;
+    do Heap.put32(b,3,0xabcdef12)?;
+    do Heap.fill(c,0,16,0x41)?;
+    do Heap.copyTo(a,0,a,2,10)?;
+    do Heap.readInto(a,0,edit text)?;
+    text!="010123456789cdef" => 2;
+    do Heap.copyTo(a,2,a,0,10)?;
+    do Heap.readInto(a,0,edit text)?;
+    text!="012345678989cdef" => 3;
+    do Heap.resize(b,64)?;
+    Heap.get32(b,3)?!=0xabcdef12 or Heap.get(b,63)?!=0 or Heap.get(c,15)?!=0x41 => 4;
+    do Heap.free(b)?;
+    Heap.valid(b) => 5;
+    released=Heap.free(b) catch e=>e;
+    released!=System.closed => 6;
+    d=Heap.allocate(21)?;
+    Heap.valid(b) or Heap.get32(d,3)?!=0 => 7;
+    do Heap.fill(d,0,21,0x7f)?;
+    do Heap.resize(d,2)?;
+    do Heap.resize(d,21)?;
+    Heap.get(d,1)?!=0x7f or Heap.get(d,2)?!=0 or Heap.get(c,0)?!=0x41 => 8;
+    do Heap.resize(zero,9)?;
+    ordinary[0]!=0x12345678 or Heap.size(zero)?!=9 or Heap.get(a,1)?!='1' => 9;
+    before=Heap.used();
+    failed=Heap.resize(a,0xffffffff) catch e=>e;
+    failed!=System.exhausted or Heap.size(a)?!=16 or Heap.used()!=before => 10;
+    do Heap.free(d)?;
+    do Heap.compact();
+    bad2=Heap.get(a,0xffffffff) catch e=>e;
+    bad2!=System.invalid or Heap.get(c,15)?!=0x41 => 11;
+    do Heap.free(zero)?;
+    do Heap.free(a)?;
+    do Heap.free(c)?;
+    each j < 24 {
+        x=Heap.allocate(15+j)?;
+        Heap.get(x,14+j)?!=0 => 12;
+        do Heap.put(x,14+j,17)?;
+        do Heap.free(x)?;
+    }
+    Heap.count()!=0 or Heap.used()!=0 or Heap.available()!=Heap.limit() => 13;
+    0;
+}

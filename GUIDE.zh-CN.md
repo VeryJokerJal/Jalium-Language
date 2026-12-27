@@ -175,39 +175,44 @@ node tools/instructions.mjs --objects
 
 ## Jalium Gallery
 
-### macOS 桌面版
+[Gallery](gallery.jalproj) 是一个使用 JAL 和 Std.UI 自绘的多文件工程。[主入口](gallery/app/main.jal)负责分发窗口事件。窗口顶部提供控件库、入门示例和语言课程。
 
-在 Apple Silicon Mac 上使用 Xcode 的 Swift 编译器构建。先执行 `./bootstrap/self` 生成原生编译器。
+- **控件库** 使用 `Std.UI.View`，收录 268 个条目，包含控件、部件和文档节点。用英文类型名或中文分组搜索，按 Enter 打开首个匹配项。小窗口先点「控件目录」。
+- **调试工具** 在 Windows 和 Web 的 Debug 构建中，按 F12 开关独立的元素检查器窗口，按 Ctrl+Shift+C 拾取界面元素，按 Esc 取消拾取。按 F3 可开关左上角的性能浮层。浮层不占用布局空间，鼠标可以穿透。检查器与应用共用同一套 JAL 控件和渲染器。使用 `--release` 打包时这些快捷键不生效。
+- **绘制代码和事件处理** 在同一个独立程序里定位到 `draw` 和 `onEvent`。例如 PieChart 用三个渠道的订单量绘制环形图，点击渠道按钮可增加订单。场景代码和控件库的交互预览各自独立，相关部件可以共用场景。绿色竖线标出函数入口。较宽窗口可以点「从头读」查看模块与数据定义，点「定位代码」回到函数入口。
+- **滚动与定位** 把鼠标移到目录或代码区再滚动，两个区域互不影响。也可以拖动滑块，或点击滑块上方和下方翻页。底部显示可见范围和总数。焦点在目录条目或代码标签时，可用上下键、Page Up、Page Down、Home、End 移动。代码折行保留原始行号。按 Esc 返回预览。
+- **入门示例** 保留九个可直接操作的小程序。点卡片右上方的「代码」查看绘制、事件处理和分步教程。按 Esc 回到总览，点击「‹ 控件库」返回完整目录。
+- **JAL 教程** 的 [24 节课](docs/jal-course.zh-CN.md) 分为基础语法、数据与错误、方程与关系、对象与应用。点章节名或小窗口的「目录」选课。左右方向键翻课。「练习版」标出改动行，「查看输出」显示当前版本的预期结果和原因。第 10 课比较除零时的错误码和正常商，第 23 课用相同的终点公式推算可保留的整帧数。第 24 课可直接打开交互式按钮示例。
+- **关键字与符号** 提供 [160 条语法讲解与练习](docs/jal-grammar.zh-CN.md)。点「主题」浏览 15 个分组，或输入 `:=`、`->`、`?`、`solve`、`上下文词` 等。精确匹配排在首位。也可以从课程直接查词，再点「入门课程」回到上次的版本。窄窗口可在「看代码」和「看讲解」之间切换。网络接口示例不发起网络操作，原生互调示例用本地函数演示。
 
-```sh
-./gallery/mac/build
-open "bin/Jalium Gallery.app"
+[Std.UI 接口表](docs/ui-library.md)按控件名称列出公开函数和平台要求。[目录状态](docs/ui-controls.md#实现范围)描述预览覆盖范围。系统服务根据宿主能力和应用配置启用。媒体选择、相机、托盘和通知需要用户操作。Gallery 默认未绑定 ActiveX 组件。
+
+在项目根目录完成编译器自举后，可用以下命令检查源码和打包。请为每次打包指定新的输出路径。
+
+```powershell
+.\jal.ps1 check gallery.jalproj -UI
+.\jal.ps1 package gallery.jalproj -UI -Release -Target wasm32 -o bin/gallery-web
+.\jal.ps1 package gallery.jalproj -UI -Release -Target windows-x64 -o bin/JaliumGallery.exe
 ```
 
-[桌面应用](gallery/mac/)使用 SwiftUI 和 Core Graphics。六个 Jalium 程序通过 `./jal build` 编译为 ARM64 可执行文件，和源码一起放入应用包。双击即可离线运行。用 ⌘F 搜索作品，打开作品后拖动滑块重新绘制，用 ⌘S 导出 PNG。应用采用本机临时签名，未做发行公证。
+Windows 桌面版需要工具链中对应架构的 [DirectX 12 宿主和着色器](docs/stdlib-m15.md)。已有完整工具链时可直接打包。macOS 或 Linux 可用 `./jal ui desktop gallery.jalproj` 启动，也可用 `./jal ui package gallery.jalproj --release --target wasm32 -o bin/gallery-web` 打包离线网页。
 
-### Windows 桌面版
+打开 `bin/gallery-web/index.html` 即可离线使用。支持文件保存的宿主会提供「保存示例」或「保存源码」。若保存为 `.txt`，先改名为 `demo.jal`。语言课会保存当前选择的原例或练习版，使用 `.\jal.ps1 run demo.jal -Release` 运行。控件和窗口示例依赖 Std.UI，使用 `.\jal.ps1 check demo.jal -UI` 检查。也可以直接打开示例包中的 `controls/PieChart.jal` 等文件。
 
-在已自举的 Apple Silicon Mac 上使用 .NET 10 SDK、Node.js 和 zip/unzip 交叉构建。构建脚本用 NuGet 还原 SkiaSharp 和 Windows 桌面运行时，依赖已缓存时可以使用 `GALLERY_OFFLINE=1`。
+[Gallery 源码说明](gallery/README.md)列出了各页面对应的文件。[工程清单](gallery.jalproj)位于仓库根目录，按声明顺序直接引用 [共享控件](examples/ui/catalogue/) 和 [Gallery 分隔线、纸张和二维码示例](gallery/controls/passive.jal)。[独立控件目录](examples/ui/catalogue.jalproj)和 Gallery 各自保留一个 `main`，用清单指定共享文件的编译顺序。修改布局或事件处理后直接检查、打包即可。新增源文件时，将相对路径写入清单。原有 UI 命令仍可使用 `gallery` 目录作为简写。
 
-```sh
-./gallery/windows/build
+[入门示例](gallery/tour/)、[代码阅读器](gallery/reader/)和[语言课程](gallery/learn/)按功能分目录。只有更改控件登记、[示例数据](tools/gallery-samples.mjs)、[课程](gallery/course.json)或[语法数据](tools/gallery-grammar.mjs)后，才需要用 `node tools/pack-gallery.mjs` 更新内嵌数据。可用 `node tests/gallery-project.mjs` 和 `node tests/gallery-library.mjs` 验证工程和交互。运行打包程序无需 Node 或 .NET。
+
+要导出全部教程，在项目根目录运行 `node tools/export-gallery.mjs bin/gallery-lessons`，指定尚不存在的输出目录。生成的 `README.md` 收录控件教程、9 个入门示例、24 课的 48 份程序、160 个语法示例和可独立构建的 `gallery.jalproj`。请一起保留清单引用的 `gallery/` 和 `examples/ui/catalogue/` 子目录。
+
+语言课均可在控制台运行。以第 10 课为例，打开 `lessons/README.md` 对照讲解，然后在项目根目录比较两种结果。
+
+```powershell
+.\jal.ps1 run bin/gallery-lessons/lessons/10.jal -Release
+.\jal.ps1 run bin/gallery-lessons/lessons/10-practice.jal -Release
 ```
 
-在 `bin` 中选择 `Jalium-Gallery-Windows-x64.zip`（Intel 或 AMD）或 `Jalium-Gallery-Windows-arm64.zip`（Windows on ARM），完整解压后启动 `JaliumGallery.exe`。校验值见 `Jalium-Gallery-Windows-SHA256.txt`。两个包均自带运行时，未做发行签名。
-
-[Windows 窗口](gallery/windows/MainWindow.xaml)使用 WPF，绘图和 PNG 导出使用 [SkiaSharp](gallery/windows/Core/Art.cs)。Ctrl+F 搜索，Ctrl+L 切换收藏，详情页 Ctrl+S 导出，Esc 关闭。作品由独立的 Windows Jalium 程序计算。若子程序启动或读取失败，界面会提示并读取构建时在宿主机上生成的相同参数数据。构建检查涵盖参数数据、绘图、PNG 解码和 PE 架构，Windows 窗口与子进程的实际运行需要在目标系统另行验证。
-
-### 浏览器版
-
-首次构建先执行 `./bootstrap/self`。网页构建工具使用 `bin/jalc.wasm` 直接编译作品。
-
-```sh
-node gallery/build.mjs
-open bin/gallery.html
-```
-
-生成的 HTML 可单独复制到本机并离线打开。浏览器执行由[六个 Jalium 程序](gallery/works/)编译出的 Wasm。每个程序读取一个参数字节，逐行输出数值，由 [Canvas 绘制代码](gallery/app.js)映射为图形和颜色。打开作品可以调参、查看对应的 Jalium 源码和导出 PNG。收藏保存在当前浏览器，移动文件后可能不会保留。
+原例输出 65，练习版输出 5。可以继续把除数改成 3，看看整数除法怎样处理余数。
 
 ## 让公式决定下一轮
 

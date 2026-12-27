@@ -10,7 +10,7 @@
 
 ## 运行和安装
 
-在 `bin/releases/Std2-M14-UI` 打开 `postcard.html` 可离线使用。原有海湾示例仍是 `index.html`。原生平台解压对应的 `Jalium-Postcard-目标.zip`，保留资源和宿主，运行 `Start.command`、`Start.cmd` 或 `./start`。发行目录和 ZIP 内均有 SHA256SUMS。桌面包用于开发验证，未公证或签署商店证书。
+在 `bin/releases/Std2-M14-UI` 打开 `postcard.html` 可离线使用。原有海湾示例仍是 `index.html`。原生平台解压对应的 `Jalium-Postcard-目标.zip`，保留资源和宿主，运行 `Start.command`、`Jalium.exe` 或 `./start`。发行目录和 ZIP 内均有 SHA256SUMS。桌面包用于开发验证，未公证或签署商店证书。
 
 M14 扩展使用 M13 核心包和匹配的编译器。将 `Jalium-Std.UI-M14.zip` 解压到新目录，核对摘要后安装其中的 CLI、宿主和配套文件。单独替换 `Std.UI.jalpkg` 无法更新旧宿主。普通构建仍只使用 22 个核心模块。UI 构建使用 [Std.UI.jalpkg](../stdlib/Std.UI.jalpkg) 中的 31 个模块，公开声明见[模块索引](../stdlib/Std.UI.index.json)。
 
@@ -25,7 +25,7 @@ M14 扩展使用 M13 核心包和匹配的编译器。将 `Jalium-Std.UI-M14.zip
 
 ## 一帧如何工作
 
-1. 用 `Window.receive()?` 读取事件。窗口尺寸、命中坐标和布局使用相同的左上角逻辑坐标。遇到关闭或 EOF 就退出。每个窗口有独立的场景进程或 Wasm 实例。空闲时由宿主事件循环等待。
+1. 用 `Window.receive()?` 读取事件。窗口尺寸、命中坐标和布局使用相同的左上角逻辑坐标。遇到关闭或事件号 0 时从 `main` 返回。每个窗口有独立的场景存储区或 Wasm 实例。空闲时由宿主事件循环等待。
 2. 遇到 `Window.changed` 立即用 `Window.readText(e,edit bytes)?` 读取控件提交的完整 UTF-8 值，空值表示删除全部内容。用 `e.x` 区分输入框。宿主维护选区、预编辑、候选位置、字体回退、双向文本、复制与粘贴。场景应保留已提交的文本，下一帧回传相同值，避免破坏光标或撤销栈。
 3. 用 `Controls.begin` 重置本帧控件表，调用 `Controls.add` 时先父后子。同一控件跨帧使用稳定的非零编号。每行占 12 个 u32，另需一个字保存数量。用 `Drawing.beginFrame` 开始场景，绘制背景和内容，再由 `Controls.emit` 写入语义控件，用 `Window.present` 提交。
 4. 用 `Window.action` 的 `e.x` 处理按钮和切换操作。语义控件在绘图层上方，由宿主处理文本、命中、键盘与读屏操作。纯绘图区域可用 `Input.down`、`drag`、`up` 和 `cancel` 管理单指针捕获。拖出命中范围释放不会激活原控件。
@@ -44,6 +44,8 @@ M14 扩展使用 M13 核心包和匹配的编译器。将 `Jalium-Std.UI-M14.zip
 | [Std.UI.Materials](../stdlib/ui/Materials.jal) | 沿用海湾示例的底色与覆盖层。材质和主题扩展属于 M15。 |
 
 ## 宿主契约
+
+事件 14 的 `x`、`y` 保留水平和垂直增量。支持位置报告的宿主把指针所在的逻辑横坐标加一，写入该事件 `flags` 的高 16 位。`Window.scrollColumn(e)` 读取这个从 1 开始的列号。返回 0 表示宿主没有提供位置或当前并非滚动事件。多栏窗口可以用列号选择滚动区域，缺少位置时可回退到当前阅读区。
 
 [原始帧格式](stdlib-m11.md)保持兼容。新事件号为 6 操作、7 文本提交、8 和 9 焦点进入与离开、10 按键、11 和 12 指针按下与抬起、13 取消、14 滚动、15 重排、16 移动。事件 7 的 y 是后续文本字节数，最多 4096。其余事件不带尾部数据。平台键码、滚动增量和原生控件拦截的按键有差异。跨平台按钮动作应使用事件 6，编辑使用事件 7。原始事件目前未统一所有系统快捷键和多点触控。
 

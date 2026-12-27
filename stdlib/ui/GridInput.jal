@@ -1,0 +1,557 @@
+module UI.GridInput {
+    use UI.GridState;
+    use UI.GridActions;
+    use UI.GridEvents;
+    use UI.GridLayout;
+    use UI.GridColumns;
+    use UI.GridRows;
+    use UI.GridSource;
+    use UI.GridSelection;
+    use UI.GridNavigation;
+    use UI.GridFill;
+    use UI.GridGroupPanel;
+    use UI.GridPan;
+    use UI.Layout;
+    use UI.Window;
+    use UI.Motion;
+    use UI.Input;
+    use System;
+
+    // Policy bits for GridState.modeFlags. Selection and editing are
+    // independently configurable. Header drag never implies a sort.
+    singleClickEdit=1;
+    selectHeader=2;
+    clearBlank=4;
+    dragRows=8;
+    allowFill=16;
+    groupDrop=32;
+    disableDoubleEdit=64;
+    showChecks=128;
+    // Keep the committed width/order untouched until the host accepts a command.
+    reviewColumns=32768;
+    // 1..17 are GridNavigation intents. A Command is immediate, while
+    // notifications can be drained later via GridEvents.
+    sort=18;
+    filter=19;
+    details=20;
+    group=21;
+    add=22;
+    invoke=23;
+    fill=24;
+    rowDrop=25;
+    groupBy=26;
+    typing=27;
+    adjust=28;
+    menu=29;
+    reorder=31;
+    resize=32;
+    record Command(kind,row,column,value,mods);
+    pressed=1;
+    sizingColumn=2;
+    sizingRow=3;
+    movingColumn=4;
+    movingRows=5;
+    selecting=6;
+    filling=7;
+    sliding=8;
+    _savedMode=252;
+    _savedSize=253;
+    _nextMode=254;
+    _nextSize=255;
+
+    idle() noalloc=Command(0,GridState.none,GridState.none,0,0);
+    _offset(n,delta,old) noalloc={delta>=old=>GridState._min(n,65535)+GridState._min(65535,delta-old);GridLayout._sub(n,old-delta);}
+    _local(p,origin) noalloc=GridLayout._sub(p,origin);
+    _box(s:[u32]) noalloc=Layout.Box(s[GridState.originX],s[GridState.originY],s[GridState.width],s[GridState.height]);
+    selected(s:[u32]) noalloc = {
+        r=s[GridState.current];c=s[GridState.column];
+        !GridSelection.contains(s,r,c)=>GridState.Area(GridState.none,GridState.none,GridState.none,GridState.none);
+        a={GridSelection.contains(s,s[GridState.anchor],s[GridState.anchorColumn])=>GridState.Cell(s[GridState.anchor],s[GridState.anchorColumn]);GridState.Cell(r,c);};
+        GridSelection.bounds(s,a,GridState.Cell(r,c),GridSelection.cell);
+    }
+    handle(s:[u32]) noalloc = {
+        empty=Layout.Box(0,0,0,0);
+        (s[GridState.modeFlags]&allowFill)==0 or s[GridState.editMode]!=0 or s[GridState.selectionUnit]==GridSelection.none=>empty;
+        a=selected(s);
+        a.lastRow==GridState.none or a.lastColumn==GridState.none=>empty;
+        r=GridState.item(s,a.lastRow);c=GridState.nextColumn(s,a.lastColumn);
+        !GridSelection.contains(s,r,c)=>empty;
+        x=GridLayout.columnBand(s,c);y=GridLayout.rowBand(s,r);
+        x.pixels<8 or y.pixels<8 or x.pixels+x.trim!=x.extent or y.pixels+y.trim!=y.extent=>empty;
+        Layout.Box(x.start+x.pixels-8,y.start+y.pixels-8,8,8);
+    }
+    _at(s:[u32],x,y) noalloc = {
+        h=GridLayout.hit(s,x,y);
+        h.part==GridLayout.cell and Layout.contains(handle(s),x,y)=>GridLayout.Hit(GridLayout.fillHandle,h.row,h.column,h.index,h.rank);
+        h;
+    }
+    _locate(edit s:[u32],px,py) noalloc = {
+        inside=Layout.contains(_box(s),px,py);
+        x={inside=>px-s[GridState.originX];GridState.none;};y={inside=>py-s[GridState.originY];GridState.none;};
+        h=_at(s,x,y);
+        when h.row!=s[GridState.pointerRow] or h.column!=s[GridState.pointerColumn] or h.part!=s[GridState.pointerPart] {
+            s[GridState.hoverMillis]->0;
+            s[GridState.pointerRow]->h.row;s[GridState.pointerColumn]->h.column;s[GridState.pointerPart]->h.part;
+            s[GridState.hoveredKey]->GridState.keyOf(s,h.row);
+        }
+        h;
+    }
+    _duration(old,dt,limit) noalloc=GridState._min(limit,old+GridState._min(dt,limit));
+    _clock(edit s:[u32],dt) noalloc = {
+        when s[GridState.previousPart]!=0 {
+            left=s[GridState.doubleMillis];
+            s[GridState.doubleMillis]->GridLayout._sub(left,dt);
+            when left<=dt {s[GridState.previousPart]->0;}
+        }
+        when s[GridState.pointerPart]!=0 {s[GridState.hoverMillis]->_duration(s[GridState.hoverMillis],dt,60000);}
+        when s[GridState.dragMode]!=0 {s[GridState.dragProgress]->_duration(s[GridState.dragProgress],dt,60000);}
+        0;
+    }
+    _cursor(s:[u32]) noalloc = {
+        p=s[GridState.pointerPart];d=s[GridState.dragMode];
+        d==sizingColumn or d==pressed and s[GridState.dragEdge]==GridLayout.columnDivider=>Window.resizeColumn;
+        d==sizingRow or d==pressed and s[GridState.dragEdge]==GridLayout.rowDivider=>Window.resizeRow;
+        d==movingColumn or d==movingRows=>Window.move;
+        d==filling or p==GridLayout.fillHandle=>Window.crosshair;
+        p==GridLayout.columnDivider=>Window.resizeColumn;
+        p==GridLayout.rowDivider=>Window.resizeRow;
+        p==GridLayout.filter or p==GridLayout.addRow or p==GridLayout.groupHeader=>Window.link;
+        when p==GridLayout.cell and s[GridState.pointerColumn]<s[GridState.columns] {
+            k=GridState.kindOf(s,s[GridState.pointerColumn]);
+            k==GridState.button or k==GridState.link or k==GridState.actions or k==GridState.expander or k==GridState.toggle or k==GridState.check=>Window.link;
+        }
+        0;
+    }
+    gridClock(edit frame:[u8],s:[u32])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        cursor=_cursor(s);
+        when cursor!=0 {do Window.cursor(cursor);}
+        s[GridState.fastScroll]!=0 or s[GridState.dragScroll]!=0 or s[GridState.doubleMillis]!=0 or s[GridState.pointerPart]!=0 and s[GridState.hoverMillis]<s[GridState.hoverDelay]
+            or s[GridState.dragMode]==pressed and (s[GridState.dragFlags]&64)!=0=>Motion.inputClock(edit frame)?;
+        0;
+    }
+    _stop(edit s:[u32]) noalloc = {
+        when s[GridState.dragMode]==movingColumn {s[GridState.columnEpoch]->GridState._bump(s[GridState.columnEpoch]);}
+        s[GridState.groupHover]->0;
+        s[GridState.dragMode]->0;s[GridState.dragEdge]->0;s[GridState.dragScroll]->0;s[GridState.dragTarget]->GridState.none;
+        s[GridState.dragProgress]->0;s[GridState.markerColumn]->GridState.none;s[GridState.markerRow]->GridState.none;
+        0;
+    }
+    cancel(edit s:[u32])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        d=s[GridState.dragMode];c=s[GridState.dragColumn];r=s[GridState.dragRow];
+        when d==sizingColumn and c<s[GridState.columns] and (s[GridState.modeFlags]&reviewColumns)==0 {
+            p=GridState.col(c);s[p+GridState.cSizing]->s[_savedMode];s[p+GridState.cDesired]->s[_savedSize];
+            other=s[GridState.dragOriginal];
+            when other<s[GridState.columns] {
+                q=GridState.col(other);s[q+GridState.cSizing]->s[_nextMode];s[q+GridState.cDesired]->s[_nextSize];
+            }
+            s[GridState.layoutDirty]->1;
+        }
+        when d==sizingRow and GridState.live(s,r) {
+            p=GridState.row(s,r);s[p+GridState.rHeight]->s[_savedMode];s[p+GridState.rStoredHeight]->s[_savedSize];
+            do GridRows.dirty(edit s,r);
+        }
+        s[GridState.doubleMillis]->0;s[GridState.previousPart]->0;
+        do _stop(edit s);
+        d!=0;
+    }
+    _press(edit s:[u32],h:GridLayout.Hit,e:Window.Event) noalloc = {
+        do _stop(edit s);
+        touch={Window.isTouch(e)=>64;0;};
+        s[GridState.dragMode]->pressed;s[GridState.dragRow]->h.row;s[GridState.dragColumn]->h.column;s[GridState.dragEdge]->h.part;
+        s[GridState.dragStartX]->e.x;s[GridState.dragStartY]->e.y;s[GridState.closestColumn]->e.x;s[GridState.closestRow]->e.y;
+        s[GridState.dragFlags]->Window.pointerModifiers(e)|touch;
+        s[GridState.previewStart]->GridState.none;s[GridState.fillEdge]->GridState.none;
+        when h.part==GridLayout.columnDivider {
+            c=h.column;p=GridState.col(c);s[GridState.dragSize]->s[p+GridState.cActual];
+            s[_savedMode]->s[p+GridState.cSizing];s[_savedSize]->s[p+GridState.cDesired];
+            other=GridState.nextColumn(s,h.rank+1);s[GridState.dragOriginal]->other;
+            when other!=GridState.none {q=GridState.col(other);s[_nextMode]->s[q+GridState.cSizing];s[_nextSize]->s[q+GridState.cDesired];}
+        }
+        when h.part==GridLayout.rowDivider {
+            p=GridState.row(s,h.row);s[GridState.dragSize]->GridRows.height(s,h.row);
+            s[_savedMode]->s[p+GridState.rHeight];s[_savedSize]->s[p+GridState.rStoredHeight];
+        }
+        0;
+    }
+    _twice(edit s:[u32],part,r,c,x,y) noalloc = {
+        double=s[GridState.doubleMillis]!=0 and s[GridState.previousPart]==part and s[GridState.previousTap]==r and s[GridState.previousColumn]==c
+            and GridState._diff(x,s[GridState.previousX])<=5 and GridState._diff(y,s[GridState.previousY])<=5;
+        delay={double=>0;440;};
+        s[GridState.previousTap]->r;s[GridState.previousColumn]->c;s[GridState.previousPart]->part;
+        s[GridState.previousX]->x;s[GridState.previousY]->y;s[GridState.doubleMillis]->delay;
+        double;
+    }
+    _point(s:[u32],r,c,x) noalloc = {
+        b=GridLayout.cellBox(s,r,c);
+        inset={GridState.kindOf(s,c)==GridState.slider=>10;6;};
+        b.width<=inset*2=>0;
+        (GridState._clamp(x,b.x+inset,b.x+b.width-inset)-b.x-inset)*1000/(b.width-inset*2);
+    }
+    _invoke(edit s:[u32],cells:[u8],r,c,x,mods,keyboard:bool)? noalloc = {
+        !GridState.focusable(s,r,c)=>idle();
+        k=GridState.kindOf(s,c);
+        p=GridState.at(s,r,c);len=cells[p];
+        len>=s[GridState.stride]=>fail System.invalid;
+        v=cells[p+1..p+1+len];
+        n={k==GridState.actions=>GridActions.count(v);1;};
+        n==0=>idle();
+        b=GridLayout.cellBox(s,r,c);
+        choice={keyboard and n>1=>GridActions.menu+n;keyboard=>0;k==GridState.actions=>GridActions.hit(b,n,x);_point(s,r,c,x);};
+        choice==GridState.none=>idle();
+        when choice>=GridActions.menu {
+            s[GridState.menuX]->s[GridState.originX]+b.x;s[GridState.menuY]->s[GridState.originY]+b.y+b.height;
+            true=>Command(menu,r,c,choice,mods);
+        }
+        when k==GridState.actions {
+            part=GridActions.part(v,choice);
+            part.start==part.end=>idle();
+        }
+        do GridState.post(edit s,GridEvents.commandInvoked,r,c,choice);
+        Command(invoke,r,c,choice,mods);
+    }
+    _cell(edit s:[u32],cells:[u8],h:GridLayout.Hit,mods,x,options,double:bool)? noalloc = {
+        r=h.row;c=h.column;k=GridState.kindOf(s,c);
+        !GridState.focusable(s,r,c)=>idle();
+        when k==GridState.selection {
+            do GridSelection.choose(edit s,r,GridState.none,mods|Input.control|GridSelection.explicit)?;
+            true=>idle();
+        }
+        do GridSelection.choose(edit s,r,c,mods)?;
+        mods!=0=>idle();
+        k==GridState.expander=>Command(details,r,c,0,mods);
+        k==GridState.actions or k==GridState.button or k==GridState.link=>_invoke(edit s,cells,r,c,x,mods,false)?;
+        !GridState.editable(s,r,c)=>idle();
+        k==GridState.check or k==GridState.toggle=>Command(GridNavigation.toggle,r,c,0,mods);
+        k==GridState.rating or k==GridState.slider=>Command(adjust,r,c,_point(s,r,c,x),mods);
+        b=GridLayout.cellBox(s,r,c);
+        affordance=k==GridState.choice or k==GridState.date or k==GridState.dateTime or k==GridState.time;
+        when (options&singleClickEdit)!=0 or double and (options&disableDoubleEdit)==0 or affordance and x+26>b.x+b.width {
+            how={double=>2;1;};
+            true=>Command(GridNavigation.editCell,r,c,how,mods);
+        }
+        idle();
+    }
+    _tap(edit s:[u32],cells:[u8],h:GridLayout.Hit,e:Window.Event)? noalloc = {
+        mods=s[GridState.dragFlags]&15;p=h.part;r=h.row;c=h.column;opts=s[GridState.modeFlags];
+        double=_twice(edit s,p,r,c,e.x,e.y);
+        x=_local(e.x,s[GridState.originX]);
+        when p==GridLayout.columnDivider and double {do GridColumns.autoFit(edit s,cells,c)?;true=>idle();}
+        when p==GridLayout.rowDivider and double {do GridRows.fit(edit s,cells,r,true)?;true=>idle();}
+        when p==GridLayout.corner or p==GridLayout.heading and GridState.kindOf(s,c)==GridState.selection {
+            scope=s[GridState.selectionScope];
+            action={GridSelection.check(s,scope,GridState.none,GridState.none)==1=>GridSelection.clear;GridSelection.select;};
+            do GridSelection.all(edit s,scope,action)?;
+            true=>idle();
+        }
+        when p==GridLayout.blank and (opts&clearBlank)!=0 {do GridSelection.deselect(edit s)?;true=>idle();}
+        when p==GridLayout.rowHeading {
+            do GridSelection.choose(edit s,r,GridState.none,mods)?;
+            true=>idle();
+        }
+        when p==GridLayout.heading {
+            when (opts&selectHeader)!=0 or s[GridState.selectionUnit]==GridSelection.fullColumn or (mods&Input.alt)!=0 {
+                do GridSelection.choose(edit s,GridState.none,c,mods|GridSelection.explicit)?;
+                true=>idle();
+            }
+            (s[GridState.col(c)+GridState.cFlags]&GridState.sortable)!=0=>Command(sort,r,c,0,mods);
+            true=>idle();
+        }
+        p==GridLayout.filter=>Command(filter,r,c,0,mods);
+        p==GridLayout.addRow=>Command(add,r,c,0,mods);
+        when p==GridLayout.groupHeader {
+            row=GridLayout.band(s,h.index,h.index,true);
+            line=(e.y-s[GridState.originY]-row.start+row.trim)/GridState._max(1,s[GridState.groupHeaderHeight]);
+            true=>Command(group,r,c,line,mods);
+        }
+        p==GridLayout.cell=>_cell(edit s,cells,h,mods,x,opts,double)?;
+        idle();
+    }
+    _beginDrag(edit s:[u32],px,py)? noalloc = {
+        p=s[GridState.dragEdge];r=s[GridState.dragRow];c=s[GridState.dragColumn];
+        dx=GridState._diff(px,s[GridState.dragStartX]);dy=GridState._diff(py,s[GridState.dragStartY]);
+        threshold={p==GridLayout.rowDivider or p==GridLayout.columnDivider=>2;5;};
+        dx<threshold and dy<threshold=>pressed;
+        when p==GridLayout.rowHeading and (s[GridState.modeFlags]&dragRows)!=0 and GridState.live(s,r) and (s[GridState.row(s,r)+GridState.rFlags]&(GridState.disabled|GridState.hidden))==0 {
+            do GridState.post(edit s,GridEvents.rowDragStarted,r,GridState.none,0);
+            true=>movingRows;
+        }
+        p==GridLayout.columnDivider=>sizingColumn;
+        p==GridLayout.rowDivider=>sizingRow;
+        p==GridLayout.heading and c<s[GridState.columns] and (s[GridState.col(c)+GridState.cFlags]&GridState.movable)!=0=>movingColumn;
+        p==GridLayout.fillHandle=>filling;
+        when p==GridLayout.cell and GridState.focusable(s,r,c) {
+            GridState.kindOf(s,c)==GridState.slider and GridState.editable(s,r,c)=>sliding;
+            when s[GridState.selectionMode]!=GridSelection.single and s[GridState.selectionUnit]!=GridSelection.none {
+                mods=s[GridState.dragFlags]&15;
+                do GridSelection.choose(edit s,r,c,mods)?;
+                true=>selecting;
+            }
+        }
+        0;
+    }
+    _edge(pos,origin,pixels) noalloc = {
+        pixels<16=>0;
+        pos<origin+10=>1;
+        pos+10>=origin+pixels=>2;
+        0;
+    }
+    _shift(p,dir,speed,limit) noalloc = {
+        dir==1=>GridLayout._sub(p,speed);
+        dir==2=>GridState._min(limit,p+speed);
+        p;
+    }
+    _auto(edit s:[u32],x,y,dt)? noalloc = {
+        d=s[GridState.dragMode];
+        hx={d==movingRows=>0;_edge(x,s[GridState.originX]+s[GridState.effectiveGutter],s[GridState.viewportWidth]);};
+        vy={d==movingColumn=>0;_edge(y,s[GridState.originY]+s[GridState.effectiveHeader],s[GridState.viewportHeight]);};
+        tick=GridState._max(1,GridState._min(dt,64)*3/4);
+        tx=_shift(s[GridState.scrollX],hx,tick,s[GridState.scrollLimitX]);ty=_shift(s[GridState.scrollY],vy,tick,s[GridState.scrollLimitY]);
+        moving={tx!=s[GridState.scrollX] or ty!=s[GridState.scrollY]=>1;0;};s[GridState.dragScroll]->moving;
+        moving==0 or dt==0=>false;
+        GridLayout.scroll(edit s,tx,ty)?;
+    }
+    _nearest(s:[u32],coord,v:bool) noalloc = {
+        n={v=>s[GridState.visible];s[GridState.shown];};
+        lo={v=>s[GridState.effectiveHeader];s[GridState.effectiveGutter];};
+        hi={v=>s[GridState.height];s[GridState.width];};
+        n==0 or hi<=lo=>GridState.none;
+        i=GridLayout.index(s,GridState._clamp(coord,lo,hi-1),v);
+        GridState._min(i,n-1);
+    }
+    _fill(edit s:[u32],i,j) noalloc = {
+        a=selected(s);
+        s[GridState.previewStart]->GridState.none;s[GridState.fillEdge]->GridState.none;
+        a.firstRow==GridState.none=>0;
+        up=i<a.firstRow;left=j<a.firstColumn;
+        dy={up=>a.firstRow-i;GridLayout._sub(i,a.lastRow);};
+        dx={left=>a.firstColumn-j;GridLayout._sub(j,a.lastColumn);};
+        dx==0 and dy==0=>0;
+        across=dx>dy;
+        dir={across and left=>GridFill.left;across=>GridFill.right;up=>GridFill.up;GridFill.down;};
+        edge={across=>j;i;};
+        preview=GridFill.preview(s,a,GridFill.Plan(dir,edge,0,0)) catch err=>GridState.Area(GridState.none,0,0,0);
+        s[GridState.previewStart]->preview.firstRow;s[GridState.previewEnd]->preview.lastRow;s[GridState.previewColumn]->preview.firstColumn;s[GridState.previewLast]->preview.lastColumn;
+        s[GridState.fillEdge]->dir;s[GridState.dragTarget]->edge;
+        0;
+    }
+    plan(s:[u32],mode,policy) noalloc=GridFill.Plan(s[GridState.fillEdge],s[GridState.dragTarget],mode,policy);
+    _dragTo(edit s:[u32],px,py,dt)? noalloc = {
+        x=_local(px,s[GridState.originX]);y=_local(py,s[GridState.originY]);
+        mode=s[GridState.dragMode];r=s[GridState.dragRow];c=s[GridState.dragColumn];
+        when mode==sizingColumn {
+            target=_offset(s[GridState.dragSize],px,s[GridState.dragStartX]);linked=s[GridState.resizePolicy]==GridColumns.resizeLinked;
+            when (s[GridState.modeFlags]&reviewColumns)!=0 {
+                preview=GridColumns.sizeFor(s,c,target,linked)?;
+                s[GridState.dragTarget]->preview;
+                true=>0;
+            }
+            do GridColumns.resize(edit s,c,target,linked)?;
+            true=>0;
+        }
+        when mode==sizingRow {
+            target=_offset(s[GridState.dragSize],py,s[GridState.dragStartY]);
+            do GridRows.resize(edit s,r,target)?;
+            true=>0;
+        }
+        when mode==sliding {s[GridState.dragTarget]->_point(s,r,c,x);true=>0;}
+        when mode==movingColumn and (s[GridState.modeFlags]&groupDrop)!=0 and s[GridState.groupZoneWidth]!=0 {
+            level=GridGroupPanel.target(s,px,py,c);
+            s[GridState.groupHover]->level;
+            when level!=0 or py<s[GridState.originY] {
+                s[GridState.dragScroll]->0;s[GridState.markerColumn]->GridState.none;s[GridState.dragTarget]->GridState.none;
+                true=>0;
+            }
+        }
+        do _auto(edit s,px,py,dt)?;
+        i=_nearest(s,y,true);j=_nearest(s,x,false);
+        when mode==movingColumn {
+            pos={GridColumns.mayMove(s,c,j)=>j;GridState.none;};
+            s[GridState.markerColumn]->pos;s[GridState.dragTarget]->pos;
+            true=>0;
+        }
+        i==GridState.none=>0;
+        row=GridState.item(s,i);
+        when mode==movingRows {
+            b=GridLayout.rowBand(s,row);
+            target={y>=b.start+b.pixels/2=>i+1;i;};
+            when s[GridState.markerRow]!=target {do GridState.post(edit s,GridEvents.rowDragOver,r,GridState.none,target);}
+            s[GridState.markerRow]->target;s[GridState.dragTarget]->target;
+            true=>0;
+        }
+        j==GridState.none=>0;
+        mode==filling=>_fill(edit s,i,j);
+        col=GridState.nextColumn(s,j);
+        when mode==selecting and GridState.focusable(s,row,col) and (s[GridState.current]!=row or s[GridState.column]!=col) {
+            flags=GridSelection.drag|(s[GridState.dragFlags]&15);
+            do GridSelection.choose(edit s,row,col,flags)?;
+        }
+        0;
+    }
+    _drag(edit s:[u32],x,y,dt)? noalloc = {
+        s[GridState.closestColumn]->x;s[GridState.closestRow]->y;
+        when s[GridState.dragMode]==pressed {
+            nextMode=_beginDrag(edit s,x,y)?;
+            nextMode==pressed=>0;
+            s[GridState.dragMode]->nextMode;s[GridState.doubleMillis]->0;s[GridState.previousPart]->0;
+        }
+        s[GridState.dragMode]==0=>0;
+        _dragTo(edit s,x,y,dt)?;
+    }
+    _release(edit s:[u32],cells:[u8],h:GridLayout.Hit,e:Window.Event)? noalloc = {
+        d=s[GridState.dragMode];r=s[GridState.dragRow];c=s[GridState.dragColumn];target=s[GridState.dragTarget];mods=s[GridState.dragFlags]&15;
+        when d==pressed and h.part==s[GridState.dragEdge] and h.row==r and h.column==c {true=>_tap(edit s,cells,h,e)?;}
+        d==sizingColumn and (s[GridState.modeFlags]&reviewColumns)!=0 and target!=GridState.none and target!=s[GridState.dragSize]=>Command(resize,r,c,target,mods);
+        when d==movingColumn {
+            when (s[GridState.modeFlags]&groupDrop)!=0 and s[GridState.groupZoneWidth]!=0 {
+                level=GridGroupPanel.target(s,e.x,e.y,c);
+                level!=0=>Command(groupBy,r,c,level,mods);
+                e.y<s[GridState.originY]=>idle();
+            }
+            e.y<s[GridState.originY] and (s[GridState.modeFlags]&groupDrop)!=0 and (s[GridState.col(c)+GridState.cFlags]&GridState.groupable)!=0=>Command(groupBy,r,c,0,mods);
+            when GridColumns.mayMove(s,c,target) {
+                (s[GridState.modeFlags]&reviewColumns)!=0=>Command(reorder,r,c,target,mods);
+                do GridColumns.move(edit s,c,target)?;
+            }
+        }
+        d==movingRows and target!=GridState.none=>Command(rowDrop,r,c,target,mods);
+        d==filling and s[GridState.fillEdge]!=GridState.none=>Command(fill,r,c,target,mods);
+        d==sliding and target<=1000=>Command(adjust,r,c,target,mods);
+        idle();
+    }
+    dropRows(edit s:[u32],edit slots:[u32],cmd:Command)? noalloc = {
+        cmd.kind!=rowDrop or !GridState.live(s,cmd.row) or s[GridState.visible]==0 or cmd.value>s[GridState.visible] or slots.size==0=>fail System.invalid;
+        count:=0;
+        when GridSelection.any(s,cmd.row) {
+            each i<s[GridState.visible] {
+                r=GridState.item(s,i);
+                when GridSelection.any(s,r) {
+                    count>=slots.size=>fail System.exhausted;
+                    slots[count]->r;count->count+1;
+                }
+            }
+        }
+        when count==0 {count->1;slots[0]->cmd.row;}
+        index={cmd.value==s[GridState.visible]=>s[GridState.row(s,GridState.item(s,cmd.value-1))+GridState.rSourceIndex]+1;
+            s[GridState.row(s,GridState.item(s,cmd.value))+GridState.rSourceIndex];};
+        moved=GridSource.move(edit s,slots[0..count],index)?;
+        when moved {do GridState.post(edit s,GridEvents.rowDropped,cmd.row,index,count);}
+        moved;
+    }
+    _menu(edit s:[u32],h:GridLayout.Hit,x,y)? noalloc = {
+        p=h.part;r=h.row;c=h.column;
+        when p==GridLayout.cell or p==GridLayout.fillHandle {
+            do GridSelection.choose(edit s,r,c,GridSelection.secondary)?;
+        }
+        when p==GridLayout.rowHeading and !GridSelection.any(s,r) {
+            do GridSelection.choose(edit s,r,GridState.none,GridSelection.explicit)?;
+        }
+        s[GridState.menuX]->x;s[GridState.menuY]->y;s[GridState.menuColumn]->c;s[GridState.menuRow]->r;
+        Command(menu,r,c,p,0);
+    }
+    _keys(edit s:[u32],cells:[u8],key,mods)? noalloc = {
+        r=s[GridState.current];c=s[GridState.column];
+        intent=GridNavigation.intent(s,key,mods);
+        when s[GridState.editMode]==0 and mods==0 and (key==32 or key==Input.enter) and GridState.focusable(s,r,c) {
+            k=GridState.kindOf(s,c);
+            k==GridState.actions or k==GridState.button or k==GridState.link=>_invoke(edit s,cells,r,c,0,mods,true)?;
+            k==GridState.expander=>Command(details,r,c,0,mods);
+            when k==GridState.selection {
+                do GridSelection.choose(edit s,r,GridState.none,Input.control|GridSelection.explicit)?;
+                true=>idle();
+            }
+        }
+        when intent==GridNavigation.travel {
+            moved=GridNavigation.navigate(edit s,cells,key,mods)?;
+            when key==9 and !moved {do Window.exitTab();}
+            true=>idle();
+        }
+        when intent==GridNavigation.selectAll {
+            scope=s[GridState.selectionScope];do GridSelection.all(edit s,scope,GridSelection.select)?;
+            true=>idle();
+        }
+        when intent==GridNavigation.context and GridState.focusable(s,r,c) {
+            b=GridLayout.cellBox(s,r,c);
+            x=s[GridState.originX]+b.x;y=s[GridState.originY]+b.y+b.height;
+            true=>_menu(edit s,GridLayout.Hit(GridLayout.cell,r,c,0,0),x,y)?;
+        }
+        when !GridState.focusable(s,r,c) {
+            intent==GridNavigation.editCell or intent==GridNavigation.toggle or intent==GridNavigation.context or intent==GridNavigation.paste=>idle();
+        }
+        Command(intent,r,c,key,mods);
+    }
+    _timer(edit s:[u32],dt)? noalloc = {
+        do _clock(edit s,dt);
+        x=s[GridState.closestColumn];y=s[GridState.closestRow];
+        when s[GridState.dragMode]==pressed and (s[GridState.dragFlags]&64)!=0 and s[GridState.dragProgress]>=550 {
+            h=_at(s,_local(x,s[GridState.originX]),_local(y,s[GridState.originY]));
+            do _stop(edit s);
+            true=>_menu(edit s,h,x,y)?;
+        }
+        when s[GridState.dragScroll]!=0 {do _dragTo(edit s,x,y,dt)?;}
+        idle();
+    }
+    _input(edit s:[u32],cells:[u8],e:Window.Event,b:Layout.Box,id)? noalloc = {
+        s[GridState.gridId]->id;
+        when e.kind==Window.focusIn or e.kind==Window.focusOut {
+            when e.x==id {
+                active={e.kind==Window.focusIn=>1;0;};s[GridState.focused]->active;
+                when active!=0 and !GridState.focusable(s,s[GridState.current],s[GridState.column]) {
+                    do GridNavigation.navigate(edit s,cells,Input.home,Input.control)?;
+                }
+            }
+            true=>idle();
+        }
+        when e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or e.kind==Window.closing
+            or (e.kind==Window.keyDown and e.x==Input.escape and s[GridState.dragMode]!=0) {
+            do cancel(edit s)?;
+            do GridPan._clear(edit s)?;
+            do _locate(edit s,GridState.none,GridState.none);
+            true=>idle();
+        }
+        when e.kind==Window.changed and e.x==id {
+            !GridState.focusable(s,s[GridState.current],s[GridState.column])=>idle();
+            true=>Command(typing,s[GridState.current],s[GridState.column],e.y,0);
+        }
+        when e.kind==Window.redraw or e.kind==Window.scroll {
+            when Motion._get(6)==0 {do _locate(edit s,GridState.none,GridState.none);}
+            when Motion._get(6)!=0 {do _locate(edit s,Motion._get(7),Motion._get(8));}
+        }
+        when GridPan.input(edit s,e,b)? {
+            do _stop(edit s);
+            true=>idle();
+        }
+        e.kind==Window.tick=>_timer(edit s,e.x)?;
+        when e.kind==Window.keyDown and (s[GridState.focused]!=0 or s[GridState.editMode]!=0) {true=>_keys(edit s,cells,e.x,e.y)?;}
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerUp and e.kind!=Window.pointerMove=>idle();
+        h=_locate(edit s,e.x,e.y);
+        inside=Layout.contains(_box(s),e.x,e.y);
+        when inside and Window.secondary(e) {
+            do _stop(edit s);
+            true=>_menu(edit s,h,e.x,e.y)?;
+        }
+        when e.kind==Window.pointerDown and inside {
+            do _press(edit s,h,e);
+            true=>idle();
+        }
+        s[GridState.dragMode]==0=>idle();
+        when e.kind==Window.pointerMove or e.kind==Window.pointerUp and (s[GridState.dragStartX]!=e.x or s[GridState.dragStartY]!=e.y) {
+            do _drag(edit s,e.x,e.y,0)?;
+        }
+        when e.kind==Window.pointerUp {
+            action=_release(edit s,cells,h,e)?;
+            edge=s[GridState.dragTarget];do _stop(edit s);
+            when action.kind==fill {s[GridState.dragTarget]->edge;}
+            true=>action;
+        }
+        idle();
+    }
+    input(edit s:[u32],cells:[u8],e:Window.Event,b:Layout.Box,id)? noalloc = {
+        !GridState.dataFits(s,cells) or id==0 or id>65535 or b.x>65535 or b.y>65535=>fail System.invalid;
+        do GridPan.layout(edit s,b)?;
+        action=_input(edit s,cells,e,b,id)?;
+        when s[GridState.layoutDirty]!=0 {do GridPan.layout(edit s,b)?;}
+        action;
+    }
+}

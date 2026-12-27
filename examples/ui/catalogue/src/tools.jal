@@ -1,0 +1,90 @@
+accessCode(b:L.Box,s:W.Style)? noalloc = {
+    box=center(b,296,min(b.height,260));
+    line=L.Box(box.x,box.y,box.width,34);
+    when isType("PasswordBox") {
+        do UI.passwordBoxIn(edit masked,110,catalogueParent(),0,line,"输入口令",
+            secret[0..options[20]])?;
+        when options[20]==0 and indexState[7]!=110 {do UI.hintIn(111,catalogueParent(),110,"键入或使用下方键盘")?;}
+    }
+    when isType("PasswordBoxView") {
+        n=E.mask(edit masked,secret[0..options[20]])?;
+        when n==0 {do caption(110,line,14,s.secondary,"数字密码")?;}
+        when n!=0 {do caption(110,line,17,s.text,masked[0..n])?;}
+        do button(121,center(b,140,36),s,true,"输入一位")?;
+        true=>button(131,L.Box(box.x,box.y+box.height-36,box.width,36),s,false,"退格")?;
+    }
+    keys=L.Box(box.x,box.y+38,box.width,box.height-38);
+    each i<10 {
+        digits[0] -> 48+i;
+        pos=pick(i==0,10,i+11)%12;
+        do button(120+i,L.grid(keys,3,4,pos,4)?,s,false,digits[0..1])?;
+    }
+    do button(130,L.grid(keys,3,4,9,4)?,s,false,"清空")?;
+    button(131,L.grid(keys,3,4,11,4)?,s,false,"退格")?;
+}
+terminalStart()? noalloc = {
+    do Term.init(edit model[256..288],edit scrollback,128)?;
+    do Term.feed(edit model[256..288],edit scrollback,"\x1b[96mJalium\x1b[0m 本地日志\n\x1b[32m✓\x1b[0m 终端已就绪")?;
+    options[21] -> 0;
+    do setValue("")?;
+    0;
+}
+terminalAppend(src:[u8])? noalloc = {
+    do Term.feed(edit model[256..288],edit scrollback,"\n\x1b[96m›\x1b[0m ")?;
+    do Term.feed(edit model[256..288],edit scrollback,src)?;
+    options[21] -> 0;
+    0;
+}
+terminal(b:L.Box,s:W.Style)? noalloc = {
+    body=L.Box(b.x,b.y,b.width,b.height-48);
+    rows=UI.terminalIn(edit recordsData,150,catalogueParent(),body,model[256..288],
+        scrollback,options[21],14,"本地日志")?;
+    options[23] -> rows;
+    bar=L.Box(b.x,b.y+b.height-38,b.width,38);
+    isType("TerminalView")=> {
+        do button(121,L.row(bar,2,0,6)?,s,true,"追加日志")?;
+        button(122,L.row(bar,2,1,6)?,s,false,"清空")?;
+    }
+    do field(120,L.Box(bar.x,bar.y,bar.width-124,38),s,"输入文本")?;
+    do button(121,L.Box(bar.x+bar.width-118,bar.y,56,38),s,true,"写入")?;
+    button(122,L.Box(bar.x+bar.width-56,bar.y,56,38),s,false,"清空")?;
+}
+hexView(b:L.Box,s:W.Style)? noalloc = {
+    box=L.Box(b.x,b.y,b.width,b.height-46);
+    each i<16 {
+        do E.hexByte(edit digits,recordsData[i])?;
+        do item(130+i,L.grid(box,4,4,i,4)?,s,i==options[22],digits[0..2])?;
+    }
+    isType("HexEditorTextView")=> {
+        do E.hexByte(edit digits[0..2],recordsData[options[22]])?;
+        caption(244,L.Box(b.x,b.y+b.height-38,b.width,36),15,s.text,digits[0..2])?;
+    }
+    line=L.Box(b.x,b.y+b.height-38,b.width-88,38);
+    do field(120,line,s,"两位十六进制数")?;
+    ok=indexState[10]==2;
+    UI.buttonIn(121,catalogueParent(),pick(ok,0,A.disabled),
+        L.Box(b.x+b.width-82,line.y,82,38),ok,"写入字节","")?;
+}
+toolEvent(id)? noalloc = {
+    when isType("PasswordBox") or isType("PasswordBoxView") {
+        when id>=120 and id<=129 and options[20]<secret.size {secret[options[20]] -> 48+id-120;options[20] -> options[20]+1;}
+        when id==130 {do Memory.fill(edit secret,0)?;options[20] -> 0;}
+        when id==131 {n=E.eraseLast(edit secret,options[20])?;do Memory.fill(edit secret[n..options[20]],0)?;options[20] -> n;}
+    }
+    when isType("Terminal") or isType("TerminalView") {
+        when id==122 {do terminalStart()?;}
+        when id==121 and isType("TerminalView") {do terminalAppend("\x1b[92m✓\x1b[0m 保存成功")?;}
+        when id==121 and isType("Terminal") {
+            do terminalAppend(value[0..indexState[10]])?;
+            do setValue("")?;
+        }
+    }
+    when isType("HexEditor") or isType("HexEditorTextView") {
+        when id>=130 and id<146 {options[22] -> id-130;do E.hexByte(edit digits[0..2],recordsData[id-130])?;do setValue(digits[0..2])?;}
+        when id==121 {
+            result=E.editByte(edit recordsData[0..16],options[22],value[0..indexState[10]]) catch err=>256;
+            when result==256 {do setValue("")?;}
+        }
+    }
+    0;
+}

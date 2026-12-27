@@ -1,0 +1,146 @@
+module UI.Ink {
+    use System;
+    use UI.Layout;
+    use UI.Window;
+    use UI.Graphics;
+    use UI.Drawing;
+
+    // The same normalized, stroke-delimited buffer as Graphics.ink.
+    // Keep a separate two-word journal: redo end and capture checkpoint.
+    _size(points:[u32])? noalloc = {
+        points.size<3 or points[0]>points.size-2 or points[1]>1=>fail System.invalid;
+        n=points[0];
+        n>0 and (points[2]&0x80000000)==0=>fail System.invalid;
+        n;
+    }
+    undo(edit points:[u32],edit history:[u32])? noalloc = {
+        n=_size(points)?;
+        history.size<2 or history[0]>points.size-2=>fail System.invalid;
+        when n>history[0] {history[0] -> n;}
+        history[1] -> 0;
+        Graphics.undoInk(edit points)?;
+    }
+    redo(edit points:[u32],history:[u32])? noalloc = {
+        n=_size(points)?;
+        history.size<2 or points[1]!=0 or history[0]>points.size-2=>fail System.invalid;
+        history[0]<=n=>n;
+        (points[n+2]&0x80000000)==0=>fail System.invalid;
+        end [i=n+1] = {i==history[0] or (points[2+i]&0x80000000)!=0=>i;next i+1;};
+        points[0] -> end;
+        end;
+    }
+    sample(edit points:[u32],edit history:[u32],e:Window.Event,b:Layout.Box)? noalloc = {
+        n=_size(points)?;
+        history.size<2 or !Layout.valid(b)=>fail System.invalid;
+        when e.kind==Window.pointerDown {
+            history[1] -> n;
+            when Layout.contains(b,e.x,e.y) {history[0] -> 0;}
+        }
+        when e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended {
+            when points[1]!=0 and history[1]<=n {points[0] -> history[1];}
+            points[1] -> 0;
+            true=>points[0];
+        }
+        when n==points.size-2 {
+            when e.kind==Window.pointerUp {points[1] -> 0;}
+            true=>n;
+        }
+        endStroke=e.kind==Window.pointerUp and points[1]!=0;
+        event={endStroke=>Window.Event(Window.pointerMove,e.width,e.height,e.x,e.y,e.scale,e.flags,e.state);e;};
+        count=Graphics.ink(edit points,event,b)?;
+        when endStroke {points[1] -> 0;}
+        when count>n and n!=0 and e.kind!=Window.pointerDown and (points[n+1]&0x7fffffff)==points[n+2] {points[0] -> n;}
+        points[0];
+    }
+    clear(edit points:[u32],edit history:[u32])? noalloc = {
+        do _size(points)?;
+        history.size<2=>fail System.invalid;
+        points[0] -> 0;points[1] -> 0;history[0] -> 0;history[1] -> 0;
+        0;
+    }
+    _valid(b:Layout.Box) noalloc = Layout.valid(b) and b.width>=2 and b.height>=2 and b.width<=4096 and b.height<=4096 and b.x+b.width<=65535 and b.y+b.height<=65535;
+    _x(p,b:Layout.Box) noalloc = b.x+((p>>16)&32767)*b.width/10000;
+    _y(p,b:Layout.Box) noalloc = b.y+(p&65535)*b.height/10000;
+    // Budget the renderer's expanded quads rather than the compact packet
+    // size. Return the number of points actually drawn and always close
+    // the clip, including when the caller only has room for a prefix.
+    draw(edit dst:[u8],b:Layout.Box,points:[u32],weight,color,budget)? noalloc = {
+        n=_size(points)?;
+        !_valid(b) or weight==0 or weight>16 or budget>16384 or dst.size<16=>fail System.invalid;
+        pos=dst[0:le32];
+        pos>dst.size or dst.size-pos<64=>fail System.exhausted;
+        each i<n {
+            p=points[i+2];
+            (p&65535)>=10000 or ((p>>16)&32767)>=10000=>fail System.invalid;
+        }
+        do Drawing.clip(edit dst,b.x,b.y,b.width,b.height)?;
+        loop [i=0,remaining=budget,ox=b.x,oy=b.y] = {
+            i==n or dst.size-dst[0:le32]<64=>{do Drawing.restore(edit dst)?;i;}
+            p=points[i+2];
+            a=_x(p,b);c=_y(p,b);
+            x={a<weight/2=>0;a-weight/2;};
+            y={c<weight/2=>0;c-weight/2;};
+            start=(p&0x80000000)!=0;
+            dx={ox>a=>ox-a;a-ox;};dy={oy>c=>oy-c;c-oy;};
+            cost={start or dx==0 or dy==0=>1;dx>=dy=>3*(dx+1);3*(dy+1);};
+            cost>remaining=>{do Drawing.restore(edit dst)?;i;}
+            when start {do Drawing.rounded(edit dst,x,y,weight,weight,weight/2,color)?;}
+            compact=weight<=12 and dx<=128 and dy<=128;
+            when !start and compact {do Drawing.roundLine(edit dst,ox,oy,a,c,weight,color)?;}
+            when !start and !compact {
+                px={ox<weight/2=>0;ox-weight/2;};
+                py={oy<weight/2=>0;oy-weight/2;};
+                do Drawing.smoothLine(edit dst,px,py,x,y,weight,color)?;
+            }
+            next i+1,remaining-cost,a,c;
+        };
+        loop;
+    }
+    // Hit testing uses the closest point of each segment, so a sparse
+    // stroke can be erased through its middle as well as its endpoints.
+    _near(x,y,ax,ay,bx,by,radius) noalloc = {
+        px=f32.cast(x)-f32.cast(ax);py=f32.cast(y)-f32.cast(ay);
+        dx=f32.cast(bx)-f32.cast(ax);dy=f32.cast(by)-f32.cast(ay);
+        dot=px*dx+py*dy;
+        len=dx*dx+dy*dy;
+        t={dot<=0.0=>f32.cast(0.0);dot>=len=>f32.cast(1.0);dot/len;};
+        u=px-dx*t;v=py-dy*t;
+        u*u+v*v<=f32.cast(radius*radius);
+    }
+    erase(edit points:[u32],edit history:[u32],b:Layout.Box,x,y,radius)? noalloc = {
+        n=_size(points)?;
+        !_valid(b) or points[1]!=0 or history.size<2 or radius>4096=>fail System.invalid;
+        !Layout.contains(b,x,y)=>n;
+        first:=0;start:=n;end:=n;
+        each i<n {
+            p=points[i+2];
+            when (p&0x80000000)!=0 {first -> i;}
+            last={first==i=>p;points[i+1];};
+            when _near(x,y,_x(last,b),_y(last,b),_x(p,b),_y(p,b),radius) {
+                start -> first;end -> n;
+            }
+            when first>start and end==n {end -> first;}
+        }
+        start==n=>n;
+        each i<n-end {points[2+start+i] -> points[2+end+i];}
+        points[0] -> n-(end-start);
+        history[0] -> 0;
+        points[0];
+    }
+    // Import one normalized stroke atomically. A new stroke invalidates
+    // a pending redo exactly as a new pointer contact does.
+    append(edit points:[u32],edit history:[u32],xy:[u32])? noalloc = {
+        n=_size(points)?;
+        history.size<2 or points[1]!=0 or xy.size==0 or xy.size%2!=0=>fail System.invalid;
+        count=xy.size/2;
+        count>points.size-2-n=>fail System.exhausted;
+        each c in xy {c>=10000=>fail System.invalid;}
+        each i<count {
+            marker={i==0=>0x80000000;0;};
+            points[2+n+i] -> marker|(xy[i*2]<<16)|xy[i*2+1];
+        }
+        points[0] -> n+count;
+        history[0] -> n+count;history[1] -> 0;
+        n+count;
+    }
+}

@@ -1,22 +1,36 @@
 module UI.Bars {
     use UI.Layout;
+    use UI.Theme;
     use UI.Widgets;
     use UI.Drawing;
     use UI.Controls;
     use UI.Accessibility;
     use UI.Window;
+    use UI.Animation;
+    use UI.Motion;
+    use UI.Input;
     use System;
 
+    whenNeeded=0;
+    autoHide=1;
+    always=2;
+    hidden=3;
+    appearance(mode,delay)? noalloc = {
+        mode>hidden or delay>60000=>fail System.invalid;
+        do Motion._set(38,mode);do Motion._set(39,delay);0;
+    }
+    mode() noalloc = Motion._get(38);
     separator(edit dst:[u8],b:Layout.Box,color,vertical:bool)? noalloc = {
         b.width==0 or b.height==0 => fail System.invalid;
         vertical => Drawing.rect(edit dst,b.x+b.width/2,b.y,1,b.height,color)?;
         Drawing.rect(edit dst,b.x,b.y+b.height/2,b.width,1,color)?;
     }
     ticks(edit dst:[u8],b:Layout.Box,steps,major,color)? noalloc = {
-        steps==0 or major==0 or steps>512 or b.width<=steps or b.height<2 => fail System.invalid;
+        steps==0 or major==0 or steps>512 or b.width<=steps or b.height<2 or b.width>65535
+            or b.height>65535 or b.x>65536-b.width or b.y>65536-b.height=>fail System.invalid;
         each i<steps+1 {
             h={i%major==0=>b.height;b.height/2;};
-            do Drawing.rect(edit dst,b.x+(b.width-1)*i/steps,b.y,1,h,color)?;
+            do Drawing.rect(edit dst,b.x+((b.width-1)*i+steps/2)/steps,b.y,1,h,color)?;
         }
         steps+1;
     }
@@ -24,54 +38,461 @@ module UI.Bars {
         limit==0 or limit>65535 or value>limit or steps==0 or steps>limit => fail System.invalid;
         ((value*steps+limit/2)/limit*limit+steps/2)/steps;
     }
+    // floor(value * pixels / total) for a 32-bit logical extent and a
+    // 16-bit viewport. Accumulate the remainder without overflowing u32.
+    _pixels(value,pixels,total) noalloc = {
+        total<=65535 => value*pixels/total;
+        value==total => pixels;
+        q:=0;r:=0;
+        each i<16 {
+            q -> q*2;
+            carry=r>=total-r;
+            when carry {r -> r-(total-r);q -> q+1;}
+            when !carry {r -> r+r;}
+            when (pixels&(1<<(15-i)))!=0 {
+                add=value>=total-r;
+                when add {r -> value-(total-r);q -> q+1;}
+                when !add {r -> r+value;}
+            }
+        }
+        q;
+    }
     // Logical extent includes the viewport. A page that fills it cannot scroll.
     thumb(b:Layout.Box,extent,page,offset,vertical:bool)? noalloc = {
         length={vertical=>b.height;b.width;};
-        length<16 or length>65535 or page==0 or extent>65535 or page>extent or offset>extent-page => fail System.invalid;
-        width=Layout.constrain(length*page/extent,16,length)?;
-        pos={extent==page=>0;offset*(length-width)/(extent-page);};
+        !Layout.valid(b) or length<16 or length>65535 or page==0 or page>extent or offset>extent-page => fail System.invalid;
+        width=Layout.constrain(_pixels(page,length,extent),16,length)?;
+        pos={extent==page=>0;_pixels(offset,length-width,extent-page);};
         vertical=>Layout.Box(b.x,b.y+pos,b.width,width);
         Layout.Box(b.x+pos,b.y,width,b.height);
     }
-    scrollBar(edit dst:[u8],b:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool)? noalloc = {
-        t=thumb(b,extent,page,offset,vertical)?;
-        r={vertical=>b.width/2;b.height/2;};
-        r==0 or r>8 => fail System.invalid;
-        do Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,r,s.track)?;
-        Drawing.rounded(edit dst,t.x,t.y,t.width,t.height,r,s.accent)?;
+    _endZone(b:Layout.Box,vertical:bool,back:bool) noalloc = {
+        offset={back=>0;vertical=>b.height-16;b.width-16;};
+        vertical=>Layout.Box(b.x,b.y+offset,b.width,16);
+        Layout.Box(b.x+offset,b.y,16,b.height);
     }
+    _ends(cross,length) noalloc = cross>=10 and cross<=48 and length>=64;
+    _hold(zone:Layout.Box) noalloc = {
+        do Motion._set(57,zone.x|(zone.y<<16));
+        Motion._set(58,zone.width|(zone.height<<16));
+    }
+    _owns(zone:Layout.Box) noalloc =
+        Motion._get(58)==(zone.width|(zone.height<<16)) and Motion._get(57)==(zone.x|(zone.y<<16));
+    // Sample each end once, before the track is painted. The visual face
+    // can grow beyond its gutter without moving the thumb or its hit target.
+    record Arrow(alpha,diameter,gap,travel,pressed:bool,age,wall,fade,x,y);
+    _emptyArrow() noalloc = Arrow(0,0,0,0,false,0,0,0,0,0);
+    _arrowState(edit dst:[u8],key,zone:Layout.Box,clip:Layout.Box,space,opacity)? noalloc = {
+        owned=_owns(zone);
+        space<16 and !owned=>_emptyArrow();
+        hit=Layout.intersect(zone,clip)?;
+        hit.width==0 or hit.height==0=>_emptyArrow();
+        v=Motion.sample(edit dst,key,hit,false,0,false)?;
+        near=Motion.near(hit,9);
+        target={near=>1000;0;};
+        held=Motion.held(hit);
+        pressed=held and (owned or Motion._captured(key));
+        // Land immediately on contact. Keep the timeline at its destination
+        // so releasing an early click never sends the arrow back mid-flight.
+        timeline=key|0x09000000;
+        show={pressed=>Motion._position(edit dst,timeline,1000,true,Animation.linear)?;
+            Motion.tween(edit dst,timeline,0,target,Motion.popupTime(),0,Animation.linear)?;};
+        // Repeat survives reduced motion. A drag entering from outside
+        // the button must neither start its clock nor light up its face.
+        when owned and held {do Motion.inputClock(edit dst)?;}
+        show==0 and v.press==0 and !pressed=>_emptyArrow();
+        // Grow first, then fly outwards over the last three quarters of
+        // the same timeline. Keep the starting point clear of the thumb.
+        distance=Motion._min(30,Motion._max(space,18)-18);
+        rise=Motion._min(1000,(Motion._max(show,100)-100)*2);
+        flight=Animation.ease((Motion._max(show,250)-250)*1000/750,Animation.smooth)?;
+        travel=distance*(1000-flight);
+        alpha={pressed=>1000;Motion._min(1000,rise*3+v.press)*opacity/1000;};
+        pop=6000+14*Animation.ease(rise,Animation.easeOut)?+2*Motion._max(v.hover,v.press)+2*v.press;
+        // Start each press from the same radius, including rapid re-presses.
+        // The contact clock also drives the highlight, independently of hover.
+        duration=Motion._min(960,Motion.popupTime());
+        growth={v.age==0=>1000;Motion._progress(Motion._min(duration,v.age-1)*1000/duration);};
+        diameter={pressed=>20000+4*growth;pop;};
+        // Clear the starting position, then let the rail follow the arrow.
+        gap=(18+distance)*Motion._min(1000,show*10)-distance*flight+8*v.press;
+        Arrow(alpha,diameter,gap,travel,pressed,v.age,v.wall,v.fade,hit.x+v.x,hit.y+v.y);
+    }
+    // Use the normal button brush in a local 144-unit square. Its fixed
+    // 70-unit wave front would cover a 24 DIP button almost immediately.
+    // Map the original contact into the face and project corner hits onto
+    // the circle so even a press in a wide gutter starts on the button.
+    _arrowWave(edit dst:[u8],s:Widgets.Style,a:Arrow,cx:f32,cy:f32,face,ink)? noalloc = {
+        a.fade==0=>0;
+        inverse=f32.cast(144000.0)/f32.cast(a.diameter);
+        dx=(f32.cast(a.x)-cx)*inverse;dy=(f32.cast(a.y)-cy)*inverse;
+        distance=f32.sqrt(dx*dx+dy*dy);
+        k={distance>72.0=>f32.cast(72.0)/distance;f32.cast(1.0);};
+        px=u32.cast(dx*k+72.5);py=u32.cast(dy*k+72.5);
+        v=Motion.State(0,0,0,0,8000,8000,a.age,a.fade,px,py,0,a.wall);
+        light=Theme._highlight(s.accent)?;
+        Controls._bloomInk(edit dst,Layout.Box(0,0,144,144),v,72,light,0,face,ink)?;
+    }
+    _arrow(edit dst:[u8],a:Arrow,zone:Layout.Box,vertical:bool,back:bool,ink,s:Widgets.Style)? noalloc = {
+        a.alpha==0=>0;
+        // Centre the button 12 DIP from the end. Half-DIP gutter centres
+        // remain fractional for odd-width rails.
+        shift=f32.cast(a.travel)/1000.0;
+        along={back=>f32.cast(12.0)+shift;f32.cast(4.0)-shift;};
+        cx={vertical=>f32.cast(zone.x)+f32.cast(zone.width)*0.5;f32.cast(zone.x)+along;};
+        cy={vertical=>f32.cast(zone.y)+along;f32.cast(zone.y)+f32.cast(zone.height)*0.5;};
+        scale=f32.cast(a.diameter)/144000.0;
+        do Drawing.pushTransform(edit dst,cx-scale*72.0,cy-scale*72.0,scale,scale)?;
+        color=Animation.color(ink&0xffffff,ink,a.alpha)?;
+        when a.pressed {
+            // The track tone keeps the unreached side dark enough for
+            // the moving ink contrast to remain visible on light themes.
+            face=Widgets._base(s.track,s.base)?;
+            do Drawing.rounded(edit dst,0,0,144,144,72,face)?;
+            do _arrowWave(edit dst,s,a,cx,cy,face,color)?;
+        }
+        // Stroke radius 6, farthest endpoint (20,12). At the smallest
+        // pressed diameter the gap to the inner border is over 5 DIP.
+        start={back=>84;60;};tip={back=>60;84;};
+        when vertical {
+            do Drawing.roundLine(edit dst,52,start,72,tip,12,color)?;
+            do Drawing.roundLine(edit dst,72,tip,92,start,12,color)?;
+        }
+        when !vertical {
+            do Drawing.roundLine(edit dst,start,52,tip,72,12,color)?;
+            do Drawing.roundLine(edit dst,tip,72,start,92,12,color)?;
+        }
+        when a.pressed {
+            edge=Animation.color(s.border,ink,530)?;
+            do Drawing.outline(edit dst,0,0,144,144,72,6,edge)?;
+        }
+        Drawing.restore(edit dst)?;
+    }
+    // Work in thousandths of a DIP. Grow from the actual thumb to each
+    // end and reverse on dismissal. Short tracks never invert at an edge.
+    _track(edit dst:[u8],b:Layout.Box,vertical:bool,center,start,size,length,progress,first,last,color)? noalloc = {
+        left=start*1000;
+        right=(length-start-size)*1000;
+        lo=Animation.mix(left,Motion._min(first,left),progress)?;
+        hi=length*1000-Animation.mix(right,Motion._min(last,right),progress)?;
+        origin={vertical=>b.y+lo/1000;b.x+lo/1000;};
+        depth=Drawing._span(edit dst,origin,lo,hi-lo,vertical)?;
+        extent=(hi-lo+999)/1000;
+        when vertical {do Drawing.rounded(edit dst,center-1,origin,2,extent,1,color)?;}
+        when !vertical {do Drawing.rounded(edit dst,origin,center-1,extent,2,1,color)?;}
+        Drawing._endSpan(edit dst,depth)?;
+    }
+    // Enlarge the painted thumb across the rail only. Its longitudinal
+    // extent and the hit/drag geometry never depend on animation progress.
+    _fraction(b:Layout.Box,t:Layout.Box,extent,page,offset,vertical:bool) noalloc = {
+        page>=extent or offset>=extent-page=>0;
+        span={vertical=>b.height-t.height;b.width-t.width;};
+        range=i64.cast(extent-page);
+        u32.cast(i64.cast(span)*i64.cast(offset)%range*1000/range);
+    }
+    _capsule(edit dst:[u8],b:Layout.Box,vertical:bool,pos,width,inset,radius,ink)? noalloc = {
+        vertical=>Drawing.rounded(edit dst,pos,b.y+inset,width,b.height-2*inset,radius,ink)?;
+        Drawing.rounded(edit dst,b.x+inset,pos,b.width-2*inset,width,radius,ink)?;
+    }
+    // The content and its rail form one hover region, including the small
+    // gutter between them. Neither the hit target nor the drag range grows.
+    _inside(viewport:Layout.Box,rail:Layout.Box) noalloc = {
+        viewport.width==0 or viewport.height==0=>Motion.pointer(rail);
+        x=Motion._min(viewport.x,rail.x);y=Motion._min(viewport.y,rail.y);
+        right=Motion._max(viewport.x+viewport.width,rail.x+rail.width);
+        bottom=Motion._max(viewport.y+viewport.height,rail.y+rail.height);
+        Motion.pointer(Layout.Box(x,y,right-x,bottom-y));
+    }
+    _thumbView(edit dst:[u8],b:Layout.Box,t:Layout.Box,clip:Layout.Box,viewport:Layout.Box,s:Widgets.Style,ink,vertical:bool,enabled:bool,arrows:bool,fraction,id)? noalloc = {
+        cross={vertical=>b.width;b.height;};
+        length={vertical=>b.height;b.width;};
+        cross<2 or cross>65535 or length<16=>fail System.invalid;
+        key=Motion.anonymous();
+        backKey=Motion.anonymous();forwardKey=Motion.anonymous();
+        mode()==hidden or clip.width==0 or clip.height==0=>0;
+        cropped=clip.width!=b.width or clip.height!=b.height;
+        hit={cropped=>Layout.intersect(t,clip)?;t;};
+        v=Motion.sampleArea(edit dst,key,hit,clip,!enabled,0,true)?;
+        focus=enabled and id!=0 and Motion.focused()==id and Motion.keyboard() and (Motion._get(1)&Window.focused)!=0 and v.press==0;
+        // Use a stable semantic key when available. Scrolling a different
+        // pane or a programmatic offset change must not reveal this one.
+        identity={id==0=>key;id;};
+        delay={mode()==autoHide=>Motion._get(39);0;};
+        inside=_inside(viewport,clip);
+        opacity={mode()==always=>1000;
+            Motion._visibility(edit dst,identity,0,inside,delay,focus)?;};
+        opacity==0 and !inside=>0;
+        // Start the end animation on entry even before the first fade-in
+        // tick. A press on a hidden end must still capture and repeat.
+        start={vertical=>t.y-b.y;t.x-b.x;};
+        size={vertical=>t.height;t.width;};
+        ends=arrows and enabled and _ends(cross,length);
+        back=_endZone(b,vertical,true);forward=_endZone(b,vertical,false);
+        remaining={start+size>=length=>0;length-start-size;};
+        first={ends=>_arrowState(edit dst,backKey,back,clip,start,opacity)?;_emptyArrow();};
+        last={ends=>_arrowState(edit dst,forwardKey,forward,clip,remaining,opacity)?;_emptyArrow();};
+        opacity==0 and !first.pressed and !last.pressed=>0;
+        when cropped {do Drawing.clip(edit dst,clip.x,clip.y,clip.width,clip.height)?;}
+        tint={focus=>s.accent;opacity==1000=>ink;Animation.color(ink&0xffffff,ink,opacity)?;};
+        nominal={focus=>Motion._min(8,cross-cross%2);Motion._min(cross,4);};
+        thickness={focus=>nominal*1000;Motion._min(cross*1000,nominal*1000+3*Motion._max(v.hover,v.press)+3*v.press);};
+        center={vertical=>b.x+cross/2;b.y+cross/2;};
+        move={focus=>8000;vertical=>v.dx;v.dy;};
+        room=(cross*1000-thickness)/2;
+        limit=Motion._min(room,6000);
+        delta=Layout.constrain(move,8000-limit,8000+limit)?+(cross-nominal)%2*500;
+        along=8000+fraction;
+        pos=center-nominal/2;
+        scale=thickness/nominal;
+        when v.track!=0 {
+            color=Animation.color(s.track&0xffffff,s.track,v.track*opacity/1000)?;
+            half=cross%2*500;
+            shift={vertical=>Motion.transform(edit dst,0.0,0.0,8000+half,8000,1000,1000)?;
+                Motion.transform(edit dst,0.0,0.0,8000,8000+half,1000,1000)?;};
+            do _track(edit dst,b,vertical,center,start,size,length,v.track,first.gap,last.gap,color)?;
+            do Motion.finish(edit dst,shift)?;
+        }
+        token={vertical=>Motion.transform(edit dst,f32.cast(center),0.0,delta,along,scale,1000)?;
+            Motion.transform(edit dst,0.0,f32.cast(center),along,delta,1000,scale)?;};
+        // The renderer clamps the radius to half the transformed short
+        // side. A fixed source radius flattens the caps during expansion.
+        radius=(thickness+1999)/2000;
+        do _capsule(edit dst,t,vertical,pos,nominal,0,radius,tint)?;
+        // Keep the keyboard indicator on the moving thumb, not the full
+        // interaction rectangle. Semantic rails are at least 6 DIP wide.
+        when focus {do _capsule(edit dst,t,vertical,pos+2,nominal-4,2,radius-2,s.base)?;}
+        do Motion.finish(edit dst,token)?;
+        when ends {
+            do _arrow(edit dst,first,back,vertical,true,ink,s)?;
+            do _arrow(edit dst,last,forward,vertical,false,ink,s)?;
+        }
+        when cropped {do Drawing.restore(edit dst)?;}
+        0;
+    }
+    thumbView(edit dst:[u8],b:Layout.Box,t:Layout.Box,s:Widgets.Style,ink,vertical:bool,enabled:bool,arrows:bool)? noalloc =
+        _thumbView(edit dst,b,t,b,b,s,ink,vertical,enabled,arrows,0,0)?;
+    scrollBarArea(edit dst:[u8],b:Layout.Box,viewport:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool)? noalloc = {
+        page==0 or !Layout.valid(viewport)=>fail System.invalid;
+        mode()==hidden or page>=extent and mode()!=always=>0;
+        page>=extent=>thumbView(edit dst,b,b,s,s.border,vertical,false,false)?;
+        t=thumb(b,extent,page,Motion._min(offset,extent-page),vertical)?;
+        _thumbView(edit dst,b,t,b,viewport,s,s.secondary,vertical,true,true,_fraction(b,t,extent,page,offset,vertical),0)?;
+    }
+    scrollBar(edit dst:[u8],b:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool)? noalloc =
+        scrollBarArea(edit dst,b,b,s,extent,page,offset,vertical)?;
     // Capture the grab point to prevent jumps. Clicking the trough pages once.
-    scroll(edit grab:[u32],e:Window.Event,b:Layout.Box,extent,page,offset,vertical:bool)? noalloc = {
-        grab.size==0 => fail System.invalid;
+    record RailStep(offset,capture);
+    // For continuous content, consume part of each repeat interval on
+    // every frame. The capture timer carries the fraction across frames.
+    _remainingPixels(step,remaining,interval) noalloc = {
+        t=Motion._min(remaining,interval);
+        step/interval*t+(step%interval*t+interval-1)/interval;
+    }
+    _railStep(grab,e:Window.Event,b:Layout.Box,extent,page,offset,vertical:bool,small,delay,period,pixels:bool)? noalloc = {
+        small==0 or period==0 or delay>65535 or period>65535 or page==0=>fail System.invalid;
+        page>=extent=>RailStep(0,0);
+        offset>extent-page=>RailStep(extent-page,0);
+        mode()==hidden or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized
+            or e.kind==Window.closing or Window._captureBlur(e.kind,e.x)=>RailStep(offset,0);
         t=thumb(b,extent,page,offset,vertical)?;
         origin={vertical=>b.y;b.x;};
         length={vertical=>b.height;b.width;};
         start={vertical=>t.y;t.x;};
         size={vertical=>t.height;t.width;};
         p={vertical=>e.y;e.x;};
-        when e.kind==Window.pointerDown or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or length==size {grab[0] -> 0;}
-        length==size => offset;
-        when e.kind==Window.pointerDown and Layout.contains(b,e.x,e.y) {
-            p<start and page>offset=>0;
-            p<start=>offset-page;
-            p>=start+size=>Layout.constrain(offset+page,0,extent-page)?;
-            grab[0] -> p-start+1;
+        length==size=>RailStep(offset,0);
+        cross={vertical=>b.width;b.height;};
+        when e.kind==Window.pointerDown {
+            !Layout.contains(b,e.x,e.y)=>RailStep(offset,0);
+            when _ends(cross,length) {
+                when p-origin<16 and start-origin>=16 {
+                    pos=Widgets.adjust(offset,0,extent-page,small,Input.left)?;
+                    pos==0=>RailStep(pos,0);
+                    do _hold(_endZone(b,vertical,true));
+                    true=>RailStep(pos,0xc0000000|delay);
+                }
+                when p-origin>=length-16 and start-origin+size<=length-16 {
+                    pos=Widgets.adjust(offset,0,extent-page,small,Input.right)?;
+                    pos==extent-page=>RailStep(pos,0);
+                    do _hold(_endZone(b,vertical,false));
+                    true=>RailStep(pos,0x80000000|delay);
+                }
+            }
+            p<start=>RailStep(Widgets.adjust(offset,0,extent-page,page,Input.left)?,0);
+            p>=start+size=>RailStep(Widgets.adjust(offset,0,extent-page,page,Input.right)?,0);
+            true=>RailStep(offset,p-start+1);
         }
-        point=grab[0];
-        when e.kind==Window.pointerUp {grab[0] -> 0;}
-        point==0 or point>size or e.kind!=Window.pointerMove and e.kind!=Window.pointerUp => offset;
-        lo=origin+point-1;
+        when grab>65535 {
+            back=(grab&0x40000000)!=0;
+            !_ends(cross,length) or e.kind==Window.pointerUp=>RailStep(offset,0);
+            e.kind!=Window.tick or !Motion.held(_endZone(b,vertical,back))=>RailStep(offset,grab);
+            remaining=grab&65535;
+            prev=grab>>16&255;
+            part=pixels and small>1 and !Motion.reduced() and (e.flags&Window.reducedMotion)==0;
+            crossed=e.x>=remaining;
+            !crossed and (prev==0 or !part)=>RailStep(offset,grab-e.x);
+            repeats={crossed=>Motion._min(255,prev+1);prev;};
+            interval={repeats>=10 and period>=2=>period/2;period;};
+            count={crossed=>1+Motion._min(32,(e.x-remaining)/interval);0;};
+            nextDelay={crossed=>interval-(e.x-remaining)%interval;remaining-e.x;};
+            nextGrab=(grab&0xc0000000)|(repeats<<16)|nextDelay;
+            prior={prev>=10 and period>=2=>period/2;period;};
+            before={!part=>small;prev==0=>0;_remainingPixels(small,remaining,prior);};
+            after={part=>_remainingPixels(small,nextDelay,interval);small;};
+            travel=i64.cast(small)*i64.cast(count)+i64.cast(before)-i64.cast(after);
+            travel<=0=>RailStep(offset,nextGrab);
+            delta={travel>4294967295=>0xffffffff;u32.cast(travel);};
+            key={back=>Input.left;Input.right;};
+            nextPos=Widgets.adjust(offset,0,extent-page,delta,key)?;
+            when nextPos==offset or nextPos==0 or nextPos==extent-page {
+                when _owns(_endZone(b,vertical,back)) {do Motion._set(58,0);}
+                true=>RailStep(nextPos,0);
+            }
+            true=>RailStep(nextPos,nextGrab);
+        }
+        grab==0 or grab>size=>RailStep(offset,0);
+        e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>RailStep(offset,grab);
+        lo=origin+grab-1;
         distance=length-size;
         delta=Layout.constrain(p,lo,lo+distance)?-lo;
-        (delta*(extent-page)+distance/2)/distance;
+        last=extent-page;
+        point={e.kind==Window.pointerUp=>0;grab;};
+        // More than one logical offset can have the same DIP position.
+        // Preserve it on a stationary drag or pointer up.
+        delta==start-origin=>RailStep(offset,point);
+        RailStep(last/distance*delta+(last%distance*delta+distance/2)/distance,point);
+    }
+    railStep(grab,e:Window.Event,b:Layout.Box,extent,page,offset,vertical:bool,small,delay,period)? noalloc =
+        _railStep(grab,e,b,extent,page,offset,vertical,small,delay,period,false)?;
+    pixelRailStep(grab,e:Window.Event,b:Layout.Box,extent,page,offset,vertical:bool,small,animate:bool)? noalloc =
+        _railStep(grab,e,b,extent,page,offset,vertical,small,Motion.holdDelay(),Motion.holdInterval(),animate)?;
+    scrollSteps(edit grab:[u32],e:Window.Event,b:Layout.Box,extent,page,offset,vertical:bool,small,delay,period)? noalloc = {
+        grab.size==0=>fail System.invalid;
+        result=railStep(grab[0],e,b,extent,page,offset,vertical,small,delay,period)?;
+        grab[0]->result.capture;
+        result.offset;
+    }
+    // Lists with an immutable cursor share the window's primary contact.
+    // The owner ID prevents a sibling from picking up a live drag.
+    scrollList(id,e:Window.Event,b:Layout.Box,extent,page,offset,vertical:bool,small)? noalloc = {
+        owner=Motion._get(40);
+        grab={owner==id=>Motion._get(41);0;};
+        result=railStep(grab,e,b,extent,page,offset,vertical,small,Motion.holdDelay(),Motion.holdInterval())?;
+        when result.capture!=0 or owner==id {
+            key={result.capture==0=>0;id;};
+            do Motion._set(40,key);do Motion._set(41,result.capture);
+        }
+        result.offset;
+    }
+    // Use the same endpoints as Widgets.slide. Marks between segments are
+    // independent of the keyboard step. The current handle owns its pixels.
+    scroll(edit grab:[u32],e:Window.Event,b:Layout.Box,extent,page,offset,vertical:bool)? noalloc = {
+        scrollSteps(edit grab,e,b,extent,page,offset,vertical,1,Motion.holdDelay(),Motion.holdInterval())?;
+    }
+    segmentedTrackBar(edit tree:[u32],edit dst:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,value,limit,steps,title:[u8],less:[u8],more:[u8])? noalloc = {
+        rail=Widgets.sliderRail(b)?;
+        steps==0 or steps>limit or steps>512 or steps*6>=rail.width=>fail System.invalid;
+        n=segment(value,limit,steps)?;
+        do Widgets.slider(edit tree,edit dst,id,parent,flags,b,s,n,limit,title,less,more)?;
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0=>0;
+        clip=Controls.visibleBox(tree,id)?;
+        do Drawing.clip(edit dst,clip.x,clip.y,clip.width,clip.height)?;
+        active=(value*steps+limit/2)/limit;
+        pos=((rail.width-1)*n+limit/2)/limit;
+        each i<steps+1 {
+            offset=((rail.width-1)*i+steps/2)/steps;
+            when offset>pos+11 or pos>offset+11 {
+                ink={(f&Accessibility.disabled)!=0=>s.border;i<active=>s.accent;s.secondary;};
+                do Drawing.rounded(edit dst,rail.x+offset-5,rail.y-3,10,10,5,s.base)?;
+                do Drawing.rounded(edit dst,rail.x+offset-3,rail.y-1,6,6,3,ink)?;
+            }
+        }
+        Drawing.restore(edit dst)?;
+    }
+    // A full-size interaction surface with a slim track and a proportional
+    // handle. The exposed grab point follows the unpadded thumb geometry.
+    trackControl(edit tree:[u32],edit dst:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool,title:[u8])? noalloc = {
+        page==0=>fail System.invalid;
+        count=Motion._max(extent,page);
+        t=thumb(b,count,page,Motion._min(offset,count-page),vertical)?;
+        cross={vertical=>b.width;b.height;};
+        cross<24 or cross>65535 or title.size==0=>fail System.invalid;
+        locked={page>=extent=>Accessibility.disabled;mode()==hidden=>Accessibility.hidden;0;};
+        do Controls.add(edit tree,id,parent,Accessibility.button,Accessibility.dragHandle|(flags&69)|locked,b)?;
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0=>0;
+        clip=Controls.visibleBox(tree,id)?;
+        ink={(f&Accessibility.disabled)!=0=>s.border;s.accent;};
+        viewport={parent==0=>clip;Controls.visibleBox(tree,parent)?;};
+        when page<extent or mode()==always {do _thumbView(edit dst,b,t,clip,viewport,s,ink,vertical,(f&Accessibility.disabled)==0,true,_fraction(b,t,extent,page,offset,vertical),id)?;}
+        Controls.emitScroll(tree,edit dst,id,s.text,title,count-page,Motion._min(offset,count-page),vertical,parent)?;
+    }
+    trackInput(tree:[u32],edit grab:[u32],id,e:Window.Event,extent,page,offset,step,vertical:bool,focused)? noalloc = {
+        grab.size==0 or id==0 or page==0 or step==0=>fail System.invalid;
+        page>=extent=>{grab[0]->0;0;}
+        offset>extent-page=>{grab[0]->0;extent-page;}
+        mode()==hidden=>{grab[0]->0;offset;}
+        !Controls.accepts(tree,id)? or page==extent or e.kind==Window.closing or e.kind==Window.cancelled
+            or e.kind==Window.suspended or e.kind==Window.resized or Controls.roleOf(tree,id)?!=Accessibility.button
+            or (Controls.flagsOf(tree,id)?&40)!=Accessibility.dragHandle=>{grab[0] -> 0;offset;}
+        when e.kind==Window.pointerDown and !Layout.contains(Controls.visibleBox(tree,id)?,e.x,e.y) {
+            grab[0] -> 0;true=>offset;
+        }
+        e.kind==Window.keyDown and e.y==0 and focused==id=>{
+            key=e.x;
+            key==Input.pageUp=>Widgets.adjust(offset,0,extent-page,page,Input.left)?;
+            key==Input.pageDown=>Widgets.adjust(offset,0,extent-page,page,Input.right)?;
+            vertical and key==Input.upKey=>Widgets.adjust(offset,0,extent-page,step,Input.left)?;
+            vertical and key==Input.downKey=>Widgets.adjust(offset,0,extent-page,step,Input.right)?;
+            Widgets.adjust(offset,0,extent-page,step,key)?;
+        }
+        when e.kind==Window.scroll and focused==id {
+            d={vertical or e.x==0=>e.y;e.x;};
+            back=d>=0x80000000;
+            n={back=>0-%d;d;};
+            n==0=>offset;
+            key={back=>Input.left;Input.right;};
+            true=>Widgets.adjust(offset,0,extent-page,step,key)?;
+        }
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerUp and e.kind!=Window.pointerMove and e.kind!=Window.tick and e.kind!=Window.focusOut=>offset;
+        result=pixelRailStep(grab[0],e,Controls.bounds(tree,id)?,extent,page,offset,vertical,step,true)?;
+        grab[0]->result.capture;
+        result.offset;
     }
     infoBar(edit tree:[u32],edit dst:[u8],id,parent,b:Layout.Box,s:Widgets.Style,message:[u8],close:[u8])? noalloc = {
-        b.width<120 or b.height<40 or id==0 or id>65534=>fail System.invalid;
-        do Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,10,s.base)?;
-        do Drawing.rounded(edit dst,b.x+12,b.y+b.height/2-5,10,10,5,s.accent)?;
-        do Controls.add(edit tree,id,parent,Accessibility.status,0,Layout.Box(b.x+32,b.y,b.width-80,b.height))?;
+        !Layout.valid(b) or b.width<120 or b.height<40 or message.size==0=>fail System.invalid;
+        count={close.size==0=>1;2;};
+        do Controls.reserve(tree,id,parent,count)?;
+        end={count==1=>12;48;};
+        do Controls.add(edit tree,id,parent,Accessibility.status,0,Layout.Box(b.x+32,b.y,b.width-32-end,b.height))?;
+        (Controls.flagsOf(tree,id)?&Accessibility.hidden)!=0=>0;
+        do Widgets.panel(edit dst,b,10,s.border,s.control)?;
+        do Drawing.rounded(edit dst,b.x+12,b.y+b.height/2-4,8,8,4,s.accent)?;
         do Controls.emit(tree,edit dst,id,15,s.text,message,"")?;
         close.size==0 => 0;
-        Widgets.button(edit tree,edit dst,id+1,parent,0,Layout.Box(b.x+b.width-42,b.y+b.height/2-18,36,36),s,false,"×",close)?;
+        Widgets.iconButton(edit tree,edit dst,id+1,parent,0,Layout.Box(b.x+b.width-38,b.y+(b.height-32)/2,32,32),s,Widgets.close,close)?;
+    }
+    // A single, live status item. A zero marker color omits the dot.
+    statusItem(edit tree:[u32],edit dst:[u8],id,parent,b:Layout.Box,s:Widgets.Style,marker,message:[u8])? noalloc = {
+        !Layout.valid(b) or b.width<52 or b.height<24 or message.size==0=>fail System.invalid;
+        pad={marker==0=>8;26;};
+        do Widgets.label(edit tree,edit dst,id,parent,Accessibility.status,0,Layout.Box(b.x+pad,b.y,b.width-pad-4,b.height),14,s.text,message)?;
+        when marker!=0 and (Controls.flagsOf(tree,id)?&Accessibility.hidden)==0 {
+            do Drawing.rounded(edit dst,b.x+10,b.y+b.height/2-4,8,8,4,marker)?;
+        }
+        id;
+    }
+    // The right item has a stable width so updates to the main message
+    // cannot move the count or connection state under the pointer.
+    statusBar(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,marker,message:[u8],detail:[u8],width)? noalloc = {
+        !Layout.valid(b) or b.width<120 or b.height<26 or width<40 or width>b.width-80 or message.size==0 or detail.size==0=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,2)?;
+        x=b.x+b.width-width;
+        do statusItem(edit tree,edit dst,base,parent,Layout.Box(b.x,b.y,b.width-width,b.height),s,marker,message)?;
+        do Widgets.label(edit tree,edit dst,base+1,parent,Accessibility.label,Accessibility.centered,Layout.Box(x,b.y,width,b.height),13,s.secondary,detail)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        do Drawing.rect(edit dst,b.x,b.y,b.width,1,s.border)?;
+        Drawing.rect(edit dst,x,b.y+6,1,b.height-12,s.border)?;
     }
 }

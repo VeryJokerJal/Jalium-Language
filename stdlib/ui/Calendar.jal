@@ -1,0 +1,405 @@
+module UI.Calendar {
+    use UI.Widgets;
+    use UI.Window;
+    use UI.Input;
+    use UI.Motion;
+    use UI.Drawing;
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Accessibility;
+    use System;
+    use Convert;
+
+    // Gregorian calendar. Column zero is Monday. Only current-month days
+    // become buttons, so tab traversal skips the surrounding blank cells.
+    days(year,month)? noalloc = {
+        year==0 or year>9999 or month==0 or month>12 => fail System.invalid;
+        leap=year%4==0 and (year%100!=0 or year%400==0);
+        month==2 and leap => 29;
+        month==2 => 28;
+        month==4 or month==6 or month==9 or month==11 => 30;
+        31;
+    }
+    weekday(year,month,day)? noalloc = {
+        n=days(year,month)?;
+        day==0 or day>n => fail System.invalid;
+        y=year-1;
+        total:=y*365+y/4-y/100+y/400+day-1;
+        each i<month-1 {span=days(year,i+1)?;total -> total+span;}
+        total%7;
+    }
+    monthView(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,year,month,day)? noalloc = {
+        n=days(year,month)?;
+        base==0 or base>65535-n or day>n or b.width<168 or b.height<120 => fail System.invalid;
+        first=weekday(year,month,1)?;
+        each i<n {
+            cell=Layout.grid(b,7,6,first+i,0)?;
+            len=Convert.formatInto(edit scratch,i+1)?;
+            f={i+1==day=>Accessibility.selected|Accessibility.bold;0;};
+            do Widgets.selectionRow(edit tree,edit frame,base+i,parent,Accessibility.button,f|Accessibility.centered|Accessibility.selectable,cell,s,0,scratch[0..len])?;
+        }
+        n;
+    }
+
+    // Public dates use a sortable Gregorian YYYYMMDD key. Day arithmetic
+    // clamps to the supported calendar, including years 1 and 9999.
+    firstDate = 10101;
+    lastDate = 99991231;
+    date(year,month,day)? noalloc = {
+        n=days(year,month)?;
+        day<1 or day>n => fail System.invalid;
+        year*10000+month*100+day;
+    }
+    _checked(key)? noalloc = date(key/10000,key/100%100,key%100)?;
+    shiftMonth(key,amount,back:bool)? noalloc = {
+        do _checked(key)?;
+        index=(key/10000-1)*12+key/100%100-1;
+        dest={back and amount>index=>0;back=>index-amount;amount>119987-index=>119987;index+amount;};
+        year=dest/12+1;month=dest%12+1;
+        date(year,month,Layout.constrain(key%100,1,days(year,month)?)?)?;
+    }
+    shiftDay(key,amount,back:bool)? noalloc = {
+        do _checked(key)?;
+        // A navigation step is at most a week. For larger offsets jump
+        // through complete Gregorian 400-year cycles before walking months.
+        cycles=amount/146097;
+        year=key/10000;
+        moved={back and cycles>(year-1)/400=>0;back=>year-cycles*400;
+            cycles>(9999-year)/400=>10000;year+cycles*400;};
+        moved==0 => firstDate;
+        moved>9999 => lastDate;
+        result [value=moved*10000+key%10000,remaining=amount%146097] = {
+            d=value%100;
+            last=days(value/10000,value/100%100)?;
+            back => {
+                remaining<d => value-remaining;
+                value<10201 => firstDate;
+                prev=shiftMonth(value,1,true)?;
+                next prev/100*100+days(prev/10000,prev/100%100)?,remaining-d;
+            }
+            remaining<=last-d => value+remaining;
+            value>=99991201 => lastDate;
+            next shiftMonth(value,1,false)?/100*100+1,remaining-(last-d+1);
+        };
+        result;
+    }
+    _pair(edit dst:[u8],at,value) noalloc = {
+        dst[at] -> 48+value/10;dst[at+1] -> 48+value%10;
+        0;
+    }
+    formatDate(edit dst:[u8],key)? noalloc = {
+        do _checked(key)?;
+        dst.size<10 => fail System.exhausted;
+        do _pair(edit dst,0,key/1000000);
+        do _pair(edit dst,2,key/10000%100);
+        dst[4] -> 45;dst[7] -> 45;
+        do _pair(edit dst,5,key/100%100);
+        do _pair(edit dst,8,key%100);
+        10;
+    }
+    _number(src:[u8])? noalloc = {
+        v=Convert.parseU32(src) catch err=>0xffffffff;
+        v==0xffffffff => fail System.invalid;
+        v;
+    }
+    parseDate(src:[u8])? noalloc = {
+        src.size<5 or src.size>10 => fail System.invalid;
+        a [i=0] = {i>=src.size or src[i]==45=>i;next i+1;};
+        a==0 or a>4 or a+2>=src.size => fail System.invalid;
+        b [i=a+1] = {i>=src.size or src[i]==45=>i;next i+1;};
+        b<=a+1 or b>a+3 or b+1>=src.size or src.size-b>3 => fail System.invalid;
+        date(_number(src[0..a])?,_number(src[a+1..b])?,_number(src[b+1..src.size])?)?;
+    }
+    parseTime(src:[u8])? noalloc = {
+        src.size<4 or src.size>5 or src[src.size-3]!=58 => fail System.invalid;
+        h=_number(src[0..src.size-3])?;m=_number(src[src.size-2..src.size])?;
+        h>23 or m>59 => fail System.invalid;
+        h*60+m;
+    }
+    formatTime(edit dst:[u8],minutes)? noalloc = {
+        minutes>=1440 => fail System.invalid;
+        dst.size<5 => fail System.exhausted;
+        do _pair(edit dst,0,minutes/60);
+        dst[2] -> 58;
+        do _pair(edit dst,3,minutes%60);
+        5;
+    }
+    bounded(key,lo,hi)? noalloc = {
+        do _checked(key)?;
+        Layout.constrain(key,_checked(lo)?,_checked(hi)?)?;
+    }
+    _move(key,code)? noalloc = {
+        code==Input.home => key/100*100+1;
+        code==Input.endKey => key/100*100+days(key/10000,key/100%100)?;
+        code==Input.pageUp or code==Input.pageDown => shiftMonth(key,1,code==Input.pageUp)?;
+        code==Input.upKey or code==Input.downKey => shiftDay(key,7,code==Input.upKey)?;
+        code==Input.left or code==Input.right => shiftDay(key,1,code==Input.left)?;
+        key;
+    }
+    // Header, previous, next, caption, seven weekdays, then days 1..31.
+    // Return a new selection. Callers can keep a pending date until Apply.
+    pickDate(tree:[u32],base,key,lo,hi,e:Window.Event,focused)? noalloc = {
+        base==0 or base>65494 or bounded(key,lo,hi)?!=key => fail System.invalid;
+        !Controls.enabled(tree,base)? => key;
+        when e.kind==Window.action and Controls.accepts(tree,e.x)? {
+            e.x==base+1 or e.x==base+2 => Layout.constrain(shiftMonth(key,1,e.x==base+1)?,lo,hi)?;
+            e.x>=base+11 and e.x<=base+41 => bounded(key/100*100+(e.x-base-10),lo,hi)?;
+        }
+        e.kind!=Window.keyDown or e.y!=0 or !Controls.accepts(tree,focused)? or !Controls.belongsTo(tree,focused,base)? => key;
+        !Input.forward(e.x) and !Input.backward(e.x)=>key;
+        start={focused>=base+11 and focused<=base+41=>key/100*100+(focused-base-10);key;};
+        Layout.constrain(_move(start,e.x)?,lo,hi)?;
+    }
+    // A range keeps the keyboard cursor independent of its two endpoints.
+    // Zero endpoints mean empty. Blocked intervals are inclusive sorted
+    // pairs [from,through,...] and can cover entire months.
+    record Range(anchor,edge,cursor,pending,focus);
+    first(r:Range) noalloc = {r.anchor<r.edge=>r.anchor;r.edge;}
+    last(r:Range) noalloc = {r.anchor>r.edge=>r.anchor;r.edge;}
+    validateDates(lo,hi,blocked:[u32])? noalloc = {
+        do _checked(lo)?;
+        do _checked(hi)?;
+        lo>hi or blocked.size%2!=0=>fail System.invalid;
+        each i<blocked.size/2 {
+            a=_checked(blocked[i*2])?;
+            b=_checked(blocked[i*2+1])?;
+            a>b or i!=0 and blocked[i*2-1]>=a=>fail System.invalid;
+        }
+        blocked.size/2;
+    }
+    _free(key,lo,hi,blocked:[u32],back:bool)? noalloc = {
+        key<lo or key>hi=>0;
+        n=blocked.size/2;
+        candidate:=key;
+        each i<n {
+            p={back=>(n-i-1)*2;i*2;};
+            a=blocked[p];b=blocked[p+1];
+            back and candidate>b or !back and candidate<a=>candidate;
+            when candidate>=a and candidate<=b {
+                back and a<=lo or !back and b>=hi=>0;
+                value={back=>shiftDay(a,1,true)?;shiftDay(b,1,false)?;};
+                candidate -> value;
+            }
+        }
+        candidate;
+    }
+    availableDate(key,lo,hi,blocked:[u32],back:bool)? noalloc = {
+        do validateDates(lo,hi,blocked)?;
+        pos=bounded(key,lo,hi)?;
+        _free(pos,lo,hi,blocked,back)?;
+    }
+    // Clip a continuous range at the first unavailable day in its path.
+    _edge(anchor,key,blocked:[u32])? noalloc = {
+        back=key<anchor;
+        n=blocked.size/2;
+        each i<n {
+            p={back=>(n-i-1)*2;i*2;};
+            a=blocked[p];b=blocked[p+1];
+            back and b<anchor and b>=key=>shiftDay(b,1,false)?;
+            !back and a>anchor and a<=key=>shiftDay(a,1,true)?;
+        }
+        key;
+    }
+    _range(r:Range,lo,hi,blocked:[u32])? noalloc = {
+        do validateDates(lo,hi,blocked)?;
+        r.pending>1 or _free(_checked(r.cursor)?,lo,hi,blocked,false)?!=r.cursor=>fail System.invalid;
+        r.anchor==0 and r.edge==0 and r.pending==0=>0;
+        r.pending==1 and r.anchor!=r.edge=>fail System.invalid;
+        _free(_checked(r.anchor)?,lo,hi,blocked,false)?!=r.anchor or bounded(r.edge,lo,hi)?!=r.edge=>fail System.invalid;
+        _edge(r.anchor,r.edge,blocked)?!=r.edge=>fail System.invalid;
+        0;
+    }
+    _page(key,lo,hi,blocked:[u32],back:bool)? noalloc = {
+        dest=shiftMonth(key,1,back)?;
+        key/100==dest/100=>0;
+        pos=Layout.constrain(dest,lo,hi)?;
+        pos/100==key/100=>0;
+        // Prefer an available day in the target month before skipping a
+        // whole month, for example while navigating past a closed weekend.
+        firstTry=_free(pos,lo,hi,blocked,back)?;
+        firstTry/100==dest/100=>firstTry;
+        other=_free(pos,lo,hi,blocked,!back)?;
+        other/100==dest/100=>other;
+        firstTry;
+    }
+    pickRange(tree:[u32],base,r:Range,lo,hi,blocked:[u32],e:Window.Event,focused)? noalloc = {
+        do _range(r,lo,hi,blocked)?;
+        base==0 or base>65494=>fail System.invalid;
+        same=Range(r.anchor,r.edge,r.cursor,r.pending,0);
+        !Controls.enabled(tree,base)?=>same;
+        click=e.kind==Window.action and Controls.accepts(tree,e.x)? and Controls.belongsTo(tree,e.x,base)?;
+        key=e.kind==Window.keyDown and Controls.accepts(tree,focused)? and Controls.belongsTo(tree,focused,base)?;
+        !click and !key=>same;
+        key and e.x==Input.escape and r.pending!=0=>Range(0,0,r.cursor,0,base+10+r.cursor%100);
+        extend=(e.y&Input.shift)!=0;
+        when click and (e.x==base+1 or e.x==base+2) {
+            value=_page(r.cursor,lo,hi,blocked,e.x==base+1)?;
+            value==0=>same;
+            true=>Range(r.anchor,r.edge,value,r.pending,0);
+        }
+        when click and e.x>=base+11 and e.x<=base+41 {
+            value=_checked(r.cursor/100*100+(e.x-base-10))?;
+            _free(value,lo,hi,blocked,false)?!=value=>same;
+            when r.pending==1 or extend {
+                start={r.anchor!=0=>r.anchor;r.cursor;};
+                edge=_edge(start,value,blocked)?;
+                true=>Range(start,edge,edge,0,base+10+edge%100);
+            }
+            true=>Range(value,value,value,1,e.x);
+        }
+        !key or (e.y&14)!=0 or !Input.forward(e.x) and !Input.backward(e.x)=>same;
+        back=Input.backward(e.x);
+        start={focused>=base+11 and focused<=base+41=>r.cursor/100*100+(focused-base-10);r.cursor;};
+        dest=Layout.constrain(_move(start,e.x)?,lo,hi)?;
+        toward={e.x==Input.home=>false;e.x==Input.endKey=>true;back;};
+        value={e.x==Input.pageUp or e.x==Input.pageDown=>_page(start,lo,hi,blocked,back)?;_free(dest,lo,hi,blocked,toward)?;};
+        value==0 or (e.x==Input.home or e.x==Input.endKey) and value/100!=start/100=>same;
+        !extend=>Range(r.anchor,r.edge,value,r.pending,base+10+value%100);
+        anchor={r.anchor!=0=>r.anchor;start;};
+        edge=_edge(anchor,value,blocked)?;
+        Range(anchor,edge,edge,0,base+10+edge%100);
+    }
+    _header(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,key,lo,hi,previous:bool,upcoming:bool,title:[u8])? noalloc = {
+        base==0 or base>65494 or bounded(key,lo,hi)?!=key or b.width<184 or b.height<194 => fail System.invalid;
+        year=key/10000;month=key/100%100;
+        n=days(year,month)?;
+        do Controls.reserve(tree,base,parent,11+n)?;
+        do formatDate(edit scratch,key)?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,flags&251,b)?;
+        f=Controls.flagsOf(tree,base)?;
+        (f&Accessibility.hidden)!=0 => 0;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,scratch[0..10])?;
+        vertical={b.height<220=>0;8;};
+        pad=Layout.Thickness(8,vertical,8,vertical);
+        inner={tree.size>=Controls.layoutWords=>Controls.setBoxModel(edit tree,base,Layout.uniform(0),Layout.uniform(0),pad)?;
+            Layout.deflate(b,pad)?;};
+        prev={!previous=>Accessibility.disabled;0;};
+        following={!upcoming=>Accessibility.disabled;0;};
+        do Widgets.pageButton(edit tree,edit frame,base+1,base,prev,Layout.Box(inner.x,inner.y,32,32),s,false,"上个月")?;
+        do Widgets.pageButton(edit tree,edit frame,base+2,base,following,Layout.Box(inner.x+inner.width-32,inner.y,32,32),s,true,"下个月")?;
+        middle=Accessibility.centered;
+        do Widgets.label(edit tree,edit frame,base+3,base,Accessibility.heading,middle|Accessibility.bold,Layout.Box(inner.x+32,inner.y,inner.width-64,32),16,s.text,scratch[0..7])?;
+        names="一二三四五六日";
+        weekdays={b.height<220=>Layout.Box(inner.x,inner.y+32,inner.width,18);Layout.Box(inner.x,inner.y+36,inner.width,24);};
+        each i<7 {
+            color={i>=5=>s.accent;s.secondary;};
+            do Widgets.label(edit tree,edit frame,base+4+i,base,Accessibility.label,middle,Layout.row(weekdays,7,i,0)?,13,color,names[i*3..i*3+3])?;
+        }
+        n;
+    }
+    _day(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,flags,b:Layout.Box,s:Widgets.Style,r:Range,value,blocked:bool)? noalloc = {
+        day=value%100;
+        len=Convert.formatInto(edit scratch,day)?;
+        id=base+10+day;
+        endpoint=r.anchor==value or r.edge==value;
+        between=value>first(r) and value<last(r);
+        cursor=value==r.cursor;
+        selected={endpoint=>Accessibility.selected|Accessibility.bold;between=>Accessibility.selected;0;};
+        focus={id==r.focus or cursor and (flags&Accessibility.focus)!=0=>Accessibility.focus;0;};
+        disabled={blocked=>Accessibility.disabled;0;};
+        bits=Accessibility.centered|Accessibility.selectable|selected|focus|disabled;
+        do Controls.add(edit tree,id,base,Accessibility.button,bits,b)?;
+        span={b.width<b.height=>b.width;b.height;};
+        size={span>42=>40;span-2;};
+        x=b.x+(b.width-size)/2;y=b.y+(b.height-size)/2;
+        when between or endpoint and r.anchor!=r.edge {
+            left={value==first(r)=>b.x+b.width/2;b.x;};
+            right={value==last(r)=>b.x+b.width/2;b.x+b.width;};
+            do Drawing.rect(edit frame,left,y,right-left,size,(s.accent&0xffffff)|0x27000000)?;
+        }
+        circle=Layout.Box(x,y,size,size);
+        state={endpoint=>1;0;};
+        motion=Motion.sampleIn(edit frame,id,circle,Controls.visibleBox(tree,id)?,!Controls.enabled(tree,id)?,state)?;
+        moved=Motion.project(edit frame,circle,motion)?;
+        when endpoint {do Drawing.rounded(edit frame,x,y,size,size,size/2,s.accent)?;}
+        when cursor and !endpoint {
+            do Drawing.outline(edit frame,x,y,size,size,size/2,1,s.accent)?;
+        }
+        color={blocked=>(s.secondary&0xffffff)|0x70000000;endpoint=>s.onAccent;(flags&Accessibility.disabled)!=0=>s.secondary;between=>s.accent;s.text;};
+        when blocked {do Drawing.rect(edit frame,b.x+b.width/2-7,b.y+b.height/2+1,14,1,s.secondary)?;}
+        do Controls._feedback(edit frame,circle,motion,size/2,color,id,color)?;
+        do Motion.finish(edit frame,moved)?;
+        do Controls.emit(tree,edit frame,id,14,color,scratch[0..len],"")?;
+        0;
+    }
+    datePicker(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,key,lo,hi,title:[u8])? noalloc = {
+        n=_header(edit tree,edit frame,edit scratch,base,parent,flags,b,s,key,lo,hi,key/100!=lo/100,key/100!=hi/100,title)?;
+        n==0=>0;
+        start=weekday(key/10000,key/100%100,1)?;
+        grid={b.height<220=>Layout.Box(b.x+8,b.y+50,b.width-16,b.height-50);Layout.Box(b.x+8,b.y+68,b.width-16,b.height-76);};
+        r=Range(key,key,key,0,0);
+        f=Controls.flagsOf(tree,base)?|(flags&Accessibility.focus);
+        each i<n {
+            value=key/100*100+i+1;
+            cell=Layout.grid(grid,7,(start+n+6)/7,start+i,0)?;
+            do _day(edit tree,edit frame,edit scratch,base,f,cell,s,r,value,value<lo or value>hi)?;
+        }
+        n;
+    }
+    rangePicker(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,r:Range,lo,hi,blocked:[u32],title:[u8])? noalloc = {
+        do _range(r,lo,hi,blocked)?;
+        key=r.cursor;
+        prev=_page(key,lo,hi,blocked,true)?;
+        following=_page(key,lo,hi,blocked,false)?;
+        n=_header(edit tree,edit frame,edit scratch,base,parent,flags,b,s,key,lo,hi,prev!=0,following!=0,title)?;
+        n==0=>0;
+        start=weekday(key/10000,key/100%100,1)?;
+        grid={b.height<220=>Layout.Box(b.x+8,b.y+50,b.width-16,b.height-50);Layout.Box(b.x+8,b.y+68,b.width-16,b.height-76);};
+        f=Controls.flagsOf(tree,base)?|(flags&Accessibility.focus);
+        each i<n {
+            value=key/100*100+i+1;
+            cell=Layout.grid(grid,7,(start+n+6)/7,start+i,0)?;
+            disabled=_free(value,lo,hi,blocked,false)?!=value;
+            do _day(edit tree,edit frame,edit scratch,base,f,cell,s,r,value,disabled)?;
+        }
+        n;
+    }
+    datePickerTextBox(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,title:[u8],text:[u8])? noalloc = {
+        do Widgets.textBox(edit tree,edit frame,id,parent,flags,b,s,title,text)?;
+        value=parseDate(text) catch error=>0;
+        when text.size!=0 and value==0 {do Widgets.validationMark(tree,edit frame,id,Widgets.errorInk(s))?;}
+        value;
+    }
+    timePicker(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,minutes,title:[u8])? noalloc = {
+        b.width<164 or b.height<32 => fail System.invalid;
+        withUnits=b.width>=264 and base<=65527;
+        nodes={withUnits=>9;8;};
+        do Controls.reserve(tree,base,parent,nodes)?;
+        do formatTime(edit scratch,minutes)?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,flags,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0 => 0;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,scratch[0..5])?;
+        w={b.width>=236=>36;b.width>=196=>30;24;};
+        mid=b.x+b.width/2;
+        start=b.x;right=b.x+b.width-w;
+        do Widgets.iconButton(edit tree,edit frame,base+1,base,0,Layout.Box(start,b.y,w,b.height),s,Widgets.minus,"减少一小时")?;
+        do Widgets.iconButton(edit tree,edit frame,base+2,base,0,Layout.Box(mid-w-8,b.y,w,b.height),s,Widgets.plus,"增加一小时")?;
+        do Widgets.iconButton(edit tree,edit frame,base+3,base,0,Layout.Box(mid+8,b.y,w,b.height),s,Widgets.minus,"减少分钟")?;
+        do Widgets.iconButton(edit tree,edit frame,base+4,base,0,Layout.Box(right,b.y,w,b.height),s,Widgets.plus,"增加分钟")?;
+        span=b.width/2-2*w-8;
+        unit={withUnits=>18;0;};
+        digits={withUnits=>26;span;};
+        pad=(span-digits-unit)/2;
+        style=Accessibility.centered|Accessibility.bold;
+        do Widgets.label(edit tree,edit frame,base+5,base,Accessibility.status,style,Layout.Box(start+w+pad,b.y,digits,b.height),16,s.text,scratch[0..2])?;
+        when withUnits {
+            do Widgets.label(edit tree,edit frame,base+6,base,Accessibility.label,Accessibility.centered,Layout.Box(start+w+pad+digits,b.y,unit,b.height),13,s.secondary,"时")?;
+            do Widgets.label(edit tree,edit frame,base+8,base,Accessibility.label,Accessibility.centered,Layout.Box(mid+8+w+pad+digits,b.y,unit,b.height),13,s.secondary,"分")?;
+        }
+        when !withUnits {
+            do Widgets.label(edit tree,edit frame,base+6,base,Accessibility.label,style,Layout.Box(mid-8,b.y,16,b.height),16,s.secondary,":")?;
+        }
+        do Widgets.label(edit tree,edit frame,base+7,base,Accessibility.status,style,Layout.Box(mid+8+w+pad,b.y,digits,b.height),16,s.text,scratch[3..5])?;
+        minutes;
+    }
+    pickTime(tree:[u32],base,minutes,step,e:Window.Event,focused)? noalloc = {
+        minutes>=1440 or step==0 or step>60 or base==0 or base>65528 => fail System.invalid;
+        key=e.kind==Window.keyDown and e.y==0 and (Input.forward(e.x) or Input.backward(e.x));
+        target={key=>focused;e.x;};
+        e.kind!=Window.action and !key or target<=base or target>base+4 or !Controls.accepts(tree,target)? => minutes;
+        back={key=>Input.backward(e.x);(target-base)%2==1;};
+        amount={target<=base+2=>60;step;};
+        back => (minutes+1440-amount)%1440;
+        (minutes+amount)%1440;
+    }
+}

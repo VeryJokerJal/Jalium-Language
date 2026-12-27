@@ -1,0 +1,175 @@
+openCourse(i) noalloc = {
+    hub[3] -> i;hub[4] -> 0;hub[2] -> 0;
+    hub[practiceMode] -> 0;hub[chapterMenu] -> 0;hub[revealEdit] -> 0;
+    do resetScroll(1);
+    0;
+}
+courseReference()? noalloc = {
+    i=hub[3];
+    do resetScroll(1);do resetScroll(2);
+    hub[2] -> 0;
+    i+1==courseCount=>{
+        hub[0] -> 1;
+        tourOpenPage(0);
+    }
+    do grammarAction(1101);
+    n=Memory.copy(edit excerpt[30100..34196],courseData[lessonAt(i,4)..lessonAt(i,5)-1])?;
+    hub[21] -> n;
+    grammarFilter(excerpt[30100..30100+n]);
+}
+courseInput(e:Window.Event) noalloc = {
+    e.kind!=Window.keyDown=>0;
+    when e.x==27 {hub[chapterMenu] -> 0;}
+    hub[chapterMenu]!=0 or indexState[7]==readerTrack=>0;
+    e.x==37 and hub[3]>0=>openCourse(hub[3]-1);
+    e.x==39 and hub[3]+1<courseCount=>openCourse(hub[3]+1);
+    0;
+}
+galleryAction(id)? noalloc = {
+    id>=944 and id<=946=>Window.setTextRenderingMode(id-944)?;
+    when id>=1100 and id<1160 {do resetScroll(2);do grammarAction(id);}
+    when id==923 or id==924 or id==941 or id==934 {do resetScroll(1);}
+    when id==1100 or id>=900 and id<=902 {
+        hub[chapterMenu] -> 0;
+        hub[revealEdit] -> hub[practiceMode];
+    }
+    when id>=900 and id<=902 {
+        hub[0] -> id-900;
+        hub[1] -> 0;hub[2] -> 0;
+        hub[tourBase+2] -> 0;
+        indexState[7] -> 0;indexState[8] -> 0;
+        model[578] -> 0;model[576] -> 0;
+        each i<5 {do resetScroll(i);}
+    }
+    when id>=910 and id<=912 {hub[1] -> id-910;hub[2] -> 0;hub[17] -> 1;do resetScroll(1);}
+    when id==923 {hub[2] -> 0;}
+    when id==924 {hub[17] -> 1;}
+    when id==931 and hub[3]>0 {do openCourse(hub[3]-1);}
+    when id==932 and hub[3]+1<courseCount {do openCourse(hub[3]+1);}
+    when id==934 {hub[4] -> hub[4]^1;}
+    when id==940 {hub[chapterMenu] -> pick(hub[chapterMenu]==0,hub[3]/chapterSize+1,0);}
+    when (id==947 or id==948) and hub[practiceMode]!=id-947 {
+        do resetScroll(1);
+        hub[practiceMode] -> id-947;hub[2] -> 0;hub[4] -> 0;
+        hub[revealEdit] -> id-947;
+    }
+    id==949=>courseReference()?;
+    when id>=950 and id<950+courseCount {do openCourse(id-950);}
+    when id>=980 and id<980+courseChapters {
+        k=id-980;
+        hub[chapterMenu]!=0=>{hub[chapterMenu] -> k+1;0;}
+        when k!=hub[3]/chapterSize {do openCourse(k*chapterSize);}
+    }
+    0;
+}
+galleryRail(width) noalloc = min(296,max(min(212,width*32/100),width*22/100));
+// Below this height, move page tabs to the header to preserve enough room
+// for the six calendar rows and other controls with minimum cell heights.
+compactHeader(height) noalloc = height<456;
+galleryHead(width,height) noalloc = {
+    compactHeader(height)=>46;
+    width<520=>92;
+    height<620=>56;
+    68;
+}
+galleryLogo(x,y,s:W.Style)? noalloc = {
+    do drawLogo(x,y-17)?;
+    UI.fitLabelIn(2,catalogueParent(),A.heading,A.bold,L.Box(x+40,y-17,156,34),21,s.text,"Jalium UI Mini")?;
+}
+navMark(id,x,y,ink,paper)? noalloc = {
+    id==900=>{
+        each k<4 {do tourBox(x+k%2*9,y-8+k/2*9,7,7,2,ink)?;}
+        0;
+    }
+    id==901=>{
+        do tourBox(x,y-7,17,14,3,ink)?;
+        do tourBox(x+2,y-5,13,10,2,paper)?;
+        each k<4 {do rect(x+7+k,y-3+k,1,7-2*k,ink)?;}
+        0;
+    }
+    each k<2 {
+        do tourBox(x+k*8,y-7,9,14,2,ink)?;
+        do rect(x+k*8+2,y-5,5,10,paper)?;
+    }
+    rect(x+7,y+6,3,2,ink)?;
+}
+galleryNav(id,b:L.Box,s:W.Style,title:[u8])? noalloc = {
+    on=hub[0]==id-900;
+    ink=pick(on,s.onAccent,s.secondary);
+    icons=b.width>=112;
+    mid=b.x+b.width/2;
+    // Keep the icon and label centered as one group. The leading slot
+    // includes a 17 DIP mark and a 9 DIP gap.
+    textW=pick(id==900,46,60);
+    groupW=textW+pick(icons,26,0);
+    h=min(40,b.height-10);
+    top=(b.height-h)/2;
+    margin=L.Thickness(0,top,0,b.height-h-top);
+    flags=A.centered|tourSelected(on)|pick(icons,A.leadingIcon,0);
+    padding=L.Thickness(pick(icons,26,0),0,0,0);
+    do UI.arrangeBoxIn(id,catalogueParent(),A.button,flags,b,margin,L.uniform(0),padding)?;
+    face=catalogueButtonFace(id,10,pick(on,s.accent,chromeColor()),ink,0)?;
+    when icons and face.id!=0 {do navMark(id,mid-groupW/2,b.y+b.height/2,face.foreground,face.background)?;}
+    UI.endButtonFace(face,pick(b.width<90,14,15),title,"")?;
+}
+galleryTabs(b:L.Box,s:W.Style)? noalloc = {
+    do segmentTrack(b)?;
+    inner=L.inset(b,3)?;
+    do gallerySegment(910,L.row(inner,3,0,2)?,s,hub[1]==0,"预览")?;
+    do gallerySegment(911,L.row(inner,3,1,2)?,s,hub[1]==1,"绘制代码")?;
+    gallerySegment(912,L.row(inner,3,2,2)?,s,hub[1]==2,"事件处理")?;
+}
+// The three sections keep their order and tab stops as the window narrows.
+galleryHeader(width,head,s:W.Style,wide:bool,short:bool)? noalloc = {
+    do catalogueSection(60001,1,L.Box(0,0,width,head),"主导航")?;
+    tour=hub[0]==1;
+    split=width<520;
+    overview=tour and hub[tourBase+2]==0;
+    pad=pick(width<760,10,24);
+    do UI.setBoxModel(60001,L.uniform(0),L.Thickness(0,0,0,1),L.Thickness(pad,0,pad,0))?;
+    h=pick(split,46,head);
+    cy=h/2;
+    do rect(0,0,width,head,chromeColor())?;
+    do rect(0,head-1,width,1,dividerColor())?;
+    brand=width>=pick(short,980,760);
+    tiny=short and !tour and width<680;
+    themeW={tiny=>52;width>=860=>166;132;};
+    when brand {do galleryLogo(pad,cy,s)?;}
+    // Reserve the widest toolbar at this breakpoint so switching sections
+    // never moves the target under the pointer.
+    right={split=>0;short=>236+pick(width<680,52,themeW);width>=650=>228;!wide=>220;138;};
+    left={brand=>min(galleryRail(width)+14,width-right-310);pad;};
+    when brand and left>=234 {do rect(left-18,cy-14,1,28,dividerColor())?;}
+    nav=L.Box(left,0,min(390,width-left-right-pad),h);
+    do galleryNav(900,L.row(nav,3,0,4)?,s,"控件库")?;
+    do galleryNav(901,L.row(nav,3,1,4)?,s,"入门示例")?;
+    do galleryNav(902,L.row(nav,3,2,4)?,s,"JAL 教程")?;
+    py=pick(split,50,cy-18);
+    end=width-pad;
+    when !wide and hub[0]==0 {
+        bx=pick(split,pad,end-214);
+        when indexState[8]==0 {do UI.buttonIn(3,catalogueParent(),pick(indexState[12]==3,A.focus,0),
+            L.Box(bx,py,84,36),false,"控件目录","")?;}
+        when indexState[8]!=0 {do button(3,L.Box(bx,py,84,36),s,false,"返回预览")?;}
+    }
+    when short and hub[0]==0 {do galleryTabs(L.Box(end-themeW-228,cy-20,228,40),s)?;}
+    when short and hub[0]==2 {do studyTabs(L.Box(end-themeW-228,cy-18,228,36),s)?;}
+    when overview and (width>=650 or split) {
+        do button(7,L.Box(pick(split,pad,end-216),py,84,36),s,false,"全部重置")?;
+    }
+    when tiny {
+        buttonBox=L.Box(end-46,py,46,36);
+        on=hub[tourBase+1]==1;
+        do catalogueButton(4,A.centered|tourSelected(on),buttonBox,8,pick(on,selectedColor(),s.control),
+            pick(on,s.accent,s.text),13,"深色","深色模式")?;
+    }
+    when !tiny {
+        when width>=860 and !tour {
+            do dot(end-141,py+18,9,s.secondary)?;
+            do dot(end-137,py+15,8,chromeColor())?;
+        }
+        do UI.toggleSwitchIn(pick(tour,3,4),catalogueParent(),0,L.Box(end-116,py,116,36),
+            hub[tourBase+1]==1,"深色模式")?;
+    }
+    0;
+}

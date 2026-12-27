@@ -1,0 +1,188 @@
+module UI.SheetInflate {
+    use Memory;
+    use System;
+
+    // Raw RFC 1951 streams inside a ZIP entry. Fixed scratch, checked
+    // backreferences and a caller-supplied output limit. No file access.
+    words=768;
+    // Code lengths occupy 1..320. The reader may keep two ZIP entry
+    // descriptors in 321..343 while a stream is suspended.
+    metadata=321;
+    _literal=344;
+    _distance=648;
+    _codes=704;
+    _cursor=744;
+    _order="\x10\x11\x12\x00\x08\x07\x09\x06\x0a\x05\x0b\x04\x0c\x03\x0d\x02\x0e\x01\x0f";
+    _bits(edit w:[u32],src:[u8],count)? noalloc = {
+        pos=w[0];
+        count==0=>0;
+        pos>src.size*8 or count>src.size*8-pos=>fail System.truncated;
+        i=pos/8;off=pos%8;
+        lo=src[i];
+        middle={off+count>8=>src[i+1]<<8;0;};
+        hi={off+count>16=>src[i+2]<<16;0;};
+        w[0]->pos+count;
+        ((lo|middle|hi)>>off)&((1<<count)-1);
+    }
+    _build(edit w:[u32],base,first,n)? noalloc = {
+        each i<16 {w[base+i]->0;}
+        each j<n {
+            len=w[first+j];len>15=>fail System.invalid;
+            w[base+len]->w[base+len]+1;
+        }
+        left:=1;offset:=0;
+        each k in 1..16 {
+            count=w[base+k];count>left*2=>fail System.invalid;
+            left->left*2-count;
+            w[_cursor+k]->offset;offset->offset+count;
+        }
+        each j<n {
+            len=w[first+j];
+            when len!=0 {
+                pos=w[_cursor+len];w[base+16+pos]->j;
+                w[_cursor+len]->pos+1;
+            }
+        }
+        offset;
+    }
+    _symbol(edit w:[u32],src:[u8],base)? noalloc [bits=1,a=0,first=0,index=0] = {
+        bits>15=>fail System.invalid;
+        b=_bits(edit w,src,1)?;
+        code=2*a+b;count=w[base+bits];
+        code>=first and code-first<count=>w[base+16+index+code-first];
+        next bits+1,code,2*(first+count),index+count;
+    }
+    _fixed(edit w:[u32])? noalloc = {
+        each i<288 {
+            n={i<144=>8;i<256=>9;i<280=>7;8;};
+            w[1+i]->n;
+        }
+        each i<32 {w[289+i]->5;}
+        do _build(edit w,_literal,1,288)?;
+        _build(edit w,_distance,289,32)?;
+    }
+    _dynamic(edit w:[u32],src:[u8])? noalloc = {
+        hlit=_bits(edit w,src,5)?+257;hdist=_bits(edit w,src,5)?+1;hclen=_bits(edit w,src,4)?+4;
+        hlit>286=>fail System.invalid;
+        each i<19 {w[i+1]->0;}
+        each i<hclen {
+            len=_bits(edit w,src,3)?;
+            w[1+_order[i]]->len;
+        }
+        _build(edit w,_codes,1,19)?==0=>fail System.invalid;
+        total=hlit+hdist;
+        all [n=0] = {
+            n==total=>n;
+            op=_symbol(edit w,src,_codes)?;
+            op<16=>{w[n+1]->op;next n+1;}
+            op==16 and n==0=>fail System.invalid;
+            len={op==16=>w[n];0;};
+            run={op==16=>_bits(edit w,src,2)?+3;op==17=>_bits(edit w,src,3)?+3;_bits(edit w,src,7)?+11;};
+            run>total-n=>fail System.invalid;
+            each i<run {w[n+i+1]->len;}
+            next n+run;
+        };
+        w[257]==0=>fail System.invalid;
+        do _build(edit w,_literal,1,hlit)?;
+        _build(edit w,_distance,1+hlit,hdist)?;
+    }
+    _length(edit w:[u32],src:[u8],code)? noalloc = {
+        code>285=>fail System.invalid;
+        code==285=>258;
+        code<=264=>code-254;
+        bits=(code-261)/4;
+        base=3+((4+(code-265)%4)<<bits);
+        base+_bits(edit w,src,bits)?;
+    }
+    _back(edit w:[u32],src:[u8])? noalloc = {
+        code=_symbol(edit w,src,_distance)?;
+        code>=30=>fail System.invalid;
+        code<4=>code+1;
+        bits=code/2-1;
+        base=1+((2+(code&1))<<bits);
+        base+_bits(edit w,src,bits)?;
+    }
+    _phase=760;
+    _last=761;
+    produced=762;
+    _storedBytes=763;
+    _run=764;
+    _distanceBack=765;
+    begin(edit w:[u32])? noalloc = {
+        w.size<words=>fail System.exhausted;
+        w[0]->0;w[_phase]->0;w[_last]->0;w[produced]->0;
+        w[_run]->0;w[_distanceBack]->0;w[_storedBytes]->0;
+        0;
+    }
+    _header(edit w:[u32],src:[u8])? noalloc = {
+        last=_bits(edit w,src,1)?;
+        mode=_bits(edit w,src,2)?;
+        mode==3=>fail System.invalid;
+        w[_last]->last;
+        when mode==0 {
+            i=(w[0]+7)/8;
+            i>src.size or src.size-i<4=>fail System.truncated;
+            len=src[i]+src[i+1]*256;inverse=src[i+2]+src[i+3]*256;
+            len+inverse!=65535 or len>src.size-i-4=>fail System.invalid;
+            w[_storedBytes]->len;w[0]->(i+4)*8;w[_phase]->2;
+            true=>2;
+        }
+        when mode==1 {do _fixed(edit w)?;}
+        when mode==2 {do _dynamic(edit w,src)?;}
+        w[_phase]->1;
+        1;
+    }
+    _data(edit dst:[u8],edit w:[u32],src:[u8],limit)? noalloc [at=w[produced],left=limit] = {
+        left==0=>at;
+        when w[_run]!=0 {
+            back=w[_distanceBack];count=w[_run];
+            n={left<count=>left;count;};
+            back==0 or back>at or count>dst.size-at=>fail System.invalid;
+            each i<n {dst[at+i]->dst[at-back+i];}
+            w[_run]->count-n;
+            true=>next at+n,left-n;
+        }
+        symbol=_symbol(edit w,src,_literal)?;
+        symbol==256=>{w[_phase]->0;at;}
+        at>=dst.size=>fail System.exhausted;
+        symbol<256=>{dst[at]->symbol;next at+1,left-1;}
+        run=_length(edit w,src,symbol)?;
+        distance=_back(edit w,src)?;
+        distance>at=>fail System.invalid;
+        run>dst.size-at=>fail System.exhausted;
+        w[_run]->run;w[_distanceBack]->distance;
+        next at,left;
+    }
+    _stored(edit dst:[u8],edit w:[u32],src:[u8],limit)? noalloc = {
+        len=w[_storedBytes];i=w[0]/8;start=w[produced];
+        i>src.size or len>src.size-i=>fail System.truncated;
+        len>dst.size-start=>fail System.exhausted;
+        n={limit<len=>limit;len;};
+        do Memory.copy(edit dst[start..start+n],src[i..i+n])?;
+        w[0]->(i+n)*8;w[_storedBytes]->len-n;
+        when n==len {w[_phase]->0;}
+        start+n;
+    }
+    // A call produces at most limit bytes, and at most one block. Keep
+    // the preceding output for overlapping references across boundaries.
+    step(edit dst:[u8],edit w:[u32],src:[u8],limit)? noalloc = {
+        w.size<words or src.size>0x1fffffff=>fail System.exhausted;
+        limit==0 or w[produced]>dst.size or w[_phase]>3=>fail System.invalid;
+        w[_phase]==3=>true;
+        when w[_phase]==0 {do _header(edit w,src)?;}
+        end={w[_phase]==2=>_stored(edit dst,edit w,src,limit)?;_data(edit dst,edit w,src,limit)?;};
+        w[produced]->end;
+        w[_phase]!=0 or w[_last]==0=>false;
+        (w[0]+7)/8!=src.size=>fail System.invalid;
+        w[_phase]->3;
+        true;
+    }
+    inflate(edit dst:[u8],edit scratch:[u32],src:[u8])? noalloc = {
+        do begin(edit scratch)?;
+        result [again=0] = {
+            step(edit dst,edit scratch,src,0xffffffff)?=>scratch[produced];
+            next again;
+        };
+        result;
+    }
+}

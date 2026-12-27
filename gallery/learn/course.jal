@@ -1,0 +1,239 @@
+// On taller pages keep file actions beside the source. Compact pages
+// share the bottom row with the output toggle to preserve reading space.
+studySource(b:L.Box,s:W.Style,n,saveId,flags,shown:bool)? noalloc = {
+    header=b.height>=280 and b.width>=380;
+    save=Documents.supported(flags) and (header or !shown);
+    dy=pick(header,48,0);
+    when header {
+        do mark(familyEditors,b.x+4,b.y+19,s.secondary,s.base)?;
+        do node(938,A.heading,A.bold,L.Box(b.x+30,b.y,155,38),15,s.text,"示例源码","")?;
+    }
+    when save {
+        w=pick(header,104,78);
+        y=pick(header,b.y,b.y+b.height+10);
+        buttonBox=L.Box(b.x+b.width-w,y,w,38);
+        do UI.panel(buttonBox,9,dividerColor(),panelColor())?;
+        do node(saveId,A.saveText,A.centered|A.bold,buttonBox,14,s.accent,"保存源码",excerpt[0..n])?;
+    }
+    codeReader(L.Box(b.x,b.y+dy,b.width,b.height-dy),s,n)?;
+}
+// Both readers keep prose wrapping independent of the source line table.
+studyParagraph(id,text:[u8],b:L.Box,pt,ink)? noalloc = {
+    loop [at=0,row=0] = {
+        at==text.size=>row*b.height;
+        run=Rich.wrapLine(text[at..text.size],pt,0,b.width)?;
+        run.end==0=>fail 65;
+        do label(id+row,L.Box(b.x,b.y+row*b.height,b.width,b.height),pt,ink,text[at..at+run.end])?;
+        next at+run.end,row+1;
+    };
+    loop;
+}
+// Index the embedded data once. UTF-8 offsets are never display widths.
+// Unit, title, concept, exercise, reference, then two (source, output, why) triples.
+indexLessons()? noalloc = {
+    hub[lessonBase+1]!=0=>0;
+    fields=courseCount*lessonFields;
+    lessonBase+fields>=hub.size=>fail 65;
+    n:=0;
+    each j,c in courseData {
+        when c==9 {
+            n -> n+1;
+            n>fields=>fail 65;
+            hub[lessonBase+n] -> j+1;
+        }
+    }
+    n!=fields=>fail 65;
+    0;
+}
+lessonAt(i,part) noalloc = hub[lessonBase+i*lessonFields+part];
+lessonProgress(end,y,s:W.Style)? noalloc = {
+    // Four groups of six marks. Only the current position is highlighted.
+    start=end-64-courseCount*6-courseChapters*5;
+    when end>=640 {do label(1130,L.Box(start-72,y,66,42),14,s.secondary,"当前课程")?;}
+    each k<courseCount {
+        on=k==hub[3];
+        do pill(L.Box(start+k*6+k/chapterSize*5,y+pick(on,12,15),4,pick(on,18,12)),
+            2,pick(on,s.accent,s.track))?;
+    }
+    n=Convert.formatInto(edit digits,hub[3]+1)?;
+    digits[n]->' ';digits[n+1]->'/';digits[n+2]->' ';
+    m=Convert.formatInto(edit digits[n+3..digits.size],courseCount)?;
+    node(1131,A.status,A.bold|A.centered,L.Box(end-62,y,62,42),15,s.text,digits[0..n+3+m],"")?;
+}
+lessonRow(i,row:L.Box,s:W.Style)? noalloc = {
+    on=i==hub[3];
+    when on {
+        do pill(row,8,selectedColor())?;
+        do pill(L.Box(row.x,row.y+row.height/2-9,3,18),1,s.accent)?;
+    }
+    node(950+i,A.item,A.padded|tourSelected(on),row,pick(row.width<180,14,15),s.text,
+        courseData[lessonAt(i,1)..lessonAt(i,2)-1],"")?;
+}
+chapterButton(k,b:L.Box,s:W.Style,on:bool,compact:bool)? noalloc = {
+    i=k*chapterSize;
+    start=lessonAt(i,0);end=lessonAt(i,1)-1;
+    compact=>gallerySegment(980+k,b,s,on,courseData[start..end])?;
+    do UI.addIn(980+k,catalogueParent(),A.button,A.centered|tourSelected(on),b)?;
+    face=catalogueButtonFace(980+k,8,panelColor(),pick(on,s.accent,s.secondary),0)?;
+    when face.id!=0 {
+        do UI.icon(L.Box(b.x+b.width-36,b.y+b.height/2-14,28,28),pick(on,W.down,W.right),face.foreground)?;
+    }
+    do UI.endButtonFace(face,15,courseData[start..end],"")?;
+    a=lessonAt(i,1);z=lessonAt(i+chapterSize-1,1);
+    digits[0]->courseData[a];digits[1]->courseData[a+1];digits[2]->'-';
+    digits[3]->courseData[z];digits[4]->courseData[z+1];
+    label(990+k,L.Box(b.x+12,b.y,54,b.height),13,pick(on,s.accent,s.secondary),digits[0..5])?;
+}
+courseRail(b:L.Box,s:W.Style)? noalloc = {
+    do galleryPanelFrame(b)?;
+    x=b.x+10;w=b.width-20;
+    do node(945,A.heading,A.bold,L.Box(x+12,b.y+8,w-24,38),17,s.text,"JAL 编程入门","")?;
+    do rect(x+10,b.y+51,w-20,1,dividerColor())?;
+    rowH=min(54,(b.height-72)/(courseChapters+chapterSize));
+    listH=min(chapterSize*62,b.height-70-courseChapters*rowH);
+    y:=b.y+58;
+    each k<courseChapters {
+        on=k==hub[3]/chapterSize;
+        do chapterButton(k,L.Box(x,y,w,rowH-2),s,on,false)?;
+        y -> y+rowH;
+        when on {
+            area=L.Box(x,y,w,listH-2);
+            each j<chapterSize {
+                do lessonRow(k*chapterSize+j,L.column(area,chapterSize,j,2)?,s)?;
+            }
+            y -> y+listH;
+        }
+    }
+    0;
+}
+courseMenu(b:L.Box,s:W.Style)? noalloc = {
+    do node(945,A.heading,A.bold,L.Box(b.x,b.y,b.width-92,38),18,s.text,"课程目录","")?;
+    do button(940,L.Box(b.x+b.width-88,b.y,88,36),s,false,"返回课程")?;
+    k=hub[chapterMenu]-1;
+    cols=pick(b.width>=440,4,2);
+    area=L.Box(b.x,b.y+44,b.width,pick(cols==4,40,78));
+    do segmentTrack(area)?;
+    inner=L.inset(area,3)?;
+    each j<courseChapters {
+        do chapterButton(j,L.grid(inner,cols,courseChapters/cols,j,3)?,s,j==k,true)?;
+    }
+    top=area.y+area.height+8;
+    two=b.height<320 and b.width>=440;
+    rows=pick(two,(chapterSize+1)/2,chapterSize);
+    list=L.Box(b.x,top,b.width,min(rows*56,b.y+b.height-top));
+    each j<chapterSize {
+        do lessonRow(k*chapterSize+j,L.grid(list,pick(two,2,1),rows,j,3)?,s)?;
+    }
+    0;
+}
+lessonTools(b:L.Box,s:W.Style,i,n,flags)? noalloc = {
+    save=Documents.supported(flags);
+    tiny=b.width<352;
+    full=b.width>=560;
+    sx=b.x+pick(full,112,0);
+    when full {
+        do mark(familyEditors,b.x+4,b.y+b.height/2,s.secondary,s.base)?;
+        do node(938,A.heading,A.bold,L.Box(b.x+30,b.y,80,b.height),15,s.text,"示例源码","")?;
+    }
+    switches=L.Box(sx,b.y,pick(tiny,118,154),b.height);
+    do segmentTrack(switches)?;
+    inner=L.inset(switches,3)?;
+    do gallerySegment(947,L.row(inner,2,0,0)?,s,hub[practiceMode]==0,"原例")?;
+    do gallerySegment(948,L.row(inner,2,1,0)?,s,hub[practiceMode]!=0,"练习版")?;
+    saveW=pick(tiny,74,94);
+    right=b.x+b.width-pick(save,saveW+8,0);
+    keyW=min(pick(tiny,64,132),right-switches.x-switches.width-6);
+    ref=L.Box(right-keyW,b.y,keyW,b.height);
+    when i+1==courseCount {
+        when keyW<88 {do catalogueButton(949,A.centered,ref,8,s.control,s.text,14,"按钮","打开按钮示例")?;}
+        when keyW>=88 {do button(949,ref,s,false,"按钮示例")?;}
+    }
+    when i+1<courseCount {
+        q=lessonAt(i,4);end=lessonAt(i,5)-1;
+        a=Memory.copy(edit digits,"查 ")?;
+        m=Memory.copy(edit digits[a..digits.size],courseData[q..end])?;
+        when keyW<120 {do catalogueButton(949,A.centered,ref,8,s.control,s.text,14,"查词",digits[0..a+m])?;}
+        when keyW>=120 {do button(949,ref,s,false,digits[0..a+m])?;}
+    }
+    when save {
+        box=L.Box(b.x+b.width-saveW,b.y,saveW,b.height);
+        do UI.panel(box,9,dividerColor(),panelColor())?;
+        do node(937,A.saveText,A.centered|A.bold,box,14,s.accent,"保存源码",excerpt[0..n])?;
+    }
+    0;
+}
+coursePractice(b:L.Box,s:W.Style,i,part,roomy:bool)? noalloc = {
+    shown=hub[4]!=0;
+    when roomy {
+        do galleryPanelFrame(b)?;
+        x=b.x+18;y=b.y+10;w=b.width-36;
+        do node(939,A.heading,A.bold,L.Box(x,y,94,28),16,s.text,"动手试试","")?;
+        do label(933,L.Box(x,y+30,w-116,26),15,s.secondary,courseData[lessonAt(i,3)..lessonAt(i,4)-1])?;
+        box=L.Box(x+w-104,y+9,104,38);
+        when !shown {do button(934,box,s,true,"查看输出")?;}
+        when shown {
+            do button(934,box,s,false,"隐藏输出")?;
+            do rect(x,y+64,w,1,dividerColor())?;
+            do label(936,L.Box(x,y+72,64,32),14,s.secondary,"预期输出")?;
+            do node(935,A.status,A.bold,L.Box(x+70,y+72,134,32),16,s.accent,
+                courseData[lessonAt(i,part+1)..lessonAt(i,part+2)-1],"")?;
+            do studyParagraph(1260,courseData[lessonAt(i,part+2)..lessonAt(i,part+3)-1],
+                L.Box(x+212,y+78,w-212,20),14,s.text)?;
+        }
+        true=>0;
+    }
+    small=b.width<390 or b.height<80;
+    font=pick(small,13,15);
+    box=L.Box(b.x,b.y+b.height-36,96,36);
+    when !shown {
+        do studyParagraph(1250,courseData[lessonAt(i,3)..lessonAt(i,4)-1],
+            L.Box(b.x,b.y,b.width-4,20),font,s.secondary)?;
+        do button(934,box,s,true,"查看输出")?;
+    }
+    when shown {
+        do studyParagraph(1260,courseData[lessonAt(i,part+2)..lessonAt(i,part+3)-1],
+            L.Box(b.x,b.y,b.width-4,20),font,s.text)?;
+        do button(934,box,s,false,"隐藏输出")?;
+        do node(935,A.status,A.bold,L.Box(b.x+110,box.y,b.width-110,36),15,s.accent,
+            courseData[lessonAt(i,part+1)..lessonAt(i,part+2)-1],"")?;
+    }
+    0;
+}
+coursePage(b:L.Box,s:W.Style,flags)? noalloc = {
+    do indexLessons()?;
+    i=hub[3];h=b.height;y=b.y;
+    wide=b.width>=820 and h>=432;
+    when wide {
+        hub[chapterMenu] -> 0;
+        do courseRail(L.Box(b.x,y,260,h),s)?;
+    }
+    hub[chapterMenu]!=0=>courseMenu(b,s)?;
+    offset=pick(wide,284,0);
+    x=b.x+offset;w=b.width-offset;
+    roomy=w>=550 and h>=448;
+    tight=h<350;
+    tiny=w<340;
+    pt=pick(tiny,14,pick(w<440,17,pick(roomy,28,22)));
+    arrow=pick(tiny,32,40);
+    prev=x+w-2*arrow-6;
+    menuW=pick(tiny,46,52);
+    titleW=prev-x-pick(wide,6,menuW+10);
+    do node(930,A.heading,A.bold,L.Box(x,y,titleW,38),pt,s.text,
+        courseData[lessonAt(i,1)..lessonAt(i,2)-1],"")?;
+    when !wide {do button(940,L.Box(prev-menuW-6,y+1,menuW,36),s,false,"目录")?;}
+    do pageArrow(931,1,pick(i==0,A.disabled,0),L.Box(prev,y+1,arrow,36),false,"上一课")?;
+    do pageArrow(932,1,pick(i+1==courseCount,A.disabled,0),L.Box(x+w-arrow,y+1,arrow,36),true,"下一课")?;
+    lineH=pick(tight or tiny,19,23);
+    explanation=studyParagraph(1240,courseData[lessonAt(i,2)..lessonAt(i,3)-1],
+        L.Box(x,y+pick(roomy,46,40),w-6,lineH),pick(tight or tiny,13,15),s.secondary)?;
+    toolsBox=L.Box(x,y+explanation+pick(roomy,62,pick(tight,44,50)),w,pick(tight,34,40));
+    part=pick(hub[practiceMode]!=0,8,5);
+    n=Memory.copy(edit excerpt[0..24576],courseData[lessonAt(i,part)..lessonAt(i,part+1)-1])?;
+    hub[9] -> 1;
+    do lessonTools(toolsBox,s,i,n,flags)?;
+    top=toolsBox.y+toolsBox.height+pick(tight,6,12);
+    foot=pick(roomy,pick(hub[4]!=0,132,78),pick(w>=400 and tight,60,82));
+    gap=pick(roomy,16,pick(tight,6,10));
+    do codeReader(L.Box(x,top,w,y+h-top-foot-gap),s,n)?;
+    coursePractice(L.Box(x,y+h-foot,w,foot),s,i,part,roomy)?;
+}

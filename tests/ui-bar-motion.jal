@@ -1,0 +1,377 @@
+use Std.UI.Motion as M;
+use Std.UI.Bars as B;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Drawing as D;
+use Std.UI.Window as E;
+use Std.UI.Controls as C;
+use Std.UI.Inspector as I;
+use Std.UI.ScrollViewer as V;
+use Std.UI.Accessibility as A;
+buffer frame[4096];
+buffer stats[14]:u32;
+buffer drag[1]:u32;
+buffer nodes[40]:u32;
+
+box(v:bool) noalloc={v=>L.Box(20,20,16,200);L.Box(20,20,200,16);}
+event(k,x,y) noalloc=E.Event(k,540,340,x,y,1000,0,1);
+draw(v:bool,k,x,y,offset)? noalloc = {
+    do E._observe(k,x,y,0,0);
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBarArea(edit frame,box(v),L.Box(8,8,344,304),W.miniStyle(1,0)?,500,100,offset,v)?;
+    I.profile(edit stats,frame)?;
+}
+part(op)? noalloc = {
+    p:=16;
+    each i<stats[0] {
+        frame[p:le32]==op=>p;
+        after=I.nextCommand(frame,p)?;
+        p->after;
+    }
+    0;
+}
+thumb()? noalloc = {
+    do draw(true,E.cancelled,0,0,200)?;
+    stats[1]!=0=>52;
+    do draw(true,E.pointerMove,180,130,200)?;
+    do draw(true,E.tick,180,0,200)?;
+    stats[1]!=1 or frame[28:le32]!=4 or frame[24:le32]!=100=>1;
+    do draw(true,E.pointerMove,16,120,200)?;
+    do draw(true,E.tick,180,0,200)?;
+    matrix=part(16)?;
+    matrix==0 or frame[matrix+4:le32]==0 or stats[1]!=1=>2;
+    do draw(true,E.pointerMove,28,120,200)?;
+    do draw(true,E.tick,82,0,200)?;
+    p=part(16)?;scale=frame[p+12:le32];
+    scale<=65536 or scale>=114688 or stats[1]!=1=>3;
+    do draw(true,E.tick,110,0,200)?;
+    frame[part(16)?+12:le32]!=114688 or stats[1]!=1=>4;
+    do draw(true,E.pointerDown,28,120,200)?;
+    do draw(true,E.tick,165,0,200)?;
+    frame[part(16)?+12:le32]!=163840 or stats[1]!=2=>5;
+    do draw(true,E.pointerMove,320,300,200)?;
+    do draw(true,E.tick,1800,0,200)?;
+    frame[part(16)?+12:le32]!=163840 or stats[1]!=2=>6;
+    do draw(true,E.pointerUp,320,300,200)?;
+    do draw(true,E.tick,780,0,200)?;
+    stats[1]!=2 or part(16)?!=0=>7;
+    do draw(true,E.tick,70,0,200)?;
+    shrinking=frame[part(1)?+16:le32];
+    shrinking<=40 or shrinking>=200=>51;
+    do draw(true,E.tick,280,0,200)?;
+    stats[1]!=1 or part(16)?!=0=>8;
+    do draw(true,E.tick,64,0,201)?;
+    shifted=part(16)?;
+    shifted==0 or frame[shifted+8:le32]!=26214 or frame[shifted+16:le32]!=65536=>9;
+    0;
+}
+// An odd-width rail can have a separate half-DIP thumb transform.
+arrowMatrix()? noalloc = {
+    m:=0;p:=16;
+    each i<stats[0] {
+        frame[p:le32]==11=>m;
+        when frame[p:le32]==16 {m->p;}
+        after=I.nextCommand(frame,p)?;
+        p->after;
+    }
+    0;
+}
+// Check both round-capped strokes against the inside of the circular
+// outline, in DIPs after the local button transform.
+clearance()? noalloc = {
+    edge=part(12)?;line=part(11)?;
+    edge==0 or line==0=>false;
+    radius=frame[edge+28:le32];
+    scale=frame[arrowMatrix()?+12:le32];
+    each i<2 {
+        p=line+32*i;
+        frame[p:le32]!=11=>false;
+        inset=frame[edge+24:le32]+frame[p+24:le32]/2;
+        inset>=radius or scale*(radius-inset)<5*65536=>false;
+        usable=scale*(radius-inset)-5*65536;
+        each j<2 {
+            dx=M._diff(frame[p+4+j*8:le32],radius);
+            dy=M._diff(frame[p+8+j*8:le32],radius);
+            f32.sqrt(f32.cast(dx*dx+dy*dy))*f32.cast(scale)>f32.cast(usable)=>false;
+        }
+    }
+    true;
+}
+// The chevron is centred at (72,72) in its local transform. Compare the
+// painted centres in 16.16 DIPs without rounding off subpixel movement.
+arrowCentre(vertical:bool)? noalloc = {
+    m=arrowMatrix()?;
+    axis={vertical=>8;4;};
+    frame[m+axis:le32]+72*frame[m+axis+8:le32];
+}
+arrow(v:bool,back:bool)? noalloc = {
+    do draw(v,E.cancelled,0,0,200)?;
+    do draw(v,E.tick,500,0,200)?;
+    end={back=>24;216;};
+    x={v=>28;end;};y={v=>end;28;};
+    do draw(v,E.pointerMove,x,y,200)?;
+    do draw(v,E.tick,55,0,200)?;
+    u=part(11)?;
+    u==0 or frame[u+20:le32]>>24==0 or frame[u+20:le32]>>24==255 or stats[1]!=1 or part(12)?!=0=>10;
+    origin={back=>62;178;};
+    finish={back=>32;208;};
+    small=frame[part(16)?+12:le32];
+    M._diff(arrowCentre(v)?,origin*65536)>100 or M._diff(arrowCentre(!v)?,28*65536)>100=>70;
+    do draw(v,E.tick,95,0,200)?;
+    moving=arrowCentre(v)?;
+    middle={back=>47;193;};
+    M._diff(moving,middle*65536)>100 or frame[part(16)?+12:le32]<=small or part(12)?!=0=>71;
+    do draw(v,E.tick,175,0,200)?;
+    first=part(11)?;
+    first==0 or frame[first+20:le32]>>24!=255 or frame[part(16)?+12:le32]*144<21*65536 or part(12)?!=0 or stats[1]!=1=>11;
+    M._diff(arrowCentre(v)?,finish*65536)>100 or M._diff(arrowCentre(!v)?,28*65536)>100=>72;
+    a={v=>frame[first+8:le32];frame[first+4:le32];};
+    b={v=>frame[first+16:le32];frame[first+12:le32];};
+    (b<a)!=back=>12;
+    do draw(v,E.pointerDown,x,y,200)?;
+    part(12)?==0 or stats[1]!=2=>37;
+    wave=part(17)?;brush=part(22)?;
+    wave==0 or brush!=wave+32 or frame[wave+28:le32]!=72 or frame[brush+8:le32]!=frame[part(11)?+20:le32]=>43;
+    !clearance()?=>44;
+    initial=frame[part(16)?+12:le32]*144;
+    M._diff(initial,20*65536)>144=>53;
+    pos={back=>14;130;};
+    px={v=>72;pos;};py={v=>pos;72;};
+    frame[wave+4:le32]>>16!=px or frame[wave+8:le32]>>16!=py=>45;
+    do draw(v,E.tick,92,0,200)?;
+    mid=frame[part(16)?+12:le32]*144;
+    part(12)?==0 or stats[1]!=2 or mid<=initial or mid>=22*65536=>13;
+    palette=part(22)?;
+    frame[part(17)?+12:le32]>>16!=92 or palette==0 or frame[palette+12:le32]==frame[palette+24:le32] or !clearance()?=>46;
+    circle=part(12)?;
+    frame[circle+12:le32]!=frame[circle+16:le32] or frame[circle+28:le32]*2!=frame[circle+12:le32]=>31;
+    frame[part(16)?+12:le32]!=frame[part(16)?+16:le32]=>32;
+    do draw(v,E.tick,88,0,200)?;
+    late=frame[part(16)?+12:le32]*144;
+    late<=mid or late>=24*65536 or !clearance()?=>54;
+    do draw(v,E.tick,60,0,200)?;
+    M._diff(frame[part(16)?+12:le32]*144,24*65536)>144 or !clearance()?=>55;
+    do draw(v,E.pointerMove,420,250,200)?;
+    part(12)?!=0 or part(17)?!=0 or part(22)?!=0 or stats[1]!=1=>38;
+    do draw(v,E.pointerMove,x,y,200)?;
+    part(12)?==0=>39;
+    do draw(v,E.pointerUp,x,y,200)?;
+    part(12)?!=0 or part(17)?!=0 or part(22)?!=0 or stats[1]!=1=>40;
+    do draw(v,E.tick,360,0,200)?;
+    part(12)?!=0 or part(11)?==0 or stats[1]!=1=>14;
+    do draw(v,E.pointerMove,420,250,200)?;
+    do draw(v,E.tick,280,0,200)?;
+    stats[1]!=0 or part(12)?!=0 or part(11)?!=0=>15;
+    edge={back=>0;400;};
+    do draw(v,E.pointerMove,x,y,edge)?;
+    do draw(v,E.tick,300,0,edge)?;
+    part(11)?!=0 or stats[1]!=1=>16;
+    do draw(v,E.pointerDown,x,y,200)?;
+    part(12)?==0 or !clearance()?=>42;
+    do draw(v,E.cancelled,0,0,200)?;
+    part(12)?!=0 or part(17)?!=0 or part(22)?!=0 or stats[1]!=1=>41;
+    // A click during flight lands at the hit zone. Releasing a short
+    // press must not resume the interrupted animation.
+    do draw(v,E.tick,400,0,200)?;
+    do draw(v,E.pointerMove,x,y,200)?;
+    do draw(v,E.tick,100,0,200)?;
+    M._diff(arrowCentre(v)?,finish*65536)<10*65536=>73;
+    do draw(v,E.pointerDown,x,y,200)?;
+    M._diff(arrowCentre(v)?,finish*65536)>100 or !clearance()? or part(17)?==0=>74;
+    do draw(v,E.pointerUp,x,y,200)?;
+    M._diff(arrowCentre(v)?,finish*65536)>100 or part(12)?!=0=>75;
+    // Only 24 DIP between the end and the thumb. Leave 18 DIP for
+    // the arrow and its clearance, so this trip is limited to 6 DIP.
+    do draw(v,E.cancelled,0,0,200)?;
+    do draw(v,E.tick,400,0,200)?;
+    close={back=>60;340;};
+    do draw(v,E.pointerMove,x,y,close)?;
+    do draw(v,E.tick,55,0,close)?;
+    short={back=>38;202;};
+    M._diff(arrowCentre(v)?,short*65536)>100=>76;
+    0;
+}
+stationary()? noalloc = {
+    r=box(true);
+    each i<93 {
+        v=13+i*1039;
+        b=B.thumb(r,100000,400,v,true)?;
+        t=B.railStep(0,event(11,25,b.y+3),r,100000,400,v,true,10,420,66)?;
+        t.capture!=4 or t.offset!=v=>17;
+        m=B.railStep(t.capture,event(16,120,b.y+3),r,100000,400,v,true,10,420,66)?;
+        z=B.railStep(m.capture,event(12,120,b.y+3),r,100000,400,v,true,10,420,66)?;
+        m.offset!=v or z.offset!=v or z.capture!=0=>18;
+    }
+    do C.begin(edit nodes)?;
+    do D.beginFrame(edit frame,0,0)?;
+    do B.trackControl(edit nodes,edit frame,10,0,0,L.Box(20,20,24,200),W.miniStyle(1,0)?,420,120,220,true,"清单")?;
+    drag[0]->4;
+    B.trackInput(nodes,edit drag,10,event(16,25,100),150,120,220,2,true,10)?!=30 or drag[0]!=0=>19;
+    drag[0]->4;
+    B.trackInput(nodes,edit drag,10,event(16,25,100),70,120,30,2,true,10)?!=0 or drag[0]!=0=>20;
+    // A repeat must survive the moving thumb entering the original zone,
+    // including when no visual animation is there to request the input clock.
+    do E._observe(E.pointerDown,24,216,E.reducedMotion,0);
+    at=B.scrollSteps(edit drag,event(11,24,216),r,500,100,350,true,25,380,70)?;
+    at!=375 or drag[0]==0=>21;
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBar(edit frame,r,W.miniStyle(1,0)?,500,100,at,true)?;
+    do I.profile(edit stats,frame)?;
+    stats[8]!=1 or part(11)?==0 or part(17)?!=0 or part(22)?!=0=>22;
+    do E._observe(E.tick,380,0,E.reducedMotion,0);
+    finish=B.scrollSteps(edit drag,event(17,380,0),r,500,100,at,true,25,380,70)?;
+    finish!=400 or drag[0]!=0=>23;
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBar(edit frame,r,W.miniStyle(1,0)?,500,100,finish,true)?;
+    do I.profile(edit stats,frame)?;
+    stats[8]!=0 or part(11)?!=0=>24;
+    // A single large step reaching either limit must release immediately.
+    each i<2 {
+        y={i==0=>24;216;};
+        target={i==0=>0;400;};
+        do E._observe(E.pointerDown,24,y,E.reducedMotion,0);
+        one=B.railStep(0,event(11,24,y),r,500,100,200,true,500,380,70)?;
+        one.offset!=target or one.capture!=0=>25;
+    }
+    // Crossing the end zone with a press that began elsewhere is not
+    // a repeat command. It must not keep the host clock alive.
+    do E._observe(E.pointerDown,156,216,E.reducedMotion,0);
+    do E._observe(E.pointerMove,24,216,E.reducedMotion,0);
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBar(edit frame,r,W.miniStyle(1,0)?,500,100,200,true)?;
+    do I.profile(edit stats,frame)?;
+    stats[8]!=0 or part(12)?!=0=>26;
+    0;
+}
+shape(v:bool)? noalloc = {
+    do draw(v,E.cancelled,0,0,200)?;
+    do draw(v,E.tick,1600,0,200)?;
+    do draw(v,E.pointerMove,180,130,200)?;
+    do draw(v,E.tick,180,0,200)?;
+    frame[part(1)?+28:le32]!=2=>27;
+    x={v=>28;120;};y={v=>120;28;};
+    do draw(v,E.pointerMove,x,y,200)?;
+    do draw(v,E.tick,240,0,200)?;
+    frame[part(1)?+28:le32]!=4=>28;
+    do draw(v,E.pointerDown,x,y,200)?;
+    do draw(v,E.tick,60,0,200)?;
+    len={v=>16;12;};
+    shown=frame[part(1)?+len:le32];
+    shown<=40 or shown>=200=>47;
+    do draw(v,E.tick,160,0,200)?;
+    track=part(1)?;
+    axis={v=>12;16;};
+    frame[track+axis:le32]!=2 or frame[track+28:le32]!=1 or frame[track+len:le32]!=200=>29;
+    m=part(16)?;
+    cap=I.nextCommand(frame,m)?;
+    frame[cap:le32]!=1 or frame[cap+28:le32]!=5 or frame[m+axis:le32]!=163840=>30;
+    do draw(v,E.pointerUp,x,y,200)?;
+    a={v=>28;216;};b={v=>24;28;};
+    do draw(v,E.pointerMove,a,b,200)?;
+    do draw(v,E.tick,60,0,200)?;
+    frame[part(1)?+len:le32]!=152=>77;
+    do draw(v,E.tick,90,0,200)?;
+    frame[part(1)?+len:le32]!=167=>78;
+    do draw(v,E.tick,140,0,200)?;
+    from={v=>38;20;};
+    frame[part(1)?+len:le32]!=182 or frame[part(1)?+len-8:le32]!=from=>48;
+    do draw(v,E.pointerDown,a,b,200)?;
+    do draw(v,E.tick,125,0,200)?;
+    frame[part(1)?+len:le32]!=174=>49;
+    do draw(v,E.pointerUp,a,b,200)?;
+    do draw(v,E.tick,280,0,200)?;
+    frame[part(1)?+len:le32]!=182=>50;
+    do draw(v,E.cancelled,0,0,200)?;
+    do draw(v,E.tick,1600,0,200)?;
+    0;
+}
+// A round face must fit both axes of a rectangular hit zone. Even the
+// widest gutter still accepts a press at its outer edge.
+buttons(v:bool,width)? noalloc = {
+    b={v=>L.Box(0,0,width,200);L.Box(0,0,200,width);};
+    do E._observe(E.pointerDown,0,0,E.reducedMotion,0);
+    z=B.railStep(0,event(E.pointerDown,0,0),b,500,100,200,v,1,420,70)?;
+    z.offset!=199 or z.capture==0=>33;
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBar(edit frame,b,W.miniStyle(1,0)?,500,100,200,v)?;
+    do I.profile(edit stats,frame)?;
+    p=part(12)?;
+    p==0 or frame[p+12:le32]!=frame[p+16:le32] or frame[p+28:le32]*2!=frame[p+12:le32] or !clearance()?=>34;
+    do E._observe(E.cancelled,0,0,0,0);
+    do E._observe(E.pointerMove,0,0,E.reducedMotion,0);
+    do D.beginFrame(edit frame,0,0)?;
+    do B.scrollBar(edit frame,b,W.miniStyle(1,0)?,500,100,200,v)?;
+    do I.profile(edit stats,frame)?;
+    part(11)?==0 or M._diff(arrowCentre(v)?,12*65536)>100 or part(12)?!=0 or stats[8]!=0=>79;
+    0;
+}
+// The content precedes its sibling rail. Both are clipped by the parent.
+pane(k,x,y,flags,offset)? noalloc = {
+    do E._observe(k,x,y,flags,0);
+    do C.begin(edit nodes)?;
+    do D.beginFrame(edit frame,0,0)?;
+    do C.add(edit nodes,1,0,A.group,0,L.Box(40,40,184,160))?;
+    do C.add(edit nodes,2,1,A.group,0,L.Box(20,20,176,200))?;
+    do V.scrollTrackFor(edit nodes,edit frame,3,1,0,L.Box(204,20,16,200),W.miniStyle(1,0)?,500,100,offset,true,"列表",2)?;
+    do I.profile(edit stats,frame)?;
+    p=part(1)?;
+    p==0=>0;
+    frame[p+20:le32]>>24;
+}
+visibility()? noalloc = {
+    pane(E.cancelled,0,0,0,200)?!=0 or !C.accepts(nodes,3)?=>56;
+    do pane(E.pointerMove,39,100,0,200)?;
+    pane(E.tick,250,0,0,201)?!=0=>57;
+    do pane(E.pointerMove,60,100,0,201)?;
+    early=pane(E.tick,60,0,0,201)?;
+    early==0 or early>=255 or stats[8]==0=>58;
+    pane(E.tick,150,0,0,201)?!=255=>59;
+    // No gap between the last row and the rail. Crossing into the rail
+    // should not restart the fade or require the pointer to hit the thumb.
+    do pane(E.pointerMove,200,110,0,201)?;
+    pane(E.tick,250,0,0,201)?!=255=>60;
+    do pane(E.pointerMove,220,110,0,201)?;
+    fading=pane(E.tick,90,0,0,201)?;
+    fading==0 or fading>=255=>61;
+    pane(E.pointerMove,50,110,0,201)?!=fading=>62;
+    pane(E.tick,55,0,0,201)?<=fading=>63;
+    do pane(E.pointerMove,80,200,0,201)?;
+    pane(E.tick,210,0,0,300)?!=0 or !C.accepts(nodes,3)?=>64;
+    pane(E.pointerMove,80,80,E.reducedMotion,300)?!=255=>65;
+    pane(E.pointerMove,80,39,E.reducedMotion,300)?!=0=>66;
+    pane(E.focusIn,3,0,E.focused,300)?!=255 or stats[1]!=2=>67;
+    do pane(E.pointerMove,300,110,E.focused,300)?;
+    back=pane(E.tick,75,0,E.focused,300)?;
+    back==0 or back>=255 or stats[1]!=1=>68;
+    pane(E.tick,170,0,E.focused,300)?!=0=>69;
+    0;
+}
+keyboard()? noalloc = {
+    do C.begin(edit nodes)?;
+    do B.appearance(B.autoHide,0)?;
+    do E._observe(E.focusIn,10,0,E.focused,0);
+    do D.beginFrame(edit frame,0,0)?;
+    do B.trackControl(edit nodes,edit frame,10,0,0,L.Box(20,20,24,200),W.miniStyle(1,0)?,500,100,200,true,"清单")?;
+    do I.profile(edit stats,frame)?;
+    p=part(1)?;
+    stats[1]!=2 or frame[p+12:le32]!=8 or frame[p+28:le32]!=4 or frame[p+8:le32]!=100=>35;
+    inner=I.nextCommand(frame,p)?;
+    frame[inner+12:le32]!=4 or frame[inner+28:le32]!=2 or frame[inner+16:le32]!=36=>36;
+    do E._observe(E.focusOut,10,0,0,0);
+    B.appearance(B.whenNeeded,850)?;
+}
+main noalloc = {
+    do M.configure(true,100,22,2,850)?;
+    a=thumb()?;a!=0=>a;
+    each i<4 {
+        b=arrow(i<2,i%2==0)?;b!=0=>b;
+    }
+    each j<2 {c=shape(j==0)?;c!=0=>c;}
+    d=stationary()?;d!=0=>d;
+    each i<8 {
+        w={i%4==0=>10;i%4==1=>13;i%4==2=>18;48;};
+        n=buttons(i<4,w)?;n!=0=>n;
+    }
+    visible=visibility()?;visible!=0=>visible;
+    keyboard()?;
+}

@@ -1,0 +1,122 @@
+module UI.GridReview {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.GridColumns;
+    use UI.GridDetails;
+    use UI.GridGroupPanel;
+    use UI.GridInput;
+    use UI.GridPaging;
+    use UI.GridSelection;
+    use UI.GridSort;
+    use UI.Window;
+    use System;
+
+    // A proposal has no side effects. The owner can enforce application policy
+    // before a mutation and retain the proposal across its own confirmation UI.
+    code=0;
+    pointer=1;
+    keyboard=2;
+    touch=3;
+    menu=4;
+    binding=5;
+    record Request(kind,source,key,row,column,previous,previousColumn,target,flags,serial,model,revision,view,selection);
+
+    source(e:Window.Event) noalloc = {
+        e.kind==Window.keyDown or e.kind==Window.changed=>keyboard;
+        e.kind==Window.action=>menu;
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>code;
+        Window.isTouch(e)=>touch;
+        pointer;
+    }
+    _previous(s:[u32],kind,r,c)? noalloc = {
+        when kind==GridEvents.selectionChanging {
+            r==GridState.none and c==GridState.none=>fail System.invalid;
+            true=>s[GridState.current];
+        }
+        kind==GridEvents.pageChanging=>s[GridState.pageIndex];
+        when kind==GridEvents.rowDropped or kind==GridEvents.rowDetailsOpening {
+            !GridState.live(s,r)=>fail System.invalid;
+            kind==GridEvents.rowDropped=>GridState.position(s,r);
+            true=>s[GridState.row(s,r)+GridState.rDetailTarget];
+        }
+        c>=s[GridState.columns]=>fail System.invalid;
+        p=GridState.col(c);
+        kind==GridEvents.columnReordering=>GridState.columnPosition(s,c);
+        kind==GridEvents.columnWidthChanging=>s[p+GridState.cActual];
+        kind==GridEvents.sorting=>s[p+GridState.cSortFlags]&3;
+        kind==GridEvents.grouping=>s[p+GridState.cGroupLevel]&255;
+        fail System.invalid;
+    }
+    // target is a visual insertion position, width, sort direction, group level,
+    // zero-based page or detail height. Selection uses row, column and modifier flags.
+    propose(s:[u32],kind,r,c,target,origin,flags)? noalloc = {
+        !GridState.ready(s) or r!=GridState.none and !GridState.live(s,r) or c!=GridState.none and c>=s[GridState.columns]=>fail System.invalid;
+        value=_previous(s,kind,r,c)?;
+        kind==GridEvents.columnReordering and !GridColumns.mayMove(s,c,target)=>fail System.invalid;
+        kind==GridEvents.rowDropped and (value==GridState.none or target>s[GridState.visible])=>fail System.invalid;
+        kind==GridEvents.sorting and target>2 or kind==GridEvents.grouping and target>16=>fail System.invalid;
+        kind==GridEvents.rowDetailsOpening and (target==0 or target>2048)=>fail System.invalid;
+        actual={kind==GridEvents.columnWidthChanging=>GridColumns.sizeFor(s,c,target,flags!=0)?;
+            kind==GridEvents.selectionChanging=>r;target;};
+        previousCol={kind==GridEvents.selectionChanging=>s[GridState.column];c;};
+        Request(kind,origin,GridState.keyOf(s,r),r,c,value,previousCol,actual,flags,GridEvents.serial(s),s[GridState.modelEpoch],s[GridState.revision],s[GridState.viewEpoch],s[GridState.selectionEpoch]);
+    }
+    command(s:[u32],cmd:GridInput.Command,origin)? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        k=cmd.kind;c=cmd.column;r=cmd.row;
+        when k==GridInput.sort {
+            order=GridSort.nextOrder(s,c)?;
+            true=>propose(s,GridEvents.sorting,GridState.none,c,order,origin,cmd.mods&1)?;
+        }
+        when k==GridInput.resize {
+            linked={s[GridState.resizePolicy]==GridColumns.resizeLinked=>1;0;};
+            true=>propose(s,GridEvents.columnWidthChanging,GridState.none,c,cmd.value,origin,linked)?;
+        }
+        k==GridInput.reorder=>propose(s,GridEvents.columnReordering,GridState.none,c,cmd.value,origin,0)?;
+        k==GridInput.groupBy=>propose(s,GridEvents.grouping,GridState.none,c,cmd.value,origin,0)?;
+        k==GridInput.rowDrop=>propose(s,GridEvents.rowDropped,r,c,cmd.value,origin,cmd.mods)?;
+        fail System.invalid;
+    }
+    // Draining the event queue does not change its serial. Any intervening grid
+    // operation invalidates a deferred approval, including slot reuse or a sort.
+    current(s:[u32],p:Request) noalloc = {
+        !GridState.ready(s) or p.serial!=GridEvents.serial(s) or p.model!=s[GridState.modelEpoch] or p.revision!=s[GridState.revision]
+            or p.view!=s[GridState.viewEpoch] or p.selection!=s[GridState.selectionEpoch]=>false;
+        GridState.keyOf(s,p.row)==p.key;
+    }
+    resolve(edit s:[u32],p:Request,allow:bool)? noalloc = {
+        !allow or !current(s,p)=>false;
+        k=p.kind;r=p.row;c=p.column;v=p.target;
+        prev=_previous(s,k,r,c)?;
+        prev!=p.previous=>false;
+        k==GridEvents.selectionChanging=>GridSelection.choose(edit s,r,c,p.flags)?;
+        k==GridEvents.columnReordering=>GridColumns.move(edit s,c,v)?;
+        when k==GridEvents.columnWidthChanging {
+            actual=GridColumns.sizeFor(s,c,v,p.flags!=0)?;
+            actual!=v=>false;
+            do GridColumns.resize(edit s,c,v,p.flags!=0)?;
+            true=>true;
+        }
+        when k==GridEvents.sorting {
+            options=s[GridState.col(c)+GridState.cSortFlags];
+            do GridSort.set(edit s,c,v,options,p.flags!=0)?;
+            true=>true;
+        }
+        k==GridEvents.grouping=>GridGroupPanel.change(edit s,c,v)?;
+        when k==GridEvents.pageChanging {
+            size=s[GridState.pageSize];
+            do GridPaging.request(edit s,v,size,p.flags!=0)?;
+            true=>true;
+        }
+        when k==GridEvents.rowDetailsOpening {
+            do GridDetails.show(edit s,r,v,p.flags!=0)?;
+            true=>true;
+        }
+        fail System.invalid;
+    }
+    drop(edit s:[u32],edit slots:[u32],p:Request,allow:bool)? noalloc = {
+        !allow or !current(s,p)=>false;
+        p.kind!=GridEvents.rowDropped=>fail System.invalid;
+        GridInput.dropRows(edit s,edit slots,GridInput.Command(GridInput.rowDrop,p.row,p.column,p.target,p.flags))?;
+    }
+}

@@ -87,7 +87,7 @@ struct Vulkan {
 #include "vulkan-effects.inl"
     void start(ui::Scene& scene,const std::string& folder){
         resources=folder;
-        scene.recording->valid=false;
+        scene.invalidate();
         U n=0;
         check(vkEnumeratePhysicalDevices(instance,&n,nullptr));
         if(!n)throw std::runtime_error("no Vulkan physical devices");
@@ -124,6 +124,7 @@ struct Vulkan {
         check(vkGetPhysicalDeviceSurfaceFormatsKHR(adapter,surface,&n,formats.data()));
         for(auto f:formats)if(f.colorSpace==VK_COLOR_SPACE_SRGB_NONLINEAR_KHR&&
             (f.format==VK_FORMAT_B8G8R8A8_UNORM||f.format==VK_FORMAT_R8G8B8A8_UNORM))format=f.format;
+        scene.bgra=format==VK_FORMAT_B8G8R8A8_UNORM;
         if(!format)throw std::runtime_error("surface does not support sRGB bytes on a UNORM target");
         }
         VkCommandPoolCreateInfo cp{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -270,7 +271,7 @@ struct Vulkan {
     }
     void present(ui::Scene& scene,U w,U h){
         for(int attempt=0;attempt<3;attempt++){
-            if((!swap||size.width!=w||size.height!=h||attempt)&&!resize(w,h)){scene.recording->valid=false;return;}
+            if((!swap||size.width!=w||size.height!=h||attempt)&&!resize(w,h)){scene.invalidate();return;}
             U index;
             auto result=vkAcquireNextImageKHR(device,swap,UINT64_MAX,acquire,VK_NULL_HANDLE,&index);
             if(result==VK_ERROR_OUT_OF_DATE_KHR)continue;

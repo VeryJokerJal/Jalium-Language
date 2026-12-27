@@ -1,0 +1,112 @@
+tourTipRow(k,x,y,w,h,title:[u8],text:[u8])? noalloc = {
+    d=pick(h>=60,26,22);
+    when k<2 and h>=56 {do rect(x+d/2,y+d+10,1,h-d-14,dividerColor())?;}
+    do tourBox(x,y+3,d,d,d/2,selectedColor())?;
+    do tourNumber(120+k,x,y+3,d,d,13,textColor(),k+1)?;
+    do tourLabel(125+k,x+d+10,y,w-d-10,24,15,textColor(),A.bold,title)?;
+    tourLabel(130+k,x+d+10,y+24,w-d-10,22,pick(w<270,12,pick(w>=308,14,13)),secondaryColor(),0,text)?;
+}
+tourTips(i,x,y,w,h)? noalloc = {
+    v=y+h;
+    z=y+2*h;
+    do tourTipRow(0,x,y,w,h,"引入基础控件","use Std.UI.View as UI;")?;
+    when i==0 {
+        do tourTipRow(1,x,v,w,h,"创建按钮","调用 UI.primary 使用主题强调色。")?;
+        do tourTipRow(2,x,z,w,h,"响应点击","收到编号 60 的操作后计数加一。")?;
+    }
+    when i==1 {
+        do tourTipRow(1,x,v,w,h,"绑定文本","用字节切片传入当前内容。")?;
+        do tourTipRow(2,x,z,w,h,"接收输入","收到 changed 后读取文本和长度。")?;
+    }
+    when i==2 {
+        do tourTipRow(1,x,v,w,h,"设置按钮类型","调用 UI.toggleButton。")?;
+        do tourTipRow(2,x,z,w,h,"切换收藏","用异或运算在 0 和 1 之间切换。")?;
+    }
+    when i==3 or i==4 {
+        do tourTipRow(1,x,v,w,h,"绑定布尔值","用 v[0]==1 表示选中。")?;
+        do tourTipRow(2,x,z,w,h,"更新选中状态","每次触发都把当前值与 1 异或。")?;
+    }
+    when i==5 {
+        do tourTipRow(1,x,v,w,h,"共用一个索引","选项用不同编号，分别对应 0 和 1。")?;
+        do tourTipRow(2,x,z,w,h,"保持互斥","只选中索引匹配的那一项。")?;
+    }
+    when i==6 {
+        do tourTipRow(1,x,v,w,h,"划分三个区间","三次调用共用布局，索引从 0 开始。")?;
+        do tourTipRow(2,x,z,w,h,"切换区间","检查三个编号，保存选中的索引。")?;
+    }
+    when i==7 {
+        do tourTipRow(1,x,v,w,h,"保留连续编号","70 是轨道，71 和 72 用于加减。")?;
+        do tourTipRow(2,x,z,w,h,"处理拖动","在 UI.begin 前调用 UI.slide。")?;
+    }
+    when i==8 {
+        do tourTipRow(1,x,v,w,h,"设置进度上限","上限为 100，初始进度为 60。")?;
+        do tourTipRow(2,x,z,w,h,"推进进度","加 10 后对 110 取余，实现循环。")?;
+    }
+    0;
+}
+tourTab(k,x,y,w,h,title:[u8])? noalloc = {
+    on=hub[tourBase+3]==k;
+    id=80+k;
+    do UI.addIn(id,catalogueParent(),A.button,tourFlags(id,A.centered|tourSelected(on)),L.Box(x,y,w,h))?;
+    face=catalogueButtonFace(id,8,codeBar(),pick(on,accentColor(),secondaryColor()),0)?;
+    when on and face.id!=0 {do tourBox(x+5,y+h-3,w-10,3,1,face.foreground)?;}
+    UI.endButtonFace(face,14,title,"")?;
+}
+tourCodeLines(at,x,y,w,h)? noalloc [start=hub[tourBase+20+at],row=0] = {
+    end=hub[tourBase+20+at+1];
+    start>=end=>0;
+    each k<end-start {
+        excerpt[start+k]=='\n'=>{
+            // Drop main's four spaces, keeping indentation relative to the snippet.
+            inset=4;
+            pad=pick(w<390,26,48);
+            n=Convert.formatInto(edit digits,row+1)?;
+            do tourLabel(90+row,x+2,y+row*h,pick(w<390,22,40),h,13,lineNumberInk(),A.centered,digits[0..n])?;
+            do syntaxLine(100+row,1,L.Box(x+pad,y+row*h,w-pad-4,h),pick(w<310,12,pick(w<390,13,16)),start+inset,start+k)?;
+            next start+k+1,row+1;
+        }
+    }
+    0;
+}
+tourLesson(i,x,y,w,h,flags)? noalloc = {
+    split=w>=690 and h>=205;
+    when split and hub[tourBase+3]==2 {hub[tourBase+3] -> 0;}
+    right=min(384,w*42/100);
+    width=pick(split,w-right-18,w);
+    head=pick(h<238,42,54);
+    tips=!split and hub[tourBase+3]==2;
+    do gallerySplitPanel(L.Box(x,y,width,h),head,codeRule(),codeBar(),pick(tips,panelColor(),codePaper()))?;
+    pad=pick(width<345,5,18);
+    tabW=pick(width<345,48,63);
+    when width>=458 {
+        do tourTab(0,x+pad,y,92,head,"绘制代码")?;
+        do tourTab(1,x+pad+92,y,92,head,"事件处理")?;
+    }
+    when width<458 {
+        do tourTab(0,x+pad,y,tabW,head,"绘制")?;
+        do tourTab(1,x+pad+tabW,y,tabW,head,"事件")?;
+    }
+    when !split {do tourTab(2,x+pad+2*pick(width>=458,92,tabW),y,tabW,head,"教程")?;}
+    when Documents.supported(flags) {
+        do tourProgram(i)?;
+        do tourBox(x+width-98,y+head/2-16,88,32,6,controlColor())?;
+        do tourNode(83,A.saveText,A.centered,L.Box(x+width-98,y+head/2-16,88,32),13,textColor(),"保存源码",excerpt[0..hub[tourBase+20+0]])?;
+    }
+    when !tips {
+        when !Documents.supported(flags) {do tourProgram(i)?;}
+        lineH=min(34,(h-head-12)/6);
+        do prepareSyntax(hub[tourBase+20]);
+        do tourCodeLines(pick(hub[tourBase+3]==1,1,3),x,y+head+min(26,(h-head-lineH*6)/2),width,lineH)?;
+    }
+    when split {
+        a=x+w-right;
+        do tourPanel(a,y,right,h)?;
+        do tourNode(112,A.heading,A.bold,L.Box(a+20,y,right-40,head),17,textColor(),"实现步骤","")?;
+        stepH=(h-head-4)/3;
+        do tourTips(i,a+20,y+head+min(12,(stepH-46)/2),right-40,stepH)?;
+    }
+    when tips {
+        do tourTips(i,x+10,y+head+4,w-20,(h-head-5)/3)?;
+    }
+    0;
+}

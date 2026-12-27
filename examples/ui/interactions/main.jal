@@ -1,0 +1,165 @@
+label(id,b:L.Box,size,ink,text:[u8])? noalloc = UI.label(id,A.label,b,size,ink,text)?;
+lead(id,b:L.Box,s:W.Style,text:[u8])? noalloc =
+    UI.labelIn(id,0,A.heading,A.bold,b,19,s.text,text)?;
+plan(b:L.Box,s:W.Style)? noalloc = {
+    split=b.width>=650;
+    width={split=>b.width*4/10;b.width;};
+    x=b.x;y=b.y;
+    do lead(9,L.Box(x,y,width,28),s,"每天可排工时")?;
+    do UI.decimalBox(10,L.Box(x,y+36,width,40),model,options(),app[3]!=0,"每天可排工时",draft[0..app[2]])?;
+    hint=L.Box(x,y+78,width,26);
+    when app[3]!=0 {do UI.fieldError(14,11,hint,W.errorInk(s),13,"请输入 0 到 24 之间的数值")?;}
+    when app[3]==0 {do label(14,hint,13,s.secondary,"支持算式，按回车确认，例如 8 - 0.5")?;}
+    do label(16,L.Box(x,y+112,width-60,24),15,s.text,"专注时间占比")?;
+    n=Convert.formatInto(edit digits,app[4])?;
+    digits[n] -> 37;
+    do UI.status(17,L.Box(x+width-56,y+112,56,24),digits[0..n+1])?;
+    do UI.scaleSlider(20,L.Box(x,y+138,width,34),scale(),app[4],"专注时间占比")?;
+    do UI.triCheckBox(24,L.Box(x,y+176,width,34),app[5],"周末排班")?;
+    when b.height>=258 {
+        band=L.Box(x,y+219,width,36);
+        each i<2 {
+            focus={app[8]==25+i=>A.focus;0;};
+            when i==0 {do UI.radioButtonIn(25,0,focus,UI.row(band,2,0)?,app[6]==25,"趋势图")?;}
+            when i==1 {do UI.radioButtonIn(26,0,focus,UI.row(band,2,1)?,app[6]==26,"柱状图")?;}
+        }
+    }
+    !split and b.height<413=>0;
+    gap={split=>44;0;};
+    plotLeft={split=>x+width+gap;x;};
+    plotTop={split=>y;y+267;};
+    w=x+b.width-plotLeft;
+    h=min(248,b.y+b.height-plotTop-38);
+    do lead(30,L.Box(plotLeft,plotTop,w,28),s,"本周专注时间")?;
+    amount=u32.cast(model[0]/10000)*app[4]/100;
+    each i<7 {
+        percent={i>=5 and app[5]==0=>0;i>=5 and app[5]==2=>50;i==1 or i==3=>75;i==2=>90;100;};
+        week[i] -> (amount*percent+5000)/10000;
+    }
+    kind={app[6]==25=>P.area;P.bars;};
+    box=L.Box(plotLeft,plotTop+38,w,h);
+    ceil={amount>1200=>24;12;};
+    current=Charts.preview(Charts.area(box)?,kind,7,app[7])?;
+    g=UI.axes(edit digits,31,box,kind,7,ceil,4,current)?;
+    when kind==P.area {do UI.curve(g,P.area,week,ceil,current,s.accent,s.control,true,false)?;}
+    when kind==P.bars {do UI.series(g,P.bars,week,ceil,current,s.accent,s.secondary)?;}
+    k=Convert.formatInto(edit digits,week[current])?;
+    do UI.chartCursor(60,g,"选择日期，左右键切换")?;
+    UI.tip(61,g,kind,week,ceil,current,44,digits[0..k])?;
+}
+inbox(b:L.Box,card:L.Box,s:W.Style)? noalloc = {
+    do lead(65,L.Box(b.x,b.y,b.width,28),s,"待处理事项")?;
+    when swipe[1]==S.left {
+        do UI.swipeItem(72,card,swipe,lanes,app[21]!=0,S.Item(0,2,S.drawer,false),"标记")?;
+        do UI.swipeItem(73,card,swipe,lanes,app[21]!=0,S.Item(1,2,S.drawer,true),"归档")?;
+    }
+    when swipe[1]==S.right {do UI.swipeItem(74,card,swipe,lanes,app[21]!=0,S.Item(0,1,S.stretch,true),"完成")?;}
+    when swipe[1]==S.up or swipe[1]==S.down {
+        do UI.swipeItem(72,card,swipe,lanes,app[21]!=0,S.Item(0,1,S.parallax,true),"切换标记")?;
+    }
+    area=UI.content(swipe,card,app[21]!=0)?;
+    when area.width>=24 and area.height>=24 {
+        fill={app[18]!=0=>s.track;s.base;};
+        do UI.rounded(area.x,area.y,area.width,area.height,10,fill)?;
+        when area.width>=106 {
+            text=L.Box(area.x+12,area.y,area.width-24,min(44,area.height));
+            when app[19]==0 {do label(68,text,16,s.text,"周五交互评审")?;}
+            when app[19]!=0 {do label(68,text,16,s.accent,"已归档 · 再次操作可恢复")?;}
+            when area.height>=76 {
+                line=L.Box(text.x,area.y+41,text.width,28);
+                when app[20]==0 {do label(69,line,14,s.secondary,"检查键盘操作和焦点顺序")?;}
+                when app[20]!=0 {do label(69,line,14,s.accent,"已完成")?;}
+            }
+        }
+    }
+    band=L.Box(b.x,card.y+card.height+12,b.width,36);
+    do UI.toggleButton(76,UI.row(band,3,0)?,swipe[0]==S.opened,"操作")?;
+    do UI.button(80,UI.row(band,3,1)?,"完成")?;
+    do UI.toggleButton(77,UI.row(band,3,2)?,app[21]!=0,"RTL")?;
+    when b.height>=272 {
+        do label(78,L.Box(b.x,band.y+46,b.width,30),14,s.secondary,"横滑可归档，上下滑动可标记。")?;
+        do label(79,L.Box(b.x,band.y+76,b.width,30),14,s.secondary,"按 Tab 选择操作，Esc 收起。")?;
+    }
+    0;
+}
+tasks(b:L.Box,grid:L.Box,size,s:W.Style)? noalloc = {
+    n=app[9];
+    t=table(size);
+    strip=L.Box(b.x,b.y,b.width,36);
+    leftOff={app[27]==0=>A.disabled;0;};
+    rightOff={app[27]==2=>A.disabled;0;};
+    do UI.toggleButton(90,L.Box(b.x,b.y,88,36),app[15]!=0,"仅未完成")?;
+    do UI.pageButtonIn(92,0,leftOff,L.Box(b.x+96,b.y,32,36),false,"上一列")?;
+    do UI.pageButtonIn(93,0,rightOff,L.Box(b.x+132,b.y,32,36),true,"下一列")?;
+    when b.width>=348 and n>size and size>1 {do UI.toggleButton(94,L.Box(b.x+172,b.y,88,36),app[26]!=0,"固定首行")?;}
+    disabled={app[17]==0=>A.disabled;0;};
+    button=L.Box(strip.x+strip.width-64,b.y,64,36);
+    when app[17]==2 {do UI.buttonIn(91,0,0,button,false,"重做","")?;}
+    when app[17]!=2 {do UI.buttonIn(91,0,disabled,button,false,"撤销","")?;}
+    do UI.gridPane(100,L.Box(grid.x,grid.y,grid.width-18,grid.height),t,cells,rows[0..n],kinds,widths,order[0..0],view(),pane(size),app[14],app[22]!=0,hour[0..app[23]],"任务排期")?;
+    when n>size {do UI.scrollTrackFor(95,L.Box(grid.x+grid.width-14,grid.y,14,grid.height),n,size,app[10],true,"任务列表滚动",100)?;}
+    when n==0 {do UI.status(96,L.Box(grid.x,grid.y+50,grid.width-18,36),"任务已全部完成")?;}
+    sum=G.summary(rows[0..n],cells,t,1)?;
+    line=grid.y+grid.height+8;
+    when app[24]!=0 {
+        do UI.fieldError(99,app[22],L.Box(b.x,line,b.width,28),W.errorInk(s),13,"请输入 1 到 12 之间的整数")?;
+        true=>0;
+    }
+    do label(97,L.Box(b.x,line,88,28),14,s.secondary,"合计工时")?;
+    k=Convert.formatInto(edit digits,sum.sum)?;
+    do label(98,L.Box(b.x+84,line,48,28),17,s.accent,digits[0..k])?;
+    when b.width>=440 {
+        help=L.Box(b.x+b.width-296,line,296,28);
+        when app[27]==0 {do label(99,help,14,s.secondary,"点列名排序，点工时编辑，按回车保存")?;}
+        when app[27]!=0 {do label(99,help,14,s.secondary,"方向键浏览各列，任务名始终可见")?;}
+    }
+    0;
+}
+paint(e:Window.Event)? noalloc = {
+    when e.state==0 {do init()?;}
+    when e.width<280 or e.height<306 {do UI.begin(e)?;true=>UI.present()?;}
+    width=min(e.width-24,880);
+    x=(e.width-width)/2;
+    large=width>=580;
+    top={e.height>=580=>48;12;};
+    tabs={large=>L.Box(x+width-324,top,324,38);L.Box(x,top,width,38);};
+    pad={width>=520 and e.height>=360=>22;10;};
+    when e.kind==Window.action and e.x>=2 and e.x<=4 {
+        when app[0]==1 and app[22]!=0 {do clearEditor();}
+        app[0] -> e.x-2;app[8] -> 0;
+        do S.reset(edit swipe)?;slider[0] -> 0;point[0] -> 0;grab[0] -> 0;
+    }
+    desired={app[0]==2=>320;app[0]==0 and width>=694=>344;app[0]==0=>574;550;};
+    outer=L.Box(x,top+54,width,min(desired,e.height-top-62));
+    b=L.inset(outer,pad)?;
+    card=L.Box(b.x,b.y+38,b.width,min(112,b.height-90));
+    size=min(8,(b.height-84)/38-1);
+    grid=L.Box(b.x,b.y+46,b.width,min(b.height-84,(size+1)*48));
+    when e.kind==Window.focusIn {app[1] -> e.x;}
+    when e.kind==Window.focusOut and app[1]==e.x {app[1] -> 0;}
+    when app[0]==0 {do planInput(e)?;}
+    when app[0]==1 {do tasksInput(e,size)?;}
+    when app[0]==2 {
+        when UI.clicked(e,80) {app[20] -> app[20]^1;}
+        do inboxInput(e,card)?;
+    }
+    s=UI.begin(e)?;
+    do UI.label(1,A.group,L.Box(0,0,e.width,e.height),14,s.text,"本周排期")?;
+    when large {do UI.labelIn(5,0,A.heading,A.bold,L.Box(x,top,200,38),25,s.text,"本周排期")?;}
+    do UI.segment(2,tabs,3,0,app[0],"排期")?;
+    do UI.segment(3,tabs,3,1,app[0],"任务")?;
+    do UI.segment(4,tabs,3,2,app[0],"待办")?;
+    do UI.panel(outer,16,s.border,s.control)?;
+    when app[0]==0 {do plan(b,s)?;}
+    when app[0]==1 {do tasks(b,grid,size,s)?;}
+    when app[0]==2 {do inbox(b,card,s)?;}
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do Window.allowCompact();
+    do paint(e)?;
+    next 1;
+}

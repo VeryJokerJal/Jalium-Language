@@ -1,0 +1,238 @@
+module UI.Charts {
+    use UI.Window;
+    use UI.Motion;
+    use UI.Theme;
+    use UI.Animation;
+    use UI.Plots;
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Widgets;
+    use UI.Controls;
+    use UI.Choices;
+    use UI.Accessibility;
+    use UI.Input;
+    use Convert;
+    use System;
+
+    none = 0xffffffff;
+    record Point(x,y);
+    // The axes, the cursor and the plot share a six-DIP marker inset.
+    area(b:Layout.Box)? noalloc = {
+        !Layout.valid(b) or b.width<128 or b.height<104 or b.width>4096 or b.height>4096=>fail System.invalid;
+        Layout.Box(b.x+42,b.y+6,b.width-54,b.height-32);
+    }
+    plotX(b:Layout.Box,kind,count,index)? noalloc = {
+        !Layout.valid(b) or b.width<32 or b.width>4096 or count<2 or count>512 or index>=count=>fail System.invalid;
+        kind==Plots.bars=>{
+            c=Layout.row(b,count,index,0)?;
+            c.x+c.width/2;
+        }
+        b.x+6+(b.width-12)*index/(count-1);
+    }
+    // Preview follows mouse hover independently of the committed selection.
+    // A keyboard navigation event restores the selected point immediately.
+    preview(b:Layout.Box,kind,count,current)? noalloc = {
+        !Layout.valid(b) or b.width<32 or b.width>4096 or count<2 or count>512 or current>=count=>fail System.invalid;
+        Motion.keyboard() or !Motion.pointer(b)=>current;
+        x=Motion.pointerX();
+        kind==Plots.bars=>((x-b.x+1)*count-1)/b.width;
+        Plots.nearest(b,count,x)?;
+    }
+    // Axes are real text nodes. Thin charts reduce labels while keeping
+    // both endpoints, so the number of semantic nodes stays bounded.
+    scaleAxes(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,kind,count,floor,limit,steps,selected)? noalloc = {
+        count<2 or count>512 or floor>=limit or limit>65535 or steps<1 or steps>12=>fail System.invalid;
+        span=limit-floor;
+        g=area(b)?;
+        rows=Layout.constrain((g.height-12)/22,1,Layout.constrain(steps,1,span)?)?;
+        spacing={count<=9=>28;44;};
+        cols=Layout.constrain((g.width-12)/spacing,1,count-1)?;
+        do Controls.reserve(tree,base,parent,rows+cols+2)?;
+        each i<rows+1 {
+            value=floor+span*(rows-i)/rows;
+            y=g.y+g.height-6-(g.height-12)*(value-floor)/span;
+            do Drawing.rect(edit frame,g.x+6,y,g.width-12,1,s.track)?;
+            k=Convert.formatInto(edit scratch,value)?;
+            do Widgets.label(edit tree,edit frame,base+i,parent,Accessibility.label,Accessibility.centered,Layout.Box(b.x,y-10,40,20),12,s.secondary,scratch[0..k])?;
+        }
+        each i<cols+1 {
+            pos=(count-1)*i/cols;
+            x=plotX(g,kind,count,pos)?;
+            label=Convert.formatInto(edit scratch,pos+1)?;
+            color={pos==selected=>s.accent;s.secondary;};
+            do Widgets.label(edit tree,edit frame,base+rows+1+i,parent,Accessibility.label,Accessibility.centered,Layout.Box(x-16,g.y+g.height+2,32,20),12,color,scratch[0..label])?;
+        }
+        when selected<count and kind!=Plots.bars {
+            x=plotX(g,kind,count,selected)?;
+            do Drawing.rect(edit frame,x,g.y+6,1,g.height-12,(s.accent&0xffffff)|0x74000000)?;
+        }
+        g;
+    }
+    axes(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,kind,count,limit,steps,selected)? noalloc =
+        scaleAxes(edit tree,edit frame,edit scratch,base,parent,b,s,kind,count,0,limit,steps,selected)?;
+    legend(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8],rows:[u32],colors:[u32],enabled)? noalloc = {
+        n=Choices.count(rows)?;
+        n==0 or n>32 or n>colors.size or b.width<n*72 or b.height<28=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,n)?;
+        each i<n {
+            entry=Choices.item(rows,i,labels.size)?;
+            cell=Layout.row(b,n,i,4)?;
+            // Keep the marker next to short labels even on a wide chart.
+            // Longer series names may use the entire allotted cell.
+            width=Layout.constrain(40+8*(entry.end-entry.first),64,cell.width)?;
+            c=Layout.Box(cell.x+(cell.width-width)/2,cell.y,width,cell.height);
+            on=(enabled&(1<<i))!=0;
+            selected={on=>Accessibility.selected;0;};
+            ink={on=>s.text;s.secondary;};
+            do Controls.add(edit tree,base+i,parent,Accessibility.button,Accessibility.selectable|Accessibility.leadingIcon|Accessibility.centered|selected,c)?;
+            when (Controls.flagsOf(tree,base+i)?&Accessibility.hidden)==0 {
+                state={on=>1;0;};
+                hover=Motion.sample(edit frame,base+i,c,!Controls.enabled(tree,base+i)?,state,false)?;
+                moved=Motion.project(edit frame,c,hover)?;
+                shade=Animation.color(s.accent&0xffffff,(s.accent&0xffffff)|0x24000000,hover.hover)?;
+                when shade>>24!=0 {do Drawing.rounded(edit frame,c.x,c.y,c.width,c.height,6,shade)?;}
+                when hover.fade!=0 {
+                    do Controls._bloomInk(edit frame,c,hover,6,Theme._highlight((colors[i]&0xffffff)|0x48000000)?,base+i,s.base,ink)?;
+                }
+                size=5+hover.hover/800;
+                r={i%2==0=>size;2;};
+                tint=Animation.color(s.border,colors[i],hover.check)?;
+                do Drawing.rounded(edit frame,c.x+10-size,c.y+c.height/2-size,size*2,size*2,r,tint)?;
+                do Motion.finish(edit frame,moved)?;
+                do Controls.emit(tree,edit frame,base+i,13,ink,labels[entry.first..entry.end],"")?;
+            }
+        }
+        n;
+    }
+    toggle(tree:[u32],base,count,mask,e:Window.Event)? noalloc = {
+        base==0 or count==0 or count>32 or base>65536-count=>fail System.invalid;
+        e.kind!=Window.action or e.x<base or e.x-base>=count or !Controls.accepts(tree,e.x)?=>mask;
+        mask^(1<<(e.x-base));
+    }
+    cursor(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,description:[u8])? noalloc = {
+        description.size==0=>fail System.invalid;
+        do Controls.add(edit tree,id,parent,Accessibility.button,Accessibility.dragHandle|(flags&69),b)?;
+        Controls.emit(tree,edit frame,id,13,s.text," ",description)?;
+    }
+    select(tree:[u32],edit capture:[u32],id,kind,count,current,focused,e:Window.Event)? noalloc = {
+        capture.size==0 or id==0 or count<2 or count>512 or current>=count=>fail System.invalid;
+        when e.kind==Window.pointerDown or e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.closing or e.kind==Window.suspended or !Controls.accepts(tree,id)? {capture[0] -> 0;}
+        !Controls.accepts(tree,id)?=>current;
+        e.kind==Window.action and e.x==id=>(current+1)%count;
+        e.kind==Window.keyDown and focused==id and e.y==0=>Input.travel(current,count,5,e.x)?;
+        when e.kind==Window.pointerDown and Layout.contains(Controls.visibleBox(tree,id)?,e.x,e.y) {capture[0] -> id;}
+        capture[0]!=id or e.kind!=Window.pointerDown and e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>current;
+        when e.kind==Window.pointerUp {capture[0] -> 0;}
+        b=Controls.bounds(tree,id)?;
+        b.width==0 or b.width>4096=>fail System.invalid;
+        kind==Plots.bars=>{
+            x=Layout.constrain(e.x,b.x,b.x+b.width-1)?-b.x;
+            ((x+1)*count-1)/b.width;
+        }
+        Plots.nearest(b,count,e.x)?;
+    }
+    tip(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,kind,values:[u32],limit,index,width,text:[u8])? noalloc = {
+        index>=values.size or limit==0 or limit>65535 or values[index]>limit or b.height<40 or b.height>4096=>fail System.invalid;
+        x=plotX(b,kind,values.size,index)?;
+        y=b.y+b.height-6-(b.height-12)*values[index]/limit;
+        width<40=>fail System.invalid;
+        w=Layout.constrain(width,32,b.width)?;
+        left={x>=w/2=>x-w/2;0;};
+        x0=Layout.constrain(left,b.x,b.x+b.width-w)?;
+        y0={y-b.y>=46=>y-46;Layout.constrain(y+12,b.y,b.y+b.height-34)?;};
+        x1=Motion.tween(edit frame,0x10000000+id,x0,x0,145,0,Animation.outCubic)?;
+        y1=Motion.tween(edit frame,0x11000000+id,y0,y0,145,0,Animation.outCubic)?;
+        box=Layout.Box(Layout.constrain(x1,b.x,b.x+b.width-w)?,Layout.constrain(y1,b.y,b.y+b.height-34)?,w,34);
+        do Drawing.rounded(edit frame,box.x,box.y,box.width,box.height,8,s.text)?;
+        Widgets.label(edit tree,edit frame,id,parent,Accessibility.status,Accessibility.centered|Accessibility.bold,box,14,s.base,text)?;
+    }
+    gauge(edit tree:[u32],edit frame:[u8],edit scratch:[u32],edit digits:[u8],base,parent,b:Layout.Box,s:Widgets.Style,value,limit,title:[u8])? noalloc = {
+        limit==0 or limit>65535 or value>limit or b.width<80 or b.height<80=>fail System.invalid;
+        scratch.size<4 or digits.size<4=>fail System.exhausted;
+        do Controls.reserve(tree,base,parent,2)?;
+        do Controls.add(edit tree,base,parent,Accessibility.image,0,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        mask=Controls.visibleBox(tree,base)?;
+        mask.width==0 or mask.height==0=>0;
+        angle=Motion.plot(edit frame,base|0x1c000000,0,(value*3000+limit/2)/limit)?;
+        n=Convert.formatInto(edit digits,(angle+15)/30)?;
+        digits[n] -> 37;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,digits[0..n+1])?;
+        scratch[0] -> value;scratch[1] -> limit-value;
+        scratch[2] -> s.accent;scratch[3] -> s.track;
+        size=Motion._min(b.width,b.height);
+        size>4096=>fail System.invalid;
+        x=b.x+(b.width-size)/2;y=b.y+(b.height-size)/2;
+        cx=x+size/2;cy=y+size/2;
+        do Drawing.sector(edit frame,x,y,size,size,2500,4000,80,s.track,false)?;
+        do Drawing.sector(edit frame,x,y,size,size,0,1500,80,s.track,false)?;
+        when angle>0 {do Drawing.sector(edit frame,x,y,size,size,2500,2500+Motion._min(1500,angle),80,s.accent,false)?;}
+        when angle>1500 {do Drawing.sector(edit frame,x,y,size,size,0,angle-1500,80,s.accent,false)?;}
+        tip=Plots.polar64(cx,cy,size*24,2500+angle)?;
+        do Drawing.stroke64(edit frame,cx*64,cy*64,tip.x,tip.y,3,s.accent)?;
+        do Drawing.rounded(edit frame,cx-4,cy-4,8,8,4,s.accent)?;
+        font={size>=128=>22;15;};
+        caption=Layout.Box(x,cy+size/5,size,size/4);
+        Widgets.label(edit tree,edit frame,base+1,parent,Accessibility.status,Accessibility.centered|Accessibility.bold,caption,font,s.text,digits[0..n+1])?;
+    }
+    point(b:Layout.Box,x,y,limitX,limitY)? noalloc = {
+        !Layout.valid(b) or b.width<24 or b.height<24 or b.width>4096 or b.height>4096 or limitX==0 or limitY==0 or limitX>65535 or limitY>65535 or x>limitX or y>limitY=>fail System.invalid;
+        Point(b.x+6+(b.width-12)*x/limitX,b.y+b.height-6-(b.height-12)*y/limitY);
+    }
+    scatter(edit frame:[u8],b:Layout.Box,xy:[u32],limitX,limitY,selected,ink,accent)? noalloc = {
+        xy.size==0 or xy.size%2!=0=>fail System.invalid;
+        do point(b,0,0,limitX,limitY)?;
+        each i<xy.size/2 {
+            xy[2*i]>limitX or xy[2*i+1]>limitY=>fail System.invalid;
+        }
+        key=Motion._chart(13);
+        progress=Motion.plot(edit frame,key,0,1000000)?;
+        first=Motion._samples(edit frame,key,xy,false)?;
+        each i<xy.size/2 {
+            x=(b.x+6)*1000+Motion._scaled(first,2*i,xy[2*i],limitX,(b.width-12)*1000);
+            y=(b.y+b.height-6)*1000-Motion._scaled(first,2*i+1,xy[2*i+1],limitY,(b.height-12)*1000);
+            size={i==selected=>6;4;};
+            r=Motion._max(1000,size*progress/1000);
+            dot={i==selected=>accent;ink;};
+            color=Animation.color(dot&0xffffff,dot,progress/1000)?;
+            do Plots._dot(edit frame,x,y,r,color)?;
+        }
+        xy.size/2;
+    }
+    nearest(b:Layout.Box,xy:[u32],limitX,limitY,x,y,radius)? noalloc = {
+        xy.size%2!=0 or radius>4096=>fail System.invalid;
+        !Layout.contains(b,x,y)=>none;
+        best:=none;distance:=radius*radius+1;
+        each i<xy.size/2 {
+            p=point(b,xy[2*i],xy[2*i+1],limitX,limitY)?;
+            dx={p.x>x=>p.x-x;x-p.x;};dy={p.y>y=>p.y-y;y-p.y;};
+            d=dx*dx+dy*dy;
+            when d<distance {distance -> d;best -> i;}
+        }
+        best;
+    }
+    // Invert Layout.grid's cumulative rounding, checking the result to
+    // keep clicks in the gutters from selecting either adjacent cell.
+    selectCell(tree:[u32],id,columns,rows,gap,current,focused,e:Window.Event)? noalloc = {
+        id==0 or columns==0 or columns>512 or rows==0 or rows>512/columns or gap>65535 or current>=columns*rows=>fail System.invalid;
+        !Controls.accepts(tree,id)?=>current;
+        e.kind==Window.action and e.x==id=>(current+1)%(columns*rows);
+        e.kind==Window.keyDown and focused==id and e.y==0=>{
+            e.x==Input.home=>0;
+            e.x==Input.endKey=>columns*rows-1;
+            e.x==Input.left and current%columns!=0=>current-1;
+            e.x==Input.right and current%columns+1<columns=>current+1;
+            e.x==Input.upKey and current>=columns=>current-columns;
+            e.x==Input.downKey and current+columns<columns*rows=>current+columns;
+            current;
+        }
+        e.kind!=Window.pointerDown or !Layout.contains(Controls.visibleBox(tree,id)?,e.x,e.y)=>current;
+        b=Controls.bounds(tree,id)?;
+        b.width>65535 or b.height>65535=>fail System.invalid;
+        x=((e.x-b.x+1)*columns-1)/(b.width+gap);
+        y=((e.y-b.y+1)*rows-1)/(b.height+gap);
+        index=y*columns+x;
+        Layout.contains(Layout.grid(b,columns,rows,index,gap)?,e.x,e.y)=>index;
+        current;
+    }
+}

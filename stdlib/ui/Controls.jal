@@ -2,6 +2,11 @@ module UI.Controls {
     use System;
     use UI.Layout;
     use UI.Accessibility;
+    use UI.Window;
+    use UI.Motion;
+    use UI.Theme;
+    use UI.Drawing;
+    use UI.Animation;
 
     // The caller owns one table per window. A row stores identity, parent row,
     // role, inherited flags, geometry and the effective ancestor clip.
@@ -9,10 +14,12 @@ module UI.Controls {
     begin(edit tree:[u32])? noalloc = {
         tree.size<1+stride => fail System.exhausted;
         tree[0] -> 0;
-        (tree.size-1)/stride;
+        capacity=(tree.size-1)/stride;
+        capacity>512=>512;
+        capacity;
     }
     count(tree:[u32])? noalloc = {
-        tree.size==0 or tree[0]>(tree.size-1)/stride => fail System.invalid;
+        tree.size==0 or tree[0]>512 or tree[0]>(tree.size-1)/stride => fail System.invalid;
         tree[0];
     }
     find(tree:[u32],id)? noalloc = {
@@ -28,11 +35,62 @@ module UI.Controls {
         tree[at+3] -> b.height;
         0;
     }
+    // The first 512 rows retain their original offsets. An extended tree
+    // appends three four-sided thicknesses per row, in the same order.
+    // Existing callers with compact tables keep the same hit-test capacity.
+    layoutWords = 12289;
+    _metrics = 6144;
+    _fieldInset = Theme.fieldInset;
+    _edges(tree:[u32],at) noalloc = Layout.Thickness(tree[at],tree[at+1],tree[at+2],tree[at+3]);
+    _setEdges(edit tree:[u32],at,e:Layout.Thickness) noalloc = {
+        tree[at]->e.left;tree[at+1]->e.top;tree[at+2]->e.right;tree[at+3]->e.bottom;
+        0;
+    }
+    _layout(edit tree:[u32],at,margin:Layout.Thickness,border:Layout.Thickness,padding:Layout.Thickness) noalloc = {
+        do _setEdges(edit tree,_metrics+at,margin);
+        do _setEdges(edit tree,_metrics+at+4,border);
+        _setEdges(edit tree,_metrics+at+8,padding);
+    }
+    // Match the text slots defined by Accessibility. No margins are inferred
+    // from parent offsets, sibling gaps, clipping or the current selection.
+    _defaultLayout(edit tree:[u32],at,role,flags,w) noalloc = {
+        tree.size<layoutWords=>0;
+        zero=Layout.uniform(0);
+        field=role==Accessibility.field;
+        icon=role==Accessibility.button and (flags&Accessibility.leadingIcon)!=0 and (flags&Accessibility.centered)!=0;
+        left={field=>_fieldInset;icon=>26;role==Accessibility.branch and (flags&Accessibility.treeIcon)!=0=>22;
+            role==Accessibility.item and (flags&Accessibility.padded)!=0=>12;0;};
+        right={field=>_fieldInset;role==Accessibility.toggle=>52;left>0 and !icon=>4;0;};
+        lr={left+right>w=>zero;Layout.Thickness(left,0,right,0);};
+        _layout(edit tree,at,zero,zero,lr);
+    }
+    _layoutAt(tree:[u32],id)? noalloc = {
+        tree.size<layoutWords=>fail System.exhausted;
+        at=find(tree,id)?;
+        at==0=>fail System.missing;
+        at;
+    }
+    // Validate the two inner rectangles before changing any stored edge.
+    // The result is ready to use as the layout slot for child elements.
+    setBoxModel(edit tree:[u32],id,margin:Layout.Thickness,border:Layout.Thickness,padding:Layout.Thickness)? noalloc = {
+        at=_layoutAt(tree,id)?;
+        b=_box(tree,at+4);
+        inner=Layout.content(b,border,padding)?;
+        do _layout(edit tree,at,margin,border,padding);
+        inner;
+    }
+    marginOf(tree:[u32],id)? noalloc = _edges(tree,_metrics+_layoutAt(tree,id)?);
+    borderOf(tree:[u32],id)? noalloc = _edges(tree,_metrics+_layoutAt(tree,id)?+4);
+    paddingOf(tree:[u32],id)? noalloc = _edges(tree,_metrics+_layoutAt(tree,id)?+8);
+    contentBox(tree:[u32],id)? noalloc = {
+        at=_layoutAt(tree,id)?;
+        Layout.content(_box(tree,at+4),_edges(tree,_metrics+at+4),_edges(tree,_metrics+at+8))?;
+    }
     add(edit tree:[u32],id,parent,role,flags,b:Layout.Box)? noalloc = {
         n=count(tree)?;
         at=1+n*stride;
         tree.size-at<stride or n>=512 => fail System.exhausted;
-        id==0 or id>65535 or role==0 or role>Accessibility.saveText or flags>255 => fail System.invalid;
+        !Layout.valid(b) or id==0 or id>65535 or role==0 or role>Accessibility.activeX or flags>255 => fail System.invalid;
         find(tree,id)?!=0 => fail System.exists;
         p=find(tree,parent)?;
         parent!=0 and p==0 => fail System.missing;
@@ -44,8 +102,18 @@ module UI.Controls {
         tree[at+3] -> flags|inherited;
         do _put(edit tree,at+4,b);
         do _put(edit tree,at+8,clip);
+        do _defaultLayout(edit tree,at,role,flags,b.width);
         tree[0] -> n+1;
         at;
+    }
+    // Arrange from an allocated slot. Validate both insets before adding a
+    // node, so a failed layout cannot leave a half-registered child.
+    arrangeBox(edit tree:[u32],id,parent,role,flags,slot:Layout.Box,margin:Layout.Thickness,border:Layout.Thickness,padding:Layout.Thickness)? noalloc = {
+        b=Layout.deflate(slot,margin)?;
+        inner=Layout.content(b,border,padding)?;
+        at=add(edit tree,id,parent,role,flags,b)?;
+        when tree.size>=layoutWords {do _layout(edit tree,at,margin,border,padding);}
+        inner;
     }
     // Query geometry from the last completed layout during event dispatch.
     bounds(tree:[u32],id)? noalloc = {
@@ -58,6 +126,11 @@ module UI.Controls {
         at==0 => fail System.missing;
         _box(tree,at+8);
     }
+    roleOf(tree:[u32],id)? noalloc = {
+        at=find(tree,id)?;
+        at==0=>fail System.missing;
+        tree[at+2];
+    }
     flagsOf(tree:[u32],id)? noalloc = {
         at=find(tree,id)?;
         at==0 => fail System.missing;
@@ -68,6 +141,7 @@ module UI.Controls {
         at==0 => fail System.missing;
         p=tree[at+1];
         p==0 => 0;
+        p>=at or (p-1)%stride!=0 => fail System.invalid;
         tree[p];
     }
     _enabled(tree:[u32],at) noalloc = (tree[at+3]&65)==0 and tree[at+10]!=0 and tree[at+11]!=0;
@@ -94,11 +168,254 @@ module UI.Controls {
         }
         0;
     }
-    emit(tree:[u32],edit frame:[u8],id,size,color,name:[u8],value:[u8])? noalloc = {
+    // Op 18 is a semantic node followed by a caption-only transform.
+    // The original rectangle, hit testing, focus and parent stay intact.
+    _caption(edit frame:[u8],start,end,p:Motion.Projection)? noalloc = {
+        end==0 or p.dx==8000 and p.dy==8000 and p.sx==1000 and p.sy==1000=>end;
+        end>frame.size or start>=end or end-start<40 or frame[start:le32]!=6=>fail System.invalid;
+        frame.size-end<8=>end;
+        frame[start:le32]->18;
+        frame[end:le32]->p.dx|(p.dy<<16);
+        frame[end+4:le32]->p.sx|(p.sy<<16);
+        frame[0:le32]->end+8;
+        end+8;
+    }
+    // A radial foreground has four stops, from 64 DIP behind the front
+    // to 40 DIP in front of it. Keep the polarity change narrow and place
+    // it where the moving surface passes the light/dark contrast crossover.
+    _ramp(x:f32) noalloc = {
+        x<=0.0=>f32.cast(0.0);x>=1.0=>f32.cast(1.0);
+        x*x*(3.0-2.0*x);
+    }
+    _shade(base,light,opacity,offset,front:f32,t:f32)? noalloc = {
+        gap=f32.cast(64.0)-f32.cast(offset);
+        d=front-gap;
+        fall=1.0-_ramp((t-0.64)/0.36);
+        halo=1.0/(1.0+d*d/3844.0);
+        flash=halo*halo*(1.0-_ramp(t/0.42))*0.16;
+        lit=1.0-(1.0-_ramp((gap+40.0)/70.0))*fall;
+        peak=(_ramp((gap+49.0)/55.0)*_ramp((99.0-gap)/93.0)*0.38+flash)*fall;
+        dark=Animation.color(base,0xff000000,560)?;
+        face=Animation.color(dark,light|0xff000000,u32.cast(lit*1000.0+0.5))?;
+        top=Animation.color(face,0xffffffff,u32.cast(peak*1000.0+0.5))?;
+        Animation.color(base,top,opacity)?;
+    }
+    _crossing(base,light,alpha,front:f32,t:f32,first,last,dark:bool)? noalloc = {
+        lo:=first;hi:=last;
+        each i<7 {
+            mid=(lo+hi)/2;
+            ahead=(Theme._luma(_shade(base,light,alpha,mid,front,t)?)<=11740)==dark;
+            when ahead {hi->mid;}
+            when !ahead {lo->mid+1;}
+        }
+        hi;
+    }
+    _inkStop(bg,ink,tint,amount)? noalloc = {
+        white=Theme._luma(bg)<=11740;
+        edge={white=>0xffffffff;0xff000000;};
+        source={Theme._contrast(bg,ink)>=46=>ink;edge;};
+        tone=Animation.color(source,tint,amount)?;
+        // Reserve contrast for the bright shoulder between the stops.
+        Theme._contrast(bg,tone)>=60=>tone;
+        // Two middle tones can both require black ink. Recover as much
+        // of the destination hue as the lighter of the two will allow.
+        // A hard fallback to black would erase the entire gradient.
+        when source==0xff000000 and amount>0 {
+            low:=0;high:=amount;
+            each i<8 {
+                k=(low+high+1)/2;
+                probe=Animation.color(source,tint,k)?;
+                readable=Theme._contrast(bg,probe)>=47;
+                when readable {low->k;}
+                when !readable and k!=0 {high->k-1;}
+            }
+            true=>Animation.color(source,tint,low)?;
+        }
+        source;
+    }
+    _bloomInk(edit frame:[u8],b:Layout.Box,v:Motion.State,radius,light,id,background,ink)? noalloc = {
+        stop=Motion.bloom(edit frame,b,v,radius,light)?;
+        stop==0 or ink>>24==0 or frame.size-stop<32=>stop;
+        // Unknown owner backgrounds retain the caller's foreground polarity.
+        base={background>>24!=0=>background|0xff000000;Theme._luma(ink)>11740=>0xff101218;0xfff8f9fc;};
+        alpha=v.fade*(light>>24)/255;
+        tint=light|0xff000000;
+        normal=ink|0xff000000;
+        end=Animation.color(base,tint,alpha)?;
+        t=f32.cast(Motion._min(v.age-1,540))/540.0;
+        x=Motion._min(v.x,b.width);y=Motion._min(v.y,b.height);
+        dx=f32.cast(Motion._max(x,b.width-x));
+        dy=f32.cast(Motion._max(Motion._max(y,b.height-y),Motion._max(2,b.height)-2));
+        front=(f32.sqrt(dx*dx+dy*dy)+26.0)*t*(1.33-0.33*t);
+        shadow=_shade(base,light,alpha,104,front,t)?;
+        inside=_inkStop(end,normal,tint,240*v.fade/1000)?;
+        settle=u32.cast(_ramp((t-0.64)/0.36)*1000.0+0.5);
+        outside=Animation.color(_inkStop(shadow,normal,shadow,235*v.fade/1000)?,inside,settle)?;
+        // The crest brightens even a dark destination. Sample both sides
+        // in the same radial domain as the background, never at a glyph.
+        p:=46;q:=77;span:=0;
+        dark=Theme._luma(shadow)<=11740;
+        inner=Theme._luma(end)<=11740;
+        when inner!=dark {
+            mid=_crossing(base,light,alpha,front,t,5,99,dark)?;
+            p->mid-3;q->mid+3;
+        }
+        // A bright crest on two dark surfaces crosses the contrast
+        // threshold twice. Give each side its own short transition.
+        when inner and dark and Theme._luma(_shade(base,light,alpha,48,front,t)?)>11740 {
+            left=_crossing(base,light,alpha,front,t,3,48,false)?;
+            right=_crossing(base,light,alpha,front,t,48,101,true)?;
+            when right>left+4 {
+                last=Motion._max(65,right+1);
+                p->left+1;q->right-1;span->(left-1)<<16|(last<<24);
+            }
+        }
+        edgeA=_shade(base,light,alpha,p,front,t)?;
+        edgeB=_shade(base,light,alpha,q,front,t)?;
+        a={Theme._luma(edgeA)<=11740=>0xffffffff;0xff000000;};
+        z={Theme._luma(edgeB)<=11740=>0xffffffff;0xff000000;};
+        crest={inner!=dark or span!=0=>a;Animation.color(Animation.color(normal,a,v.fade)?,inside,settle)?;};
+        rim={inner!=dark or span!=0=>z;Animation.color(Animation.color(normal,z,v.fade)?,inside,settle)?;};
+        // Op 22 is a brush for the preceding op 17. A matching foreground
+        // inside this graphics scope and the named caption share its ink.
+        outer={span!=0=>0xffffffff;outside;};
+        center={span!=0=>0xffffffff;
+            inner and dark and Theme._luma(edgeA)>6000=>Animation.color(inside,0xffffffff,v.fade*(1000-settle)/1000)?;
+            inside;};
+        tail=Drawing.command(edit frame,22,id,0,0,0,rim,outer,p|(q<<8))?;
+        frame[stop+8:le32]->ink;frame[stop+12:le32]->center;frame[stop+16:le32]->crest;
+        frame[stop+28:le32]->span|p|(q<<8);
+        tail;
+    }
+    _feedback(edit frame:[u8],b:Layout.Box,v:Motion.State,radius,ink,id,foreground)? noalloc = {
+        light=Theme._feedback(ink,ink)?;
+        opacity=(26*v.hover+32*v.press)/1000;
+        when opacity!=0 {do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,radius,(light&0xffffff)|(opacity<<24))?;}
+        // An owner-drawn semantic button has no known opaque surface.
+        // Leave its existing content visible underneath the highlight.
+        v.fade==0=>0;
+        _bloomInk(edit frame,b,v,radius,Theme._highlight((light&0xffffff)|0x48000000)?,id,0,foreground)?;
+    }
+    _button(edit frame:[u8],id,b:Layout.Box,clip:Layout.Box,flags,ink)? noalloc = {
+        stamp=Motion._sampled(id);
+        stamp!=0=>Motion._projection(stamp);
+        // Apply shared feedback to semantic buttons without a painted face.
+        checked={(flags&Accessibility.selected)!=0=>1;0;};
+        v=Motion.sampleIn(edit frame,id,b,clip,false,checked)?;
+        radius=Motion._min(Theme.metrics().iconRadius,Motion._min(b.width,b.height)/2);
+        when (v.hover!=0 or v.press!=0 or v.fade!=0) {
+            do Drawing.clip(edit frame,clip.x,clip.y,clip.width,clip.height)?;
+            t=Motion.project(edit frame,b,v)?;
+            do _feedback(edit frame,b,v,radius,ink,id,ink)?;
+            do Motion.finish(edit frame,t)?;
+            do Drawing.restore(edit frame)?;
+        }
+        Motion._project(v);
+    }
+    _emit(tree:[u32],edit frame:[u8],id,size,color,name:[u8],value:[u8],animate:bool)? noalloc = {
         at=find(tree,id)?;
         at==0 => fail System.missing;
         (tree[at+3]&Accessibility.hidden)!=0 => 0;
-        Accessibility.node(edit frame,id,parentOf(tree,id)?,tree[at+2],tree[at+3],_box(tree,at+4),size,color,name,value)?;
+        // A drag handle is transparent to pointer hit testing on every
+        // host. Request keyboard focus once, on the initial visible press.
+        role=tree[at+2];flags=tree[at+3];
+        handle=role==Accessibility.button and (flags&41)==Accessibility.dragHandle and name==" ";
+        focus={handle and Window._pressed(tree[at+8],tree[at+9],tree[at+10],tree[at+11])=>Accessibility.focus;0;};
+        box=_box(tree,at+4);
+        // Marks animate alone. Transaction controls and sliders own the
+        // entire contact stream and have no overlaid text to move.
+        button=animate and role==Accessibility.button and name!=" " and (flags&Accessibility.disabled)==0
+            and value!="JAL:radio" and value!="JAL:check" and value!="JAL:mixed";
+        p={button=>_button(edit frame,id,box,_box(tree,at+8),flags,color)?;
+            Motion.Projection(8000,8000,1000,1000);};
+        frame.size<16=>fail System.exhausted;
+        start=frame[0:le32];
+        end=Accessibility.node(edit frame,id,parentOf(tree,id)?,role,flags|focus,box,size,color,name,value)?;
+        _caption(edit frame,start,end,p)?;
+    }
+    emit(tree:[u32],edit frame:[u8],id,size,color,name:[u8],value:[u8])? noalloc =
+        _emit(tree,edit frame,id,size,color,name,value,true)?;
+    _movingLabel(tree:[u32],edit frame:[u8],id,key,size,color,name:[u8])? noalloc = {
+        frame.size<16=>fail System.exhausted;
+        start=frame[0:le32];
+        end=emit(tree,edit frame,id,size,color,name,"")?;
+        _caption(edit frame,start,end,Motion._projection(Motion._sampled(key)))?;
+    }
+    // The visible box remains the accessibility/culling boundary. Preserve
+    // the original line width and origin even when they are off the surface.
+    // dx and dy are signed DIP deltas encoded like Window.scroll.
+    _clipped(edit tree:[u32],edit frame:[u8],id,parent,role,flags,b:Layout.Box,clip:Layout.Box,dx,dy,pt,color,title:[u8],value:[u8])? noalloc = {
+        !Layout.valid(b) or !Layout.valid(clip) or b.width>16384 or b.height>16384 or frame.size<16=>fail System.invalid;
+        left=i64.cast(b.x)+i64.cast(i32.fromBits(dx));
+        top=i64.cast(b.y)+i64.cast(i32.fromBits(dy));
+        right=left+i64.cast(b.width);bottom=top+i64.cast(b.height);
+        x={left<i64.cast(clip.x)=>i64.cast(clip.x);left;};
+        y={top<i64.cast(clip.y)=>i64.cast(clip.y);top;};
+        z={right>i64.cast(clip.x+clip.width)=>i64.cast(clip.x+clip.width);right;};
+        t={bottom>i64.cast(clip.y+clip.height)=>i64.cast(clip.y+clip.height);bottom;};
+        x>=z or y>=t or (flags&Accessibility.hidden)!=0=>0;
+        slice=Layout.Box(u32.cast(x),u32.cast(y),u32.cast(z-x),u32.cast(t-y));
+        view={parent==0=>slice;Layout.intersect(slice,visibleBox(tree,parent)?)?;};
+        view.width==0 or view.height==0=>0;
+        crop=view.width!=b.width or view.height!=b.height;
+        at=frame[0:le32];
+        at>frame.size or frame.size-at<48+title.size+value.size=>fail System.exhausted;
+        do add(edit tree,id,parent,role,flags,view)?;
+        // A clipped fragment already uses the caption transform for its
+        // original baseline. Whole buttons retain normal press feedback.
+        after=_emit(tree,edit frame,id,pt,color,title,value,!crop)?;
+        !crop or after==0=>after;
+        trimX=u32.cast(i64.cast(view.x)-left);trimY=u32.cast(i64.cast(view.y)-top);
+        frame[at:le32]->18;
+        frame[after:le32]->trimX|(trimY<<16);
+        frame[after+4:le32]->0x80000000|b.width|(b.height<<16);
+        frame[0:le32]->after+8;
+        after+8;
+    }
+    clippedLabel(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,clip:Layout.Box,dx,dy,pt,color,title:[u8])? noalloc = {
+        _clipped(edit tree,edit frame,id,parent,Accessibility.label,flags,b,clip,dx,dy,pt,color,title,"")?;
+    }
+    // Scrollable rows can carry a command, a selection or syntax runs.
+    // Only the visible fragment participates in hit testing and focus.
+    clippedRow(edit tree:[u32],edit frame:[u8],id,parent,role,flags,b:Layout.Box,clip:Layout.Box,pt,color,title:[u8],value:[u8])? noalloc = {
+        role!=Accessibility.label and role!=Accessibility.button and role!=Accessibility.item and
+            role!=Accessibility.branch and role!=Accessibility.heading=>fail System.invalid;
+        _clipped(edit tree,edit frame,id,parent,role,flags,b,clip,0,0,pt,color,title,value)?;
+    }
+    // Encode the accessible value without reserving another global
+    // string buffer. Keep the original title if the packet is nearly full.
+    _digits(edit dst:[u8],value) noalloc = {
+        count [n=value,d=1]={n<10=>d;next n/10,d+1;};
+        v:=value;
+        each i<count {dst[count-i-1]->48+v%10;v->v/10;}
+        count;
+    }
+    _range(tree:[u32],edit frame:[u8],id,ink,title:[u8],minimum,maximum,current,orientation,owner)? noalloc = {
+        minimum>current or current>maximum or frame.size<16=>fail System.invalid;
+        at=frame[0:le32];
+        p=emit(tree,edit frame,id,14,ink," ",title)?;
+        reserve={owner==0=>35;41;};
+        p<=at or title.size>4096-reserve or frame.size-p<reserve=>p;
+        frame[p]->9;
+        a=_digits(edit frame[p+1..p+11],minimum);lo=p+a+1;frame[lo]->9;
+        z=_digits(edit frame[lo+1..lo+11],maximum);hi=lo+z+1;frame[hi]->9;
+        k=_digits(edit frame[hi+1..hi+11],current);last=hi+k+1;frame[last]->9;
+        frame[last+1]->orientation;
+        size={owner==0=>0;_digits(edit frame[last+3..last+8],owner)+1;};
+        when owner!=0 {frame[last+2]->9;}
+        end=last+2+size;
+        frame[at+36:le32]->title.size+end-p;
+        frame[0:le32]->end;
+        end;
+    }
+    emitSlider(tree:[u32],edit frame:[u8],id,ink,title:[u8],minimum,maximum,current,vertical:bool)? noalloc = {
+        axis={vertical=>86;72;};
+        _range(tree,edit frame,id,ink,title,minimum,maximum,current,axis,0)?;
+    }
+    emitScroll(tree:[u32],edit frame:[u8],id,ink,title:[u8],maximum,current,vertical:bool,owner)? noalloc = {
+        owner>65535 or owner==id=>fail System.invalid;
+        axis={vertical=>89;88;};
+        _range(tree,edit frame,id,ink,title,0,maximum,current,axis,owner)?;
     }
     // Virtualized list rows use viewport-relative slots, independent of
     // the logical index. Only the half-open visible interval creates nodes.
@@ -143,6 +460,58 @@ module UI.Controls {
             target=1+pos*stride;
             tree[target+1]==tree[at+1] and tree[target+2]==tree[at+2] and _enabled(tree,target) => tree[target];
         }
+        0;
+    }
+
+    // Check every ID and both budgets before emitting a composite control.
+    reserve(tree:[u32],base,parent,length)? noalloc = {
+        countNow=count(tree)?;
+        base==0 or base>65535 or length==0 or length>65536-base => fail System.invalid;
+        countNow>512 or length>512-countNow or length>(tree.size-1)/stride-countNow => fail System.exhausted;
+        parent!=0 and find(tree,parent)?==0 => fail System.missing;
+        each i<countNow {
+            id=tree[1+i*stride];
+            id>=base and id-base<length => fail System.exists;
+        }
+        length;
+    }
+    enabled(tree:[u32],id)? noalloc = {
+        at=find(tree,id)?;
+        at!=0 and _enabled(tree,at);
+    }
+    // Parent slots always precede their children. Validate this invariant
+    // when the application supplies a table restored from its own storage.
+    belongsTo(tree:[u32],id,root)? noalloc [at=find(tree,id)?] = {
+        at==0 => false;
+        tree[at]==root => true;
+        p=tree[at+1];
+        p>=at or p!=0 and (p-1)%stride!=0 => fail System.invalid;
+        next p;
+    }
+    traverseWithin(tree:[u32],root,id,reverse:bool)? noalloc = {
+        !enabled(tree,root)? => 0;
+        n=count(tree)?;
+        current=find(tree,id)?;
+        start={current!=0=>(current-1)/stride;reverse=>0;n;};
+        each i<n {
+            pos={reverse=>(start+n-1-i)%n;(start+i+1)%n;};
+            at=1+pos*stride;
+            _enabled(tree,at) and Accessibility.focusable(tree[at+2]) and belongsTo(tree,tree[at],root)? => tree[at];
+        }
+        0;
+    }
+    record Mark(count,bytes);
+    mark(tree:[u32],frame:[u8])? noalloc = {
+        frame.size<16 or frame[4:le32]!=le"JUI1" or frame[0:le32]<16 or frame[0:le32]>frame.size => fail System.invalid;
+        Mark(count(tree)?,frame[0:le32]);
+    }
+    // Only the two committed ends are observable. A failed nested draw
+    // can roll back its tree and byte stream without clearing the arenas.
+    rewind(edit tree:[u32],edit frame:[u8],point:Mark)? noalloc = {
+        current=mark(tree,frame)?;
+        point.count>current.count or point.bytes<16 or point.bytes>current.bytes => fail System.invalid;
+        tree[0] -> point.count;
+        frame[0:le32] -> point.bytes;
         0;
     }
 }

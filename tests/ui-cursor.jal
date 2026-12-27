@@ -1,0 +1,40 @@
+use Std.UI.Window as Win;
+use Std.UI.Motion as Motion;
+use Std.UI.Drawing as D;
+use Std.UI.Accessibility as A;
+use Std.UI.Layout as L;
+buffer frame[4096];
+buffer flags[4]:u32;
+buffer chars[4096];
+main noalloc = {
+    e=Win.receive()?;
+    e.kind==0 or e.kind==Win.closing=>0;
+    when e.kind==Win.changed and e.x==2 {
+        len=Win.readText(e,edit chars)?;
+        flags[1] -> len;
+    }
+    when e.kind==Win.keyDown and e.x==8 {flags[1] -> 0;}
+    do D.beginFrame(edit frame,1,0xff1f1f1f)?;
+    editor=L.Box(10,54,210,80);
+    sash=L.Box(220,54,16,80);
+    button=L.Box(10,10,116,36);
+    do A.node(edit frame,1,0,A.group,0,L.Box(0,0,e.width,e.height),13,0xffeeeeee,"Pointer","")?;
+    do D.rect(edit frame,10,54,210,80,0xff313131)?;
+    do D.rect(edit frame,220,54,16,80,0xff505050)?;
+    focus={e.state==0=>A.focus;0;};
+    do A.node(edit frame,2,1,A.button,A.editorHandle|focus,editor,13,0xffdcdcdc," ","Editor")?;
+    do A.node(edit frame,3,1,A.button,A.dragHandle,sash,13,0xffdcdcdc," ","Resize")?;
+    when Motion.pointer(editor) {do Win.cursor(Win.textCursor);}
+    when Motion.pointer(sash) {do Win.cursor(Win.resizeColumn);}
+    when Motion.pointer(button) {
+        do D.rect(edit frame,10,10,116,36,0xff454545)?;
+        do A.node(edit frame,4,1,A.button,A.centered,button,13,0xffeeeeee,"Hover","")?;
+    }
+    when !Motion.pointer(button) {do A.node(edit frame,4,1,A.button,A.centered,button,13,0xffeeeeee,"Idle","")?;}
+    when e.kind==Win.pointerDown or e.kind==Win.pointerUp or e.kind==Win.action or e.kind==Win.pointerMove {flags[0] -> 1;}
+    when flags[0]!=0 {do A.node(edit frame,5,1,A.label,0,L.Box(12,145,210,24),13,0xffeeeeee,"Contact","")?;}
+    do A.node(edit frame,6,1,A.field,0,L.Box(10,184,210,32),13,0xffeeeeee,"Native input","Text")?;
+    when flags[1]>0 {do A.node(edit frame,7,1,A.label,0,L.Box(16,59,192,24),13,0xffeeeeee,chars[0..flags[1]],"")?;}
+    do Win.present(frame)?;
+    0;
+}

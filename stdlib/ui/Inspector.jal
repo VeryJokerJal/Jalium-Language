@@ -1,5 +1,6 @@
 module UI.Inspector {
     use UI.Window;
+    use UI.FrameCommands;
     use UI.Controls;
     use UI.Layout;
     use System;
@@ -7,16 +8,7 @@ module UI.Inspector {
     use Memory;
     // Inspect a committed JUI1 frame without copying text values. Field values
     // and user input must never enter the inspector's event history.
-    _end(frame:[u8],at,end)? noalloc = {
-        end-at<32 => fail System.invalid;
-        op=frame[at:le32];r=frame[at+28:le32];
-        op==1 or op==2 or op==3 or op==8 => at+32;
-        op==4 and frame[at+12:le32]<=4096 => at+32+frame[at+12:le32];
-        op==6 and end-at>=40 and r<=4096 and frame[at+36:le32]<=4096 => at+40+r+frame[at+36:le32];
-        op==7 and end-at>=120 and frame[at+108:le32]<=4 => at+120+frame[at+108:le32]*20;
-        op==9 and frame[at+20:le32]<=256 and frame[at+24:le32]<=32 => at+32+frame[at+20:le32]*frame[at+24:le32]*8;
-        fail System.invalid;
-    }
+    nextCommand(frame:[u8],at)? noalloc = FrameCommands._next(frame,at)?;
     // [command count, histogram 1..9, bytes, focusable, text bytes, max depth]
     profile(edit stats:[u32],frame:[u8])? noalloc = {
         stats.size<14 or frame.size<16 or frame[4:le32]!=le"JUI1" => fail System.invalid;
@@ -28,18 +20,22 @@ module UI.Inspector {
         each i<end/32+1 {
             at==end and depth==0 => stats[0];
             at>=end => fail System.invalid;
-            stop=_end(frame,at,end)?;
+            stop=FrameCommands._end(frame,at,end)?;
             stop>end=>fail System.invalid;
             op=frame[at:le32];
-            stats[op] -> stats[op]+1;stats[0] -> stats[0]+1;
-            when op==2 {depth -> depth+1;when depth>stats[13] {stats[13] -> depth;}}
+            // Plots, strokes and outlines count as commands. Slot 10 holds the frame
+            // byte count in the fixed 14-word inspector format.
+            when op==18 or op==21 {stats[6]->stats[6]+1;}
+            when op<=9 {stats[op] -> stats[op]+1;}
+            stats[0] -> stats[0]+1;
+            when op==2 or op==16 or op==19 {depth -> depth+1;when depth>stats[13] {stats[13] -> depth;}}
             when op==3 {depth==0=>fail System.invalid;depth -> depth-1;}
-            when op==6 {
+            when op==6 or op==18 or op==21 {
                 role=frame[at+24];flags=frame[at+25];
-                when (flags&65)==0 and (role>=3 and role<=5 or role>=9 and role<=12 or role==14 or role==15) {
+                when (flags&65)==0 and (role>=3 and role<=5 or role>=9 and role<=12 or role>=14 and role<=23) {
                     stats[11] -> stats[11]+1;
                 }
-                stats[12] -> stats[12]+stop-at-40;
+                stats[12] -> stats[12]+frame[at+28:le32]+frame[at+36:le32];
             }
             at -> stop;
         }
@@ -53,9 +49,9 @@ module UI.Inspector {
         at:=16;idx:=0;
         each i<end/32 {
             at==end=>0;
-            stop=_end(frame,at,end)?;
+            stop=FrameCommands._end(frame,at,end)?;
             stop>end=>fail System.invalid;
-            when frame[at:le32]==6 {
+            when frame[at:le32]==6 or frame[at:le32]==18 or frame[at:le32]==21 {
                 idx==ordinal => {
                     name=frame[at+40..at+40+frame[at+28:le32]];
                     n:=0;

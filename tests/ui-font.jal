@@ -1,0 +1,62 @@
+use Std.UI.FontDialog as FD;
+use Std.UI.RichText as R;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Window;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Inspector;
+use Std.System;
+buffer font[4]:u32;
+buffer tree[181]:u32;
+buffer frame[8192];
+buffer stats[14]:u32;
+buffer temp[2];
+draw(w,h,modal:bool)? noalloc = {
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,0xff123456)?;
+    s=W.miniStyle(1,0)?;
+    do W.button(edit tree,edit frame,2,0,0,L.Box(0,0,90,30),s,false,"背景","")?;
+    do FD.draw(edit tree,edit frame,edit temp,20,0,L.Box(0,0,w,h),s,font,modal,"样式","Jalium 中文")?;
+    do Inspector.profile(edit stats,frame)?;
+    each i<12 {
+        box=C.visibleBox(tree,20+i)?;
+        box.width==0 or box.height==0 or box.x+box.width>w or box.y+box.height>h=>1;
+    }
+    0;
+}
+send(kind,id,mods,focus)? noalloc =
+    FD.update(tree,edit font,20,focus,Window.Event(kind,280,306,id,mods,1000,0,1))?;
+main noalloc = {
+    do FD.begin(edit font,18,0)?;
+    each i<176 {draw(208+i,120+i,false)?!=0=>1;}
+    C.count(tree)?!=13 or !C.accepts(tree,2)?=>2;
+    do send(6,24,0,0)?;
+    do send(6,25,0,0)?;
+    do send(6,26,0,0)?;
+    do send(10,73,2,26)?;
+    do send(10,85,2,26)?;
+    choice=send(6,29,0,0)?;
+    choice.size!=19 or choice.style!=31 or choice.result!=FD.edited=>3;
+    old=FD.value(font,false)?;
+    old.size!=18 or old.style!=0=>4;
+    do draw(424,290,true)?;
+    C.accepts(tree,2)? or (C.flagsOf(tree,21)?&(A.italic|A.monospace|A.bold))!=176=>5;
+    saved=send(6,31,0,0)?;
+    saved.result!=FD.accepted or font[2]!=19 or font[3]!=31=>6;
+    do send(10,40,0,22)?;
+    do send(10,66,2,26)?;
+    cancelled=send(10,27,0,24)?;
+    cancelled.result!=FD.dismissed or font[0]!=19 or font[1]!=31=>7;
+    do FD.begin(edit font,8,R.code)?;
+    do draw(208,120,false)?;
+    C.accepts(tree,22)?=>8;
+    ignored=send(6,22,0,0)?;
+    ignored.result!=FD.idle=>9;
+    do FD.begin(edit font,96,R.bold)?;
+    do draw(400,260,false)?;
+    C.accepts(tree,24)?=>10;
+    (FD.begin(edit font,97,0) catch err=>err)!=System.invalid or font[0]!=96=>11;
+    0;
+}

@@ -1,0 +1,70 @@
+use Std.UI.Components as U;
+use Std.UI.Surfaces as S;
+use Std.UI.Shapes as Shape;
+use Std.UI.Bars as B;
+use Std.UI.Controls as C;
+use Std.UI.Panels as P;
+use Std.UI.Widgets as W;
+use Std.UI.Drawing as D;
+use Std.UI.Layout as L;
+use Std.UI.Accessibility as A;
+use Std.System;
+buffer frame[8192];
+buffer tree[241]:u32;
+buffer pixels[32]:u32;
+main noalloc = {
+    s=W.miniStyle(1,0)?;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,s.base)?;
+    body=L.Box(0,0,208,108);
+    bar=L.Box(0,108,208,40);
+    do U.splash(edit tree,edit frame,2,0,body,s,"应用","正在启动",1,4)?;
+    C.roleOf(tree,2)?!=A.image or C.roleOf(tree,3)?!=A.heading or C.roleOf(tree,4)?!=A.status=>1;
+    ring=C.bounds(tree,2)?;
+    ring.width!=32 or ring.x!=88 or ring.height!=32=>2;
+    do B.statusBar(edit tree,edit frame,5,0,bar,s,s.accent,"已保存","1/3",52)?;
+    C.bounds(tree,6)?.x!=156 or C.bounds(tree,6)?.width!=52=>3;
+    click=L.Box(0,148,208,40);
+    do B.infoBar(edit tree,edit frame,7,0,click,s,"已更新","关闭")?;
+    !C.accepts(tree,8)? or C.bounds(tree,8)?.width!=32=>4;
+    top=L.Box(0,188,208,38);
+    do P.titleBar(edit tree,edit frame,10,0,top,s,"工具",false)?;
+    !C.accepts(tree,11)? or !C.accepts(tree,12)? or !C.accepts(tree,13)?=>5;
+    mark=C.mark(tree,frame)?;
+    (B.statusBar(edit tree,edit frame,16,0,bar,s,0,"状态","1",180) catch err=>err)!=System.invalid=>6;
+    (U.splash(edit tree,edit frame,16,0,body,s,"标题","开始",2,1) catch err=>err)!=System.invalid=>7;
+    (B.infoBar(edit tree,edit frame,9,0,click,s,"已更新","关闭") catch err=>err)!=System.exists=>8;
+    (P.titleBar(edit tree,edit frame,65533,0,top,s,"工具",true) catch err=>err)!=System.invalid=>9;
+    frame[0:le32]!=mark.bytes or tree[0]!=mark.count=>10;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,s.base)?;
+    do W.progressRing(edit tree,edit frame,2,0,0,body,s,1,65535,"任务","")?;
+    // Clip, two sectors, restore, accessible image. A tiny nonzero
+    // progress value must survive conversion to the angular grid.
+    frame[48:le32]!=15 or frame[72:le32]!=(1|(4000<<12)) or frame[104:le32]!=(1<<12)=>11;
+    do W.progressRing(edit tree,edit frame,3,0,0,body,s,65535,65535,"任务","就绪")?;
+    do W.progressRing(edit tree,edit frame,4,0,0,body,s,0,65535,"任务","未开始")?;
+    do C.add(edit tree,5,0,A.group,A.hidden,body)?;
+    end=frame[0:le32];
+    do B.infoBar(edit tree,edit frame,6,5,body,s,"不可见","关闭")?;
+    do P.titleBar(edit tree,edit frame,8,5,body,s,"隐藏窗口",true)?;
+    do U.splash(edit tree,edit frame,12,5,body,s,"文档","就绪",5,5)?;
+    do B.statusBar(edit tree,edit frame,15,5,body,s,0,"状态","1",40)?;
+    frame[0:le32]!=end=>12;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,s.base)?;
+    each i<32 {pixels[i] -> 0xff000000+i;}
+    // The centers of the four output pixels sample (1,1), (3,1),
+    // (1,3) and (3,3). A transparent sample contributes no commands.
+    pixels[13] -> 0;
+    do U.bitmap(edit frame,L.Box(2,4,2,2),4,pixels[0..16])?;
+    frame[0:le32]!=112 or frame[36:le32]!=pixels[5] or frame[68:le32]!=pixels[7] or frame[100:le32]!=pixels[15]=>13;
+    frame[84:le32]!=3 or frame[88:le32]!=5 or frame[92:le32]!=1 or frame[96:le32]!=1=>14;
+    do Shape.image(edit tree,edit frame,2,0,L.Box(5,8,1,12),pixels,32,false,"横幅")?;
+    C.bounds(tree,2)?.width!=1 or C.bounds(tree,2)?.height!=1=>15;
+    do S.videoSurface(edit tree,edit frame,3,0,body,pixels,4,4,1,false,"测试帧")?;
+    C.roleOf(tree,3)?!=A.image or C.bounds(tree,3)?.x!=50=>16;
+    (S.videoSurface(edit tree,edit frame,4,0,bar,pixels,4,4,2,false,"测试帧") catch err=>err)!=System.invalid=>17;
+    C.find(tree,4)?!=0=>18;
+    0;
+}

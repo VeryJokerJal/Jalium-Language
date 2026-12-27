@@ -506,10 +506,10 @@ export function runX64(m) {
       case 0x03:case 0x0b:case 0x23:case 0x2b:case 0x33:case 0x3b:
         x=addr();alu(op>>3,reg,get(x));break
       case 0x00:case 0x08:case 0x20:case 0x28:case 0x30:
-        // Byte updates target [R15 + RAX] through CL.
+        // Byte operations in the guest and the private memory service.
         width=1
         x=addr()
-        if(x>=0||reg!==1||rex!==0x41)throw Error("unexpected byte ALU operands")
+        if(!rex&&(reg>=4||x>=4))throw Error("unsupported high byte register")
         alu(op>>3,x,get(reg))
         break
       case 0x01:case 0x09:case 0x21:case 0x29:case 0x31:case 0x39:case 0x85:
@@ -525,7 +525,7 @@ export function runX64(m) {
       case 0x8a:x=addr();set(reg,get(x,1),1);break
       case 0x84:width=1;x=addr();alu(8,x,get(reg));break
       case 0x89:case 0x88:x=addr();if(op===0x88)width=1;set(x,get(reg));break
-      case 0x142:case 0x145:case 0x146:case 0x147:
+      case 0x142:case 0x143:case 0x144:case 0x145:case 0x146:case 0x147:
         x=addr();if(condition(op&15))set(reg,get(x));break
       case 0x8b:case 0x1b6:case 0x1b7:
         x=addr();set(reg,get(x,op===0x1b6?1:op===0x1b7?2:width));break

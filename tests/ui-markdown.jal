@@ -1,0 +1,93 @@
+use Std.UI.Markdown as M;
+use Std.UI.RichText as T;
+use Std.UI.TextEffects as F;
+use Std.UI.Controls as C;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+use Std.UI.Layout as L;
+use Std.UI.Accessibility as A;
+use Std.System;
+use Std.Text;
+buffer tree[2401]:u32;
+buffer frame[65536];
+buffer scratch[4096];
+buffer actions[96]:u32;
+buffer blocks[256]:u32;
+buffer nodes[64]:u32;
+buffer links[64]:u32;
+buffer work[64]:u32;
+buffer pixels[4]:u32;
+doc="# 记录和校验\r\n> 语法 *斜体* 与 **粗体**\n- [处理订单甲乙丙丁戊己庚](#orders)\n1. `中文`\n\n---\n| 控件 | 状态 |\n| --- | --- |\n| 按钮 | 关闭 |\n```jal\nmain noalloc = {answer=42;answer;}\n```\n![地图](res/map)\n[^1]: 本地资料\n```mermaid\nflowchart LR\nA[读取] --> B[渲染]\n```\n尾段";
+pic="![地图](res/map)";
+word="é👩‍💻";
+main noalloc = {
+    n=M.index(edit blocks,doc)?;
+    n!=18=>1;
+    blocks[2]!=M.heading or blocks[6]!=M.quote or blocks[10]!=M.bullet or blocks[14]!=M.ordered=>2;
+    blocks[26]!=M.table or blocks[30]!=M.separator or blocks[34]!=M.table or blocks[42]!=M.jal=>3;
+    blocks[50]!=M.figure or blocks[54]!=M.footnote or blocks[62]!=M.diagram=>4;
+    access=T.accessText(edit scratch,"保__存 (_s)")?;
+    access.key!='S' or scratch[0..access.size]!="保_存 (s)" or scratch[access.offset]!='s'=>5;
+    F.reveal(word,500)?!=3 or F.reveal(word,999)?!=3 or F.reveal(word,1000)?!=word.size=>6;
+    s=W.miniStyle(1,0)?;
+    area=L.Box(0,0,102,46);
+    row:=0;skip:=0;pages:=0;found:=0;fig:=0;graph:=0;
+    each k<60 {
+        when row<n {
+            do C.begin(edit tree)?;
+            do D.beginFrame(edit frame,0,s.base)?;
+            p=M.page(edit tree,edit frame,edit scratch,edit actions,1,0,area,s,doc,blocks[0..4*n],row,skip,14,false)?;
+            p.row==row and p.offset<=skip or p.height>area.height or p.used<C.count(tree)?=>7;
+            each j<p.links {
+                id=actions[3*j];
+                dest=M.target(actions[0..p.links*3],id)?;
+                !C.accepts(tree,id)?=>8;
+                when doc[dest.first..dest.end]=="#orders" {found -> found+1;}
+                when doc[dest.first..dest.end]=="res/map" {fig -> fig+1;}
+                when dest.first==blocks[60] {graph -> graph+1;}
+            }
+            row -> p.row;
+            skip -> p.offset;
+            pages -> pages+1;
+        }
+    }
+    row!=n or skip!=0 or pages<10 or found<2 or graph!=1 or fig!=1=>9;
+    do C.begin(edit tree)?;
+    do D.beginFrame(edit frame,0,s.base)?;
+    do M.image(edit tree,edit frame,1,0,area,s,pic,pixels,2)?;
+    d=M.block(blocks,15)?;
+    do M.flowchart(edit tree,edit frame,edit nodes,edit links,edit work,10,0,L.Box(0,0,305,140),s,doc[d.first..d.end],0)?;
+    do T.mnemonic(edit tree,edit frame,edit scratch,40,0,area,s,"保存 _S",14,true)?;
+    each j<6 {
+        do F.draw(edit tree,edit frame,50+j*10,0,area,s,word,14,j,500,false)?;
+        F.draw(edit tree,edit frame,120+j,0,area,s,word,14,j,0,true)?!=word.size=>10;
+    }
+    M.index(edit blocks,"~~~jal\nlet\n```\n~~~\n结束")?!=5 or blocks[10]!=M.jal or blocks[18]!=M.paragraph=>11;
+    tok=M.token("~~废弃~~",0)?;
+    tok.style!=T.strike or tok.nextAt!=10=>12;
+    col=M.cell(" | a\\|b | c |",1)?;
+    col.end-col.first!=1=>13;
+    bad=M.index(edit blocks[0..3],doc) catch e=>e;
+    bad!=System.exhausted=>14;
+    tail=" a | b\\| ";
+    end=M.cell(tail,1)?;
+    M.columns(tail)!=2 or end.end-end.first!=3=>15;
+    k=M.cellText(edit scratch,tail[end.first..end.end])?;
+    scratch[0..k]!="b|"=>16;
+    M.columns("|a|b\\\\|")!=2 or M.columns("|a\\|b|c|")!=2=>17;
+    M.index(edit blocks,"a|b\n:--|:-:\nq|x\\|")?!=3 or blocks[2]!=M.table or blocks[10]!=M.table=>18;
+    M.index(edit blocks,"a|b\n---|:\nq|x")?!=3 or blocks[2]!=M.paragraph=>19;
+    M.index(edit blocks,"a|b\n---|- -\nq|x")?!=3 or blocks[2]!=M.paragraph=>20;
+    M.index(edit blocks,"a|b\n---|--:--\nq|x")?!=3 or blocks[2]!=M.paragraph=>21;
+    (M.cellText(edit scratch[0..1],"a\\|") catch err=>err)!=System.exhausted=>22;
+    chinese=T.wrapLine("今天好。",14,0,44)?;
+    chinese.end!=6 or chinese.width!=29=>23;
+    (T.wrapLine("开（始",14,0,29)?).end!=3=>24;
+    (T.wrapLine("值 main",14,0,40)?).end!=4=>25;
+    (T.wrapLine("abcdef",14,0,26)?).end!=3=>26;
+    (T.wrapLine(word,14,0,10)?).end!=3=>27;
+    (T.measure("今天好。",14,0,44)?).end!=9 or (T.wrapLine("今天好。",14,T.code,44)?).end!=9=>28;
+    (T.wrapLine("好。",14,0,0)?).end!=0 or (T.wrapLine("好。",14,0,15)?).end!=3=>29;
+    (T.wrapLine("山海，潮汐\n开始",14,0,120)?).end!=15=>30;
+    0;
+}

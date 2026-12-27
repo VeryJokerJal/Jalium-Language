@@ -1,0 +1,64 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridGroupPanel as P;
+use Std.UI.GridSort as Q;
+use Std.UI.GridInput as I;
+use Std.UI.Layout as L;
+use Std.UI.Controls as C;
+use Std.UI.Window as T;
+use Std.UI.Drawing as D;
+use Std.UI.Widgets as W;
+buffer s[2048]:u32;
+buffer cells[1536];
+buffer buf[640];
+buffer nodes[4096]:u32;
+buffer frame[16384];
+panel(width)? noalloc = {
+    do P.arrange(edit s,L.Box(12,12,width,38))?;
+    do C.begin(edit nodes)?;
+    do D.beginFrame(edit frame,0,0)?;
+    style=W.miniStyle(0,0)?;
+    P.gridGroupPanel(edit nodes,edit frame,edit buf,s,cells,800,0,0,style)?;
+}
+event(k,x,y)? noalloc=I.input(edit s,cells,T.Event(k,664,434,x,y,1000,0,0),L.Box(12,56,640,358),100)?;
+action(id)? noalloc=P.action(edit s,800,id)?;
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(12,6,16,12),2)?;
+    s[G.modeFlags]->I.groupDrop;
+    do DataGrid.load(edit cells,16,6,"渠道\t站点\t年份\t城市\t季度\t月份\nB\t1\t2025\t上海\t1\t3\nA\t2\t2024\t北京\t4\t12")?;
+    each i<6 {do G.configure(edit s,i,G.Column(G.text,G.enabledColumn,G.fixed,100,48,180))?;}
+    do panel(640)?;
+    P.target(s,98,4,0)!=0 or P.target(s,680,38,0)!=0 or P.target(s,58,21,0)!=1=>1;
+    do event(T.pointerDown,91,68)?;
+    do event(T.pointerMove,102,30)?;
+    s[G.groupHover]!=1 or s[G.markerColumn]!=G.none=>2;
+    do panel(640)?;
+    cmd=event(T.pointerUp,102,30)?;
+    cmd.kind!=I.groupBy or cmd.column!=0 or cmd.value!=1 or s[G.groupHover]!=0=>3;
+    !P.change(edit s,cmd.column,cmd.value)? or P.change(edit s,0,1)?=>4;
+    do Q.group(edit s,3,2,Q.initial)?;
+    panel(640)?!=800 or C.roleOf(nodes,807)?!=3 or C.roleOf(nodes,809)?!=3=>5;
+    P.target(s,95,16,1)!=1 or P.target(s,533,34,1)!=3=>6;
+    !action(809)? or Q.groupColumn(s,1)!=3 or s[G.col(3)+G.cGroupLevel]!=(1|(Q.initial<<8))=>7;
+    !action(806)? or Q.groupColumn(s,1)!=0 or action(805)?=>8;
+    !action(811)? or Q.groupColumn(s,1)!=0 or s[G.groupDepth]!=1=>9;
+    do P.change(edit s,2,2)?;
+    do P.change(edit s,4,3)?;
+    do panel(244)?;
+    s[G.groupStart]!=1 or action(801)? or s[G.groupStart]!=0=>15;
+    action(802)? or s[G.groupStart]!=1 or panel(244)?!=800=>10;
+    action(802)? or s[G.groupStart]!=2 or action(802)? or s[G.groupStart]!=2=>11;
+    action(801)? or s[G.groupStart]!=1 or !action(807)? or Q.groupColumn(s,2)!=4=>12;
+    do panel(640)?;
+    do event(T.pointerDown,215,67)?;
+    do event(T.pointerMove,6,25)?;
+    cancel=event(T.pointerUp,6,25)?;
+    cancel.kind==I.groupBy or G.nextColumn(s,1)!=1 or s[G.groupDepth]!=2=>13;
+    do event(T.pointerDown,211,72)?;
+    do event(T.pointerMove,38,35)?;
+    do event(T.cancelled,38,35)?;
+    s[G.dragMode]!=0 or s[G.groupHover]!=0=>14;
+    0;
+}

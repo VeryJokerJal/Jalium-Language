@@ -1,0 +1,127 @@
+use Std.UI.View as UI;
+// No permission prompts until a real activation of the corresponding button.
+use Std.UI.Platform as P;
+use Std.UI.Window;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Choices as Q;
+use Std.UI.Input as I;
+use Std.UI.WebView as LocalView;
+use Std.Memory;
+buffer data[4096];
+buffer fragment[4096];
+buffer runs[1024]:u32;
+buffer stack[128]:u32;
+buffer pages[32]:u32;
+buffer state[9]:u32;
+buffer tabs[13]:u32;
+buffer modes[4]:u32;
+buffer focus[6]:u32;
+titles="相机\n媒体\n文档\n通知";
+local="<h2>窗口内的文档</h2><p>只展示本地内容，<strong>无需网络</strong>。</p><blockquote>在上方编辑标题或加粗文字。</blockquote>";
+info(b:L.Box,s:W.Style,src:[u8])? noalloc = UI.labelIn(5,1,A.status,A.centered,b,14,s.secondary,src)?;
+status(b:L.Box,s:W.Style,c)? noalloc = {
+    c==P.unsupported=>info(b,s,"当前宿主未提供此服务")?;
+    c==P.waiting=>info(b,s,"等待用户选择或授权")?;
+    c==P.playing=>info(b,s,"播放中")?;
+    c==P.paused=>info(b,s,"已暂停")?;
+    c==P.ended=>info(b,s,"播放结束")?;
+    c==P.stopped=>info(b,s,"已关闭")?;
+    c==P.opened=>info(b,s,"已打开")?;
+    c==P.activated=>info(b,s,"已激活")?;
+    c==P.cancelled=>info(b,s,"已取消")?;
+    c==P.denied=>info(b,s,"未获得权限")?;
+    c==P.failed=>info(b,s,"服务不可用，请重试")?;
+    info(b,s,"由你决定何时启用")?;
+}
+update(e:Window.Event)? noalloc = {
+    when e.state==0 {
+        len=Memory.copy(edit data,local)?;
+        state[6] -> len;
+        do Q.filter(edit tabs,titles,"")?;
+        do I.init(edit focus)?;
+        true=>0;
+    }
+    id=UI.route(edit focus,e,0)?;
+    nav=UI.navigationInput(10,modes,state[0],focus[0],false,e)?;
+    state[1] -> nav.focus;
+    when nav.changed!=0 {
+        state[0] -> nav.index;
+        state[2] -> P.idle;
+    }
+    when state[0]==2 {do UI.webViewInput(edit pages,150,focus[0],e)?;}
+    when e.kind==Window.changed and id==40 {
+        do LocalView.clear(edit pages)?;
+        n=Window.readText(e,edit data)?;
+        state[6] -> n;
+        state[2] -> P.idle;
+    }
+    when e.kind==Window.serviceResult and (e.x==100+10*state[0] or state[0]==3 and e.x==140) {
+        current=P.result(e,e.x,state[2])?;
+        state[2] -> current;
+        when e.x==140 {state[7] -> current;}
+    }
+    0;
+}
+draw(e:Window.Event)? noalloc = {
+    do update(e)?;
+    s=W.miniStyle(0,e.flags)?;
+    do UI.styled(s,1)?;
+    do UI.label(1,A.group,L.Box(0,0,e.width,e.height),14,s.text,
+        "本地服务 · Jalium UI Mini")?;
+    e.height<306 or e.width<280=>UI.present()?;
+    w=L.constrain(e.width-24,248,780)?;
+    x=(e.width-w)/2;
+    do UI.labelIn(2,1,A.heading,A.bold,L.Box(x,8,w,34),20,s.text,"本地服务")?;
+    do UI.navigationIn(10,1,L.Box(x,48,w,36),titles,tabs,modes,state[0],
+        state[1],false,"服务类型")?;
+    h=e.height-134;
+    area=L.Box(x,94,w,h);
+    cap={state[0]==0=>P.camera;state[0]==1=>P.media;state[0]==2=>P.documents;P.notifications;};
+    available=P.supported(e.flags,cap) or state[0]==3 and P.supported(e.flags,P.tray);
+    fallback=state[0]==2 and !available;
+    result={available=>state[2];fallback=>P.opened;P.unsupported;};
+    when state[0]==0 {
+        do UI.cameraViewIn(100,1,area,e.flags,result,"相机预览","启用摄像头","关闭摄像头")?;
+        when result!=P.playing {do UI.labelIn(4,1,A.label,A.centered,L.Box(x,94,w,h-44),16,
+            s.secondary,"仅预览视频，不录音")?;}
+    }
+    when state[0]==1 {
+        do UI.mediaElementIn(110,1,area,e.flags,result,"本地媒体","选择文件","播放",
+            "暂停","关闭")?;
+        when result!=P.playing and result!=P.paused and result!=P.ended {
+            do UI.labelIn(4,1,A.label,A.centered,L.Box(x,94,w,h-44),16,
+                s.secondary,"选择本地视频或音频")?;
+        }
+    }
+    when state[0]==2 {
+        do UI.textBoxIn(40,1,0,L.Box(x,94,w,36),"本地 HTML",data[0..state[6]])?;
+        box=L.Box(x,138,w,h-44);
+        when state[6]!=0 and fallback {
+            last=UI.webViewIn(edit pages,edit fragment,edit runs,edit stack,150,1,
+                box,data[0..state[6]],16,36,"离线文档") catch err=>err;
+            when last>4096 {do UI.labelIn(4,1,A.label,A.centered,box,15,s.secondary,"请检查标记和文档长度")?;}
+        }
+        when state[6]!=0 and !fallback {do UI.webSurfaceIn(120,1,box,e.flags,data[0..state[6]],"本地文档","预览文档")?;}
+    }
+    when state[0]==3 {
+        do UI.actionIn(130,1,0,L.Box(x,106,w,40),e.flags,A.notification,
+            "发送测试通知","发布清单已更新")?;
+        tray=L.Box(x,158,w,40);
+        when state[7]==P.opened or state[7]==P.activated {do UI.actionIn(140,1,0,tray,e.flags,A.tray,"移除托盘图标","Jalium UI Mini")?;}
+        when state[7]!=P.opened and state[7]!=P.activated {do UI.actionIn(140,1,0,tray,e.flags,A.tray,"显示托盘图标","Jalium UI Mini")?;}
+    }
+    note=L.Box(x,e.height-38,w,32);
+    when fallback {do info(note,s,"本地排版 · 不加载外部资源")?;}
+    when !fallback {do status(note,s,result)?;}
+    UI.present()?;
+}
+main noalloc [run=0] = {
+    e=UI.receive()?;
+    e.kind==0 and run==0=>69;
+    UI.closed(e)=>0;
+    do Window.allowCompact();
+    do draw(e)?;
+    next 1;
+}

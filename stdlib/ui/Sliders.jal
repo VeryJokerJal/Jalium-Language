@@ -1,0 +1,480 @@
+module UI.Sliders {
+    use System;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Layout;
+    use UI.Window;
+    use UI.Input;
+    use UI.Widgets;
+    use UI.Motion;
+    use UI.Drawing;
+    use UI.Animation;
+
+    // Values are exact signed ticks of 10^-places. A pointer moves in
+    // continuous coordinates until snapping has explicitly been requested.
+    // Caller owns 18 i64 words. 0..7 are the domain and committed values,
+    // 8..17 are capture, preview, anchor, saved values and active handle.
+    vertical=1;
+    reverse=2;
+    defer=4;
+    discrete=8;
+    stepTrack=16;
+    pageTrack=32;
+    snap=64;
+    swap=128;
+    push=256;
+    labels=512;
+    tips=1024;
+    persistentTips=2048;
+    divisions=4096;
+    idle=0;
+    began=1;
+    preview=2;
+    changed=3;
+    committed=4;
+    cancelled=5;
+    record Options(flags,places,snapPixels,segments,major,startColor,endColor,thumbColor);
+    options(flags,places) noalloc = Options(flags,places,8,0,1,0,0,0);
+    _min(a:i64,b:i64) noalloc = {a<b=>a;b;}
+    _max(a:i64,b:i64) noalloc = {a>b=>a;b;}
+    _bound(n:i64,a:i64,b:i64) noalloc = _min(b,_max(a,n));
+    _gap(a:i64,b:i64) noalloc = {a>b=>a-b;b-a;}
+    _domain(lo:i64,hi:i64,small:i64,large:i64) noalloc =
+        lo>=i64(-4000000000000000000) and hi<=i64(4000000000000000000) and lo<hi
+        and small>0 and large>0 and small<=hi-lo and large<=hi-lo;
+    configure(edit m:[i64],lo:i64,hi:i64,small:i64,large:i64,value:i64)? noalloc = {
+        m.size<18 or !_domain(lo,hi,small,large)=>fail System.invalid;
+        each i<18 {m[i]->0;}
+        m[0]->lo;m[1]->hi;m[2]->small;m[3]->large;
+        m[4]->_bound(value,lo,hi);m[5]->m[4];m[7]->hi-lo;
+        m[9]->m[4];m[10]->m[5];m[14]->1;
+        0;
+    }
+    configureRange(edit m:[i64],lo:i64,hi:i64,small:i64,large:i64,a:i64,b:i64,minimum:i64,maximum:i64)? noalloc = {
+        !_domain(lo,hi,small,large) or a<lo or b>hi or a>b or minimum<0 or maximum<minimum or maximum>hi-lo
+            or b-a<minimum or b-a>maximum=>fail System.invalid;
+        do configure(edit m,lo,hi,small,large,a)?;
+        m[5]->b;m[6]->minimum;m[7]->maximum;m[10]->b;m[15]->1;
+        0;
+    }
+    valid(m:[i64]) noalloc = m.size>=18 and _domain(m[0],m[1],m[2],m[3])
+        and m[4]>=m[0] and m[4]<=m[5] and m[5]<=m[1] and m[6]>=0 and m[6]<=m[7] and m[7]<=m[1]-m[0]
+        and m[5]-m[4]>=m[6] and m[5]-m[4]<=m[7] and m[8]>=0 and m[8]<=4 and m[15]>=0 and m[15]<=1;
+    lower(m:[i64])? noalloc = { !valid(m)=>fail System.invalid;m[8]!=0=>m[9];m[4]; }
+    upper(m:[i64])? noalloc = { !valid(m)=>fail System.invalid;m[8]!=0=>m[10];m[5]; }
+    setValues(edit m:[i64],a:i64,b:i64)? noalloc = {
+        !valid(m) or a<m[0] or a>m[1]=>fail System.invalid;
+        last={m[15]==0=>a;b;};
+        last<a or last>m[1] or last-a<m[6] or last-a>m[7]=>fail System.invalid;
+        different=a!=m[4] or last!=m[5];
+        m[8]->0;m[4]->a;m[5]->last;m[9]->a;m[10]->last;
+        different=>changed;
+        idle;
+    }
+    resizeRange(edit m:[i64],lo:i64,hi:i64)? noalloc = {
+        !valid(m) or !_domain(lo,hi,i64(1),i64(1))=>fail System.invalid;
+        extent=hi-lo;
+        minimum=_min(extent,m[6]);maximum=_min(extent,m[7]);
+        span=_bound(m[5]-m[4],minimum,maximum);
+        a=_bound(m[4],lo,hi-span);
+        small=_min(m[2],extent);large=_min(m[3],extent);
+        m[15]==0=>configure(edit m,lo,hi,small,large,a)?;
+        configureRange(edit m,lo,hi,small,large,a,a+span,minimum,maximum)?;
+    }
+    _has(o:Options,mask) noalloc = (o.flags&mask)!=0;
+    _vertical(o:Options) noalloc = _has(o,vertical);
+    _flip(o:Options) noalloc = _vertical(o)!=_has(o,reverse);
+    _valid(m:[i64],o:Options,b:Layout.Box,ticks:[i64]) noalloc = {
+        !valid(m) or o.flags>8191 or o.places>12 or o.snapPixels>65535 or o.segments>512 or o.major==0
+            or ticks.size>256 or !Layout.valid(b) or b.width>65535 or b.height>65535 or b.width<24 or b.height<24
+            or _has(o,push) and _has(o,swap) or _has(o,pageTrack) and _has(o,stepTrack)=>false;
+        _vertical(o) and b.height<48 or !_vertical(o) and b.width<48=>false;
+        each i,t in ticks {t<m[0] or t>m[1] or i>0 and ticks[i-1]>=t=>false;}
+        true;
+    }
+    _len(o:Options,b:Layout.Box) noalloc = {_vertical(o)=>b.height-24;b.width-24;}
+    _at(m:[i64],v:i64,length) noalloc = {
+        span=i128.cast(m[1]-m[0]);
+        u32.cast((i128.cast(v-m[0])*i128.cast(length)+span/2)/span);
+    }
+    _value(m:[i64],p,length) noalloc = m[0]+i64.cast((i128.cast(p)*i128.cast(m[1]-m[0])+i128.cast(length)/2)/i128.cast(length));
+    _position(o:Options,b:Layout.Box,e:Window.Event)? noalloc = {
+        length=_len(o,b);
+        origin={_vertical(o)=>b.y+12;b.x+12;};
+        raw={_vertical(o)=>e.y;e.x;};
+        n=Layout.constrain(raw,origin,origin+length)?-origin;
+        _flip(o)=>length-n;
+        n;
+    }
+    _quantize(m:[i64],o:Options,v:i64,ticks:[i64],length) noalloc = {
+        p=_bound(v,m[0],m[1]);
+        p==m[0] or p==m[1]=>p;
+        when _has(o,snap) and ticks.size>0 {
+            best:=ticks[0];
+            each t in ticks {when _gap(t,p)<_gap(best,p) {best->t;}}
+            _gap(i64.cast(_at(m,p,length)),i64.cast(_at(m,best,length)))<=i64.cast(o.snapPixels)=>best;
+        }
+        !_has(o,discrete)=>p;
+        delta=p-m[0];step=m[2];
+        a=p-delta%step;b=a+_min(step,m[1]-a);
+        p-a<b-p=>a;
+        b;
+    }
+    _add(v:i64,step:i64,lo:i64,hi:i64,back:bool) noalloc = {
+        back=>v-_min(v-lo,step);
+        v+_min(hi-v,step);
+    }
+    // Resolve both ends before publishing either one. Moving a whole
+    // interval retains its exact span, including at the two boundaries.
+    _set(edit m:[i64],o:Options,side,v:i64) noalloc = {
+        x=_bound(v,m[0],m[1]);
+        m[15]==0=>{m[9]->x;m[10]->x;1;}
+        a=m[9];b=m[10];lo=m[0];hi=m[1];mn=m[6];mx=m[7];
+        when side==3 {
+            span=m[13]-m[12];at=_bound(x,lo,hi-span);
+            m[9]->at;m[10]->at+span;true=>3;
+        }
+        when _has(o,swap) and side==1 and x>b {
+            p=_min(b,hi-mn);m[9]->p;m[10]->p+_bound(x-p,mn,_min(mx,hi-p));true=>2;
+        }
+        when _has(o,swap) and side==2 and x<a {
+            q=_max(a,lo+mn);m[10]->q;m[9]->q-_bound(q-x,mn,_min(mx,q-lo));true=>1;
+        }
+        when _has(o,push) and side==1 {
+            p=_min(x,hi-mn);m[9]->p;m[10]->_bound(b,p+mn,p+_min(mx,hi-p));true=>1;
+        }
+        when _has(o,push) and side==2 {
+            q=_max(x,lo+mn);m[10]->q;m[9]->_bound(a,q-_min(mx,q-lo),q-mn);true=>2;
+        }
+        side==1=>{m[9]->_bound(x,b-_min(mx,b-lo),b-mn);1;}
+        m[10]->_bound(x,a+mn,a+_min(mx,hi-a));
+        2;
+    }
+    _commit(edit m:[i64]) noalloc = {
+        different=m[4]!=m[9] or m[5]!=m[10];
+        m[4]->m[9];m[5]->m[10];
+        different=>changed;
+        idle;
+    }
+    _key(edit m:[i64],o:Options,e:Window.Event,side) noalloc = {
+        raw={e.y==0=>e.x;e.y;};
+        wheel=e.kind==Window.scroll and raw!=0;
+        key=e.kind==Window.keyDown and e.y==0;
+        !wheel and (!key or !Input.forward(e.x) and !Input.backward(e.x))=>idle;
+        v=m[3+side];
+        amount={key and (e.x==Input.pageUp or e.x==Input.pageDown)=>m[3];m[2];};
+        forward={wheel=>raw>=0x80000000;e.x==Input.upKey or e.x==Input.right or e.x==Input.pageUp;};
+        // Pixel distance is meaningful for a pointer, but can reverse a
+        // key or wheel step near a tick. Keep digital increments exact.
+        goal={key and e.x==Input.home=>m[0];key and e.x==Input.endKey=>m[1];_add(v,amount,m[0],m[1],forward==_has(o,reverse));};
+        m[9]->m[4];m[10]->m[5];m[8]->0;
+        result=_set(edit m,o,side,goal);
+        m[14]->i64.cast(result);
+        _commit(edit m);
+    }
+    _begin(edit m:[i64],o:Options,p,len,raw:i64) noalloc = {
+        a=_at(m,m[4],len);b=_at(m,m[5],len);
+        da=Motion._diff(a,p);db=Motion._diff(b,p);
+        side={m[15]==0=>1;da<=12 and db<=12 and (a==b or da==db)=>4;p>a+12 and p+12<b=>3;da<=db=>1;2;};
+        m[8]->i64.cast(side);m[11]->raw;m[12]->m[4];m[13]->m[5];
+        m[9]->m[4];m[10]->m[5];m[17]->0;
+        side==4 or side==3=>began;
+        m[14]->i64.cast(side);
+        near=side==1 and da<=12 or side==2 and db<=12;
+        when near {m[17]->1;true=>began;}
+        when _has(o,stepTrack) or _has(o,pageTrack) {
+            v=m[3+side];amount={_has(o,pageTrack)=>m[3];m[2];};
+            stepValue=_add(v,amount,m[0],m[1],raw<v);
+            result=_set(edit m,o,side,stepValue);
+            m[14]->i64.cast(result);m[8]->0;
+            true=>_commit(edit m);
+        }
+        idle;
+    }
+    _drag(edit m:[i64],o:Options,ticks:[i64],raw:i64,len,up:bool) noalloc = {
+        when m[8]==4 and raw!=m[11] {
+            side={raw<m[11]=>1;2;};m[8]->i64.cast(side);m[17]->1;
+        }
+        when m[8]==4 {
+            when up {m[8]->0;}
+            true=>idle;
+        }
+        side=u32.cast(m[8]);
+        v={side==2=>m[13];m[12];};
+        proposed={side==3 or m[17]!=0=>_add(v,_gap(raw,m[11]),m[0],m[1],raw<m[11]);raw;};
+        goal=_quantize(m,o,proposed,ticks,len);
+        changedSide=_set(edit m,o,side,goal);
+        when changedSide!=side {
+            // Preserve the original cancellation snapshot after a crossing.
+            m[17]->0;
+        }
+        when changedSide<3 {m[14]->i64.cast(changedSide);}
+        m[8]->i64.cast(changedSide);
+        when up {m[8]->0;do _commit(edit m);true=>committed;}
+        _has(o,defer)=>preview;
+        _commit(edit m);
+    }
+    cancel(edit m:[i64])? noalloc = {
+        !valid(m)=>fail System.invalid;
+        m[8]==0=>idle;
+        m[4]->m[12];m[5]->m[13];m[9]->m[4];m[10]->m[5];m[8]->0;
+        cancelled;
+    }
+    sliderInput(tree:[u32],edit m:[i64],base,o:Options,ticks:[i64],e:Window.Event,focused)? noalloc = {
+        !valid(m) or base==0 or base>65533=>fail System.invalid;
+        when !Controls.enabled(tree,base)? or e.kind==Window.suspended or e.kind==Window.cancelled
+            or e.kind==Window.closing or e.kind==Window.resized or e.kind==Window.keyDown and e.x==Input.escape
+            or e.kind==Window.focusOut and e.x==base+u32.cast(m[14]) and Motion._get(9)==0 {
+            true=>cancel(edit m)?;
+        }
+        b=Controls.bounds(tree,base)?;
+        !_valid(m,o,b,ticks)=>fail System.invalid;
+        len=_len(o,b);
+        when e.kind==Window.focusIn and m[8]==0 and (e.x==base+1 or m[15]!=0 and e.x==base+2) {
+            m[14]->i64.cast(e.x-base);
+        }
+        when e.kind==Window.keyDown or e.kind==Window.scroll {
+            m[8]!=0 or e.kind==Window.scroll and Motion._get(6)!=0 and !Motion.pointer(Controls.visibleBox(tree,base)?)=>idle;
+            focused!=base+1 and (m[15]==0 or focused!=base+2)=>idle;
+            !Controls.accepts(tree,focused)?=>idle;
+            true=>_key(edit m,o,e,focused-base);
+        }
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerUp and e.kind!=Window.pointerMove=>idle;
+        p=_position(o,b,e)?;
+        raw=_value(m,p,len);
+        when e.kind==Window.pointerDown {
+            do cancel(edit m)?;
+            !Layout.contains(Controls.visibleBox(tree,base)?,e.x,e.y)=>idle;
+            start=_begin(edit m,o,p,len,raw);
+            start!=idle or m[8]==0=>start;
+        }
+        m[8]==0=>idle;
+        _drag(edit m,o,ticks,raw,len,e.kind==Window.pointerUp);
+    }
+    // The decimal point is inserted after integer scaling. No repeated
+    // binary floating-point addition, even with a twelve-place step.
+    format(edit out:[u8],value:i64,places)? noalloc = {
+        places>12 or value<i64(-4000000000000000000) or value>i64(4000000000000000000)=>fail System.invalid;
+        raw={value<0=>i64(0)-value;value;};
+        count [z=raw,n=1]={z<10=>n;next z/10,n+1;};
+        digits=Motion._max(count,places+1);
+        start={value<0=>1;0;};
+        end={places>0=>start+digits+1;start+digits;};
+        end>out.size=>fail System.exhausted;
+        when start!=0 {out[0]->45;}
+        x:=raw;
+        each i<digits {
+            at={places>0 and i>=places=>end-2-i;end-1-i;};
+            out[at]->48+u32.cast(x%10);x->x/10;
+        }
+        when places>0 {out[end-1-places]->46;}
+        end;
+    }
+    _axis(o:Options,b:Layout.Box) noalloc = {
+        verticalAxis=_vertical(o);
+        width={verticalAxis=>b.width;b.height;};
+        origin={verticalAxis=>b.x;b.y;};
+        _has(o,labels) and width>=48=>origin+16;
+        origin+width/2;
+    }
+    _physical(o:Options,b:Layout.Box,pos) noalloc = {
+        len=_len(o,b)*1000;p=Motion._min(pos,len);
+        _flip(o)=>len-p;
+        p;
+    }
+    _handle(o:Options,b:Layout.Box,pos) noalloc = {
+        center=_axis(o,b);
+        _vertical(o)=>Layout.Box(center-12,b.y+(pos+500)/1000,24,24);
+        Layout.Box(b.x+(pos+500)/1000,center-12,24,24);
+    }
+    _rail(b:Layout.Box,o:Options,start,size,thickness) noalloc = {
+        center=_axis(o,b);
+        _vertical(o)=>Layout.Box(center-thickness/2,b.y+12+start,thickness,size);
+        Layout.Box(b.x+12+start,center-thickness/2,size,thickness);
+    }
+    // Four colour stops use the existing device-space mesh command.
+    // There is no bitmap to resample during continuous motion.
+    _gradient(edit frame:[u8],b:Layout.Box,a,z,up:bool)? noalloc = {
+        up=>Drawing.gradient(edit frame,b.x,b.y,b.width,b.height,a,z)?;
+        frame.size<16 or frame[0:le32]>frame.size or frame.size-frame[0:le32]<64=>fail System.exhausted;
+        p=Drawing.command(edit frame,9,b.x,b.y,b.width,b.height,2,2,0)?;
+        frame[p:le32]->0;frame[p+4:le32]->a;frame[p+8:le32]->10000;frame[p+12:le32]->a;
+        frame[p+16:le32]->0;frame[p+20:le32]->z;frame[p+24:le32]->10000;frame[p+28:le32]->z;
+        frame[0:le32]->p+32;
+        p+32;
+    }
+    _fill(edit frame:[u8],b:Layout.Box,o:Options,lo,hi,size,ink,disabled:bool)? noalloc = {
+        hi<=lo=>0;
+        length=(hi-lo+999)/1000;
+        r=_rail(b,o,lo/1000,length,size);
+        origin={_vertical(o)=>r.y;r.x;};
+        depth=Drawing._span(edit frame,origin,lo,hi-lo,_vertical(o))?;
+        a={Motion.highContrast() or disabled or o.startColor==0=>ink;o.startColor;};
+        z={Motion.highContrast() or disabled or o.endColor==0=>a;o.endColor;};
+        when a==z {do Drawing.rect(edit frame,r.x,r.y,r.width,r.height,a)?;}
+        when a!=z {
+            left={_flip(o)=>z;a;};right={_flip(o)=>a;z;};
+            do _gradient(edit frame,r,left,right,_vertical(o))?;
+        }
+        Drawing._endSpan(edit frame,depth)?;
+    }
+    _thumb(edit frame:[u8],id,b:Layout.Box,o:Options,off:bool,active:bool,ink,paper,pos)? noalloc = {
+        h=_handle(o,b,pos);
+        v=Motion.sample(edit frame,id|0x14000000,h,off,0,true)?;
+        boost={active and !Motion.reduced()=>Motion.pressedFactor();Motion.thumbScale(v);};
+        cx=h.x+12;cy=h.y+12;
+        sub=8000+pos-(pos+500)/1000*1000;
+        x={_vertical(o)=>v.dx;sub;};y={_vertical(o)=>sub;v.dy;};
+        token=Motion.transform(edit frame,f32.cast(cx),f32.cast(cy),x,y,boost,boost)?;
+        do Drawing.rounded(edit frame,cx-8,cy-8,16,16,8,ink)?;
+        do Drawing.rounded(edit frame,cx-5,cy-5,10,10,5,paper)?;
+        Motion.finish(edit frame,token)?;
+    }
+    _paint(edit frame:[u8],base,b:Layout.Box,s:Widgets.Style,m:[i64],o:Options,off:bool,p,q)? noalloc = {
+        ink={off=>s.border;s.accent;};
+        thumb={Motion.highContrast() or off or o.thumbColor==0=>ink;o.thumbColor;};
+        len=_len(o,b);
+        hot=!off and (Motion.pointer(b) or m[8]!=0);
+        target={hot=>1000;0;};
+        scale=Motion.tween(edit frame,base|0x16000000,0,target,160,0,Animation.outCubic)?;
+        track=_rail(b,o,0,len,4);
+        cross=_axis(o,b);
+        factor=1000+scale/2;
+        token={_vertical(o)=>Motion.transform(edit frame,f32.cast(cross),0.0,8000,8000,factor,1000)?;
+            Motion.transform(edit frame,0.0,f32.cast(cross),8000,8000,1000,factor)?;};
+        do Drawing.rounded(edit frame,track.x,track.y,track.width,track.height,2,s.track)?;
+        zero={m[15]!=0=>q;_flip(o)=>len*1000;0;};
+        do _fill(edit frame,b,o,Motion._min(p,zero),Motion._max(p,zero),4,ink,off)?;
+        when _has(o,divisions) and o.segments>=2 and o.segments*3<=len {
+            each i in 1..o.segments {
+                cut=_rail(b,o,(len*i+o.segments/2)/o.segments-1,2,4);
+                do Drawing.rect(edit frame,cut.x,cut.y,cut.width,cut.height,s.control)?;
+            }
+        }
+        do Motion.finish(edit frame,token)?;
+        lowerActive=m[8]==1 or m[8]==3 or m[8]==4;
+        upperActive=m[8]==2 or m[8]==3;
+        when m[15]!=0 and m[14]==1 {do _thumb(edit frame,base+2,b,o,off,upperActive,thumb,s.control,q)?;}
+        do _thumb(edit frame,base+1,b,o,off,lowerActive,thumb,s.control,p)?;
+        when m[15]!=0 and m[14]!=1 {do _thumb(edit frame,base+2,b,o,off,upperActive,thumb,s.control,q)?;}
+        0;
+    }
+    _semantics(edit tree:[u32],edit frame:[u8],edit text:[u8],base,b:Layout.Box,s:Widgets.Style,m:[i64],o:Options,side,pos,title:[u8])? noalloc = {
+        handle=_handle(o,b,pos);
+        // A tab-separated value also remains readable on older hosts.
+        title.size>text.size or text.size-title.size<84=>fail System.exhausted;
+        copy title into text[0];
+        range=m[15]!=0;
+        when range and side==1 {copy "（下限）" into text[title.size];}
+        when range and side==2 {copy "（上限）" into text[title.size];}
+        n={range=>title.size+12;title.size;};
+        // A constrained handle advertises the interval the keyboard can
+        // reach. Swap and push can also move the opposite endpoint.
+        start=lower(m)?;end=upper(m)?;
+        free=_has(o,swap) or !range;
+        minimum={free=>m[0];_has(o,push) and side==2=>m[0]+m[6];_has(o,push)=>m[0];
+            side==2=>start+m[6];end-_min(m[7],end-m[0]);};
+        maximum={free=>m[1];_has(o,push) and side==1=>m[1]-m[6];_has(o,push)=>m[1];
+            side==1=>end-m[6];start+_min(m[7],m[1]-start);};
+        text[n]->9;
+        a=format(edit text[n+1..text.size],minimum,o.places)?;
+        lo=n+a+1;text[lo]->9;
+        z=format(edit text[lo+1..text.size],maximum,o.places)?;
+        hi=lo+z+1;text[hi]->9;
+        value={side==1=>lower(m)?;upper(m)?;};
+        k=format(edit text[hi+1..text.size],value,o.places)?;
+        last=hi+k+1;text[last]->9;
+        axis={_vertical(o)=>86;72;};
+        text[last+1]->axis;
+        selected=m[14]==i64.cast(side);
+        crossing=range and _has(o,swap) and Motion.focused()==base+3-side;
+        focus={selected and (m[8]!=0 and (Motion.contact()==1 or crossing) or crossing and Motion._get(22)!=0)=>Accessibility.focus;0;};
+        do Controls.add(edit tree,base+side,base,Accessibility.button,Accessibility.dragHandle|focus,handle)?;
+        Controls.emit(tree,edit frame,base+side,14,s.text," ",text[0..last+2])?;
+    }
+    _tickLabel(edit tree:[u32],edit frame:[u8],edit text:[u8],base,b:Layout.Box,s:Widgets.Style,o:Options,v:i64,dist)? noalloc = {
+        n=format(edit text,v,o.places)?;
+        center=_axis(o,b);
+        width=n*8+6;
+        when _vertical(o) {
+            b.width<28+width=>0;
+            y=Layout.constrain(b.y+dist+2,b.y,b.y+b.height-20)?;
+            true=>Widgets.label(edit tree,edit frame,base,0,Accessibility.label,0,Layout.Box(center+12,y,b.width-28,20),12,s.secondary,text[0..n])?;
+        }
+        b.height<48 or b.width<width=>0;
+        x=Layout.constrain(Motion._max(b.x+dist+12,width/2)-width/2,b.x,b.x+b.width-width)?;
+        Widgets.label(edit tree,edit frame,base,0,Accessibility.label,Accessibility.centered,Layout.Box(x,center+10,width,20),12,s.secondary,text[0..n])?;
+    }
+    _ticks(edit tree:[u32],edit frame:[u8],edit text:[u8],base,b:Layout.Box,s:Widgets.Style,m:[i64],o:Options,ticks:[i64])? noalloc = {
+        len=_len(o,b);center=_axis(o,b);
+        prev:=0;gap={_vertical(o)=>22;46+8*o.places;};
+        each i,t in ticks {
+            dist=_at(m,t,len);
+            p={_flip(o)=>len-dist;dist;};
+            major=i%o.major==0 or i+1==ticks.size;
+            size={major=>5;3;};
+            when _vertical(o) {do Drawing.rect(edit frame,center+5,b.y+12+p,size,1,s.border)?;}
+            when !_vertical(o) {do Drawing.rect(edit frame,b.x+12+p,center+5,1,size,s.border)?;}
+            when major and _has(o,labels) and (i==0 or dist>=prev+gap) {
+                do _tickLabel(edit tree,edit frame,edit text,base+5+i,b,s,o,t,p)?;
+                prev->dist;
+            }
+        }
+        0;
+    }
+    tipPosition(screen:Layout.Box,h:Layout.Box,w,up:bool)? noalloc = {
+        !Layout.valid(screen) or screen.width<40 or screen.height<28 or w<1=>fail System.invalid;
+        width=Motion._min(screen.width,Motion._max(44,w));
+        cx=h.x+h.width/2;cy=h.y+h.height/2;
+        right=screen.x+screen.width;bottom=screen.y+screen.height;
+        a={up and h.x>=screen.x+width+6=>h.x-width-6;up=>h.x+h.width+6;
+           cx<width/2=>0;cx-width/2;};
+        b={up and cy>=14=>cy-14;up=>0;h.y>=screen.y+34=>h.y-34;h.y+h.height+34<=bottom=>h.y+h.height+6;screen.y;};
+        Layout.Box(Layout.constrain(a,screen.x,right-width)?,Layout.constrain(b,screen.y,bottom-28)?,width,28);
+    }
+    _tip(edit tree:[u32],edit frame:[u8],id,b:Layout.Box,s:Widgets.Style,title:[u8])? noalloc = {
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,7,s.text)?;
+        Widgets.label(edit tree,edit frame,id,0,Accessibility.status,Accessibility.centered,b,13,s.base,title)?;
+    }
+    _tips(edit tree:[u32],edit frame:[u8],edit text:[u8],base,b:Layout.Box,screen:Layout.Box,s:Widgets.Style,m:[i64],o:Options,p,q)? noalloc = {
+        !(_has(o,persistentTips) or _has(o,tips) and (m[8]!=0 or Motion.pointer(b) or Motion.focused()==base+1 or Motion.focused()==base+2))=>0;
+        screen.width<40 or screen.height<28=>0;
+        n=format(edit text,lower(m)?,o.places)?;
+        left=tipPosition(screen,_handle(o,b,p),16+n*9,_vertical(o))?;
+        m[15]==0=>_tip(edit tree,edit frame,base+3,left,s,text[0..n])?;
+        text[n]->32;text[n+1]->45;text[n+2]->32;
+        k=format(edit text[n+3..text.size],upper(m)?,o.places)?;
+        right=tipPosition(screen,_handle(o,b,q),16+k*9,_vertical(o))?;
+        shared=Layout.intersect(left,right)?;
+        when shared.width!=0 and shared.height!=0 {
+            center=_handle(o,b,(p+q)/2);
+            bubble=tipPosition(screen,center,16+(n+k+3)*9,_vertical(o))?;
+            true=>_tip(edit tree,edit frame,base+3,bubble,s,text[0..n+k+3])?;
+        }
+        do _tip(edit tree,edit frame,base+3,left,s,text[0..n])?;
+        _tip(edit tree,edit frame,base+4,right,s,text[n+3..n+3+k])?;
+    }
+    // IDs base..base+4 cover the group, two real keyboard targets and at
+    // most two status bubbles. Tick labels use base+5+index.
+    valueSlider(edit tree:[u32],edit frame:[u8],edit text:[u8],base,parent,flags,b:Layout.Box,screen:Layout.Box,s:Widgets.Style,m:[i64],o:Options,ticks:[i64],title:[u8])? noalloc = {
+        !_valid(m,o,b,ticks) or !Layout.valid(screen) or title.size==0 or title.size>4000 or text.size<title.size+84=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,5+ticks.size)?;
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,flags&65,b,14,s.text,title)?;
+        f=Controls.flagsOf(tree,base)?;
+        visible=Controls.visibleBox(tree,base)?;
+        (f&Accessibility.hidden)!=0 or visible.width==0 or visible.height==0=>0;
+        off=(f&Accessibility.disabled)!=0;
+        length=_len(o,b)*1000;
+        a=Motion.positionIn(edit frame,base+1,b,_at(m,lower(m)?,length),off or m[8]!=0)?;
+        z={m[15]==0=>a;Motion.positionIn(edit frame,base+2,b,_at(m,upper(m)?,length),off or m[8]!=0)?;};
+        p=_physical(o,b,a);q=_physical(o,b,z);
+        do Drawing.clip(edit frame,visible.x,visible.y,visible.width,visible.height)?;
+        do _paint(edit frame,base,b,s,m,o,off,p,q)?;
+        do Drawing.restore(edit frame)?;
+        do _semantics(edit tree,edit frame,edit text,base,b,s,m,o,1,p,title)?;
+        when m[15]!=0 {do _semantics(edit tree,edit frame,edit text,base,b,s,m,o,2,q,title)?;}
+        do _ticks(edit tree,edit frame,edit text,base,b,s,m,o,ticks)?;
+        when !off {do _tips(edit tree,edit frame,edit text,base,b,screen,s,m,o,p,q)?;}
+        base;
+    }
+}

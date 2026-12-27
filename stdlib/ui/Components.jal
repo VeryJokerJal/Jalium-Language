@@ -1,0 +1,157 @@
+module UI.Components {
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use UI.Window;
+    use System;
+    use Text;
+
+    // A bounded collection of LF-delimited UTF-8 titles. No string arrays
+    // or allocation, item IDs are based on model index rather than position.
+    count(labels:[u8])? noalloc = {
+        labels.size==0 => 0;
+        !Text.validateUtf8(labels) => fail System.invalid;
+        n:=1;
+        each i,c in labels {
+            c==0 or c==10 and (i==0 or i+1==labels.size or labels[i-1]==10) => fail System.invalid;
+            when c==10 {n -> n+1;}
+        }
+        n;
+    }
+    items(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8],role,selected,first,visible,horizontal:bool)? noalloc = {
+        n=count(labels)?;
+        base==0 or n>65536-base or first>n or visible==0 or visible>512 => fail System.invalid;
+        start:=0; index:=0;
+        each i<labels.size+1 {
+            index>=first+visible or index>=n => index-first;
+            when i==labels.size or labels[i]==10 {
+                when index>=first {
+                    pos=index-first;
+                    c={horizontal=>Layout.row(b,visible,pos,4)?;Layout.column(b,visible,pos,2)?;};
+                    chosen={index==selected=>Accessibility.selected|Accessibility.bold;0;};
+                    flag={role==Accessibility.button=>Accessibility.selectable;0;};
+                    do Widgets.selectionRow(edit tree,edit dst,base+index,parent,role,Accessibility.centered|chosen|flag,c,s,0,labels[start..i])?;
+                }
+                index -> index+1;
+                start -> i+1;
+            }
+        }
+        n-first;
+    }
+    tabs(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8],selected)? noalloc = {
+        n=count(labels)?;
+        selected>=n => fail System.invalid;
+        items(edit tree,edit dst,base,parent,b,s,labels,Accessibility.tab,selected,0,n,true)?;
+    }
+    menu(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8])? noalloc = {
+        n=count(labels)?;
+        items(edit tree,edit dst,base,parent,b,s,labels,Accessibility.menuItem,n,0,n,false)?;
+    }
+    dialog(edit tree:[u32],edit dst:[u8],base,parent,b:Layout.Box,s:Widgets.Style,title:[u8],message:[u8],accept:[u8],cancel:[u8])? noalloc = {
+        b.width<154 or b.height<120 or base==0 or base>65531 => fail System.invalid;
+        do Controls.add(edit tree,base,parent,Accessibility.dialog,0,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0 => 0;
+        do Drawing.rounded(edit dst,b.x,b.y,b.width,b.height,14,s.base)?;
+        do Controls.emit(tree,edit dst,base,16,s.text,title,"")?;
+        do Controls.add(edit tree,base+1,base,Accessibility.heading,Accessibility.centered|Accessibility.bold,Layout.Box(b.x+8,b.y+6,b.width-16,28))?;
+        do Controls.emit(tree,edit dst,base+1,17,s.text,title,"")?;
+        do Controls.add(edit tree,base+2,base,Accessibility.label,Accessibility.centered,Layout.Box(b.x+8,b.y+36,b.width-16,24))?;
+        do Controls.emit(tree,edit dst,base+2,14,s.secondary,message,"")?;
+        bar=Layout.Box(b.x+12,b.y+b.height-50,b.width-24,38);
+        do Widgets.button(edit tree,edit dst,base+3,base,0,Layout.row(bar,2,0,8)?,s,false,cancel,"")?;
+        Widgets.button(edit tree,edit dst,base+4,base,0,Layout.row(bar,2,1,8)?,s,true,accept,"")?;
+    }
+    // Caller owns popup state, including the return focus ID.
+    popup(anchor:Layout.Box,screen:Layout.Box,w,h)? noalloc = {
+        w>screen.width or h>screen.height or w==0 or h==0 => fail System.invalid;
+        x=Layout.constrain(anchor.x,screen.x,screen.x+screen.width-w)?;
+        bottom=anchor.y+anchor.height;
+        bottom>=screen.y and bottom<=screen.y+screen.height-h => Layout.Box(x,bottom,w,h);
+        y=Layout.constrain(anchor.y,screen.y+h,screen.y+screen.height)?-h;
+        Layout.Box(x,y,w,h);
+    }
+    // Emit a rectangle for each visible run of decoded ARGB cells. When
+    // shrinking, sample at destination pixel centers instead of emitting
+    // rectangles with zero width or height. All axes are bounded to u16.
+    bitmap(edit dst:[u8],b:Layout.Box,cols,pixels:[u32])? noalloc = {
+        cols==0 or cols>65535 or pixels.size==0 or pixels.size%cols!=0 or pixels.size/cols>65535
+            or b.width==0 or b.height==0 or b.width>65535 or b.height>65535
+            or b.x>65536-b.width or b.y>65536-b.height=>fail System.invalid;
+        rows=pixels.size/cols;
+        width={cols>b.width=>b.width;cols;};
+        height={rows>b.height=>b.height;rows;};
+        each y<height {
+            row={height==rows=>y;(y*rows+rows/2)/height;};
+            top=y*b.height/height;
+            h=(y+1)*b.height/height-top;
+            begin:=0;
+            ink:=pixels[row*cols+cols/2/width];
+            each j<width {
+                x=j+1;
+                color={
+                    x==width=>0;
+                    width==cols=>pixels[row*cols+x];
+                    pixels[row*cols+(x*cols+cols/2)/width];
+                };
+                when x==width or color!=ink {
+                    when ink>>24!=0 {
+                        left=begin*b.width/width;
+                        do Drawing.rect(edit dst,b.x+left,b.y+top,x*b.width/width-left,h,ink)?;
+                    }
+                    begin -> x;
+                    ink -> color;
+                }
+            }
+        }
+        rows;
+    }
+    // Frame index and progress for externally supplied, fixed-duration frames.
+    frameAt(ms,duration,count,repeat:bool)? noalloc = {
+        duration==0 or count==0 => fail System.invalid;
+        i=ms/duration;
+        repeat => i%count;
+        i>=count => count-1;
+        i;
+    }
+    // Hold/repeat timing in milliseconds. A large delayed tick produces
+    // at most a single activation and cannot flood the event loop.
+    repeatTick(edit state:[u32],e:Window.Event,b:Layout.Box,delay,period)? noalloc = {
+        state.size<2 or period==0 => fail System.invalid;
+        e.kind==Window.pointerDown => {
+            start={Layout.contains(b,e.x,e.y)=>1;0;};
+            state[0] -> start;state[1] -> delay;
+            start;
+        }
+        e.kind==Window.cancelled or e.kind==Window.pointerUp or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.closing => {
+            state[0] -> 0;
+            0;
+        }
+        when e.kind==Window.pointerMove and state[0]!=0 {
+            nextState={Layout.contains(b,e.x,e.y)=>1;2;};
+            state[0] -> nextState;
+        }
+        e.kind!=Window.tick or state[0]!=1 => 0;
+        e.x<state[1] => {state[1] -> state[1]-e.x;0;}
+        state[1] -> period;
+        1;
+    }
+    // The presenter owns no timer. The caller supplies real loading
+    // progress or a reduced-motion final state, and a localized summary.
+    splash(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,title:[u8],message:[u8],value,limit)? noalloc = {
+        !Layout.valid(b) or b.width<144 or b.height<108 or title.size==0 or message.size==0 or limit==0 or limit>65535 or value>limit=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,3)?;
+        size=Layout.constrain(b.height-76,32,72)?;
+        top=b.y+(b.height-size-70)/2;
+        ring=Layout.Box(b.x+(b.width-size)/2,top,size,size);
+        do Widgets.progressRing(edit tree,edit frame,base,parent,0,ring,s,value,limit,title,message)?;
+        when value==limit and (Controls.flagsOf(tree,base)?&Accessibility.hidden)==0 {
+            do Widgets.icon(edit frame,ring,Widgets.check,s.accent)?;
+        }
+        do Widgets.label(edit tree,edit frame,base+1,parent,Accessibility.heading,Accessibility.centered|Accessibility.bold,
+            Layout.Box(b.x,top+size+10,b.width,32),20,s.text,title)?;
+        Widgets.label(edit tree,edit frame,base+2,parent,Accessibility.status,Accessibility.centered,
+            Layout.Box(b.x,top+size+44,b.width,24),14,s.secondary,message)?;
+    }
+}

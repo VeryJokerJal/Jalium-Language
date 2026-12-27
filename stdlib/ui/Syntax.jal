@@ -1,0 +1,149 @@
+module UI.Syntax {
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Accessibility;
+    use Memory;
+    use Text;
+    use System;
+
+    // JAL1 stores 16 RGB colors followed by one style byte per UTF-8
+    // byte. Wrap after lexing to preserve strings, comments and escapes.
+    dark="JAL1E3EBF7C7A4FFFF90B7FFB77CB9E58EFFD095FF93CA62E3CF8FCBFF7CE1F4B5CBF38DA79EE2B9FFADBACEA6DAFFB3E594";
+    light="JAL118293C7732ACB0226098501E37723C944915AF255F006952135CAB0564804F48895973607237A4526376285B91306B31";
+    record Run(end,style,previous,quote);
+    _digit(c) noalloc = c>='0' and c<='9';
+    _alpha(c) noalloc = c=='_' or (c|32)>='a' and (c|32)<='z';
+    _char(src:[u8],p,n) noalloc = {p<n=>src[p];0;};
+    _after(src:[u8],p,n) noalloc [j=p] = {
+        j>=n=>0;
+        c=src[j];
+        c==32 or c==9=>next j+1;
+        following=_char(src,j+1,n);
+        c=='=' and (following=='=' or following=='>')=>0;
+        c==':' and following==':'=>'.';
+        c;
+    }
+    _word(s:[u8],prev,after) noalloc = {
+        s=="true" or s=="false"=>15;
+        s=="u8" or s=="i8" or s=="u16" or s=="i16" or s=="u32" or s=="i32" or
+            s=="u64" or s=="i64" or s=="u128" or s=="i128" or s=="f16" or
+            s=="f32" or s=="f64" or s=="void" or s=="bool" or s=="BigInt" or s=="Decimal"=>7;
+        upper=s[0]>='A' and s[0]<='Z';
+        when prev!='.' {
+            (s=="extern" or s=="export") and (_alpha(after) or after=='"')=>1;
+            (s=="solve" or s=="complex") and (after=='{' or after=='?' or _digit(after) or
+                _alpha(after) or after=='+' or after=='-' or after=='.')=>2;
+            s=="main" or s=="module" or s=="use" or s=="as" or s=="record" or
+                s=="object" or s=="role" or s=="pure" or s=="noalloc" or s=="buffer" or
+                s=="list" or s=="snapshot" or s=="rule" or s=="edit"=>1;
+            s=="when" or s=="else" or s=="each" or s=="in" or s=="next" or s=="stop" or
+                s=="do" or s=="fail" or s=="catch" or s=="defer" or s=="fit" or s=="keep"=>2;
+            s=="and" or s=="or"=>12;
+            s=="read" or s=="write" or s=="print" or s=="copy" or s=="into" or
+                s=="from" or s=="sum" or s=="bits" or s=="before" or s=="self" or
+                s=="le32" or (s=="le" or s=="be") and after=='"'=>3;
+        }
+        prev=='.' and (s=="cast" or s=="fromBits" or after=='(' and (s=="sqrt" or
+            s=="popcount" or s=="clz" or s=="ctz" or s=="abs" or s=="isFinite"))=>3;
+        after=='.' and (upper or s=="tcp" or s=="host")=>9;
+        upper=>7;
+        after=='('=>8;
+        prev=='.'=>10;
+        after=='=' or after==':' or prev=='?'=>14;
+        0;
+    }
+    _number(src:[u8],a,n) noalloc [p=a,dotSeen=0,expSeen=0] = {
+        p>=n=>p;
+        c=src[p];
+        prefix=_char(src,a+1,n)|32;
+        based=src[a]=='0' and (prefix=='x' or prefix=='b');
+        based and p==a+1=>next p+1,dotSeen,expSeen;
+        _digit(c) or c=='_' or based and (c|32)>='a' and (c|32)<='f'=>next p+1,dotSeen,expSeen;
+        based=>p;
+        c=='.' and dotSeen==0 and expSeen==0 and _digit(_char(src,p+1,n))=>next p+1,1,0;
+        (c|32)=='e' and expSeen==0=>{
+            sign=_char(src,p+1,n);
+            k={sign=='+' or sign=='-'=>2;1;};
+            next p+k,dotSeen,1;
+        }
+        p;
+    }
+
+    _hex(c) noalloc = _digit(c) or (c|32)>='a' and (c|32)<='f';
+    _run(src:[u8],p,prev,quote) noalloc = {
+        n=src.size;
+        c=src[p];tail=_char(src,p+1,n);
+        when quote!=0 and c!=10 and c!=13 {
+            c==quote=>Run(p+1,5,c,0);
+            c==92=>{
+                stopAt={p+1==n or tail==10 or tail==13=>p+1;
+                    tail=='x' and p+4<=n and _hex(src[p+2]) and _hex(src[p+3])=>p+4;
+                    tail>=128=>p+1;p+2;};
+                Run(stopAt,6,prev,quote);
+            }
+            z [i=p+1] = {i==n or src[i]==quote or src[i]==10 or src[i]==13 or src[i]==92=>i;next i+1;};
+            true=>Run(z,5,prev,quote);
+        }
+        c=='/' and tail=='/'=>{
+            z [k=p+2] = {k>=n or src[k]==10 or src[k]==13=>k;next k+1;};
+            Run(z,11,0,0);
+        }
+        c==34 or c==39=>Run(p+1,5,c,c);
+        _alpha(c)=>{
+            z [k=p+1] = {k>=n or !_alpha(src[k]) and !_digit(src[k])=>k;next k+1;};
+            Run(z,_word(src[p..z],prev,_after(src,z,n)),c,0);
+        }
+        _digit(c)=>Run(_number(src,p,n),4,c,0);
+        c=='.' and (tail=='.' or tail=='*') or c==':' and (tail=='=' or tail==':')=>Run(p+2,12,tail,0);
+        punct=c=='(' or c==')' or c=='{' or c=='}' or c=='[' or c==']' or c==',' or c==';' or c=='.' or c==':';
+        kind={c<=32 or c>=128=>0;punct=>13;12;};
+        prior={c==32 or c==9=>prev;c;};
+        Run(p+1,kind,prior,0);
+    }
+    highlight(edit styles:[u8],src:[u8])? noalloc = {
+        styles.size<src.size=>fail System.exhausted;
+        !Text.validateUtf8(src)=>fail System.invalid;
+        loop [i=0,prev=0,quote=0] = {
+            i==src.size=>i;
+            token=_run(src,i,prev,quote);
+            each j in i..token.end {styles[j] -> 65+token.style;}
+            next token.end,token.previous,token.quote;
+        };
+        loop;
+    }
+    // A second view of a writable buffer must never escape. Read one run
+    // before writing any bytes in the disjoint style region.
+    inPlace(edit store:[u8],first,n,out)? noalloc = {
+        first>store.size or n>store.size-first or out>store.size or n>store.size-out=>fail System.exhausted;
+        out<first+n and first<out+n or !Text.validateUtf8(store[first..first+n])=>fail System.invalid;
+        loop [i=0,prev=0,quote=0] = {
+            i==n=>i;
+            token=_run(store[first..first+n],i,prev,quote);
+            each j in i..token.end {store[out+j] -> 65+token.style;}
+            next token.end,token.previous,token.quote;
+        };
+        loop;
+    }
+    palette(edit dst:[u8],night:bool)? noalloc = {
+        night=>Memory.copy(edit dst,dark)?;
+        Memory.copy(edit dst,light)?;
+    }
+    label(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,pt,ink,text:[u8],runs:[u8])? noalloc = {
+        text.size==0 or text.size>3996 or runs.size!=100+text.size or runs[0..4]!="JAL1"=>fail System.invalid;
+        each i in 4..100 {c=runs[i];!_digit(c) and (c<65 or c>70)=>fail System.invalid;}
+        each i,c in text {
+            style=runs[100+i];
+            style<65 or style>80 or (c&192)==128 and i!=0 and style!=runs[99+i]=>fail System.invalid;
+        }
+        do Controls.add(edit tree,id,parent,Accessibility.label,Accessibility.monospace,b)?;
+        Controls.emit(tree,edit frame,id,pt,ink,text,runs)?;
+    }
+    line(edit tree:[u32],edit frame:[u8],edit scratch:[u8],id,parent,b:Layout.Box,pt,night:bool,text:[u8])? noalloc = {
+        text.size==0=>0;
+        text.size>3996 or scratch.size<text.size+100=>fail System.exhausted;
+        m=palette(edit scratch,night)?;
+        n=highlight(edit scratch[m..scratch.size],text)?;
+        ink={night=>0xffe3ebf7;0xff18293c;};
+        label(edit tree,edit frame,id,parent,b,pt,ink,text,scratch[0..m+n])?;
+    }
+}

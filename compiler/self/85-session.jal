@@ -584,7 +584,8 @@ saveInstructions(index, dest) = {
 
 resetSession(kindByte, size, edit, at, delta) = {
     oldCount = cacheIndex();
-    originDelta = sourceOrigin(size);
+    base = applicationStart();
+    originDelta = sourceOrigin(inputSize(base, size));
     start = Layout.directoryA + originDelta;
     newBase = { directory() == start => start + Layout.MiB; start; };
     previous = { position() > mem[324:le32] => position(); mem[324:le32]; };
@@ -615,8 +616,8 @@ resetSession(kindByte, size, edit, at, delta) = {
     mem[8228:le32] -> socketEntry;
     mem[196:le32] -> kindByte;
     mem[136:le32] -> 1;
-    mem[128:le32] -> Layout.source;
-    mem[132:le32] -> Layout.source + size;
+    mem[128:le32] -> base;
+    mem[132:le32] -> base + size;
     mem[sourceEnd():le32] -> 0;
     mem[sourceEnd() + 4:le32] -> 0;
     mem[204] -> 1;
@@ -634,16 +635,18 @@ fieldSeparators(start, n) = {
     each i < n { when mem[start + i] == ',' { count -> count + 1; } }
     count;
 }
-sessionEdit() = {
+sessionEdit(same:bool) = {
     mem[204] == 0 => sessionInvalid();
     offset = frameNumber();
     removed = frameNumber();
     n = frameNumber();
-    size = sourceEnd() - Layout.source;
+    base = applicationStart();
+    sourceEnd() < base => failTooLarge();
+    size = sourceEnd() - base;
     offset > size or removed > size - offset => sessionInvalid();
-    n > Layout.sessionMax - sourceEnd() + removed => failTooLarge();
-    at = Layout.source + offset;
-    edit = editedFunction(at, removed);
+    n > applicationLimit(base) - sourceEnd() + removed => failTooLarge();
+    at = base + offset;
+    edit = { same => editedFunction(at, removed); 0xffff_ffff; };
     commas = { edit == 0xffff_fffe => fieldSeparators(at, removed); 0; };
     when n != removed { copy mem[at + removed..sourceEnd()] into mem[at + n]; }
     mem[136:le32] -> 1;
@@ -651,19 +654,20 @@ sessionEdit() = {
     // Changing the field count also changes the element stride and the
     // bases of later owners, even when no instruction operands change.
     selected = {
-        sourceOrigin(size - removed + n) != codeOrigin() => 0xffff_ffff;
+        sourceOrigin(inputSize(base, size - removed + n)) != codeOrigin() => 0xffff_ffff;
         edit == 0xffff_fffe and (!plainFields(at, n) or fieldSeparators(at, n) != commas) => 0xffff_ffff;
         edit;
     };
     do resetSession(target(), size - removed + n, selected, at, n -% removed);
     at + n;
 }
-sessionSource(cmd) = {
-    cmd == '+' => sessionEdit();
+sessionSource(cmd, same:bool) = {
+    cmd == '+' => sessionEdit(same);
     n = frameNumber();
     mem[136:le32] -> 1;
-    n > Layout.sessionMax - Layout.source => failTooLarge();
-    do readSourcePart(Layout.source, n);
+    base = applicationStart();
+    n > applicationLimit(base) - base => failTooLarge();
+    do readSourcePart(base, n);
     resetSession(cmd, n, 0xffff_ffff, 0, 0);
 }
 // A reference consists of the instruction offset and its relocated value.
@@ -1020,6 +1024,16 @@ scalarResources(count,replaced) = {
             at = k*5;
             op = opcode(at);
             op == 110 => 2;
+            // Package lists can be dead even when a caller uses another
+            // member. Decline only when a surviving instruction names
+            // growable storage, including either side of a copy.
+            when mem[1144:le32] != 0 {
+                when op == 67 {
+                    pair = operand(at);
+                    automatic(pair >> 8) or (pair & 255) != 32 and automatic(pair & 31) => 2;
+                }
+                memoryReference(op) and automatic(operand(at) & 191) => 2;
+            }
             when op == 107 or op == 109 or op == 106 and operand(at) != table { kindOfText -> 1; }
         }
     }
@@ -1027,10 +1041,10 @@ scalarResources(count,replaced) = {
 }
 scalarSteps(start,end) = {
     original = here();
-    // Fixed buffers may belong to unused library functions. The
-    // linker computes their live extents before output matching.
+    // Unused library buffers must not disable folding. Check live
+    // resources on the staged graph, before committing a new entry.
     end-start < 640 and !scalarCandidate(start,original)
-        or textCursor() < Layout.image - 32*1024 or mem[1144:le32] != 0 or mem[208:le32] != 0
+        or textCursor() < Layout.image - 32*1024 or mem[208:le32] != 0
         or original+65536 > mem[8408:le32] or Layout.instructions+original+65536 > Preview.backup => false;
     // Do not stage in a previous session's patchable label window.
     mem[204] != 0 and labelBase() >= Layout.instructions
@@ -1133,13 +1147,13 @@ devStandard() = {
 devCompact() = {
     // Leave room above the saved entry for 8 tables (at most 2316
     // bytes each), a 3084-byte cycle table and up to 32 KiB of literals.
-    wide = directory() != 0 and sourceEnd() > Layout.source + Layout.MiB;
+    wide = directory() != 0 and sourceEnd() > applicationStart() + Layout.MiB;
     // A program processing a whole buffer can run a long unary chain
     // once per item even when its source fits the small single-build
     // layout. Use the same bounded proof on the original frames.
     // The directory can compress a function to a delta in a session
     // but not in a small one-shot build. Size the gate by source bytes.
-    !wide and (bufferCount() == 0 or sourceEnd() < Layout.source + 8192 or cAbiMode()) => false;
+    !wide and (bufferCount() == 0 or sourceEnd() < applicationStart() + 8192 or cAbiMode()) => false;
     Layout.instructions + here() > Preview.backup
         or textCursor() < Layout.image - 32*1024 => false;
     start = entry();
@@ -1258,7 +1272,8 @@ sameStandard(count) [at=0] = {
     block = tailBackup();
     n = { count-at > 4096 => 4096; count-at; };
     when read into mem[block..block+n] != n { do stdBad(); }
-    dest = stdBase+at;
+    base = packageBase(count);
+    dest = base+at;
     same = {
         each i < n/4 {
             mem[dest+i*4:le32] != mem[block+i*4:le32] => false;
@@ -1268,11 +1283,27 @@ sameStandard(count) [at=0] = {
     };
     !same => {
         copy mem[block..block+n] into mem[dest];
-        end = stdBase+count;
+        end = base+count;
         when read into mem[dest+n..end] != count-at-n { do stdBad(); }
         false;
     }
     next at+n;
+}
+// A raw session may insert, replace or drop S on an edit. Move the
+// committed application *before* reading the replacement prefix. Reuse is
+// disabled for that packet: all old source positions may have changed.
+// If both inputs cannot coexist, a new full source can still replace it.
+moveSessionInput(prior, bytes) = {
+    mem[204] == 0 => 0;
+    oldBytes = { prior == 0 => 0; prior - 1; };
+    old = applicationBase(oldBytes);
+    base = applicationBase(bytes);
+    old == base => 0;
+    n = sourceEnd() - old;
+    n > applicationLimit(base) - base => { mem[132:le32] -> 0; 0; }
+    copy mem[old..old+n] into mem[base];
+    mem[132:le32] -> base + n;
+    0;
 }
 // A Wasm transport re-enters main for each packet. Preserve the marker
 // just past the 14-byte reply, which survives repeats. The parser's
@@ -1288,13 +1319,15 @@ sessionLoop() [prior = mem[1808:le32]] = {
     packageSize = { cmd == 'S' => standardLength(); 0; };
     // Include the presence of the S frame even for a missing package.
     marker = { cmd == 'S' => packageSize+1; 0; };
+    when prior != marker { do moveSessionInput(prior, packageSize); }
     same = {
         marker == 0 => prior == 0;
         prior != marker => { do standardBody(packageSize); false; }
         sameStandard(packageSize);
     };
     action = { cmd == 'S' => read; cmd; };
-    changedEnd = sessionSource(action);
+    mem[8552:le32] -> packageSize;
+    changedEnd = sessionSource(action, same);
     when !same { do invalidateTail(); }
     when cmd == 'S' {
         mem[8552:le32] -> packageSize;

@@ -65,6 +65,8 @@ fileop:
  je flushfile
  cmp ecx,29
  je entries
+ cmp ecx,31
+ je filecontrol
 #ifdef WIN
  mov r13d,ecx
  mov rcx,rdi
@@ -136,17 +138,103 @@ publish:
 #endif
  jmp posix
 #endif
+// op 31. A checked 16-byte record holds either the command and argument
+// or the current position and length. Keep both values full-width.
+filecontrol:
+ cmp edx,16
+ jne invalid
+ mov rbx,rdi
+ mov r13,rsi
+ mov eax,[rsi]
+ test eax,eax
+ jz fileinfo
+ mov rdx,[rsi+8]
+ test rdx,rdx
+ js invalid
+ cmp eax,2
+ je seekwide
+ cmp eax,1
+ jne invalid
+#ifdef WIN
+ mov [rsp+80],rdx
+ mov rcx,rbx
+ mov edx,6
+ lea r8,[rsp+80]
+ mov r9d,8
+ call [r12+736]
+ test eax,eax
+ jz error
+ jmp success
+#else
+ mov rsi,rdx
+#ifdef MAC
+ mov eax,0x20000c9
+#else
+ mov eax,77
+#endif
+ jmp posix
+#endif
+fileinfo:
+#ifdef WIN
+ mov rcx,rbx
+ mov edx,1
+ lea r8,[rsp+80]
+ mov r9d,24
+ call [r12+720]
+ test eax,eax
+ jz error
+ mov rcx,rbx
+ xor edx,edx
+ lea r8,[rsp+80]
+ mov r9d,1
+ call [r12+712]
+ test eax,eax
+ jz error
+ mov rax,[rsp+80]
+ mov rdx,[rsp+88]
+#else
+ // fstat followed by SEEK_CUR leaves the file cursor untouched.
+ lea rsi,[rsp+80]
+#ifdef MAC
+ mov eax,0x2000153
+ syscall
+ jc error
+ mov eax,0x20000c7
+#else
+ mov eax,5
+ syscall
+ test rax,rax
+ js error
+ mov eax,8
+#endif
+ mov rdi,rbx
+ xor esi,esi
+ mov edx,1
+ syscall
+#ifdef MAC
+ jc error
+ mov rdx,[rsp+176]
+#else
+ test rax,rax
+ js error
+ mov rdx,[rsp+128]
+#endif
+#endif
+ mov [r13],rax
+ mov [r13+8],rdx
+ jmp success
 seekfile:
+ mov edx,edx
+seekwide:
 #ifdef WIN
  mov rcx,rdi
- mov edx,edx
  xor r8d,r8d
  xor r9d,r9d
  call [r12+712]
  test eax,eax
  jz error
 #else
- mov esi,edx
+ mov rsi,rdx
  xor edx,edx
 #ifdef MAC
  mov eax,0x20000c7
@@ -178,14 +266,30 @@ flushfile:
 #endif
 entries:
 #ifdef WIN
+ // Windows requires an aligned FILE_ID_BOTH_DIR_INFO. A caller may
+ // lend an unaligned byte slice. Stay inside it, then slide the page back.
+ mov rbx,rsi
+ lea r8,[rsi+7]
+ and r8,-8
+ mov r9d,r8d
+ sub r9d,esi
  mov r13d,edx
+ sub r13d,r9d
+ jbe invalid
+ mov [rsp+80],r8
+ mov r9d,r13d
  mov rcx,rdi
- mov r9d,edx
- mov r8,rsi
  mov edx,10
  call [r12+720]
  test eax,eax
  jz direrror
+ mov rsi,[rsp+80]
+ cmp rsi,rbx
+ je dirready
+ mov rdi,rbx
+ mov ecx,r13d
+ rep movsb
+dirready:
  mov eax,r13d
  jmp done
 direrror:

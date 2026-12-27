@@ -1,0 +1,28 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridPattern as P;
+buffer work[4416]:u32;
+match(text:[u8],pattern:[u8],flags)? noalloc = P.search(edit work,text,pattern,P.regex|flags,0)?;
+main noalloc = {
+    a=match("B-17 蓝","^(a|b)-\\d{2,4}\\s[红蓝]$",0)?;
+    a.start!=0 or a.end!=8=>1;
+    b=match("03 COD-1377.00 借","[a-z]+-\\d+(?:\\.\\d+)?",0)?;
+    b.start!=3 or b.end!=14=>2;
+    match("Aa000ccc","(ab|aa)0*c+",P.sensitive)?.start!=G.none=>3;
+    match("Aa000ccc","(ab|aa)0*c+",P.exact)?.end!=8=>4;
+    match("abc","^[^z]+$",0)?.end!=3 or match("abc","\\babc\\b",0)?.end!=3=>5;
+    match("abcdef","(ab){0,2}cd(e|f)*",0)?.end!=6=>6;
+    match("bb","a*b?",0)?.end!=1 or match("aX123","[a-z]\\w{2,}",0)?.end!=5=>7;
+    match("a\\b(1)","\\\\b\\(1\\)",0)?.start!=1=>8;
+    match("中文1234","中文\\d{3}",P.exact)?.start!=G.none or match("中文1234","中.\\d{3,}",P.exact)?.end!=10=>9;
+    P.literal("abAB","ab",P.suffix,0).start!=2 or P.literal("A","a",P.sensitive,0).start!=G.none=>10;
+    bad=P.compile(edit work,"[z-a]") catch e=>e;
+    nested=P.compile(edit work,"(a+*") catch err=>err;
+    missing=P.compile(edit work,"(a|)") catch error=>error;
+    bad!=P.syntax or nested!=P.syntax or missing!=P.syntax=>11;
+    match("aaaaaaaaaaaaaaaaaaaaaaaaaaabbc","(a+)+$",0)?.start!=G.none=>12;
+    match("ac","ab{0}c",P.exact)?.end!=2=>13;
+    0;
+}

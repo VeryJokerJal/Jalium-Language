@@ -1,0 +1,258 @@
+layouts(b:L.Box,s:W.Style)? noalloc = {
+    dock=category()==familyDock or isType("DockPanel");
+    when dock {
+        part=max(56,min(b.width-66,b.width*options[2]/100));
+        left=V.dock(b,0,part,10,false)?;
+        right=V.dock(b,0,part,10,true)?;
+        do pill(left,10,s.track)?;
+        do pill(right,10,s.base)?;
+        do pill(L.Box(b.x+part+3,b.y,4,b.height),2,s.border)?;
+        do caption(110,left,14,s.text,"目录")?;
+        do caption(111,right,14,s.text,"内容")?;
+    }
+    dock => 0;
+    isType("Expander") or isType("GroupBox") => {
+        box=center(b,340,132);
+        do pill(box,12,s.base)?;
+        do UI.treeItemIn(120,catalogueParent(),L.Box(box.x+8,box.y+4,box.width-16,40),0,false,
+            options[12]!=0,"显示选项")?;
+        when options[12]!=0 {do UI.checkBoxIn(121,catalogueParent(),0,L.Box(box.x+18,box.y+58,box.width-36,40),
+            options[0]==1,"显示网格")?;}
+        0;
+    }
+    stack=isType("StackPanel");
+    wrap=isType("WrapPanel") or isType("FlexPanel");
+    grid=isType("Grid") or isType("UniformGrid");
+    canvas=isType("Canvas");
+    when isType("Grid") {do rect(b.x+b.width/3-3,b.y,3,b.height,s.border)?;do rect(b.x,b.y+b.height/2-2,b.width,3,s.border)?;}
+    count={stack=>3;grid or wrap=>6;canvas=>3;1;};
+    gap=2+options[2]/5;
+    side=62+options[2]/2;
+    each i<count {
+        cell={stack=>L.column(b,3,i,gap)?;grid=>L.grid(b,3,2,i,gap)?;wrap=>L.wrap(b,(b.width-2*gap-2)/3,42,i,gap)?;canvas=>L.Box(b.x+i*(b.width-side)/2,b.y+i*(b.height-48)/2,side,48);center(b,b.width*options[2]/100+46,114);};
+        do pill(cell,10,pick(i==options[1],s.accent,s.track))?;
+        n=Convert.formatInto(edit digits,i+1)?;
+        do node(120+i,A.button,A.centered,cell,16,pick(i==options[1],s.onAccent,s.text),digits[0..n],"")?;
+    }
+    0;
+}
+shapes(b:L.Box,s:W.Style)? noalloc = {
+    box=center(b,options[2]+72,options[2]+56);
+    x=box.x;y=box.y;w=box.width;h=box.height;
+    isType("FontIcon") or isType("SymbolIcon")=>glyphPanel(b,s)?;
+    ink=s.accent;
+    isType("PathIcon") => {
+        n=pick(isType("PathIcon"),1,3);
+        each i<n {
+            cell=L.row(b,n,i,6)?;
+            size=min(8+options[2]/3+i*5,(cell.width-8)/2);
+            cx=cell.x+cell.width/2;cy=cell.y+cell.height/2;
+            do UI.smoothLine(cx-size,cy,cx-size/3,cy+size/2,3,ink)?;
+            do UI.smoothLine(cx-size/3,cy+size/2,cx+size,cy-size/2,3,ink)?;
+        }
+        0;
+    }
+    isType("Path")=> {
+        each i<60 {
+            a=i;z=i+1;
+            do stroke(x+w*a/60,y+h-4*h*a*(60-a)/3600,x+w*z/60,y+h-4*h*z*(60-z)/3600,3,ink)?;
+        }
+        0;
+    }
+    isType("Ellipse") => UI.ellipse(box,ink)?;
+    isType("Rectangle") => pill(box,6,ink)?;
+    isType("Line") => UI.smoothLine(x,y+h,x+w,y,4,ink)?;
+    isType("Polygon") or isType("Polyline") => {
+        scratch[0] -> 2;scratch[1] -> h-2;scratch[2] -> w/3;scratch[3] -> 8;
+        scratch[4] -> 2*w/3;scratch[5] -> h/2;scratch[6] -> w-2;scratch[7] -> 2;
+        closed=isType("Polygon");
+        when closed {do UI.polygon(edit model[512..576],box,scratch[0..8],
+            s.track)?;}
+        UI.polyline(box,scratch[0..8],closed,3,ink)?;
+    }
+    isType("Image") or isType("BitmapIcon") or isType("ImageIcon") => {
+        each i<64 {
+            color={i==14 or i==13 or i==21 or i==22=>0xffffce6b;i/8>=3+i%4=>ink;s.track;};
+            scratch[i] -> color;
+        }
+        tint=isType("BitmapIcon");
+        when tint {each i<64 {when scratch[i]!=ink {scratch[i] -> 0;}}}
+        area={isType("Image")=>box;center(b,w/2,w/2);};
+        UI.bitmap(area,8,scratch[0..64])?;
+    }
+    caption(110,box,options[2]/2+24,ink,"★")?;
+}
+typography(b:L.Box,s:W.Style)? noalloc = {
+    animate=category()==familyEffects;
+    p=Anim.progress(clock,Anim.smooth)?;
+    h=32+options[2]/5;
+    box=center(b,b.width,h+18);
+    flags=A.centered|pick(isType("Bold"),A.bold,0)|pick(isType("Italic"),A.italic,0);
+    do field(120,L.Box(b.x,b.y,b.width,36),s,"显示文本")?;
+    n=indexState[10];
+    n==0 => 0;
+    when isType("TextBlock") and b.height>42 {
+        area=L.Box(b.x,b.y+42,b.width,b.height-42);
+        size=min(h,max(6,area.height*5/7));
+        true=>UI.fitLabelIn(121,catalogueParent(),A.label,flags,area,size,s.text,value[0..n])?;
+    }
+    animate=>{
+        track=L.Box(b.x,b.y+b.height-5,b.width,4);
+        do pill(track,2,s.track)?;
+        when p>0 {do pill(L.Box(track.x,track.y,max(1,b.width*p/1000),4),2,s.accent)?;}
+        when isType("PulsingBlurTextEffect") {do pill(box,10,s.base)?;}
+        area=L.Box(b.x,b.y+38,b.width,b.height-46);
+        size=min(h,area.height);
+        effectText(center(area,area.width,min(area.height,size+18)),s,p,size,n)?;
+    }
+    isType("Span") or isType("TextRun") or isType("Mnemonic") or isType("Label") or isType("Glyphs") or isType("Paragraph") or isType("Section")=>inlineText(b,s,n,h)?;
+    when isType("Underline") {do rect(box.x+box.width/4,box.y+box.height-6,box.width/2,2,s.text)?;}
+    when isType("LineBreak") {do caption(116,L.Box(box.x,box.y+box.height,box.width,26),14,s.secondary,"下一行")?;}
+    node(121,A.label,flags,box,h,s.text,value[0..n],"")?;
+}
+markdownPage(box:L.Box,s:W.Style,src:[u8])? noalloc = {
+    night=(s.text&255)>(s.base&255);
+    when isType("MarkdownCode") or isType("MarkdownCodeText") {
+        block=isType("MarkdownCode");
+        when block {
+            do pill(box,8,s.base)?;
+            do label(139,L.Box(box.x+12,box.y+2,box.width-24,24),12,s.secondary,"JAL")?;
+            do rect(box.x+10,box.y+26,box.width-20,1,s.border)?;
+        }
+        inner={block=>L.Box(box.x+2,box.y+28,box.width-4,box.height-30);box;};
+        result=UI.codeBlockIn(edit scrollback,140,catalogueParent(),inner,src,0,15,night,true)?;
+        true=>result.used;
+    }
+    count=MD.index(edit scratch,src)?;
+    page=UI.markdownIn(edit scrollback,edit model[512..576],130,catalogueParent(),box,src,
+        scratch[0..count*4],0,0,16,night)?;
+    page.used+1;
+}
+markup(b:L.Box,s:W.Style)? noalloc = {
+    do field(120,L.Box(b.x,b.y,b.width,38),s,"Markdown 文本")?;
+    box=L.Box(b.x,b.y+46,b.width,b.height-46);
+    n=indexState[10];
+    n==0=>0;
+    isType("MarkdownDiagram") or isType("MermaidDiagram")=>diagram(box,s,value[0..n])?;
+    isType("MarkdownImage")=> {
+        boxArt=Z.fit(L.Box(box.x,box.y,box.width,box.height-32),16,9,false)?;
+        do pill(boxArt,5,s.track)?;
+        do dot(boxArt.x+boxArt.width/3,boxArt.y+boxArt.height/3,10,0xffe8ad43)?;
+        do rect(boxArt.x,boxArt.y+boxArt.height*2/3,boxArt.width,boxArt.height/3,s.accent)?;
+        caption(147,L.Box(box.x,box.y+box.height-28,box.width,28),14,s.secondary,value[0..n])?;
+    }
+    isType("MarkdownText")=>caption(140,box,17,s.text,value[0..n])?;
+
+    isType("MarkdownList")=> {
+        do UI.pageIn(130,catalogueParent(),L.Box(box.x,box.y,box.width,30),value[0..n],0,15,
+            true)?;
+        UI.pageIn(141,catalogueParent(),L.Box(box.x,box.y+32,box.width,box.height-32),
+            "- 山海之间\n- 归航",0,15,true)?;
+    }
+    isType("MarkdownTableCell")=> {
+        c=center(box,min(220,box.width),56);
+        do UI.border(c,2,3,s.border,s.track)?;
+        caption(140,c,15,s.text,value[0..n])?;
+    }
+    isType("MarkdownHeading")=>node(140,A.heading,A.bold|A.centered,box,23,s.text,value[0..n],"")?;
+    isType("MarkdownTable") => {
+        cells=MD.columns(value[0..n]);
+        cells>min(8,box.width/48) => caption(125,box,14,s.secondary,"列数超出可用宽度")?;
+        result=UI.tableRowIn(edit scrollback,131,catalogueParent(),box,value[0..n],cells,0,14,
+            true)?;
+        result.used;
+    }
+    isType("MarkdownFootnote") => {
+        do rect(box.x,box.y,box.width/3,1,s.border)?;
+        do num(129,L.Box(box.x,box.y+6,24,22),12,s.accent,options[1]+1)?;
+        UI.pageIn(130,catalogueParent(),L.Box(box.x+26,box.y+6,box.width-26,box.height-6),
+            value[0..n],0,13,false)?;
+    }
+    point=UI.mark()?;
+    drawn=markdownPage(box,s,value[0..n]) catch err=>0;
+    drawn!=0=>drawn;
+    do UI.rewind(point)?;
+    UI.pageIn(130,catalogueParent(),box,value[0..n],0,16,false)?;
+}
+reader(b:L.Box,s:W.Style,src:[u8])? noalloc = {
+    scroll=isType("ScrollDocument");
+    raw=isType("Article");
+    pageOnly=isType("DocumentPage");
+    box=center(b,pick(isType("PagedDocument"),350,510),b.height);
+    when isType("DocumentViewer") {do UI.border(box,2,8,s.border,s.track)?;}
+    when isType("PagedDocument") {do UI.border(box,2,3,s.border,s.base)?;}
+    when !isType("DocumentViewer") and !isType("PagedDocument") and !scroll and !raw {do pill(box,9,s.base)?;}
+    sheet=L.Box(box.x+12,box.y+8,box.width-24,box.height-pick(raw or pageOnly,18,52));
+    pt=options[14];
+    scroll=>{
+        do UI.scrollDocumentIn(edit scratch,edit model[512..531],130,catalogueParent(),0,
+            sheet,src,pt,"阅读位置")?;
+        options[15] -> 1;
+        do rect(box.x,box.y+box.height-42,box.width,2,s.track)?;
+        line=L.Box(box.x+6,box.y+box.height-38,box.width-12,32);
+        do UI.buttonIn(120,catalogueParent(),pick(pt<=12,A.disabled,0),
+            L.Box(line.x,line.y,46,32),false,"A−","缩小字号")?;
+        do UI.buttonIn(121,catalogueParent(),pick(pt>=24,A.disabled,0),
+            L.Box(line.x+line.width-46,line.y,46,32),false,"A+",
+            "放大字号")?;
+        mid=center(line,80,30);
+        do caption(110,L.Box(mid.x,mid.y,44,30),14,s.secondary,"字号")?;
+        num(112,L.Box(mid.x+44,mid.y,36,30),14,s.text,pt)?;
+    }
+    count=E.paginate(edit scratch,sheet,src,pt)?;
+    i=min(options[1],count-1);
+    options[1] -> i;
+    options[15] -> count;
+    do UI.pageIn(130,catalogueParent(),sheet,src,scratch[i],pt,false)?;
+    raw or pageOnly=>0;
+    line=L.Box(box.x+6,box.y+box.height-38,box.width-12,32);
+    do button(120,L.Box(line.x,line.y,46,32),s,false,"A−")?;
+    do button(121,L.Box(line.x+line.width-46,line.y,46,32),s,false,"A+")?;
+    mid=center(line,92,30);
+    do num(110,L.row(mid,3,0,0)?,14,s.text,i+1)?;
+    do caption(111,L.row(mid,3,1,0)?,14,s.secondary,"/")?;
+    num(112,L.row(mid,3,2,0)?,14,s.secondary,count)?;
+}
+documents(b:L.Box,s:W.Style)? noalloc = {
+    category()==familyMarkdown => markup(b,s)?;
+    isType("FloatingFigure") or isType("Figure")=>figure(b,s)?;
+    isType("PageLayout") or isType("PageSequence") or isType("PrintDocument") or isType("PrintPage")=>pageFrame(b,s)?;
+    isType("DocumentLink") and model[0]==0 => button(200,center(b,170,40),s,false,"打开《归航》")?;
+    reader(b,s,"山海之间\n\n天还没有亮，港口的灯一盏一盏熄灭。海雾在堤岸上停了一会儿，沿着湿漉漉的石阶退了下去。\n\n山的另一侧吹来了风。站在码头尽头，可以听见船帆展开时细小的声响。\n\n潮汐\n\n月光落在海面上，像一条通向远方的路。船长把今天的潮位写在航海日志的最后一页。\n\n远处亮起了一盏小灯。一闪，又一闪。甲板上的人都知道，那是灯塔在向归航的船只招手。\n\n归航\n\n清晨，第一班渡轮靠岸。有人在等一封信，有人在等一位久别的朋友。\n\n山海之间的路，又从这里开始。")?;
+}
+editors(b:L.Box,s:W.Style)? noalloc = {
+    do field(120,L.Box(b.x,b.y,b.width,38),s,"编辑内容")?;
+    n=indexState[10];
+    rest=L.Box(b.x,b.y+52,b.width,b.height-52);
+    isType("DiffViewer") or isType("DiffContentView") => {
+        added=pick(s.base<0xff888888,0xff1d3a2e,0xffe1f4e8);
+        removed=pick(s.base<0xff888888,0xff44252e,0xffffe9e7);
+        do V.compare(edit scratch,"Jalium",value[0..n])?;
+        isType("DiffContentView") and n>0=> {
+            do pill(rest,6,pick(scratch[0]==0,s.base,added))?;
+            caption(130,rest,16,s.text,value[0..n])?;
+        }
+        old=L.column(rest,2,0,6)?;fresh=L.column(rest,2,1,6)?;
+        do pill(old,6,pick(scratch[0]==0,s.base,removed))?;
+        do pill(fresh,6,pick(scratch[0]==0,s.base,added))?;
+        do caption(130,old,16,s.text,"−  Jalium")?;
+        when n>0 {do caption(131,fresh,16,s.text,value[0..n])?;}
+        0;
+    }
+    do label(130,L.Box(rest.x,rest.y,rest.width,26),14,s.secondary,"UTF-8 字节数")?;
+    do num(131,L.Box(rest.x+rest.width-66,rest.y,66,26),14,s.text,n)?;
+    UI.toggleSwitchIn(132,catalogueParent(),0,L.Box(rest.x,rest.y+42,rest.width,38),
+        options[0]!=0,"自动换行")?;
+}
+codes(b:L.Box,s:W.Style)? noalloc = {
+    isType("QRCodeView")=> {
+        do QRCode.encode(edit qr,value[0..indexState[10]])?;
+        UI.qrCode(b,qr,0xff101916,0xffffffff)?;
+    }
+    do field(120,L.Box(b.x,b.y,b.width,38),s,"二维码内容")?;
+    n=indexState[10];
+    panel=L.Box(b.x,b.y+40,b.width,b.height-40);
+    result=QRCode.encode(edit qr,value[0..n]) catch err=>err;
+    result!=441 => caption(130,panel,14,s.secondary,"内容过长，请缩短文本")?;
+    UI.qrCode(panel,qr,0xff101916,0xffffffff)?;
+}

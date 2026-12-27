@@ -1,0 +1,119 @@
+module UI.GridNumber {
+    use UI.GridState;
+    use UI.GridRules;
+    use UI.GridValues;
+    use UI.GridPaint;
+    use UI.DecimalText;
+    use UI.DecimalMath;
+    use UI.DecimalModel;
+    use System;
+    // The rule header reserves byte 7 and bytes 12..15 for a decimal
+    // coefficient and scale. Empty headers keep the original integer step.
+    step(edit config:[u8],c,coefficient,scale)? noalloc = {
+        c>=config.size/GridRules.stride or scale>30 or coefficient==0=>fail System.invalid;
+        p=c*GridRules.stride;
+        config[p+7]->scale+1;config[p+12:le32]->coefficient;
+        c;
+    }
+    _bound(config:[u8],c,offset) noalloc = {
+        c>=config.size/GridRules.stride=>GridState.Range(0,0);
+        p=c*GridRules.stride+offset;GridState.Range(p+1,p+1+config[p]);
+    }
+    _compare(value:[u8],v:GridValues.Number,target) noalloc = {
+        v.sign==0=>0;
+        v.sign==1=>{target==0=>1;0;}
+        v.power>1000010=>2;
+        n:=i128(0);pos:=1000000;
+        each i in v.first..v.end {
+            when i!=v.point {
+                when pos<v.power {n->n*10+i128.cast(value[i]-48);}
+                when pos>=v.power and value[i]!=48 {n>=i128.cast(target)=>2;true=>0;}
+                pos->pos+1;
+            }
+        }
+        when pos<v.power {each i<v.power-pos {n->n*10;}}
+        n>i128.cast(target)=>2;
+        n==i128.cast(target)=>1;
+        0;
+    }
+    disabled(s:[u32],config:[u8],c,value:[u8],up:bool) noalloc = {
+        value.size==0=>false;
+        v=GridValues.decimal(value);v.sign==3=>true;
+        limit={up=>GridRules.maximum;GridRules.minimum;};
+        p=_bound(config,c,limit);
+        when p.first!=p.last {
+            cmp=GridValues.compare(value,config[p.first..p.last],GridState.number,0);
+            up and cmp!=0 or !up and cmp!=2=>true;
+        }
+        b=GridState.col(c);lo=s[b+GridState.cLow];hi=s[b+GridState.cHigh];
+        GridState.kindOf(s,c)==GridState.number and hi<=lo=>false;
+        up=>_compare(value,v,GridPaint.maximum(s,c))!=0;
+        _compare(value,v,lo)!=2;
+    }
+    // Count significant fractional positions, including exponent notation.
+    // Never round a loaded value merely because the user pressed an arrow.
+    _places(value:[u8])? noalloc = {
+        value.size==0=>0;
+        d=GridValues.decimal(value);
+        d.sign==3=>fail GridRules.notNumber;
+        d.sign==1=>0;
+        last [i=d.end] = {
+            i==d.first or value[i-1]!=48 and value[i-1]!=46=>i;
+            next i-1;
+        };
+        skip={d.point>=d.first and d.point<last=>1;0;};
+        n=1000000+last-d.first-skip;
+        n<=d.power=>0;
+        n-d.power>30=>fail GridRules.notNumber;
+        n-d.power;
+    }
+    _precision(source:[u8],min:[u8],max:[u8],scale)? noalloc = {
+        v=_places(source)?;a=_places(min)?;b=_places(max)?;
+        GridState._max(GridState._max(a,b),GridState._max(scale,v));
+    }
+    _move(edit stack:[i128],s:[u32],c,value:[u8],min:[u8],max:[u8],d:DecimalText.Spec,change:i128,spin:DecimalModel.Spin)? noalloc = {
+        i=GridState.col(c);lo=s[i+GridState.cLow];hi=s[i+GridState.cHigh];
+        bounded=GridState.kindOf(s,c)!=GridState.number or hi>lo;
+        scale=DecimalMath.unit(d.precision)?;
+        bounded and i128.cast(lo)>DecimalMath.limit()/scale=>fail GridRules.badRange;
+        top=GridPaint.maximum(s,c);
+        low:={bounded=>i128.cast(lo)*scale;i128(0)-DecimalMath.limit();};
+        high:={bounded and i128.cast(top)<=DecimalMath.limit()/scale=>i128.cast(top)*scale;DecimalMath.limit();};
+        when min.size!=0 {
+            a=DecimalText.evaluate(edit stack,min,d)?;
+            when a>low {low->a;}
+        }
+        when max.size!=0 {
+            b=DecimalText.evaluate(edit stack,max,d)?;
+            when b<high {high->b;}
+        }
+        low>high=>fail GridRules.badRange;
+        v={value.size==0=>i128(0);DecimalText.evaluate(edit stack,value,d)?;};
+        spin.kind==DecimalModel.extreme and !bounded and (spin.direction==DecimalModel.increase and max.size==0
+            or spin.direction==DecimalModel.decrease and min.size==0)=>v;
+        result=DecimalModel._advance(v,low,high,change,spin,false);
+        do DecimalMath.check(result)?;
+        result;
+    }
+    spin(edit dst:[u8],edit stack:[i128],s:[u32],config:[u8],c,value:[u8],action:DecimalModel.Spin)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns] or action.kind>3 or action.steps>256 or action.direction==0 or action.direction>2=>fail System.invalid;
+        p=c*GridRules.stride;
+        custom=c<config.size/GridRules.stride and config[p+7]!=0;
+        coefficient={custom=>config[p+12:le32];GridState._max(s[GridState.col(c)+GridState.cStep],1);};
+        places={custom=>config[p+7]-1;0;};
+        fine=action.kind==DecimalModel.fine and GridState.kindOf(s,c)==GridState.number and places<30;
+        scale={fine=>places+1;places;};
+        coefficient==0 or scale>30=>fail System.invalid;
+        a=_bound(config,c,GridRules.minimum);b=_bound(config,c,GridRules.maximum);
+        low=config[a.first..a.last];high=config[b.first..b.last];
+        precision=_precision(value,low,high,scale)?;
+        d=DecimalText.spec(precision,precision,0);
+        unit=DecimalMath.unit(precision-scale)?;
+        mul={action.kind==DecimalModel.large=>10;1;};
+        // A step must be representable before it can be clamped or repeated.
+        i128.cast(coefficient)>DecimalMath.limit()/unit/i128.cast(mul)=>fail GridRules.badRange;
+        delta=i128.cast(coefficient)*unit*i128.cast(mul);
+        result=_move(edit stack,s,c,value,low,high,d,delta,action)?;
+        DecimalText.editable(edit dst,result,d)?;
+    }
+}

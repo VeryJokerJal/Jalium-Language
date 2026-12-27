@@ -1,0 +1,54 @@
+module UI.LocalStreams {
+    use UI.LocalFiles;
+    use IO.Stream;
+    use IO.File;
+    use System;
+
+    // Only a scope/version pair returned by the picker or by a checked
+    // LocalFiles read can create a stream. No host path or OS handle.
+    record Output(slot,generation,key);
+    target(o:Output) noalloc = Stream.Handle(o.slot,o.generation);
+    _request(cmd,scope,version,key,edit scratch:[u8])? noalloc = {
+        scratch.size<16 => fail LocalFiles.invalid;
+        scratch[0:le32] -> cmd;
+        scratch[4:le32] -> scope;
+        scratch[8:le32] -> version;
+        scratch[12:le32] -> key;
+        status=host(36,0,edit scratch[0..16]);
+        status!=0 => fail status;
+        scratch[0:le32];
+    }
+    // Larger opens deliver the file name and version with no inline body.
+    // The threshold changes transport only. Zero restores inline reads.
+    enable(threshold,edit scratch:[u8])? noalloc = {
+        !LocalFiles.supported() => fail System.unsupported;
+        _request(16,0,0,threshold,edit scratch)?;
+    }
+    paged(scope,version,edit scratch:[u8])? noalloc =
+        _request(17,scope,version,0,edit scratch)?!=0;
+    _wrap(key,writing:bool)? noalloc = {
+        f=File.Handle(key);
+        s=Stream.fromFile(f,!writing,writing,false) catch e=>Stream.Handle(0,e);
+        s.slot==0 => {do File.dispose(f);fail s.generation;}
+        s;
+    }
+    open(scope,version,edit scratch:[u8])? noalloc = {
+        key=_request(18,scope,version,0,edit scratch)?;
+        _wrap(key,false)?;
+    }
+    // Pin a private immutable source before the first local mutation.
+    preserve(scope,version,edit scratch:[u8])? noalloc =
+        _request(19,scope,version,0,edit scratch)?;
+    beginWrite(scope,version,edit scratch:[u8])? noalloc = {
+        key=_request(20,scope,version,0,edit scratch)?;
+        s=_wrap(key,true)?;
+        Output(s.slot,s.generation,key);
+    }
+    // An uncommitted output is discarded by Stream.close/dispose.
+    // A successful commit returns the new file version.
+    commit(output:Output,edit scratch:[u8])? noalloc = {
+        !Stream.valid(target(output)) => fail System.closed;
+        do Stream.flush(target(output))?;
+        _request(21,0,0,output.key,edit scratch)?;
+    }
+}

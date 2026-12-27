@@ -1,21 +1,121 @@
 module UI.Theme {
     use UI.Window;
+    use UI.Animation;
+    use Memory;
     system = 0;
     light = 1;
     dark = 2;
     record Palette(text,control,base,secondary,accent,outline,overlay);
+    fieldInset=12;
+    contrastPalette(night:bool) noalloc = {
+        night=>Palette(0xffffffff,0xff000000,0xff000000,0xffffffff,0xff80eaff,0xffffffff,0xff000000);
+        Palette(0xff000000,0xffffffff,0xffffffff,0xff000000,0xff002793,0xff000000,0xffffffff);
+    }
+    // Linear-light sRGB luminance in 0..65535. A small interpolation
+    // table avoids pow() and keeps the UI package freestanding.
+    _linear(n) noalloc = {
+        n<16=>0+340*(n-0)/16;
+        n<32=>340+607*(n-16)/16;
+        n<48=>947+990*(n-32)/16;
+        n<64=>1937+1423*(n-48)/16;
+        n<80=>3360+1897*(n-64)/16;
+        n<96=>5257+2409*(n-80)/16;
+        n<112=>7666+2953*(n-96)/16;
+        n<128=>10619+3527*(n-112)/16;
+        n<144=>14146+4131*(n-128)/16;
+        n<160=>18277+4761*(n-144)/16;
+        n<176=>23038+5414*(n-160)/16;
+        n<192=>28452+6092*(n-176)/16;
+        n<208=>34544+6793*(n-192)/16;
+        n<224=>41337+7513*(n-208)/16;
+        n<240=>48850+8255*(n-224)/16;
+        57105+8430*(n-240)/15;
+    }
+    _luma(color) noalloc = (_linear(color>>16&255)*2126+_linear(color>>8&255)*7152+_linear(color&255)*722)/10000;
+    _contrast(color,ink) noalloc = {
+        a=_luma(color)+3277;b=_luma(ink)+3277;
+        a>=b=>a*10/b;
+        b*10/a;
+    }
+    // BloomTaper's sustained face. Lift the destination RGB towards
+    // white by 23%, preserving the opacity of a translucent button.
+    _highlight(face)? noalloc = Animation.color(face,face|0xffffff,230)?;
+    // Owner-painted labels and glyphs have a fixed ink. Preserve the
+    // highlight hue and limit only its coverage if the brightest crest
+    // or darkest unreached area would make that ink illegible.
+    _fixedInkLight(face,ink,bright)? noalloc = {
+        ink>>24!=255 or face>>24!=255=>bright;
+        lightInk=_luma(ink)>_luma(face);
+        bound={lightInk=>Animation.color(bright|0xff000000,0xffffffff,540)?;
+            Animation.color(face,0xff000000,560)?;};
+        low:=0;high:=(bright>>24)+1;
+        each i<8 {
+            p=(low+high)/2;
+            shade=Animation.color(face,bound,p*1000/255)?;
+            good=_contrast(shade,ink)>=47 and (_luma(ink)>_luma(shade))==lightInk;
+            when good {low->p;}
+            when !good {high->p;}
+        }
+        // A caller may provide an already low-contrast pair. Do not
+        // suppress the entire interaction when no opacity can fix it.
+        low==0=>bright;
+        (bright&0xffffff)|(low<<24);
+    }
+    // A semantic button can sit on a custom face painted by its owner.
+    // Choose a feedback colour that remains readable even at the wave
+    // front. Preserve the hue until it reaches the contrast limit.
+    _feedback(ink,highlight)? noalloc = {
+        _contrast(ink,highlight)>=47=>highlight;
+        endColor={_luma(ink)>11740=>0;0xffffff;};
+        edge=(highlight&0xff000000)|endColor;
+        low:=0;high:=1000;
+        each i<7 {
+            p=(low+high)/2;
+            shade=Animation.color(edge,highlight,p)?;
+            good=_contrast(ink,shade)>=47;
+            when good {low->p;}
+            when !good {high->p;}
+        }
+        Animation.color(edge,highlight,low)?;
+    }
+    // Scene-local defaults. Zero is a valid corner or gap, so retain an
+    // explicit presence bit by storing those dimensions offset by one.
+    record Metrics(buttonRadius,iconRadius,fieldRadius,inlineGap,gap,buttonSize,fieldSize);
+    defaults() noalloc = Metrics(10,8,12,4,6,15,16);
+    _read(index,standard) noalloc = {Memory._motion(index)==0=>standard;Memory._motion(index)-1;}
+    metrics() noalloc = Metrics(_read(47,10),_read(48,8),_read(49,12),_read(50,4),_read(51,6),_read(52,15),_read(53,16));
+    setMetrics(m:Metrics)? noalloc = {
+        m.buttonRadius>12 or m.iconRadius>12 or m.fieldRadius>16 or m.inlineGap>12 or m.gap>48
+            or m.buttonSize<9 or m.buttonSize>22 or m.fieldSize<9 or m.fieldSize>24=>fail 65;
+        do Memory._motionSet(47,m.buttonRadius+1);do Memory._motionSet(48,m.iconRadius+1);
+        do Memory._motionSet(49,m.fieldRadius+1);do Memory._motionSet(50,m.inlineGap+1);
+        do Memory._motionSet(51,m.gap+1);do Memory._motionSet(52,m.buttonSize+1);
+        do Memory._motionSet(53,m.fieldSize+1);
+        0;
+    }
+    // Optional opaque ARGB overrides. Zero restores a palette's built-in
+    // accent. Forced-colour mode always takes precedence.
+    setAccents(day,night)? noalloc = {
+        day!=0 and day>>24!=255 or night!=0 and night>>24!=255=>fail 65;
+        do Memory._motionSet(54,day);do Memory._motionSet(55,night);
+        0;
+    }
     isDark(mode,flags) noalloc = mode==dark or mode==system and (flags&Window.darkMode)!=0;
     opaque(flags) noalloc = (flags&(Window.solid|Window.contrast))!=0;
     reduced(flags) noalloc = (flags&Window.reducedMotion)!=0;
+    accent(mode,flags) noalloc = {
+        (flags&Window.contrast)!=0=>0;
+        isDark(mode,flags)=>Memory._motion(55);
+        Memory._motion(54);
+    }
     // Resolve on each preferences event. No process-global palette.
     resolve(mode,flags)? noalloc = {
         mode>dark => fail 65;
         night=isDark(mode,flags);
-        (flags&Window.contrast)!=0 => {
-            night => Palette(0xffffffff,0xff000000,0xff000000,0xffffffff,0xff80eaff,0xffffffff,0xff000000);
-            Palette(0xff000000,0xffffffff,0xffffffff,0xff000000,0xff002793,0xff000000,0xffffffff);
-        }
-        night => Palette(0xfff5f5f7,0xff2c2c2e,0xff1c1c1e,0xffd3d3d7,0xffa7dfff,0xff95959c,0xe62c2c2e);
-        Palette(0xff1d1d1f,0xffffffff,0xfff2f2f7,0xff424249,0xff004a84,0xff686872,0xe6ffffff);
+        (flags&Window.contrast)!=0=>contrastPalette(night);
+        custom=accent(mode,flags);
+        ink={custom!=0=>custom;night=>0xffa7dfff;0xff004a84;};
+        night => Palette(0xfff5f5f7,0xff2c2c2e,0xff1c1c1e,0xffd3d3d7,ink,0xff95959c,0xe62c2c2e);
+        Palette(0xff1d1d1f,0xffffffff,0xfff2f2f7,0xff424249,ink,0xff686872,0xe6ffffff);
     }
 }

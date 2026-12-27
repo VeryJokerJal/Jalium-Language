@@ -15,7 +15,7 @@ printf '\005+A\003+B\004+A\003-A-A+C\005' | ./jal run examples/orders
 
 POSIX 入口 `jal build` 和 `jal check` 用管道按顺序连接文件。安装带有单个换行字节的 [line-feed](../bootstrap/line-feed) 时，可在一次 `cat` 中插入多个分隔符。参数累计约 32 KiB 时分批，批次之间仍保留一个换行。精简安装缺少该文件时，逐个读取并显式插入换行。批量读取不创建拼接后的源文件，也不改变错误行号。
 
-在正常安装中，原生入口把本地标准库包和源码交给[编译器](../compiler/self/90-driver.jal)。编译器在内存中检查 `Std`、`Big`、`Dec`、后接标识符的 `?` 及连续 32 个可能构成宽整数的字符。预检不影响名字绑定，方程语句自动加载求根所需的内部模块，其他库名仍须用 `use` 显式导入。种子路径或超过 1 MiB 的异常包保留逐文件预检。[离线回归](../tests/stdlib-cli.mjs)覆盖缺失和损坏的包、目录、清单与分隔符回退。
+在正常安装中，原生入口把本地标准库包和源码交给[编译器](../compiler/self/90-driver.jal)。编译器在内存中检查 `Std`、`Big`、`Dec`、后接标识符的 `?` 及连续 32 个可能构成宽整数的字符。预检不影响名字绑定，方程语句自动加载求根所需的内部模块，其他库名仍须用 `use` 显式导入。种子路径和占用较多输入空间的包保留逐文件预检，避免无关文件携带整包。[离线回归](../tests/stdlib-cli.mjs)覆盖缺失和损坏的包、目录、清单与分隔符回退。
 
 [预订工程](../examples/orders/)分为三部分。[Stock](../examples/orders/00-stock.jal) 为两种操作声明一条 `keep free + held` 规则。[Orders](../examples/orders/10-orders.jal) 定义请求记录和幂等逻辑。[入口](../examples/orders/90-main.jal) 用 `use Orders;` 导入库，直接调用 `reserve` 和 `cancel` 处理字节流。把库放在使用它的文件之前。`use` 在编译输入中解析名字，没有隐含的文件搜索或下载。需要显式前缀时，可以像 [TCP 入口](../examples/orders/tcp/90-main.jal)一样用 `use Orders as Ledger;` 并写 `Ledger.reserve`。更多写法见[用 `use` 导入库](language.md#用-use-导入库)。
 
@@ -64,7 +64,11 @@ tcp/00-peers.jal
 tcp/90-main.jal
 ```
 
-清单使用 UTF-8，可带开头的 BOM。换行允许 LF 或 CRLF，空行忽略。路径相对清单所在目录，子目录用 `/` 分隔。每段以 ASCII 字母、数字、`_` 或 `-` 起头，后续还可以用点。文件名以小写 `.jal` 结尾。清单至少包含一个文件，不支持注释、引号、空白、绝对路径或 `..` 目录。命令行打开实际文件，Web 的 `projectPaths(manifest)` 只返回路径列表。调用方按次序读取源码，用 `joinSources(units)` 连接或直接把数组交给会话。传入目录仍然只取顶层的 `.jal` 文件。
+清单使用 UTF-8，可带开头的 BOM。换行允许 LF 或 CRLF，空行忽略。路径相对清单所在目录，子目录用 `/` 分隔。每段以 ASCII 字母、数字、`_` 或 `-` 起头，后续还可以用点。文件名以小写 `.jal` 结尾。清单至少包含一个文件，不支持注释、引号、空白、绝对路径或 `..` 目录。命令行打开实际文件，Web 的 `projectPaths(manifest)` 只返回路径列表。调用方按次序读取源码，用 `joinSources(units)` 连接或直接把数组交给会话。普通目录输入仍然只取顶层的 `.jal` 文件。
+
+[Gallery 工程](../gallery.jalproj)展示如何让两个应用共用控件实现。清单以仓库根目录为基准，从应用状态和共享控件开始，最后引用 [Gallery 入口](../gallery/app/main.jal)。[独立控件目录](../examples/ui/catalogue.jalproj)按同一顺序引用共享文件，使用自己的入口。运行 `./jal ui check gallery.jalproj` 或 `.\jal.ps1 check gallery.jalproj -UI` 检查完整工程。
+
+UI 命令还接受 `gallery` 这样的目录简写。仅当该目录没有顶层可编译的 `.jal` 文件，且目录旁边存在同名 `.jalproj` 时才使用清单。需要明确选择某个入口时，直接指定清单路径。
 
 ## macOS 系统脚本
 

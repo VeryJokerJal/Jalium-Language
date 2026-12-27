@@ -1,0 +1,129 @@
+module UI.Mermaid {
+    use UI.Diagrams;
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use UI.Window;
+    use UI.Input;
+    use Text;
+    use System;
+
+    // Local, inert flowcharts: graph/flowchart LR, TD, TB, named nodes,
+    // bracket or round labels, chains, branches and line comments.
+    // A node stores two UTF-8 spans (key and display label).
+    record Graph(count,links,vertical:bool);
+    _space(c) noalloc = c==32 or c==9 or c==13;
+    _trim(src:[u8],first,end) noalloc = {
+        a [i=first] = {i>=end or !_space(src[i])=>i;next i+1;};
+        z [i=end] = {i<=a or !_space(src[i-1])=>i;next i-1;};
+        Layout.Range(a,z);
+    }
+    _node(edit nodes:[u32],src:[u8],count,first,end)? noalloc = {
+        p [i=first] = {i==end or src[i]==91 or src[i]==40=>i;next i+1;};
+        key=_trim(src,first,p);
+        key.first==key.end=>fail System.invalid;
+        explicit=p!=end;
+        explicit and (end-p<3 or src[p]==91 and src[end-1]!=93 or src[p]==40 and src[end-1]!=41)=>fail System.invalid;
+        span={explicit=>_trim(src,p+1,end-1);key;};
+        span.first>=span.end or span.end-span.first>4096=>fail System.invalid;
+        each i<count {
+            at=4*i;
+            when src[nodes[at]..nodes[at+1]]==src[key.first..key.end] {
+                when explicit {nodes[at+2] -> span.first;nodes[at+3] -> span.end;}
+                true=>i;
+            }
+        }
+        count>=nodes.size/4 or count>=512=>fail System.exhausted;
+        a=4*count;
+        nodes[a] -> key.first;nodes[a+1] -> key.end;nodes[a+2] -> span.first;nodes[a+3] -> span.end;
+        count;
+    }
+    parse(edit nodes:[u32],edit edges:[u32],src:[u8])? noalloc = {
+        !Text.validateUtf8(src)=>fail System.invalid;
+        prior:=Diagrams.none;n:=0;m:=0;first:=0;direction:=0;close:=0;comment:=0;
+        each i<src.size+1 {
+            i<src.size and src[i]==0=>fail System.invalid;
+            when i>=first {
+                end=i==src.size or src[i]==10 or src[i]==59;
+                when comment==1 and end {comment -> 0;first -> i+1;}
+                when comment==0 and i>=first {
+                    when !end and close==0 and src[i]==91 {close -> 93;}
+                    when !end and close==0 and src[i]==40 {close -> 41;}
+                    when !end and src[i]==close {close -> 0;}
+                    when !end and close==0 and i+2<=src.size and src[i..i+2]=="%%" and _trim(src,first,i).first==i {comment -> 1;}
+                    arrow=close==0 and i+3<=src.size and src[i..i+3]=="-->";
+                    end and close!=0=>fail System.invalid;
+                    when (end or arrow) and comment==0 {
+                        v=_trim(src,first,i);
+                        empty=v.first==v.end;
+                        empty and (arrow or prior!=Diagrams.none)=>fail System.invalid;
+                        when !empty {
+                            text=src[v.first..v.end];
+                            horiz=text=="graph LR" or text=="flowchart LR";
+                            vert=text=="graph TD" or text=="flowchart TD" or text=="graph TB" or text=="flowchart TB";
+                            header=horiz or vert;
+                            header and (n!=0 or arrow or direction!=0)=>fail System.invalid;
+                            when horiz {direction -> 1;}
+                            when vert {direction -> 2;}
+                            when !header {
+                                index=_node(edit nodes,src,n,v.first,v.end)?;
+                                when index==n {n -> n+1;}
+                                when prior!=Diagrams.none {
+                                    m>=edges.size/2=>fail System.exhausted;
+                                    edges[2*m] -> prior;edges[2*m+1] -> index;
+                                    m -> m+1;
+                                }
+                                prior -> index;
+                            }
+                        }
+                        when arrow {first -> i+3;}
+                        when !arrow {prior -> Diagrams.none;first -> i+1;}
+                    }
+                }
+            }
+        }
+        n==0 or prior!=Diagrams.none=>fail System.invalid;
+        Graph(n,m,direction==2);
+    }
+    draw(edit tree:[u32],edit frame:[u8],edit temp:[u32],base,parent,b:Layout.Box,s:Widgets.Style,nodes:[u32],edges:[u32],src:[u8],g:Graph,selected)? noalloc = {
+        g.count>nodes.size/4 or g.links>edges.size/2=>fail System.invalid;
+        depth=Diagrams.layers(edit temp,g.count,edges[0..g.links*2])?;
+        ranks=temp[0..g.count];
+        do Controls.reserve(tree,base,parent,g.count)?;
+        each i<g.count {
+            c=Diagrams.node(b,ranks,depth,i,g.vertical)?;
+            c.height<24=>fail System.exhausted;
+            start=nodes[4*i+2];end=nodes[4*i+3];
+            start>=end or end>src.size=>fail System.invalid;
+        }
+        each i<g.links {
+            a=edges[i*2];z=edges[i*2+1];
+            from=Diagrams.node(b,ranks,depth,a,g.vertical)?;
+            to=Diagrams.node(b,ranks,depth,z,g.vertical)?;
+            color={a==selected or z==selected=>s.accent;s.border;};
+            do Diagrams.connector(edit frame,from,to,g.vertical,color)?;
+        }
+        each i<g.count {
+            cell=Diagrams.node(b,ranks,depth,i,g.vertical)?;
+            name=src[nodes[4*i+2]..nodes[4*i+3]];
+            do Widgets.toggleButton(edit tree,edit frame,base+i,parent,0,cell,s,i==selected,name)?;
+        }
+        g.count;
+    }
+    // Arrow keys follow the first incoming/outgoing edge, Tab visits all.
+    follow(edges:[u32],g:Graph,current,key)? noalloc = {
+        current>=g.count or g.links>edges.size/2=>fail System.invalid;
+        !Input.backward(key) and !Input.forward(key)=>current;
+        start={Input.backward(key)=>1;0;};
+        each i<g.links {
+            when edges[2*i+start]==current {
+                dest=edges[2*i+1-start];
+                dest>=g.count=>fail System.invalid;
+                true=>dest;
+            }
+        }
+        current;
+    }
+}

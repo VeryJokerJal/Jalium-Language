@@ -1,0 +1,129 @@
+directoryIcon(e:Window.Event)? noalloc = {
+    UI.find(60004)?==0=>0;
+    left=UI.bounds(60004)?.x;
+    e.x<left or e.x>=left+42=>0;
+    each i<indexState[directorySlots] {
+        UI.find(30+i)?==0=>0;
+        row=UI.bounds(30+i)?;
+        e.x>=row.x and e.x<row.x+42 and e.y>=row.y and e.y<row.y+row.height and (UI.flagsOf(30+i)?&A.leadingIcon)!=0=>30+i;
+    }
+    0;
+}
+directoryInput(e:Window.Event)? noalloc = {
+    indexState[12] -> 0;
+    v=directoryView(indexState[2],indexState[9],indexState[3])?;
+    first=trackPixels(0,directoryTrack,e,v.extent,indexState[9],v.offset,false,indexState[7])?;
+    indexState[3] -> first;
+    e.kind==Window.keyDown and e.x==27 and indexState[7]==5 and indexState[5]!=0 and UI.accepts(6)?=>
+        Window.Event(Window.action,e.width,e.height,6,0,e.scale,e.flags,e.state);
+    when e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended {indexState[13] -> 0;}
+    when e.kind==Window.pointerDown {
+        pressed=directoryIcon(e)?;
+        indexState[13] -> pressed;
+    }
+    e.kind!=Window.pointerUp or indexState[13]==0=>e;
+    target=indexState[13];
+    indexState[13] -> 0;
+    directoryIcon(e)?!=target=>e;
+    Window.Event(Window.action,e.width,e.height,target,0,e.scale,e.flags,e.state);
+}
+directoryFocus() noalloc = indexState[7]==directoryTrack or indexState[7]>=30 and indexState[7]<50;
+directoryKey(key)? noalloc = {
+    focus=indexState[7];
+    focus<30 or focus>=30+indexState[directorySlots]=>0;
+    k=indexState[directoryFirst]+focus-30;
+    count=indexState[2];
+    k>=count=>0;
+    height=indexState[9];
+    v=directoryView(count,height,indexState[3])?;
+    step=max(1,height/v.stride);
+    target={key==36=>0;key==35=>count-1;key==33=>max(step,k)-step;key==34=>min(count-1,k+step);
+        key==38=>max(1,k)-1;key==40=>min(k+1,count-1);k;};
+    offset=SV.reveal(v,target,height,3)?;
+    nextView=directoryView(count,height,offset)?;
+    indexState[3] -> offset;
+    indexState[12] -> 30+target-nextView.first;
+    indexState[7] -> indexState[12];
+    0;
+}
+update(e:Window.Event,body:L.Box,wide:bool,height)? noalloc = {
+    when e.state==0 {
+        do register()?;
+        do filter();
+        do reset(e.flags)?;
+    }
+    v=reflowView(indexState[2],1,directoryStride(height),3,height,indexState[3],
+        1,directoryStride(indexState[9]),indexState[9])?;
+    indexState[3] -> v.offset;
+    indexState[9] -> height;
+    when e.kind==Window.focusIn {indexState[7] -> e.x;options[30] -> 0;}
+    when e.kind==Window.focusOut and indexState[7]==e.x {indexState[7] -> 0;}
+    when e.kind==Window.changed {
+        when e.x==5 {
+            n=Window.readText(e,edit query)?;
+            indexState[5] -> n;
+            do filter();
+        }
+        password=e.x==110 and isType("PasswordBox");
+        when password {
+            n=Window.readText(e,edit value)?;
+            length=Fields.passwordEditAt(edit secret,options[20],value[0..n],Window.editTail(e)) catch err=>options[20];
+            options[20] -> length;
+            do Memory.fill(edit value[0..n],0)?;
+            indexState[10] -> 0;
+        }
+        when e.x!=5 and !password {
+            n=Window.readText(e,edit value)?;
+            indexState[10] -> n;
+        }
+    }
+    when e.kind==Window.keyDown and e.x==83 and indexState[7]!=5 and indexState[7]!=120 and isType("Mnemonic") {model[0] -> model[0]^1;}
+    when e.kind==Window.keyDown and (e.x==38 or e.x==40 or e.x>=33 and e.x<=36) {do directoryKey(e.x)?;}
+    when e.kind==Window.keyDown and e.x==13 and indexState[7]==5 and indexState[2]>0 {
+        do selectRow(v.first,e.flags)?;
+        indexState[12] -> pick(wide,30,3);
+    }
+    when e.kind==Window.keyDown and e.x==27 {
+        options[12] -> 0;
+        when isType("CommandBarFlyout") {model[0] -> 1;}
+        options[30] -> 1;
+        when !wide {indexState[8] -> 0;}
+    }
+    when e.kind==Window.scroll and e.y!=0 {
+        col=Window.scrollColumn(e);
+        overList={col==0=>false;!wide=>indexState[8]!=0;col<=body.x;};
+        local=!overList and indexState[8]==0 and (category()==familyList or isType("ScrollDocument") or isType("ScrollBar"));
+        when !local and (overList or col==0 and (wide or indexState[8]!=0)) {
+            indexState[3] -> contentOffset(0,e,v.offset,lastStart(v.extent,height))?;
+        }
+    }
+    when e.kind==Window.action and UI.accepts(e.x)? {
+        do action(e.x,e.flags)?;
+        when e.x==3 and indexState[8]!=0 or e.x==6 or e.x==22 {indexState[12] -> 5;}
+        when !wide and e.x>=30 and e.x<50 {indexState[12] -> 3;}
+    }
+    when isType("Terminal") or isType("TerminalView") {
+        when e.kind==Window.keyDown and e.x==13 and indexState[7]==120 {do toolEvent(121)?;}
+        col=Window.scrollColumn(e);
+        wheel=e.kind==Window.scroll and (col==0 or !wide or col>body.x);
+        keyboard=e.kind==Window.keyDown and indexState[7]>=120 and indexState[7]<=122;
+        when (wheel or keyboard) and options[23]!=0 and indexState[8]==0 {
+            offset=Term.scroll(model[256..288],scrollback,options[23],options[21],e)?;
+            options[21] -> offset;
+        }
+    }
+    when isType("FontDialogWindow") and model[518]==0 {
+        choice=UI.fontDialogInput(edit model[512..516],230,indexState[7],e)?;
+        when choice.result==FD.accepted or choice.result==FD.dismissed {model[518] -> choice.result;}
+    }
+    when isType("Calendar") and model[510]!=0 {do periodUpdate(e)?;}
+    when isType("ListBox") and (wide or indexState[8]==0) {do listUpdate(e,body)?;}
+    do serviceUpdate(e)?;
+    // Native hosts can suppress focus notifications during tree updates.
+    when indexState[12]!=0 {indexState[7] -> indexState[12];}
+    when Theme.reduced(e.flags) {do Anim.advance(edit clock,0,true)?;}
+    when e.kind==Window.tick {do Anim.advance(edit clock,e.x,Theme.reduced(e.flags))?;}
+    wheelOverDirectory=e.kind==Window.scroll and wide and Window.scrollColumn(e)!=0 and Window.scrollColumn(e)<=body.x;
+    when !wheelOverDirectory and (wide or indexState[8]==0) {do pointer(e,body)?;}
+    0;
+}

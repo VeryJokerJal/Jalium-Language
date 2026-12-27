@@ -1,0 +1,282 @@
+module UI.Diagrams {
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Window;
+    use UI.Widgets;
+    use UI.Surfaces;
+    use UI.Plots;
+    use System;
+
+    none = 0xffffffff;
+    record Point(x,y);
+    _valid(b:Layout.Box) noalloc = b.width>=32 and b.width<=4096 and b.height>=32 and b.height<=4096 and b.x<=65535-b.width and b.y<=65535-b.height;
+    // Compute longest-path ranks in topological order. The second half
+    // stores unresolved incoming degrees. Detect cycles before painting.
+    layers(edit temp:[u32],count,edges:[u32])? noalloc = {
+        count==0 or count>512 or edges.size%2!=0=>fail System.invalid;
+        temp.size<2*count=>fail System.exhausted;
+        each i<count*2 {temp[i] -> 0;}
+        each i<edges.size/2 {
+            a=edges[i*2];z=edges[i*2+1];
+            a>=count or z>=count or a==z=>fail System.invalid;
+            temp[count+z] -> temp[count+z]+1;
+        }
+        highest:=0;
+        each pass<count {
+            src [i=0] = {
+                i==count=>none;
+                temp[i+count]==0=>i;
+                next i+1;
+            };
+            src==none=>fail System.invalid;
+            temp[src+count] -> none;
+            each i<edges.size/2 {
+                when edges[i*2]==src {
+                    dest=edges[i*2+1];
+                    when temp[dest]<=temp[src] {temp[dest] -> temp[src]+1;}
+                    when highest<temp[dest] {highest -> temp[dest];}
+                    temp[count+dest] -> temp[count+dest]-1;
+                }
+            }
+        }
+        highest+1;
+    }
+    // Assign each rank its own lane, preserving model order within it.
+    node(b:Layout.Box,ranks:[u32],depth,index,vertical:bool)? noalloc = {
+        !_valid(b) or index>=ranks.size or depth==0 or depth>512 or ranks[index]>=depth=>fail System.invalid;
+        rank=ranks[index];before:=0;n:=0;
+        each i,v in ranks {
+            when v==rank {
+                when i<index {before -> before+1;}
+                n -> n+1;
+            }
+        }
+        lane={vertical=>Layout.column(b,depth,rank,12)?;Layout.row(b,depth,rank,16)?;};
+        c={vertical=>Layout.row(lane,n,before,6)?;Layout.column(lane,n,before,6)?;};
+        w={c.width>132=>132;c.width;};
+        h={c.height>38=>38;c.height;};
+        w<24 or h<22=>fail System.exhausted;
+        Layout.Box(c.x+(c.width-w)/2,c.y+(c.height-h)/2,w,h);
+    }
+    connector(edit frame:[u8],a:Layout.Box,z:Layout.Box,vertical:bool,color)? noalloc = {
+        !Layout.valid(a) or !Layout.valid(z) or z.width<16 or z.height<16=>fail System.invalid;
+        when vertical {
+            x=a.x+a.width/2;u=z.x+z.width/2;
+            y=a.y+a.height;v=z.y;
+            y>=v or v-y<8=>fail System.invalid;
+            mid=y+(v-y)/2;
+            do Drawing.line(edit frame,x,y,x,mid,2,color)?;
+            do Drawing.line(edit frame,x,mid,u,mid,2,color)?;
+            do Drawing.line(edit frame,u,mid,u,v-3,2,color)?;
+            do Drawing.smoothLine(edit frame,u-4,v-7,u,v-3,2,color)?;
+            true=>Drawing.smoothLine(edit frame,u,v-3,u+4,v-7,2,color)?;
+        }
+        x=a.x+a.width;u=z.x;
+        y=a.y+a.height/2;v=z.y+z.height/2;
+        x>=u or u-x<8=>fail System.invalid;
+        mid=x+(u-x)/2;
+        do Drawing.line(edit frame,x,y,mid,y,2,color)?;
+        do Drawing.line(edit frame,mid,y,mid,v,2,color)?;
+        do Drawing.line(edit frame,mid,v,u-3,v,2,color)?;
+        do Drawing.smoothLine(edit frame,u-7,v-4,u-3,v,2,color)?;
+        Drawing.smoothLine(edit frame,u-3,v,u-7,v+4,2,color)?;
+    }
+    // Reorder or drag a free graph independently of the layout viewport.
+    // Positions are normalized to [0,1000]. Grab deltas prevent jumps.
+    drag(edit xy:[u32],edit grab:[u32],b:Layout.Box,e:Window.Event,radius)? noalloc = {
+        !_valid(b) or xy.size%2!=0 or grab.size<5 or radius==0 or radius>=b.width/2 or radius>=b.height/2=>fail System.invalid;
+        when e.kind==Window.pointerDown or e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or e.kind==Window.closing {grab[0] -> 0;}
+        w=b.width-radius*2;h=b.height-radius*2;
+        when e.kind==Window.pointerDown and Layout.contains(b,e.x,e.y) {
+            each i<xy.size/2 {
+                a=2*i;
+                xy[a]>1000 or xy[a+1]>1000=>fail System.invalid;
+                x=b.x+radius+w*xy[a]/1000;y=b.y+radius+h*xy[a+1]/1000;
+                dx={x>e.x=>x-e.x;e.x-x;};dy={y>e.y=>y-e.y;e.y-y;};
+                when dx*dx+dy*dy<=radius*radius {
+                    grab[0] -> i+1;grab[1] -> e.x;grab[2] -> e.y;grab[3] -> xy[a];grab[4] -> xy[a+1];
+                }
+            }
+        }
+        grab[0]==0=>none;
+        grab[0]>xy.size/2 or grab[3]>1000 or grab[4]>1000=>fail System.invalid;
+        index=grab[0]-1;
+        when e.kind==Window.pointerMove or e.kind==Window.pointerUp {
+            each i<2 {
+                len={i==0=>w;h;};p={i==0=>e.x;e.y;};q=grab[i+1];
+                dx={p>q=>p-q;q-p;};
+                delta={dx>=len=>1000;dx*1000/len;};
+                origin=grab[i+3];
+                value={p<q and delta>origin=>0;p<q=>origin-delta;delta>1000-origin=>1000;origin+delta;};
+                xy[index*2+i] -> value;
+            }
+        }
+        when e.kind==Window.pointerUp {grab[0] -> 0;}
+        index;
+    }
+    // A two-column Sankey view. Each edge is a (source, destination, weight)
+    // tuple. Allocate a common vertical scale so ribbons conserve flow.
+    sankey(edit frame:[u8],edit sizes:[u32],b:Layout.Box,left,right,links:[u32],colors:[u32],barColor)? noalloc = {
+        !_valid(b) or left==0 or right==0 or left>64 or right>64 or colors.size<left or links.size==0 or links.size%3!=0 or links.size>768=>fail System.invalid;
+        n=left+right;
+        sizes.size<3*n=>fail System.exhausted;
+        each i<n*3 {sizes[i] -> 0;}
+        total:=0;
+        each i<links.size/3 {
+            a=links[3*i];z=links[3*i+1];v=links[3*i+2];
+            a>=left or z>=right or v==0 or v>65535-total=>fail System.invalid;
+            total -> total+v;
+            sizes[a] -> sizes[a]+v;sizes[z+left] -> sizes[z+left]+v;
+        }
+        maxCount={left>right=>left;right;};
+        b.height<=8*(maxCount-1)=>fail System.exhausted;
+        totalRoom=b.height-8*(maxCount-1);
+        free={totalRoom>b.height*3/5=>b.height*3/5;totalRoom;};
+        each col<2 {
+            count={col==0=>left;right;};start={col==0=>0;left;};
+            padding={count==1=>(b.height-free)/2;0;};
+            y:=b.y+padding;
+            cumulative:=0;
+            each i<count {
+                at=start+i;v=sizes[at];
+                sizes[at+n] -> y;
+                sizes[at+n*2] -> cumulative;
+                gap={count==1 or i+1==count=>0;(b.height-free)*(i+1)/(count-1)-(b.height-free)*i/(count-1);};
+                y -> y+gap+free*(cumulative+v)/total-free*cumulative/total;
+                cumulative -> cumulative+v;
+            }
+        }
+        span=b.width-16;
+        // One eased band per link, independent of the logical width or DPI.
+        // The high half is a snapshot-backend hint (number of links minus 1).
+        groupSize=(links.size/3-1)<<16;
+        each i<links.size/3 {
+            a=links[3*i];z=left+links[3*i+1];v=links[3*i+2];
+            from=sizes[n+a];to=sizes[n+z];
+            h1=free*(sizes[2*n+a]+v)/total-free*sizes[2*n+a]/total;
+            h2=free*(sizes[2*n+z]+v)/total-free*sizes[2*n+z]/total;
+            sizes[2*n+a] -> sizes[2*n+a]+v;sizes[2*n+z] -> sizes[2*n+z]+v;
+            sizes[n+a] -> from+h1;sizes[n+z] -> to+h2;
+            accent={colors.size>=n=>colors[z];colors[a];};
+            color=(accent&0xffffff)|0x98000000;
+            when h1!=0 or h2!=0 {
+                do Drawing.command(edit frame,14,b.x+8,from,span,to,color,h1|groupSize,h2)?;
+            }
+        }
+        each i<n {
+            end=sizes[2*n+i];start=end-sizes[i];
+            h=free*end/total-free*start/total;
+            x={i<left=>b.x;b.x+b.width-8;};
+            color={i<left or colors.size>=n=>colors[i];barColor;};
+            when h>0 {do Drawing.rect(edit frame,x,sizes[n+i]-h,8,h,color)?;}
+        }
+        total;
+    }
+
+    network(edit frame:[u8],b:Layout.Box,xy:[u32],edges:[u32],radius,selected,s:Widgets.Style)? noalloc = {
+        !_valid(b) or radius<4 or radius>=b.width/2 or radius>=b.height/2 or xy.size%2!=0 or edges.size%2!=0=>fail System.invalid;
+        each v in xy {v>1000=>fail System.invalid;}
+        each v in edges {v>=xy.size/2=>fail System.invalid;}
+        w=b.width-2*radius;h=b.height-2*radius;
+        x=b.x+radius;y=b.y+radius;
+        each i<edges.size/2 {
+            a=2*edges[i*2];z=2*edges[i*2+1];
+            color={a/2==selected or z/2==selected=>s.accent;s.border;};
+            do Drawing.smoothLine(edit frame,x+w*xy[a]/1000,y+h*xy[a+1]/1000,x+w*xy[z]/1000,y+h*xy[z+1]/1000,2,color)?;
+        }
+        each i<xy.size/2 {
+            color={i==selected=>s.accent;s.secondary;};
+            cx=b.x+w*xy[2*i]/1000;cy=b.y+h*xy[2*i+1]/1000;
+            do Drawing.rounded(edit frame,cx,cy,2*radius,2*radius,radius,color)?;
+            when i!=selected {do Drawing.rounded(edit frame,cx+2,cy+2,2*radius-4,2*radius-4,radius-2,s.control)?;}
+        }
+        xy.size/2;
+    }
+    // The application supplies projected world positions and positive weights.
+    // Accumulate at the current zoom and normalize only after binning.
+    bin(edit cells:[u32],cols,v:Surfaces.View,points:[u32])? noalloc = {
+        v.span==0 or v.span>65535 or v.x>65535-v.span or v.y>65535-v.span or points.size%3!=0=>fail System.invalid;
+        cols==0 or cells.size==0 or cells.size>512 or cells.size%cols!=0=>fail System.invalid;
+        rows=cells.size/cols;peak:=0;
+        each i<cells.size {cells[i] -> 0;}
+        each i<points.size/3 {
+            x=points[i*3];y=points[i*3+1];weight=points[i*3+2];
+            x>65535 or y>65535 or weight>65535=>fail System.invalid;
+            when x>=v.x and y>=v.y and x-v.x<=v.span and y-v.y<=v.span {
+                col=(x-v.x)*cols/(v.span+1);row=(y-v.y)*rows/(v.span+1);
+                k=col+row*cols;
+                weight>65535-cells[k]=>fail System.exhausted;
+                cells[k] -> cells[k]+weight;
+                when peak<cells[k] {peak -> cells[k];}
+            }
+        }
+        peak;
+    }
+    geographicHeatmap(edit frame:[u8],edit cells:[u32],b:Layout.Box,cols,v:Surfaces.View,points:[u32],cold,hot)? noalloc = {
+        peak=bin(edit cells,cols,v,points)?;
+        limit={peak==0=>1;peak;};
+        Plots.heatmap(edit frame,b,cells,cols,limit,cold,hot)?;
+    }
+    miniMap(edit frame:[u8],b:Layout.Box,s:Widgets.Style,v:Surfaces.View,points:[u32])? noalloc = {
+        !_valid(b) or v.span==0 or v.span>65535 or v.x>65535-v.span or v.y>65535-v.span=>fail System.invalid;
+        do Widgets.panel(edit frame,b,9,s.border,s.control)?;
+        inner=Layout.inset(b,6)?;
+        do Surfaces.mapLayer(edit frame,inner,Surfaces.View(0,0,65535),points,2,s.secondary)?;
+        w=Layout.constrain(inner.width*v.span/65535,4,inner.width)?;
+        h=Layout.constrain(inner.height*v.span/65535,4,inner.height)?;
+        x=inner.x+Layout.constrain(inner.width*v.x/65535,0,inner.width-w)?;
+        y=inner.y+Layout.constrain(inner.height*v.y/65535,0,inner.height-h)?;
+        do Drawing.rounded(edit frame,x,y,w,h,2,(s.accent&0xffffff)|0x44000000)?;
+        do Drawing.rect(edit frame,x,y,w,1,s.accent)?;
+        do Drawing.rect(edit frame,x,y+h-1,w,1,s.accent)?;
+        do Drawing.rect(edit frame,x,y,1,h,s.accent)?;
+        do Drawing.rect(edit frame,x+w-1,y,1,h,s.accent)?;
+        Layout.Box(x,y,w,h);
+    }
+    // Prefer round scale marks at 1, 2 or 5 times a power of ten.
+    scaleBar(edit frame:[u8],b:Layout.Box,pixels,distance,ink)? noalloc = {
+        pixels==0 or pixels>65535 or distance==0 or distance>65535 or !Layout.valid(b) or b.height<8 or b.width<2 or b.width>pixels=>fail System.invalid;
+        max=b.width*distance/pixels;
+        max==0=>0;
+        step [n=1] = {n*10>max=>n;next n*10;};
+        value={step*5<=max=>step*5;step*2<=max=>step*2;step;};
+        w=Layout.constrain(pixels*value/distance,2,b.width)?;
+        y=b.y+b.height-8;
+        do Drawing.rect(edit frame,b.x,y+6,w,2,ink)?;
+        do Drawing.rect(edit frame,b.x,y,2,8,ink)?;
+        do Drawing.rect(edit frame,b.x+w-2,y,2,8,ink)?;
+        value;
+    }
+    // Rotate points centered on (1000,1000,1000) about the Y axis.
+    // Signed components are represented by a bias during projection.
+    _sin(degrees) noalloc = {
+        a=degrees%180;
+        product=a*(180-a);
+        m=4*product*1000/(40500-product);
+        degrees%360>=180=>1000-m;
+        1000+m;
+    }
+    project(b:Layout.Box,x,y,z,angle)? noalloc = {
+        !_valid(b) or x>2000 or y>2000 or z>2000=>fail System.invalid;
+        c=_sin(angle%360+90);s=_sin(angle);
+        // Biased fixed point rotation: 2000 is the origin on both axes.
+        rx=2000+(c*x+s*z+2000000)/1000-c-s-x-z;
+        rz=2000+((2000-s)*x+c*z+2000000)/1000-(2000-s)-c-x-z;
+        depth=4500+rz;
+        extent={b.width<b.height=>b.width;b.height;};
+        dx=extent*2*rx/depth;origin=extent*4000/depth;
+        dy=extent*2*y/depth;center=extent*2000/depth;
+        Point(b.x+b.width/2+dx-origin,b.y+b.height/2+dy-center);
+    }
+    viewport3D(edit frame:[u8],b:Layout.Box,xyz:[u32],edges:[u32],angle,ink)? noalloc = {
+        xyz.size%3!=0 or edges.size%2!=0=>fail System.invalid;
+        each j in edges {j>=xyz.size/3=>fail System.invalid;}
+        each i<edges.size/2 {
+            a=3*edges[2*i];z=3*edges[2*i+1];
+            p=project(b,xyz[a],xyz[a+1],xyz[a+2],angle)?;
+            q=project(b,xyz[z],xyz[z+1],xyz[z+2],angle)?;
+            do Drawing.smoothLine(edit frame,p.x,p.y,q.x,q.y,2,ink)?;
+        }
+        edges.size/2;
+    }
+}

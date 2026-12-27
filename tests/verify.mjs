@@ -194,7 +194,7 @@ function format(t, b) {
   assert.equal(b.readUInt16LE(nt + 4), arm ? 0xaa64 : 0x8664)
   assert.equal(b.readUInt16LE(nt + 24), 0x20b)
   const imports = section(b, 452)
-  const system = section(b, 364) === 792
+  const system = section(b, 364) === 800
   const network = section(b, 276) === (system ? 80 : 60)
   const size = system ? 1536 : network ? 1024 : 512
   assert.equal(section(b, 276), 40 + 20 * (Number(network)+Number(system)))
@@ -209,7 +209,7 @@ function format(t, b) {
     return b.subarray(at, b.indexOf(0, at)).toString()
   }
   assert.equal(name(0), "KERNEL32.dll")
-  assert.equal(section(b, 364), system ? 792 : network ? 152 : 48)
+  assert.equal(section(b, 364), system ? 800 : network ? 152 : 48)
   if (network) {
     assert.equal(name(20), "WS2_32.dll")
     assert.equal(section(b, imports + 36), rva + 144)
@@ -222,7 +222,7 @@ function format(t, b) {
   const last = imports + section(b,276) - 20
   assert.deepEqual(b.subarray(last, last + 20), Buffer.alloc(20))
   for (let offset=0; imports+offset<last; offset+=20) {
-    const n = offset === 0 ? 5 : name(offset)==="WS2_32.dll" ? (section(b, imports+20)===rva+896 ? 15 : 12) : 10
+    const n = offset === 0 ? 5 : name(offset)==="WS2_32.dll" ? (section(b, imports+20)===rva+896 ? 15 : 12) : 11
     const ilt = imports + section(b, imports + offset) - rva
     const iat = imports + section(b, imports + offset + 16) - rva
     assert.deepEqual(b.subarray(ilt, ilt + (n + 1) * 8), b.subarray(iat, iat + (n + 1) * 8))

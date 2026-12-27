@@ -1,0 +1,119 @@
+// A frame owns one D3D12 command list. The host supplies COM calls and
+// resource ownership. JAL chooses passes, barriers, batches and presentation.
+extern "C++" dxViewport(ctx:u64,w,h,capacityW,capacityH):void;
+extern "C++" dxBegin(ctx:u64,offscreen:bool):void;
+extern "C++" dxClear(ctx:u64,filtered:bool):void;
+extern "C++" dxCompute(ctx:u64):void;
+extern "C++" dxDispatch(ctx:u64,offset,nx,ny):void;
+extern "C++" dxCopy(ctx:u64,offscreen:bool,written:bool):void;
+extern "C++" dxTarget(ctx:u64):void;
+extern "C++" dxBind(ctx:u64,text:bool):void;
+extern "C++" dxDraw(ctx:u64,first,count):void;
+extern "C++" dxMasks(ctx:u64,index):u32;
+extern "C++" dxVideo(ctx:u64,x,y,w,h):void;
+extern "C++" dxSubmit(ctx:u64,offscreen:bool):void;
+extern "C++" dxPresent(ctx:u64,interval):u32;
+
+// A drag may expose the next few columns before the next layout arrives.
+// Keep up to 8 MiB of extra space across two RGBA swap buffers.
+capacity(w,h,grow:bool)={
+    rw=(w+255)&0xffffff00;rh=(h+127)&0xffffff80;
+    x=(w+min(w/3,512)+255)&0xffffff00;y=(h+min(h/5,256)+127)&0xffffff80;
+    aw={grow=>max(x,state[22]);x;};ah={grow=>max(y,state[23]);y;};
+    aw<=8192 and ah<=8192 and aw*ah<=rw*rh+1048576 and aw*ah<=2*rw*rh=>{
+        state[22]->aw;state[23]->ah;0;
+    }
+    state[22]->rw;state[23]->rh;0;
+}
+export jalUiReserve(w,h)={
+    w>8192 or h>8192=>0;
+    do capacity(w,h,false);
+    state[24]->0;state[25]->0;
+    state[22]|(state[23]<<16);
+}
+viewport(ctx:u64,w,h,sizing:bool)={
+    shrink=!sizing and 2*state[22]*state[23]>5*w*h;
+    w==state[24] and h==state[25] and !shrink=>0;
+    when w>state[22] or h>state[23] or shrink {do capacity(w,h,sizing);}
+    do dxViewport(ctx,w,h,state[22],state[23]);
+    state[24]->w;state[25]->h;
+    0;
+}
+textBatches(ctx:u64,count)={
+    do dxBind(ctx,true);
+    first:=0;
+    each i<count {
+        end=dxMasks(ctx,i);
+        when end>first {do dxDraw(ctx,first,end-first);}
+        first->end;
+    }
+    0;
+}
+// A platform view is placed only inside a live, visible sibling of its action.
+// Resolve against this exact decoded frame, including during a resize.
+providerArea(stream)={
+    id=stream&65535;role=stream>>16;
+    id==0 or id>=65535 or (role!=16 and role!=17 and role!=23)=>emptyBox();
+    action:=0;surface:=0;
+    each i<state[12] {
+        p=nodes[i];style=word(p+24);
+        (style&255)==13 and (style&32768)!=0=>emptyBox();
+        when (style&16640)==0 {
+            when ids[i]==id and (style&255)==role {action->p;}
+            when ids[i]==id+1 and (style&255)==8 {surface->p;}
+        }
+    }
+    action==0 or surface==0 or word(action+20)>>16!=word(surface+20)>>16=>emptyBox();
+    x=word(surface+4);y=word(surface+8);w=word(surface+12);h=word(surface+16);
+    w<12 or h<12=>emptyBox();
+    intersect(screen(),Box(edge(sx(x+3)),edge(sy(y+3)),edge(sx(x+w-3)),edge(sy(y+h-3))));
+}
+export jalUiChild(stream,origin:bool)={
+    b=providerArea(stream);
+    empty(b)=>0;
+    origin=>b.l|(b.t<<16);
+    (b.r-b.l)|((b.b-b.t)<<16);
+}
+export jalUiMediaSize(stream)={
+    b=providerArea(stream);
+    empty(b)=>0;
+    min(3840,b.r-b.l)|(min(2160,b.b-b.t)<<16);
+}
+videoFrame(ctx:u64,stream,size)={
+    b=providerArea(stream);
+    w=size&65535;h=size>>16;
+    empty(b) or w==0 or h==0 or w>b.r-b.l or h>b.b-b.t=>0;
+    do dxVideo(ctx,b.l+(b.r-b.l-w)/2,b.t+(b.b-b.t-h)/2,w,h);
+    0;
+}
+export jalUiPresent(ctx:u64,offscreen:bool,sizing:bool,fixed:bool,filtered:bool,batches,stream,size)={
+    w=state[0];h=state[1];
+    when !offscreen {do viewport(ctx,w,h,sizing);}
+    do dxBegin(ctx,offscreen);
+    when !offscreen and (!filtered or (fixed and (w<state[22] or h<state[23]))) {
+        do dxClear(ctx,filtered);
+    }
+    when filtered {
+        jobs=state[26];
+        when jobs!=0 {
+            do dxCompute(ctx);
+            each i<jobs {
+                do dxDispatch(ctx,dispatches[3*i],dispatches[3*i+1],dispatches[3*i+2]);
+            }
+        }
+        do dxCopy(ctx,offscreen,jobs!=0);
+    }
+    when !offscreen {
+        do dxTarget(ctx);
+        when !filtered and state[4]>0 {
+            do dxBind(ctx,false);
+            do dxDraw(ctx,0,state[4]);
+        }
+        when stream!=0 {do videoFrame(ctx,stream,size);}
+        when batches!=0 {do textBatches(ctx,batches);}
+    }
+    do dxSubmit(ctx,offscreen);
+    offscreen=>0;
+    interval={sizing or state[12]!=0=>0;1;};
+    dxPresent(ctx,interval);
+}

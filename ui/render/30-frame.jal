@@ -1,0 +1,267 @@
+// A visual transform never changes the semantic node or its hit box.
+// Compose in floating point; scale and offset limits are checked on the
+// resulting matrix as well as each input, including untrusted frames.
+pushTransform(x,y,w,h) = {
+    depth=state[10];
+    depth>=16 or w<256 or w>16777216 or h<256 or h>16777216=>false;
+    d=depth*4;
+    left=tx(f32.cast(i32.fromBits(x))/65536.0);top=ty(f32.cast(i32.fromBits(y))/65536.0);
+    a=transforms[d+2]*fl(w)/65536.0;b=transforms[d+3]*fl(h)/65536.0;
+    absf(left)>524288.0 or absf(top)>524288.0 or a<0.00001 or b<0.00001 or a>2048.0 or b>2048.0=>false;
+    each i<4 {clips[d+4+i]->clips[d+i];}
+    transforms[d+4]->left;transforms[d+5]->top;
+    transforms[d+6]->a;transforms[d+7]->b;
+    maskHead[depth+1]->maskHead[depth];maskDirty[depth+1]->maskDirty[depth];
+    inkHead[depth+1]->inkHead[depth];
+    state[10]->depth+1;
+    true;
+}
+// Keep each original contour even if a child scissor cuts through it.
+// Intersecting the bounds first would move the arc centres.
+pushClip(x,y,w,h,a,b,inverse)={
+    depth=state[10];
+    depth>=16 or inverse>1=>false;
+    rounded=(a|b|inverse)!=0;
+    rounded and (w==0 or h==0)=>false;
+    d=depth*4;
+    each i<4 {transforms[d+4+i]->transforms[d+i];}
+    l=sx(x);t=sy(y);r=sx(x+w);bottom=sy(y+h);
+    when inverse==0 {
+        pad={rounded=>f32.cast(1.0);f32.cast(0.0);};
+        clips[d+4]->hi(clips[d],l-pad);clips[d+5]->hi(clips[d+1],t-pad);
+        clips[d+6]->lo(clips[d+2],r+pad);clips[d+7]->lo(clips[d+3],bottom+pad);
+    }
+    when inverse!=0 {each i<4 {clips[d+4+i]->clips[d+i];}}
+    maskHead[depth+1]->maskHead[depth];
+    maskDirty[depth+1]->maskDirty[depth];
+    inkHead[depth+1]->inkHead[depth];
+    when rounded and state[15]==0 {
+        at=state[28];
+        at>clipData.size-10=>false;
+        rx=(r-l)*0.5;ry=(bottom-t)*0.5;limit=lo(rx,ry);u=unit();
+        scratch[0]->maskHead[depth];scratch[1]->inverse;
+        scratch[2]->bits((r+l)*0.5);scratch[3]->bits((bottom+t)*0.5);
+        scratch[4]->bits(rx);scratch[5]->bits(ry);
+        scratch[6]->bits(lo(limit,fl(a&65535)*u));scratch[7]->bits(lo(limit,fl(a>>16)*u));
+        scratch[8]->bits(lo(limit,fl(b&65535)*u));scratch[9]->bits(lo(limit,fl(b>>16)*u));
+        when !sameWords(clipData,at,scratch,0,10) {
+            maskDirty[depth+1]->1;
+            copy scratch[0..10] into clipData[at];
+        }
+        maskHead[depth+1]->at;
+        state[28]->at+10;
+    }
+    state[10]->depth+1;
+    true;
+}
+// Keep the exact transformed vertices. Store the previous mask index,
+// a type, the vertex count, and pairs of device-space float coordinates.
+pushPolygon(tail,x,y,w,h,n,inverse)={
+    depth=state[10];d=4*depth;k=state[28];
+    depth>=16 or inverse>1 or w==0 or h==0 or n<3 or n>128 or n*4>state[16]-tail or k>clipData.size-3-n*2=>false;
+    changed=clipData[k]!=maskHead[depth] or clipData[k+1]!=3+inverse or clipData[k+2]!=n;
+    clipData[k]->maskHead[depth];clipData[k+1]->3+inverse;clipData[k+2]->n;
+    dirty:=(maskDirty[depth]!=0 or changed);
+    each i<n {
+        pair=word(tail+4*i);a=pair&65535;b=pair>>16;
+        a>w or b>h=>false;
+        px=bits(sx(x+a));py=bits(sy(y+b));j=k+3+i*2;
+        when clipData[j]!=px or clipData[j+1]!=py {
+            dirty->true;clipData[j]->px;clipData[j+1]->py;
+        }
+    }
+    each i<4 {transforms[d+4+i]->transforms[d+i];clips[d+4+i]->clips[d+i];}
+    when inverse==0 {
+        clips[d+4]->hi(clips[d],sx(x)-1.0);clips[d+5]->hi(clips[d+1],sy(y)-1.0);
+        clips[d+6]->lo(clips[d+2],sx(x+w)+1.0);clips[d+7]->lo(clips[d+3],sy(y+h)+1.0);
+    }
+    flag={dirty=>1;0;};
+    maskHead[depth+1]->k;maskDirty[depth+1]->flag;
+    inkHead[depth+1]->inkHead[depth];
+    state[28]->k+3+n*2;state[10]->depth+1;
+    true;
+}
+readCommands(p)={
+    end=state[16];
+    p==end=>state[10]==0;
+    p>end or end-p<32=>false;
+    op=word(p);x=word(p+4);y=word(p+8);w=word(p+12);h=word(p+16);
+    a=word(p+20);b=word(p+24);r=word(p+28);
+    op==17=>{
+        !bloom(x,y,w,h,a,b,r)=>false;
+        end-p>=64 and word(p+32)==22=>{
+            a>>24==0 or b==0 or !inkWave(p+32,x,y,w,h)=>false;
+            next p+64;
+        }
+        next p+32;
+    }
+    op==16=>{
+        (a|b|r)!=0 or !pushTransform(x,y,w,h)=>false;
+        next p+32;
+    }
+    (x|y|w|h|r)>65535=>false;
+    tail=p+32;
+    op==20=>{
+        // An opaque surface occludes only earlier semantic ink. Its bounds
+        // share the absolute DIP coordinate space of semantic controls.
+        state[10]!=0 or state[31]>=occluders.size or w==0 or h==0 or a>1 or b!=0 or r!=0=>false;
+        occluders[state[31]]->p;
+        state[31]->state[31]+1;
+        next tail;
+    }
+    op==19=>{
+        b!=0 or !pushPolygon(tail,x,y,w,h,a,r)=>false;
+        next tail+4*a;
+    }
+    op==1=>{
+        !emit(sx(x),sy(y),sx(x+w),sy(y+h),a,b,fl(r)*unit(),0)=>false;
+        next tail;
+    }
+    op==10=>{
+        !segment(x,y,w,h,a,b,r)=>false;
+        next tail;
+    }
+    op==11=>{
+        r==3=>{
+            !fractionStroke(x,y,w,h,a,b)=>false;
+            next tail;
+        }
+        r==2=>{
+            !roundStroke(x,y,w,h,a,b)=>false;
+            next tail;
+        }
+        r!=0 or !strokeCoverage(x,y,w,h,a,b)=>false;
+        next tail;
+    }
+    op==12=>{
+        w==0 or h==0 or r>w/2 or r>h/2 or b==0 or b>w/2 or b>h/2 or b>255=>false;
+        size=u32.cast(lo(65535.0,hi(1.0,fl(b)*unit()*256.0+0.5)));
+        !emit(sx(x),sy(y),sx(x+w),sy(y+h),a,a,fl(r)*unit(),0x40000000|size)=>false;
+        next tail;
+    }
+    op==13=>{
+        !plotTrace(x,y,w,h,a,b,r)=>false;
+        next tail;
+    }
+    op==14=>{
+        !flowBand(x,y,w,h,a,b,r)=>false;
+        next tail;
+    }
+    op==15=>{
+        n=state[4];
+        !sector(x,y,w,h,a,b,r)=>false;
+        when n!=state[4] and state[27]==0 {do stageSector(n,p);}
+        next tail;
+    }
+    op==2=>{
+        !pushClip(x,y,w,h,a,b,r)=>false;
+        next tail;
+    }
+    op==3=>{
+        state[10]==0=>false;
+        state[10]->state[10]-1;
+        next tail;
+    }
+    op==4=>{
+        h==0 or h>512 or w>4096 or end-tail<w or !textRun(tail,tail+w,x,y,h,a)=>false;
+        next tail+w;
+    }
+    op==6 or op==18 or op==21=>{
+        after=control(p,a,b,r);
+        after==0=>false;
+        op==21=>{
+            // A field's editing rectangle, colours and optional placeholder
+            // never change its semantic identity, value, or hit target.
+            (b&255)!=5 or end-after<24=>false;
+            lr=word(after);tb=word(after+4);format=word(after+20);
+            caret=format&255;hint=format>>16;
+            (lr&65535)+(lr>>16)+caret>w or (tb&65535)+(tb>>16)>=h=>false;
+            caret==0 or caret>8 or (format&0xf800)!=0 or hint>4096=>false;
+            cropped=(format&1024)!=0;
+            when cropped {
+                end-after<32=>false;
+                cutX=word(after+24);cutY=word(after+28);
+                (cutX&65535)+(cutX>>16)>=w or (cutY&65535)+(cutY>>16)>=h=>false;
+            }
+            start={cropped=>after+32;after+24;};
+            hint>end-start or !validText(start,start+hint)=>false;
+            next start+hint;
+        }
+        when op==18 {
+            // Op 18 keeps the focus rectangle untouched. The compact suffix
+            // applies only to caption ink, in thousandths of a DIP.
+            role=b&255;
+            end-after<8 or role!=2 and role!=3 and role!=10 and role!=11 and role!=6=>false;
+            shiftBits=word(after);sizeBits=word(after+4);
+            dx=shiftBits&65535;dy=shiftBits>>16;kx=sizeBits&65535;ky=sizeBits>>16;
+            // A clipped caption keeps the full row's baseline. Its node
+            // already describes the visible, interactive fragment.
+            when ky>=32768 {
+                height=ky&32767;
+                kx>16384 or height>16384 or dx+w>kx or dy+h>height or w==0 or h==0=>false;
+            }
+            ky<32768 and (role!=2 and role!=3 or dx>16000 or dy>16000 or kx<800 or kx>1250 or ky<800 or ky>1250)=>false;
+        }
+        suffix={op==18=>8;0;};
+        next after+suffix;
+    }
+    op==7 or op==9=>{
+        w==0 or h==0 or state[17]>=32 or state[28]>clipData.size-10=>false;
+        state[17]->state[17]+1;
+        after={op==9=>mesh(p,x,y,w,h,a,b,r);effect(p,x,y,w,h,a,b,r);};
+        after==0=>false;
+        next after;
+    }
+    op==8 and (x|y|w|h|a|b|r|state[13])==0=>{
+        state[13]->1;
+        next tail;
+    }
+    false;
+}
+// A changed input propagates through each filter in paint order. Walk
+// backwards to include the exact source bands required by those passes.
+finishFrame()={
+    when state[4]<state[7] {each i in state[4]..state[7] {do mark(getBox(boxes,4*i));}}
+    when state[5]<state[8] {each i in state[5]..state[8] {do mark(getBox(layer,24*i));}}
+    dirty:=intersect(getBox(damage,0),screen());
+    each i<state[5] {
+        j=i*24;
+        reach={layer[j+19]==5=>0;layer[j+20]+layer[j+21];};
+        v=unionBox(dirty,intersect(getBox(layer,j),expand(dirty,reach,reach)));
+        dirty->v;
+    }
+    when empty(dirty) {none=emptyBox();dirty->none;}
+    do putBox(edit damage,0,dirty);
+    source:=dirty;
+    each i<state[5] {
+        j=(state[5]-1-i)*24;
+        out=intersect(getBox(layer,j),source);
+        do putBox(edit layer,j+4,out);
+        hor:=emptyBox();vert:=emptyBox();
+        when !empty(out) and layer[j+19]<5 {
+            radius=layer[j+20];bend=layer[j+21];
+            jitter=layer[j+19]==3;
+            v={jitter=>out;expand(out,bend,bend);};
+            h={jitter=>expand(v,bend,radius);expand(v,0,radius);};
+            extent={jitter=>radius+bend;radius;};
+            required=unionBox(source,expand(v,extent,extent));
+            vert->v;hor->h;source->required;
+        }
+        do putBox(edit layer,j+8,hor);do putBox(edit layer,j+12,vert);
+    }
+    do putBox(edit damage,4,source);
+    state[3]->1;
+    0;
+}
+decode(n,w,h,pw,ph,flags)={
+    state[31]->0;
+    !startFrame(n,w,h,pw,ph,(flags&1)!=0,(flags&2)!=0)=>false;
+    state[19]->(flags>>2)&1;
+    state[27]->(flags>>6)&1; // GTK snapshot requires span expansion for diagonal strokes.
+    !readCommands(16)=>false;
+    when state[15]==0 {
+        (flags&32)!=0 and !switches()=>false;
+        do finishFrame();
+    }
+    true;
+}

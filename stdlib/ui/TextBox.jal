@@ -1,0 +1,220 @@
+module UI.TextBox {
+    use System;
+    use Memory;
+    use UI.Accessibility;
+    use UI.Controls;
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Motion;
+    use UI.Theme;
+    use UI.Window;
+
+    // One field, one semantic ID. The frame is interchangeable. The editing
+    // provider, focus, selection, undo and IME stay attached to the ID.
+    outline=0;
+    underline=1;
+    custom=2;
+    // Options are independent of Accessibility flags (numeric, password,
+    // suggestions, ...). The remaining bits are resolved by visualState.
+    readOnly=1;
+    invalid=2;
+    monospace=4;
+    hovered=8;
+    focused=16;
+    disabled=32;
+    record Template(chrome,radius,border,left,top,right,bottom,leading,trailing,size,caretWidth);
+    record Colors(background,foreground,border,hoverBackground,hoverBorder,focusBackground,focusBorder,
+        disabledBackground,disabledForeground,disabledBorder,placeholder,caret,selection,errorBorder,readOnlyBackground);
+    record Brushes(background,foreground,border,placeholder,caret,selection);
+
+    defaults() noalloc = {
+        m=Theme.metrics();
+        pad=Theme.fieldInset-1;
+        Template(outline,m.fieldRadius,1,pad,0,pad,0,0,0,m.fieldSize,1);
+    }
+    // Compose variants without restating unrelated layout or colour tokens.
+    withChrome(t:Template,chrome,radius,border) noalloc =
+        Template(chrome,radius,border,t.left,t.top,t.right,t.bottom,t.leading,t.trailing,t.size,t.caretWidth);
+    withPadding(t:Template,p:Layout.Thickness) noalloc =
+        Template(t.chrome,t.radius,t.border,p.left,p.top,p.right,p.bottom,t.leading,t.trailing,t.size,t.caretWidth);
+    withSlots(t:Template,leading,trailing) noalloc =
+        Template(t.chrome,t.radius,t.border,t.left,t.top,t.right,t.bottom,leading,trailing,t.size,t.caretWidth);
+    withText(t:Template,size,caretWidth) noalloc =
+        Template(t.chrome,t.radius,t.border,t.left,t.top,t.right,t.bottom,t.leading,t.trailing,size,caretWidth);
+    withEditing(c:Colors,placeholder,caret,selection) noalloc =
+        Colors(c.background,c.foreground,c.border,c.hoverBackground,c.hoverBorder,c.focusBackground,c.focusBorder,
+            c.disabledBackground,c.disabledForeground,c.disabledBorder,placeholder,caret,selection,c.errorBorder,c.readOnlyBackground);
+    _check(t:Template)? noalloc = {
+        t.chrome>custom or t.radius>65535 or t.border>255 or t.size==0 or t.size>512
+            or t.caretWidth==0 or t.caretWidth>8 or (t.left|t.top|t.right|t.bottom|t.leading|t.trailing)>65535=>fail System.invalid;
+        0;
+    }
+    _inks(c:Colors)? noalloc = {
+        // Text, hint, caret and selection use explicit solid brushes.
+        (c.foreground&c.disabledForeground&c.placeholder&c.caret&c.selection)>>24!=255=>fail System.invalid;
+        0;
+    }
+    // Defaults are per scene. An override is optional, including on controls
+    // embedded in editors, pickers and grids. Reset restores live theme values.
+    setTemplate(t:Template)? noalloc = {
+        do _check(t)?;
+        do Memory._fieldSet(1,t.chrome);do Memory._fieldSet(2,t.radius);do Memory._fieldSet(3,t.border);
+        do Memory._fieldSet(4,t.left);do Memory._fieldSet(5,t.top);do Memory._fieldSet(6,t.right);do Memory._fieldSet(7,t.bottom);
+        do Memory._fieldSet(8,t.leading);do Memory._fieldSet(9,t.trailing);
+        do Memory._fieldSet(10,t.size);do Memory._fieldSet(11,t.caretWidth);
+        do Memory._fieldSet(0,1);
+        0;
+    }
+    resetTemplate() noalloc = Memory._fieldSet(0,0);
+    current() noalloc = {
+        Memory._fieldWord(0)==0=>defaults();
+        Template(Memory._fieldWord(1),Memory._fieldWord(2),Memory._fieldWord(3),Memory._fieldWord(4),
+            Memory._fieldWord(5),Memory._fieldWord(6),Memory._fieldWord(7),Memory._fieldWord(8),
+            Memory._fieldWord(9),Memory._fieldWord(10),Memory._fieldWord(11));
+    }
+    setColors(c:Colors)? noalloc = {
+        do _inks(c)?;
+        do Memory._fieldSet(13,c.background);do Memory._fieldSet(14,c.foreground);do Memory._fieldSet(15,c.border);
+        do Memory._fieldSet(16,c.hoverBackground);do Memory._fieldSet(17,c.hoverBorder);
+        do Memory._fieldSet(18,c.focusBackground);do Memory._fieldSet(19,c.focusBorder);
+        do Memory._fieldSet(20,c.disabledBackground);do Memory._fieldSet(21,c.disabledForeground);do Memory._fieldSet(22,c.disabledBorder);
+        do Memory._fieldSet(23,c.placeholder);do Memory._fieldSet(24,c.caret);do Memory._fieldSet(25,c.selection);
+        do Memory._fieldSet(26,c.errorBorder);do Memory._fieldSet(27,c.readOnlyBackground);
+        do Memory._fieldSet(12,1);
+        0;
+    }
+    resetColors() noalloc = Memory._fieldSet(12,0);
+    colors(fallback:Colors) noalloc = {
+        Memory._fieldWord(12)==0 or Motion.highContrast()=>fallback;
+        Colors(Memory._fieldWord(13),Memory._fieldWord(14),Memory._fieldWord(15),Memory._fieldWord(16),
+            Memory._fieldWord(17),Memory._fieldWord(18),Memory._fieldWord(19),Memory._fieldWord(20),
+            Memory._fieldWord(21),Memory._fieldWord(22),Memory._fieldWord(23),Memory._fieldWord(24),
+            Memory._fieldWord(25),Memory._fieldWord(26),Memory._fieldWord(27));
+    }
+    // Padding is inside the border. Prefix/suffix slots reserve space inward
+    // from that padding and stay out of the text clip and horizontal scroll.
+    _edge(t:Template) noalloc = {
+        t.chrome==underline=>Layout.Thickness(0,0,0,t.border);
+        Layout.uniform(t.border);
+    }
+    _padding(t:Template) noalloc = Layout.Thickness(t.left+t.leading,t.top,t.right+t.trailing,t.bottom);
+    content(b:Layout.Box,t:Template)? noalloc = {
+        do _check(t)?;
+        (b.x|b.y|b.width|b.height)>65535=>fail System.invalid;
+        inner=Layout.content(b,_edge(t),_padding(t))?;
+        inner.width<t.caretWidth or inner.height==0=>fail System.invalid;
+        inner;
+    }
+    leadingSlot(b:Layout.Box,t:Template)? noalloc = {
+        inner=content(b,t)?;
+        Layout.Box(inner.x-t.leading,inner.y,t.leading,inner.height);
+    }
+    trailingSlot(b:Layout.Box,t:Template)? noalloc = {
+        inner=content(b,t)?;
+        Layout.Box(inner.x+inner.width,inner.y,t.trailing,inner.height);
+    }
+    visualState(id,flags,clip:Layout.Box,options) noalloc = {
+        (flags&(Accessibility.disabled|Accessibility.hidden))!=0=>options|disabled;
+        hot={Motion.pointer(clip)=>hovered;0;};
+        active={Motion.focused()==id or (flags&Accessibility.focus)!=0=>focused;0;};
+        options|hot|active;
+    }
+    resolve(c:Colors,state) noalloc = {
+        // System contrast overrides even a per-instance custom palette.
+        Motion.highContrast()=>{
+            night=Theme.isDark(Theme.system,Motion._get(1));
+            p=Theme.contrastPalette(night);
+            edge={(state&disabled)==0 and (state&(focused|invalid|hovered))!=0=>p.accent;p.outline;};
+            selected={night=>0xff244467;0xffbadbff;};
+            Brushes(p.control,p.text,edge,p.secondary,p.text,selected);
+        }
+        (state&disabled)!=0=>Brushes(c.disabledBackground,c.disabledForeground,c.disabledBorder,c.disabledForeground,c.caret,c.selection);
+        active=(state&focused)!=0;
+        hot=(state&hovered)!=0;
+        bg={(state&readOnly)!=0=>c.readOnlyBackground;active=>c.focusBackground;hot=>c.hoverBackground;c.background;};
+        edge={(state&invalid)!=0=>c.errorBorder;active=>c.focusBorder;hot=>c.hoverBorder;c.border;};
+        Brushes(bg,c.foreground,edge,c.placeholder,c.caret,c.selection);
+    }
+    _paint(edit frame:[u8],b:Layout.Box,t:Template,c:Brushes)? noalloc = {
+        t.chrome==custom=>0;
+        r=Motion._min(t.radius,Motion._min(b.width,b.height)/2);
+        // Opaque faces keep the standard panel's edge-first paint order.
+        t.chrome==outline and t.border!=0 and c.background>>24==255=>{
+            do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,r,c.border)?;
+            inner=Layout.inset(b,t.border)?;
+            radius={r>t.border=>r-t.border;0;};
+            Drawing.rounded(edit frame,inner.x,inner.y,inner.width,inner.height,radius,c.background)?;
+        }
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,r,c.background)?;
+        t.border==0=>0;
+        t.chrome==underline=>Drawing.rect(edit frame,b.x,b.y+b.height-t.border,b.width,t.border,c.border)?;
+        Drawing.outline(edit frame,b.x,b.y,b.width,b.height,r,t.border,c.border)?;
+    }
+
+    // Extend only a field node, on hosts which advertise the presenter.
+    // This leaves the value, accessible name and password mask untouched.
+    _present(edit frame:[u8],at,b:Layout.Box,inner:Layout.Box,clip:Layout.Box,t:Template,c:Brushes,options,hint:[u8])? noalloc = {
+        end=frame[0:le32];
+        // Keep the editable origin and scroll position fixed while an
+        // ancestor reveals only a slice. The optional clip is independent
+        // of padding and slots and applies to both text and hit testing.
+        cropped=clip.width!=b.width or clip.height!=b.height;
+        extra={cropped=>8;0;};
+        end>frame.size or frame.size-end<24+extra+hint.size=>fail 75;
+        left=inner.x-b.x;top=inner.y-b.y;
+        right=b.width-left-inner.width;bottom=b.height-top-inner.height;
+        frame[at:le32]->21;
+        frame[end:le32]->left|(right<<16);
+        frame[end+4:le32]->top|(bottom<<16);
+        frame[end+8:le32]->c.caret;
+        frame[end+12:le32]->c.selection;
+        frame[end+16:le32]->c.placeholder;
+        cropFlag={cropped=>1024;0;};
+        frame[end+20:le32]->t.caretWidth|((options&readOnly)<<8)|((options&monospace)<<7)|cropFlag|(hint.size<<16);
+        when cropped {
+            x=clip.x-b.x;y=clip.y-b.y;
+            frame[end+24:le32]->x|((b.width-x-clip.width)<<16);
+            frame[end+28:le32]->y|((b.height-y-clip.height)<<16);
+        }
+        start=end+24+extra;
+        each i,ch in hint {frame[start+i]->ch;}
+        frame[0:le32]->start+hint.size;
+        0;
+    }
+    _render(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,t:Template,c:Colors,options,title:[u8],value:[u8],hint:[u8],presenter:bool)? noalloc = {
+        inner=content(b,t)?;
+        do _inks(c)?;
+        options>7 or hint.size>4096 or !Accessibility._valid(hint)=>fail System.invalid;
+        // If an old host cannot make its native editor read-only, never
+        // silently turn a protected value into an editable one.
+        lock={!presenter and (options&readOnly)!=0=>Accessibility.disabled;0;};
+        do Controls.arrangeBox(edit tree,id,parent,Accessibility.field,flags|lock,b,Layout.uniform(0),_edge(t),_padding(t))?;
+        f=Controls.flagsOf(tree,id)?;
+        clip=Controls.visibleBox(tree,id)?;
+        (f&Accessibility.hidden)!=0 or clip.width==0 or clip.height==0=>0;
+        v=visualState(id,f,clip,options);
+        brushes=resolve(c,v);
+        when t.chrome!=custom {
+            do Drawing.clip(edit frame,clip.x,clip.y,clip.width,clip.height)?;
+            do _paint(edit frame,b,t,brushes)?;
+            do Drawing.restore(edit frame)?;
+        }
+        at=frame[0:le32];
+        do Controls.emit(tree,edit frame,id,t.size,brushes.foreground,title,value)?;
+        when presenter {do _present(edit frame,at,b,inner,clip,t,brushes,options,hint)?;}
+        0;
+    }
+    // The caller can paint any frame with chrome=custom, before this call,
+    // then place icons or labels in leadingSlot and trailingSlot. No second
+    // editable child or placeholder node is needed.
+    templatedTextBox(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,t:Template,c:Colors,options,title:[u8],value:[u8],hint:[u8])? noalloc = {
+        mark=Controls.mark(tree,frame)?;
+        result=_render(edit tree,edit frame,id,parent,flags,b,t,c,options,title,value,hint,Window.fieldPresenter()) catch error=>error;
+        result!=0=>{
+            do Controls.rewind(edit tree,edit frame,mark)?;
+            fail result;
+        }
+        frame[0:le32]==mark.bytes=>0;
+        frame[0:le32];
+    }
+}

@@ -13,6 +13,7 @@ int replayFile(Scene& scene,FILE* input,FILE* output,Render render){
     // The headless Wasm reference has no OS font service. Exercise atlas
     // sampling and advances with identical synthetic coverage on every GPU.
     // Real system text is tested in the window and browser suites.
+    scene.forceCompute=true;scene.bgra=false;
     scene.atlas.assign(atlasBytes,0);
     for(U y=0;y<4;++y)memset(scene.atlas.data()+2048+y*512,255,4);
     for(U i=1;i<=95;i++){
@@ -40,10 +41,9 @@ int replayFile(Scene& scene,FILE* input,FILE* output,Render render){
             info[0]>16384||info[1]>16384||info[2]>8192||info[3]>8192||info[2]*info[3]>16777216)return 65;
         scene.frame.resize(info[4]);
         memcpy(scene.frame.data(),info+4,4);
-        if(full)scene.recording->valid=false;
+        if(full)scene.invalidate();
         if(fread(scene.frame.data()+4,1,info[4]-4,input)!=info[4]-4||
            !scene.decode(info[0],info[1],info[2],info[3]))return 65;
-        if(!scene.plan.build(*scene.recording,scene.atlas.data(),false))return 75;
         const Byte* p=render(scene.plan);
         if(!p)return 69;
         // Export straight, tightly packed RGBA8 for the browser comparison.

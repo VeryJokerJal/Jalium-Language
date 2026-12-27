@@ -29,20 +29,33 @@ def encode(name, data):
     jas.append("')")
 
 
+def executable(obj):
+    # Take only self-contained, relocation-free executable ELF sections.
+    offset, = struct.unpack_from('<Q', obj, 40)
+    size, count = struct.unpack_from('<HH', obj, 58)
+    sections = [struct.unpack_from('<IIQQQQ', obj, offset + i*size) for i in range(count)]
+    assert not any(s[1] in (4, 9) for s in sections)
+    [(at, length)] = [(s[4], s[5]) for s in sections if s[2] & 4]
+    return obj[at:at+length]
+
 for cpu, target in [('arm64', 'aarch64'), ('x64', 'x86_64')]:
     for os, number in [('MAC', 1), ('LINUX', 2), ('WIN', 3)]:
+        # No references to a C runtime, literal pool or relocatable data.
+        # Only memory-using programs link this additional service.
+        cc=['clang','-target',target+'-linux-gnu','-D'+os,'-c']
+        flags=['-Oz','-ffreestanding','-fno-stack-protector','-fno-jump-tables',
+               '-fno-vectorize','-fno-slp-vectorize','-fno-asynchronous-unwind-tables',
+               '-fno-unwind-tables','-fno-strict-aliasing','-mgeneral-regs-only']
+        if cpu=='arm64': flags+=['-ffixed-x18']
+        body=executable(subprocess.check_output(cc+flags+[str(root/'tools/host/heap.c'),'-o','-']))
+        gate=executable(subprocess.check_output(cc+['-DBODY='+str(len(body)),str(root/'tools/host/heap-gate.S'),'-o','-']))
+        encode(cpu+os.title()+'Heap',gate[:-len(body)]+body)
         for init in ([False] if number == 3 else [True, False]) + [None]:
             options = ['-DINIT'] if init else []
             obj = subprocess.check_output(['clang', '-target', target + '-linux-gnu',
-                '-D' + os, '-DOS=' + str(number), '-DCAPS=' + ('4047' if number == 3 else '4095'),
+                '-D' + os, '-DOS=' + str(number), '-DCAPS=' + ('16335' if number == 3 else '16383'),
                 *options, '-c', str(root / 'tools/host' / (cpu + ('-connect.S' if init is None else '.S'))), '-o', '-'])
-            # Take only self-contained, relocation-free executable ELF sections.
-            offset, = struct.unpack_from('<Q', obj, 40)
-            size, count = struct.unpack_from('<HH', obj, 58)
-            sections = [struct.unpack_from('<IIQQQQ', obj, offset + i*size) for i in range(count)]
-            assert not any(s[1] in (4, 9) for s in sections)
-            [(at, length)] = [(s[4], s[5]) for s in sections if s[2] & 4]
-            encode(cpu + os.title() + ('Connect' if init is None else 'Start' if init else 'Host'), obj[at:at+length])
+            encode(cpu + os.title() + ('Connect' if init is None else 'Start' if init else 'Host'), executable(obj))
 
 native = root / 'compiler/native.jas'
 for file, content in [(root / 'compiler/self/75-system.jal', '\n'.join(jal) + '\n'),

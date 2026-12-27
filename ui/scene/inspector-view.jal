@@ -1,0 +1,349 @@
+    _inspectorTitle(id,x,y,w,title:[u8])? noalloc = {
+        s=style();
+        Widgets.label(edit _toolNodes,edit _toolBytes,id,62000,Accessibility.heading,Accessibility.bold,Layout.Box(x,y,w,32),15,s.text,title)?;
+    }
+    _scrollTrack(pos,right)? noalloc = {
+        _scrollTotal(pos)<=_scrollH(pos)=>0;
+        s=style();top=_thumbY(pos);h=_thumbSize(pos);
+        hot=_viewOpen[_hotX]+14>=right and _viewOpen[_hotX]<right and _viewOpen[_hotY]>=top and _viewOpen[_hotY]<top+h;
+        fill={_viewOpen[_drag]==pos=>s.accent;hot=>s.secondary;s.border;};
+        do Drawing.rounded(edit _toolBytes,right-8,_scrollY(pos),2,_scrollH(pos),1,s.track)?;
+        Drawing.rounded(edit _toolBytes,right-10,top,6,h,3,fill)?;
+    }
+    _treeToolbar(w)? noalloc = {
+        s=style();wide=w>=340;
+        do _inspectorTitle(62016,14,59,52,"可视树")?;
+        when w>=252 {
+            n=_dnum(0,_viewOpen[_total])?;
+            count=_dstr(n," 项")?;
+            do _debugLine(62022,Layout.Box(72,59,58,32),count,s.secondary)?;
+        }
+        when wide {
+            do _dButton(62012,62000,0,Layout.Box(w-188,61,82,28),"全部展开")?;
+            do _dButton(62013,62000,0,Layout.Box(w-98,61,82,28),"全部折叠")?;
+        }
+        when !wide {
+            do _dButton(62012,62000,0,Layout.Box(w-118,61,48,28),"展开")?;
+            do _dButton(62013,62000,0,Layout.Box(w-64,61,48,28),"折叠")?;
+        }
+        n=_viewOpen[_queryLength];
+        end={n==0=>w-16;w-76;};
+        do Widgets.panel(edit _toolBytes,Layout.Box(12,96,end-12,32),6,s.border,s.control)?;
+        do _debugLabel(62017,Layout.Box(21,96,34,32),13,s.secondary,"筛选")?;
+        do Drawing.rect(edit _toolBytes,56,103,1,18,s.border)?;
+        do Controls.add(edit _toolNodes,_debugSearch,62000,Accessibility.field,0,Layout.Box(59,98,end-62,28))?;
+        do Controls.emit(_toolNodes,edit _toolBytes,_debugSearch,14,s.text,"按名称、类型或编号筛选",_debugText[4096..4096+n])?;
+        when n>0 {do _dButton(62014,62000,0,Layout.Box(w-68,96,52,32),"清除")?;}
+        0;
+    }
+    _scrollLabel(pos,id,b:Layout.Box,ink,text:[u8])? noalloc = {
+        clip=_scrollClip(pos,b.x,b.width);
+        Controls.clippedLabel(edit _toolNodes,edit _toolBytes,id,62000,0,b,clip,0,0,13,ink,text)?;
+    }
+    _disclosure(slot,i,x,y,clip:Layout.Box)? noalloc = {
+        s=style();open=_isExpanded(i);
+        hot=Layout.contains(clip,_viewOpen[_hotX],_viewOpen[_hotY]) and _viewOpen[_hotX]>=x and _viewOpen[_hotX]<x+24 and _viewOpen[_hotY]>=y and _viewOpen[_hotY]<y+_rowStep;
+        ink={hot=>s.accent;s.secondary;};
+        do Drawing.clip(edit _toolBytes,clip.x,clip.y,clip.width,clip.height)?;
+        when open {
+            do Drawing.roundLine(edit _toolBytes,x+7,y+13,x+12,y+18,2,ink)?;
+            do Drawing.roundLine(edit _toolBytes,x+12,y+18,x+17,y+13,2,ink)?;
+        }
+        when !open {
+            do Drawing.roundLine(edit _toolBytes,x+10,y+10,x+15,y+15,2,ink)?;
+            do Drawing.roundLine(edit _toolBytes,x+15,y+15,x+10,y+20,2,ink)?;
+        }
+        do Drawing.restore(edit _toolBytes)?;
+        n={open=>_dstr(0,"折叠 #")?;_dstr(0,"展开 #")?;};
+        len=_dnum(n,_nodeId(i))?;
+        Controls.clippedRow(edit _toolNodes,edit _toolBytes,62200+slot,62000,Accessibility.button,0,
+            Layout.Box(x,y,24,_rowStep),clip,13,ink," ",_debugText[0..len])?;
+    }
+    _treeRow(slot,i,w)? noalloc = {
+        s=style();id=_nodeId(i);top=_treeTop+slot*_rowStep-_viewOpen[_treeOffset]%_rowStep;
+        clip=_scrollClip(_treeOffset,8,w-28);
+        r=_viewNodes[_atNode(i)+2];depth=_viewOpen[_depth+i];
+        active=id==_viewOpen[_chosen];branch=_viewOpen[_kids+i]!=0;
+        hot=_viewOpen[_drag]==0 and Layout.contains(clip,_viewOpen[_hotX],_viewOpen[_hotY]) and _viewOpen[_hotY]>=top and _viewOpen[_hotY]<top+_rowStep;
+        // Resolve the whole row after filtering, scrolling and expansion.
+        // Persist the app ID, never a recycled slot or the selection.
+        when hot and (Memory._event(12)&10)==2 {_viewOpen[_hoverId]->id;}
+        wide=w>=356;
+        tail=_rowTail(w);indent=_rowIndent(w);
+        dx=_rowX(w,i);
+        do Drawing.clip(edit _toolBytes,clip.x,clip.y,clip.width,clip.height)?;
+        when active or hot {
+            fill={active=>s.track;s.control;};
+            do Drawing.rounded(edit _toolBytes,8,top+1,w-28,_rowStep-2,5,fill)?;
+        }
+        when active and hot {do Drawing.outline(edit _toolBytes,8,top+1,w-28,_rowStep-2,5,1,s.border)?;}
+        when active {do Drawing.rounded(edit _toolBytes,8,top+6,3,_rowStep-12,1,s.accent)?;}
+        when depth>0 {
+            color={active=>s.border;s.track;};
+            each j<_dmin(depth,(dx-10)/indent) {
+                ancestor=_ancestor(i,j);
+                when j==0 or _viewOpen[_sibling+ancestor]!=0 {
+                    height={j==0 and _viewOpen[_sibling+i]==0=>_rowStep/2;_rowStep;};
+                    do Drawing.rect(edit _toolBytes,dx+12-(j+1)*indent,top,1,height,color)?;
+                }
+            }
+            do Drawing.rect(edit _toolBytes,dx+12-indent,top+_rowStep/2,indent-9,1,color)?;
+        }
+        do Drawing.restore(edit _toolBytes)?;
+        when branch {do _disclosure(slot,i,dx,top,clip)?;}
+        start=dx+26;
+        flags=_dflag(active,Accessibility.selected)|_dflag(active and _viewOpen[_askFocus]!=0,Accessibility.focus)|
+            _dflag(branch and _isExpanded(i),Accessibility.expanded);
+        role={branch=>Accessibility.branch;Accessibility.item;};
+        // The row remains the keyboard target through its last visible
+        // pixel. Only the selection paint has a one-DIP vertical inset.
+        b=Layout.Box(start,top,w-tail-start,_rowStep);
+        name=_nodeName(i)?;
+        level=_dnum(256,depth+1)?;
+        do Controls.clippedRow(edit _toolNodes,edit _toolBytes,62100+slot,62008,role,flags,b,clip,14,s.text,_debugText[0..name],_debugText[256..level])?;
+        when wide {
+            typ=_drole(0,r)?;
+            do _scrollLabel(_treeOffset,62300+slot,Layout.Box(w-134,top,54,_rowStep),s.secondary,_debugText[0..typ])?;
+        }
+        when w>=258 {
+            num=_dnum(_dstr(0,"#")?,id)?;
+            do _scrollLabel(_treeOffset,62400+slot,Layout.Box(w-76,top,56,_rowStep),s.secondary,_debugText[0..num])?;
+        }
+        0;
+    }
+    _treeView(w)? noalloc = {
+        s=style();
+        do _treeToolbar(w)?;
+        rows=_scrollSlots(_treeOffset);
+        treeClip=_scrollClip(_treeOffset,8,w-28);
+        do Widgets.label(edit _toolNodes,edit _toolBytes,62008,62000,Accessibility.group,Accessibility.tree,treeClip,14,s.text,"可视树")?;
+        n=_viewOpen[_total];first=_viewOpen[_treeOffset]/_rowStep;
+        n==0=>_debugLabel(62021,Layout.Box(16,_treeTop,w-32,34),13,s.secondary,"没有匹配的元素")?;
+        each slot<_dmin(rows,n-first) {
+            do _treeRow(slot,_viewOpen[_visible+first+slot],w)?;
+        }
+        _scrollTrack(_treeOffset,w-6)?;
+    }
+    _eventView(w)? noalloc = {
+        s=style();first=_viewOpen[_logOffset]/_rowStep;n=_viewOpen[61];
+        do _inspectorTitle(62023,18,60,134,"窗口事件")?;
+        do _debugLabel(62024,Layout.Box(150,60,w-168,32),13,s.secondary,"最近 64 条记录，时间从打开工具起算")?;
+        n==0=>_debugLabel(62021,Layout.Box(18,_logTop,w-36,32),14,s.secondary,"操作应用后可查看事件")?;
+        each slot<_dmin(_scrollSlots(_logOffset),n-first) {
+            index=first+slot;top=_logTop+slot*_rowStep-_viewOpen[_logOffset]%_rowStep;
+            event=DevTools.event(_viewOpen[60..318],index)?;
+            head=_viewOpen[60];
+            time=_viewOpen[320+(head+63-index)%64];
+            start=_devent(event.kind)?;
+            end={event.focus!=0 and event.focus<_debugBase=>_dnum(_dstr(start,"    #")?,event.focus)?;start;};
+            do _scrollLabel(_logOffset,62100+slot,Layout.Box(18,top,w-166,_rowStep),s.text,_debugText[0..end])?;
+            ms=_dstr(_dnum(0,time)?," ms")?;
+            do _scrollLabel(_logOffset,62200+slot,Layout.Box(w-140,top,120,_rowStep),s.secondary,_debugText[0..ms])?;
+        }
+        _scrollTrack(_logOffset,w)?;
+    }
+    _delta(start,a,b)? noalloc = {
+        a>=b=>_dnum(start,a-b)?;
+        _dnum(_dstr(start,"-")?,b-a)?;
+    }
+    _position(ax,ay,bx,by)? noalloc = {
+        x=_delta(0,ax,bx)?;
+        _delta(_dstr(x,", ")?,ay,by)?;
+    }
+    _dimensions(w,h)? noalloc = _dnum(_dstr(_dnum(0,w)?," × ")?,h)?;
+    _hexInk(ink)? noalloc = {
+        start=_dstr(0,"#")?;
+        each i<6 {
+            v=(ink>>(20-i*4))&15;
+            c={v<10=>48+v;55+v;};
+            _debugText[start+i]->c;
+        }
+        start+6;
+    }
+    _property(slot,x,y,w,label:[u8],len)? noalloc = {
+        s=style();key=_dmin(152,_dmax(76,w/3));
+        do _scrollLabel(_propOffset,62500+slot,Layout.Box(x,y,key,_propStep),s.secondary,label)?;
+        ink={slot>=4 and slot<=8 or slot==11 or slot==12=>_boxInk(3);slot==10=>_boxInk(1);
+            slot>=14 and (_debugText[0..len]=="已选中" or _debugText[0..len]=="启用" or _debugText[0..len]=="是")=>_boxInk(2);
+            slot==14=>_boxInk(0);s.text;};
+        do _scrollLabel(_propOffset,62600+slot,Layout.Box(x+key,y,w-key,_propStep),ink,_debugText[0..len])?;
+        y+_propStep>_viewOpen[_propTop]+_viewOpen[_propHeight]=>0;
+        Drawing.rect(edit _toolBytes,x,y+_propStep-1,w,1,s.track)?;
+    }
+    _propertyTitle(id,x,y,w,text:[u8])? noalloc = {
+        clip=_scrollClip(_propOffset,x,w);
+        s=style();
+        Controls.clippedRow(edit _toolNodes,edit _toolBytes,id,62000,Accessibility.heading,Accessibility.bold,
+            Layout.Box(x,y,w,_propStep),clip,15,s.text,text,"")?;
+    }
+    _detailsRow(slot,x,y,w,i)? noalloc = {
+        s=style();at=_atNode(i);p=_nodeParent(i);cmd=_viewOpen[_commands+i];
+        flags=_viewNodes[at+3];role=_viewNodes[at+2];
+        slot==0=>_propertyTitle(62028,x,y,w,"布局信息  (DIP)")?;
+        slot==4=>{
+            px={p==0=>0;_viewNodes[_atNode(p)+4];};
+            py={p==0=>0;_viewNodes[_atNode(p)+5];};
+            len=_position(_viewNodes[at+4],_viewNodes[at+5],px,py)?;
+            _property(slot,x,y,w,"相对父级",len)?;
+        }
+        slot==5=>_property(slot,x,y,w,"窗口坐标",_position(_viewNodes[at+4],_viewNodes[at+5],0,0)?)?;
+        slot==6=>_property(slot,x,y,w,"实际尺寸",_dimensions(_viewNodes[at+6],_viewNodes[at+7])?)?;
+        slot==7=>_property(slot,x,y,w,"裁剪起点",_position(_viewNodes[at+8],_viewNodes[at+9],0,0)?)?;
+        slot==8=>_property(slot,x,y,w,"可见尺寸",_dimensions(_viewNodes[at+10],_viewNodes[at+11])?)?;
+        slot==9=>_propertyTitle(62029,x,y,w,"元素属性")?;
+        slot==10=>{
+            name={p==0=>_dstr(0,"根节点")?;_nodeName(p)?;};
+            len={p==0=>name;_dnum(_dstr(name,"  #")?,_nodeId(p))?;};
+            _property(slot,x,y,w,"父级元素",len)?;
+        }
+        slot==11=>{
+            n:=0;
+            each j<_viewNodes[0] {when _nodeParent(j+1)==i {n->n+1;}}
+            _property(slot,x,y,w,"子元素",_dnum(0,n)?)?;
+        }
+        slot==12=>_property(slot,x,y,w,"字号",_dstr(_dnum(0,_viewBytes[cmd+24:le32]>>16)?," DIP")?)?;
+        slot==13=>{
+            ink=_viewBytes[cmd+32:le32];
+            do _property(slot,x,y,w,"前景色",_hexInk(ink)?)?;
+            when w>=228 {
+                do Drawing.clip(edit _toolBytes,x,_viewOpen[_propTop],w,_viewOpen[_propHeight])?;
+                do Drawing.rounded(edit _toolBytes,x+_dmin(152,_dmax(76,w/3))+76,y+5,16,16,3,ink)?;
+                do Drawing.restore(edit _toolBytes)?;
+            }
+            0;
+        }
+        slot==14=>{
+            len={(flags&Accessibility.disabled)!=0=>_dstr(0,"禁用")?;_dstr(0,"启用")?;};
+            _property(slot,x,y,w,"可用状态",len)?;
+        }
+        slot==15=>{
+            len={role==1 or !Accessibility.focusable(role) or role==5=>_dstr(0,"不适用")?;(flags&2)!=0=>_dstr(0,"已选中")?;_dstr(0,"未选中")?;};
+            _property(slot,x,y,w,"选择状态",len)?;
+        }
+        len={_viewOpen[_focusId]==_nodeId(i)=>_dstr(0,"是")?;_dstr(0,"否")?;};
+        _property(slot,x,y,w,"键盘焦点",len)?;
+    }
+    _breadcrumb(x,w,i)? noalloc = {
+        s=style();y=126;
+        count=_dmin(_viewOpen[_depth+i]+1,_dmin(5,w/106));
+        span=w/count;
+        each j<count {
+            d=count-1-j;
+            ancestor=_ancestor(i,d);
+            left=x+j*span;
+            name=_nodeName(ancestor)?;
+            when d==0 {do _debugLabel(62040,Layout.Box(left,y,span,28),13,s.text,_debugText[0..name])?;}
+            when d!=0 {
+                b=Layout.Box(left,y,span-20,28);
+                hot=Layout.contains(b,_viewOpen[_hotX],_viewOpen[_hotY]);
+                ink={hot=>s.accent;s.secondary;};
+                when hot {do Drawing.rect(edit _toolBytes,left,y+25,b.width,1,ink)?;}
+                do Controls.add(edit _toolNodes,62040+d,62000,Accessibility.button,0,b)?;
+                do Controls.emit(_toolNodes,edit _toolBytes,62040+d,13,ink,_debugText[0..name],"")?;
+                ax=left+span-15;
+                do Drawing.roundLine(edit _toolBytes,ax,y+10,ax+4,y+14,1,s.secondary)?;
+                do Drawing.roundLine(edit _toolBytes,ax+4,y+14,ax,y+18,1,s.secondary)?;
+            }
+        }
+        0;
+    }
+    _detailsPane(x,w,right)? noalloc = {
+        s=style();i=_viewOpen[_selectedNode];
+        i==0=>_debugLabel(62023,Layout.Box(x,68,w,32),14,s.secondary,"请选择可视树中的元素")?;
+        at=_atNode(i);
+        parent=_nodeParent(i);
+        area={parent==0=>w;w-84;};
+        name=_nodeName(i)?;
+        do Widgets.label(edit _toolNodes,edit _toolBytes,62018,62000,Accessibility.heading,Accessibility.bold,Layout.Box(x,60,area,36),18,s.text,_debugText[0..name])?;
+        when parent!=0 {do _dButton(62015,62000,0,Layout.Box(x+w-76,64,76,30),"转到父级")?;}
+        r=_drole(0,_viewNodes[at+2])?;
+        id=_dnum(_dstr(r,"  #")?,_nodeId(i))?;
+        do _debugLine(62023,Layout.Box(x,97,100,27),id,_boxInk(1))?;
+        size=_dimensions(_viewNodes[at+6],_viewNodes[at+7])?;
+        do _debugLine(62024,Layout.Box(x+100,97,w-100,27),size,_boxInk(3))?;
+        start=_viewOpen[_propTop];
+        when start>138 {do _breadcrumb(x,w,i)?;}
+        do Drawing.rect(edit _toolBytes,x,start-8,w,1,s.track)?;
+        offset=_viewOpen[_propOffset];
+        model=_viewOpen[_modelRows];
+        first=offset/_propStep;
+        last=_dmin(14+model,(offset+_viewOpen[_propHeight]+_propStep-1)/_propStep);
+        when first==0 {do _detailsRow(0,x,start-offset,w,i)?;}
+        when first<=model {
+            cut=offset-_dmin(offset,_propStep);
+            do _boxModel(x,start+_propStep+cut-offset,w,model,cut,i)?;
+        }
+        each j<last-first {
+            slot=first+j;
+            when slot>model {do _detailsRow(slot-model+3,x,start+slot*_propStep-offset,w,i)?;}
+        }
+        _scrollTrack(_propOffset,right)?;
+    }
+    _columnSplitter(x,h,low,high)? noalloc = {
+        s=style();
+        hot=_viewOpen[_hotX]+5>=x and _viewOpen[_hotX]<=x+5 and _viewOpen[_hotY]>=54;
+        edge={_viewOpen[_drag]==1=>s.accent;hot=>s.border;s.track;};
+        do Drawing.rect(edit _toolBytes,x,54,2,h-54,edge)?;
+        // Use the framework's drag handle protocol (label, min, max, now, axis).
+        a=_dnum(_dstr(0,"可视树宽度\t")?,low)?;
+        b=_dnum(_dstr(a,"\t")?,high)?;
+        c=_dnum(_dstr(b,"\t")?,x)?;
+        len=_dstr(c,"\tH")?;
+        do Controls.add(edit _toolNodes,62020,62000,Accessibility.button,Accessibility.dragHandle,Layout.Box(x-5,54,11,h-54))?;
+        Controls.emit(_toolNodes,edit _toolBytes,62020,13,s.text," ",_debugText[0..len])?;
+    }
+    _debugPanel(w,h)? noalloc = {
+        s=style();log=_viewOpen[_events]!=0;
+        top={log=>_logTop;_treeTop;};
+        rows=_dmin(96*_rowStep,h-top-6);
+        // Keep a visible selection in view as the inspector gets shorter,
+        // without snapping back if the user scrolled away on purpose.
+        pos=_viewOpen[_order]*_rowStep;first=_viewOpen[_treeOffset];
+        when !log and rows<_viewOpen[_treeHeight] and pos>=first and pos<first+_viewOpen[_treeHeight] {
+            _viewOpen[_reveal]->1;
+        }
+        _viewOpen[_treeHeight]->rows;
+        ratio={_viewOpen[_preferred]==0=>433;_viewOpen[_preferred];};
+        leftMin={w>=640=>270;196;};rightMin={w>=640=>302;216;};
+        split=_dmin(w-rightMin,_dmax(leftMin,w*ratio/1000));
+        _viewOpen[_split]->split;
+        when !log {
+            do _debugSnapshot()?;
+            start={_nodeParent(_viewOpen[_selectedNode])!=0 and w-split>=378 and h>=480=>170;138;};
+            _viewOpen[_propTop]->start;
+            propRows=h-start-6;
+            _viewOpen[_propHeight]->propRows;
+            _viewOpen[_modelRows]->_dmin(7,propRows/_propStep-1);
+            _viewOpen[_propOffset]->_dmin(_viewOpen[_propOffset],_scrollLimit(_scrollTotal(_propOffset),propRows));
+        }
+        _viewOpen[_logOffset]->_dmin(_viewOpen[_logOffset],_scrollLimit(_viewOpen[61]*_rowStep,rows));
+        do Widgets.label(edit _toolNodes,edit _toolBytes,62000,0,Accessibility.group,0,Layout.Box(0,0,w,h),14,s.text,"Jalium 开发者工具")?;
+        do Drawing.rect(edit _toolBytes,0,0,w,53,s.control)?;
+        do Drawing.rect(edit _toolBytes,0,53,w,1,s.track)?;
+        wide=w>=640;
+        pad={wide=>18;10;};
+        tabW={wide=>82;62;};
+        tabX={wide=>164;108;};
+        do Widgets.label(edit _toolNodes,edit _toolBytes,62010,62000,Accessibility.heading,Accessibility.bold,Layout.Box(pad,10,tabX-pad,34),16,s.text,"开发者工具")?;
+        do Widgets.label(edit _toolNodes,edit _toolBytes,62009,62000,Accessibility.group,Accessibility.tabList,Layout.Box(tabX,10,tabW*2,36),14,s.text,"检查视图")?;
+        do _debugTab(62003,tabX,10,wide,!log,"元素")?;
+        do _debugTab(62004,tabX+tabW,10,wide,log,"事件")?;
+        do _dButton(62001,62000,0,Layout.Box(w-pad-60,11,60,32),"关闭")?;
+        action=Layout.Box(w-pad-164,11,94,32);
+        when log {
+            do _dButton(62007,62000,_dflag(_viewOpen[61]==0,1),action,"清空记录")?;
+            true=>_eventView(w)?;
+        }
+        picking=(Memory._event(12)&8)!=0;
+        when !picking {do _dButton(62002,62000,0,action,"拾取元素")?;}
+        when picking {do _dButton(62002,62000,0,action,"取消拾取")?;}
+        when w>=770 and !picking {
+            do _debugLabel(62019,Layout.Box(w-pad-268,11,98,32),13,s.secondary,"Ctrl+Shift+C")?;
+        }
+        when w>=770 and picking {
+            do _debugLabel(62019,Layout.Box(w-pad-372,11,204,32),13,s.text,"在应用窗口中点击目标元素")?;
+        }
+        do _treeView(split)?;
+        do _columnSplitter(split,h,leftMin,w-rightMin)?;
+        _detailsPane(split+18,w-split-38,w)?;
+    }

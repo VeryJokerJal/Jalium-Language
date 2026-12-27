@@ -1,0 +1,62 @@
+module UI.GridTransfer {
+    use UI.Window;
+    use UI.Accessibility;
+    use UI.Controls;
+    use UI.Layout;
+    use Memory;
+    use System;
+    // Transfer at most 4 KiB in either direction per dispatch. A field
+    // can split between blocks, including within a UTF-8 character.
+    any=0;
+    csv=1;
+    tsv=2;
+    json=3;
+    xlsx=4;
+    clipboard=5;
+    cut=6;
+    source=8; // UI.Documents, 7 is the host's automatic spreadsheet selection
+    folder=9; // read-only source tree, activated by UI.Documents.folderButton
+    zip=10; // UI.Documents.zipButton
+    maxBytes=16777216;
+    supported() noalloc = Memory._motion(46)!=0;
+    id(e:Window.Event) noalloc = e.x&65535;
+    format(e:Window.Event) noalloc = (e.x>>16)&255;
+    _block(e:Window.Event) noalloc =
+        (e.x&0xbf000000)==0x80000000 and id(e)>0 and format(e)>0 and (format(e)<=cut or format(e)==source or format(e)==zip or format(e)==folder and e.kind==Window.opened);
+    reading(e:Window.Event) noalloc = e.kind==Window.opened and _block(e);
+    writing(e:Window.Event) noalloc = e.kind==Window.documentResult and _block(e);
+    last(e:Window.Event) noalloc = (e.x&0x40000000)!=0;
+    offset(e:Window.Event) noalloc = {reading(e)=>Memory._event(4);e.y;};
+    // Pass only the bytes already accepted for this active request.
+    // The host never advances without an explicit acknowledgement.
+    receive(edit dst:[u8],e:Window.Event,used)? noalloc = {
+        !reading(e) or e.x!=Memory._event(3) or offset(e)!=used or e.y!=Memory._event(7)=>fail System.invalid;
+        !last(e) and e.y!=4096=>fail System.invalid;
+        used>dst.size or e.y>dst.size-used or used>maxBytes or e.y>maxBytes-used=>fail System.exhausted;
+        n=Memory._takeBlock(edit dst[used..used+e.y])?;
+        used+n;
+    }
+    send(e:Window.Event,src:[u8])? noalloc = {
+        !writing(e) or e.x!=Memory._event(3) or e.y!=Memory._event(4) or e.y>src.size or e.y%4096!=0=>fail System.invalid;
+        src.size>maxBytes=>fail System.exhausted;
+        end={src.size-e.y<=4096=>src.size;e.y+4096;};
+        n=Memory._sendBlock(src[e.y..end],end==src.size)?;
+        e.y+n;
+    }
+    _value(edit state:[u32],edit dst:[u8],id,parent,flags,role,b:Layout.Box,size,color,name:[u8],value:[u8])? noalloc = {
+        blocked={supported()=>0;Accessibility.disabled;};
+        do Controls.add(edit state,id,parent,role,flags|Accessibility.centered|128|blocked,b)?;
+        Controls.emit(state,edit dst,id,size,color,name,value)?;
+    }
+    fileButton(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,size,color,name:[u8],type,save:bool)? noalloc = {
+        role={save=>Accessibility.saveText;Accessibility.openText;};
+        type==any and !save=>_value(edit tree,edit frame,id,parent,flags,role,b,size,color,name,"sheet")?;
+        type==csv=>_value(edit tree,edit frame,id,parent,flags,role,b,size,color,name,"csv")?;
+        type==tsv=>_value(edit tree,edit frame,id,parent,flags,role,b,size,color,name,"tsv")?;
+        type==json=>_value(edit tree,edit frame,id,parent,flags,role,b,size,color,name,"json")?;
+        type==xlsx=>_value(edit tree,edit frame,id,parent,flags,role,b,size,color,name,"xlsx")?;
+        type==clipboard=>_value(edit tree,edit frame,id,parent,flags,role,b,size,color,name,"clipboard")?;
+        type==cut and save=>_value(edit tree,edit frame,id,parent,flags,role,b,size,color,name,"cut")?;
+        fail System.invalid;
+    }
+}

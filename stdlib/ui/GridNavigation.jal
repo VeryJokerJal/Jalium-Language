@@ -1,0 +1,183 @@
+module UI.GridNavigation {
+    use UI.GridState;
+    use UI.GridLayout;
+    use UI.GridRules;
+    use UI.GridPaging;
+    use UI.GridSelection;
+    use UI.Input;
+    use System;
+
+    idle=0;
+    travel=1;
+    selectAll=2;
+    copy=3;
+    cut=4;
+    paste=5;
+    undo=6;
+    redo=7;
+    find=8;
+    editCell=9;
+    dismiss=10;
+    erase=11;
+    toggle=12;
+    commit=13;
+    commitNext=14;
+    commitPrevious=15;
+    context=16;
+    replace=17;
+    intent(s:[u32],key,mods) noalloc = {
+        ctrl=(mods&(Input.control|Input.meta))!=0;
+        shift=(mods&Input.shift)!=0;
+        key==Input.escape=>dismiss;
+        when s[GridState.editMode]!=0 {
+            key==9 and shift=>commitPrevious;
+            key==9=>commitNext;
+            when key==Input.enter {
+                c=s[GridState.editColumn];
+                when c<s[GridState.columns] and (s[GridState.col(c)+GridState.cFlags]&GridState.multiline)!=0 and !ctrl {true=>idle;}
+                true=>commit;
+            }
+            true=>idle;
+        }
+        (mods&Input.alt)!=0=>idle;
+        key==93 or shift and key==121=>context;
+        ctrl and key==65=>selectAll;
+        ctrl and key==67=>copy;
+        ctrl and key==88=>cut;
+        ctrl and key==86=>paste;
+        ctrl and (key==89 or shift and key==90)=>redo;
+        ctrl and key==90=>undo;
+        ctrl and key==70=>find;
+        ctrl and key==72=>replace;
+        key==113=>editCell;
+        key==46=>erase;
+        key==32=>toggle;
+        key==9 or key==Input.enter or key>=Input.pageUp and key<=Input.downKey=>travel;
+        idle;
+    }
+    _invalid() noalloc = GridState.Cell(GridState.none,GridState.none);
+    _valid(s:[u32],a:GridState.Cell,editor:bool) noalloc = GridState.focusable(s,a.row,a.column) and (!editor or GridState.editable(s,a.row,a.column));
+    _at(s:[u32],i,j) noalloc = GridState.origin(s,GridState.item(s,i),GridState.nextColumn(s,j));
+    _linear(s:[u32],begin,stop,back:bool,editOnly:bool,skip:GridState.Cell) noalloc = {
+        width=s[GridState.shown];
+        each i<stop-begin {
+            k={back=>stop-1-i;begin+i;};
+            a=_at(s,k/width,k%width);
+            (skip.row!=a.row or skip.column!=a.column) and _valid(s,a,editOnly)=>a;
+        }
+        _invalid();
+    }
+    _empty(s:[u32],cells:[u8],a:GridState.Cell) noalloc = cells[GridState.at(s,a.row,a.column)]==0;
+    _axis(s:[u32],cells:[u8],old:GridState.Cell,v:bool,back:bool,jump:bool,first) noalloc = {
+        y=GridState.position(s,old.row);x=GridState.columnPosition(s,old.column);
+        count={v=>s[GridState.visible];s[GridState.shown];};
+        first>=count=>old;
+        length={back=>first+1;count-first;};
+        filled=!_empty(s,cells,old);
+        lastR:=old.row;lastC:=old.column;
+        phase:=0;
+        each k<length {
+            j={back=>first-k;first+k;};
+            a={v=>_at(s,j,x);_at(s,y,j);};
+            when _valid(s,a,false) and (a.row!=old.row or a.column!=old.column) {
+                !jump=>a;
+                blank=_empty(s,cells,a);
+                when phase==0 {
+                    mode={filled and !blank=>1;2;};phase->mode;
+                }
+                phase==1 and blank=>GridState.Cell(lastR,lastC);
+                phase==2 and !blank=>a;
+                lastR->a.row;lastC->a.column;
+            }
+        }
+        GridState.Cell(lastR,lastC);
+    }
+    _page(s:[u32],row,back:bool) noalloc = {
+        h=GridState._max(s[GridState.paneHeight],1);
+        y=GridLayout.edge(s,row,true);
+        target={back=>y-GridState._min(y,h);y+h;};
+        i=GridState._min(s[GridState.visible]-1,GridLayout._at(s,target,true));
+        i!=row=>i;
+        back and row>0=>row-1;
+        !back and row+1<s[GridState.visible]=>row+1;
+        row;
+    }
+    destination(s:[u32],cells:[u8],key,flags)? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        n=s[GridState.visible];width=s[GridState.shown];
+        width==0 or n==0=>_invalid();
+        ctrl=(flags&(Input.control|Input.meta))!=0;
+        shift=(flags&Input.shift)!=0;
+        r=s[GridState.current];c=s[GridState.column];old=GridState.Cell(r,c);
+        y=GridState.position(s,r);x=GridState.columnPosition(s,c);
+        all=n*width;
+        y==GridState.none or x==GridState.none=>_linear(s,0,all,key==9 and shift or key==Input.endKey,key==9,_invalid());
+        when key==9 {
+            pos=y*width+x;
+            shift=>_linear(s,0,pos,true,true,old);
+            true=>_linear(s,pos+1,all,false,true,old);
+        }
+        when key==Input.home or key==Input.endKey {
+            start={ctrl=>0;y*width;};stop={ctrl=>all;y*width+width;};
+            true=>_linear(s,start,stop,key==Input.endKey,false,_invalid());
+        }
+        when key==Input.pageDown or key==Input.pageUp {
+            back=key==Input.pageUp;
+            i=_page(s,y,back);
+            i==y=>old;
+            candidate=_axis(s,cells,old,true,back,false,i);
+            candidate.row!=r=>candidate;
+            true=>_axis(s,cells,old,true,!back,false,i);
+        }
+        v=key==Input.upKey or key==Input.downKey or key==Input.enter;
+        !v and key!=Input.left and key!=Input.right=>old;
+        back=key==Input.upKey or key==Input.left or key==Input.enter and shift;
+        a=GridState.area(s,r,c);
+        begin={v=>a.firstRow;a.firstColumn;};end={v=>a.lastRow;a.lastColumn;};
+        back and begin==0=>old;
+        first={back=>begin-1;end+1;};
+        _axis(s,cells,old,v,back,ctrl and key!=Input.enter,first);
+    }
+    // Search in visible sort order and do not silently change a filter or
+    // expand a collapsed group. A local page may be switched when needed.
+    revealError(edit s:[u32])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        s[GridState.errorCount]==0=>false;
+        local=s[GridState.pageMode]==GridPaging.local and s[GridState.groupDepth]==0;
+        count={local=>s[GridState.matched];s[GridState.visible];};
+        each i<count {
+            r={local=>s[GridState.result(s)+i];GridState.item(s,i);};
+            p=GridState.row(s,r);
+            when s[p+GridState.rErrorCount]!=0 and (s[p+GridState.rGroupLevel]>>16)!=1 and (s[GridState.editMode]==0 or s[GridState.editRow]==r) {
+                each j<s[GridState.shown] {
+                    c=GridState.nextColumn(s,j);
+                    when GridRules.error(s,r,c)!=0 and GridState.selectable(s,r,c) {
+                        when local and GridState.position(s,r)==GridState.none {
+                            size=s[GridState.pageSize];do GridPaging.request(edit s,i/size,size,false)?;
+                        }
+                        when GridState.focusable(s,r,c) {
+                            when s[GridState.layoutDirty]!=0 {
+                                w=s[GridState.width];h=s[GridState.height];do GridLayout.arrange(edit s,w,h)?;
+                            }
+                            do GridSelection.focus(edit s,r,c,true)?;
+                            do GridLayout.reveal(edit s,r,c)?;
+                            focus={s[GridState.editMode]==0=>2;1;};s[GridState.pendingFocus]->focus;
+                            true=>true;
+                        }
+                    }
+                }
+            }
+        }
+        false;
+    }
+    navigate(edit s:[u32],cells:[u8],key,flags)? noalloc = {
+        target=destination(s,cells,key,flags)?;
+        target.row==GridState.none or target.row==s[GridState.current] and target.column==s[GridState.column]=>false;
+        extend=key!=9 and key!=Input.enter and (flags&Input.shift)!=0;
+        mode={extend=>Input.shift;0;};
+        when s[GridState.selectionMode]==GridSelection.multiple and !extend {do GridSelection.focus(edit s,target.row,target.column,true)?;}
+        when s[GridState.selectionMode]!=GridSelection.multiple or extend {do GridSelection.choose(edit s,target.row,target.column,mode)?;}
+        when s[GridState.layoutDirty]==0 and s[GridState.paneHeight]!=0 {do GridLayout.reveal(edit s,target.row,target.column)?;}
+        true;
+    }
+}

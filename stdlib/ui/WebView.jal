@@ -1,0 +1,281 @@
+module UI.WebView {
+    use UI.RichText;
+    use UI.Widgets;
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Drawing;
+    use UI.Input;
+    use UI.Window;
+    use Text;
+    use System;
+
+    // Read-only, local HTML fragments. No URL, object or event attributes
+    // are evaluated. Each style run is [exclusive end byte, style bits].
+    record Document(size,runs);
+    record Page(nextByte,used,height);
+    _space(c) noalloc = c==32 or c==10 or c==13 or c==9;
+    _lower(c) noalloc = {c>=65 and c<=90=>c+32;c;}
+    _is(a:[u8],b:[u8]) noalloc = {
+        a.size!=b.size=>false;
+        each i<a.size {_lower(a[i])!=b[i]=>false;}
+        true;
+    }
+    _kind(name:[u8]) noalloc = {
+        _is(name,"script")=>1;_is(name,"style")=>2;_is(name,"head")=>3;
+        _is(name,"iframe")=>4;_is(name,"object")=>5;_is(name,"template")=>6;
+        _is(name,"br")=>7;_is(name,"hr")=>8;
+        _is(name,"p") or _is(name,"div") or _is(name,"section") or _is(name,"article") or _is(name,"tr")=>9;
+        _is(name,"li")=>10;
+        _is(name,"pre")=>11;
+        _is(name,"blockquote")=>12;
+        _is(name,"b") or _is(name,"strong")=>13;
+        _is(name,"i") or _is(name,"em")=>14;
+        _is(name,"s") or _is(name,"del") or _is(name,"strike")=>15;
+        _is(name,"u") or _is(name,"a")=>16;
+        _is(name,"code") or _is(name,"kbd")=>17;
+        _is(name,"mark")=>18;
+        name.size==2 and _lower(name[0])==104 and name[1]>=49 and name[1]<=54=>20+name[1]-48;
+        _is(name,"td") or _is(name,"th")=>27;
+        0;
+    }
+    _format(kind) noalloc = {
+        kind==11=>RichText.code|128;
+        kind==12=>256;
+        kind==13=>RichText.bold;
+        kind==14=>RichText.italic;
+        kind==15=>RichText.strike;
+        kind==16=>RichText.underline;
+        kind==17=>RichText.code;
+        kind==18=>RichText.highlight;
+        kind>=21 and kind<=26=>RichText.bold|((27-kind)<<9);
+        0;
+    }
+    _scalar(data:[u8]) noalloc = {
+        data=="lt"=>60;data=="gt"=>62;data=="quot"=>34;data=="amp"=>38;
+        data=="apos"=>39;data=="nbsp"=>160;
+        data.size<2 or data[0]!=35=>0;
+        hex=_lower(data[1])==120;
+        radix={hex=>16;10;};start={hex=>2;1;};
+        val:=0;
+        each i in start..data.size {
+            c=_lower(data[i]);
+            digit={c>=97 and c<=102=>c-87;c>=48 and c<=57=>c-48;16;};
+            digit>=radix or val>0x10ffff/radix=>0;
+            val -> val*radix+digit;
+        }
+        val>0x10ffff or val>=0xd800 and val<=0xdfff=>0;
+        val;
+    }
+    _write(edit dst:[u8],n,cp)? noalloc = {
+        k=Text.width(cp);
+        n>dst.size or k>dst.size-n=>fail System.exhausted;
+        each i<k-1 {dst[n+k-1-i] -> 128|((cp>>(6*i))&63);}
+        prefix={k==1=>0;k==2=>192;k==3=>224;240;};
+        dst[n] -> prefix|(cp>>(6*(k-1)));
+        n+k;
+    }
+    _emit(edit runs:[u32],n,end,style)? noalloc = {
+        n!=0 and runs[n*2-1]==style=>{runs[n*2-2] -> end;n;}
+        n>=runs.size/2=>fail System.exhausted;
+        runs[2*n] -> end;runs[2*n+1] -> style;
+        n+1;
+    }
+    _tag(src:[u8],at)? noalloc [i=at,quote=0] = {
+        i>=src.size=>fail System.invalid;
+        c=src[i];
+        quote==0 and c==62=>i;
+        quote==0 and (c==34 or c==39)=>next i+1,c;
+        quote==c=>next i+1,0;
+        next i+1,quote;
+    }
+    _comment(src:[u8],at)? noalloc [i=at] = {
+        src.size-i<3=>fail System.invalid;
+        src[i]==45 and src[i+1]==45 and src[i+2]==62=>i+3;
+        next i+1;
+    }
+    _close(stack:[u32],depth,kind) noalloc [i=depth] = {
+        i==0=>depth;
+        stack[i*2-2]==kind=>i-1;
+        next i-1;
+    }
+    parse(edit dst:[u8],edit runs:[u32],edit stack:[u32],src:[u8])? noalloc = {
+        !Text.validateUtf8(src)=>fail System.invalid;
+        each c in src {c==0=>fail System.invalid;}
+        loop [i=0,n=0,count=0,depth=0,fmt=0,hidden=0] = {
+            i>=src.size=>Document(n,count);
+            c=src[i];
+            when c==60 and src.size-i>=4 and src[i..i+4]=="<!--" {
+                after=_comment(src,i+4)?;
+                true=>next after,n,count,depth,fmt,hidden;
+            }
+            when c==60 and i+1<src.size and (src[i+1]==47 or src[i+1]==33 or _lower(src[i+1])>=97 and _lower(src[i+1])<=122) {
+                closing=src[i+1]==47;
+                start={closing=>i+2;i+1;};
+                end=_tag(src,start)?;
+                last [at=start] = {at==end or _space(src[at]) or src[at]==47=>at;next at+1;};
+                kind=_kind(src[start..last]);
+                hidden!=0 and closing and kind==hidden=>next end+1,n,count,depth,fmt,0;
+                hidden!=0 or kind==0=>next end+1,n,count,depth,fmt,hidden;
+                alone=end>start and src[end-1]==47;
+                kind<7 and !closing and !alone=>next end+1,n,count,depth,fmt,kind;
+                kind<7=>next end+1,n,count,depth,fmt,0;
+                block=kind>=7 and kind<=12 or kind>=21 and kind<=26;
+                addLine=kind==7 or block and n!=0 and dst[n-1]!=10;
+                space=kind==27 and !closing and n!=0 and dst[n-1]!=10 and dst[n-1]!=32;
+                bullet=kind==10 and !closing;
+                head={addLine=>_write(edit dst,n,10)?;space=>_write(edit dst,n,32)?;n;};
+                marker={bullet=>_write(edit dst,head,0x2022)?;head;};
+                pos={bullet=>_write(edit dst,marker,32)?;marker;};
+                total={pos!=n=>_emit(edit runs,count,pos,fmt)?;count;};
+                flags=_format(kind);
+                flags==0 or alone=>next end+1,pos,total,depth,fmt,0;
+                when closing {
+                    d=_close(stack,depth,kind);
+                    style={d==depth=>fmt;stack[2*d+1];};
+                    true=>next end+1,pos,total,d,style,0;
+                }
+                depth>=stack.size/2=>fail System.exhausted;
+                stack[depth*2] -> kind;stack[depth*2+1] -> fmt;
+                true=>next end+1,pos,total,depth+1,fmt|flags,0;
+            }
+            hidden!=0=>next i+1,n,count,depth,fmt,hidden;
+            semi [j=i+1] = {c!=38 or j>=src.size or j-i>11 or src[j]==59 or _space(src[j])=>j;next j+1;};
+            entity={c==38 and semi<src.size and src[semi]==59=>_scalar(src[i+1..semi]);0;};
+            cp={entity!=0=>entity;Text.scalarAt(src,i)?;};
+            after={entity!=0=>semi+1;i+Text.width(cp);};
+            normalize=(fmt&128)==0 and _space(cp);
+            normalize and (n==0 or dst[n-1]==32 or dst[n-1]==10)=>next after,n,count,depth,fmt,0;
+            value={normalize=>32;cp==13=>10;cp;};
+            skip={cp==13 and after<src.size and src[after]==10=>after+1;after;};
+            end=_write(edit dst,n,value)?;
+            total=_emit(edit runs,count,end,fmt)?;
+            next skip,end,total,depth,fmt,0;
+        };
+        loop;
+    }
+    _valid(text:[u8],runs:[u32],first) noalloc = {
+        runs.size%2!=0 or first>text.size or !Text.validateUtf8(text)=>false;
+        first<text.size and (text[first]&192)==128=>false;
+        end:=0;
+        each i<runs.size/2 {
+            at=runs[i*2];style=runs[i*2+1];
+            at<=end or at>text.size or style>4095 or (style&32)!=0=>false;
+            at<text.size and (text[at]&192)==128=>false;
+            end -> at;
+        }
+        end==text.size;
+    }
+    // Advance by grapheme, never by a byte count estimated from a width.
+    // Keep a fixed line height so scrolling a mixed-size run preserves the
+    // baseline and adjacent headings never overlap.
+    page(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,text:[u8],runs:[u32],first,pt,limit)? noalloc = {
+        !Layout.valid(b) or pt<10 or pt>64 or b.width<pt*2+24 or b.height<pt+16 or limit==0 or limit>512 or base==0 or base>65536-limit=>fail System.invalid;
+        !_valid(text,runs,first)=>fail System.invalid;
+        line=pt+16;
+        loop [at=first,i=0,x=0,y=0,id=0] = {
+            at==text.size or id==limit or b.height-y<line=>{
+                used={x==0=>y;y+line;};
+                Page(at,id,used);
+            }
+            end=runs[2*i];
+            end<=at=>next at,i+1,x,y,id;
+            text[at]==10=>next at+1,i,0,y+line,id;
+            fmt=runs[2*i+1];
+            quote=(fmt&256)!=0;
+            size=pt+(fmt>>9);
+            offset={quote and x==0=>10;x;};
+            offset>=b.width=>next at,i,0,y+line,id;
+            run=RichText.wrapLine(text[at..end],size,fmt&127,b.width-offset)?;
+            run.end==0 and x==0=>fail System.invalid;
+            run.end==0=>next at,i,0,y+line,id;
+            cell=Layout.Box(b.x+offset,b.y+y,run.width,line);
+            when quote and x==0 {do Drawing.rounded(edit frame,b.x,b.y+y,3,line,1,s.accent)?;}
+            color={quote=>s.secondary;s.text;};
+            when fmt>>9!=0 {
+                do Widgets.label(edit tree,edit frame,base+id,parent,Accessibility.heading,Accessibility.bold,cell,size,color,text[at..at+run.end])?;
+            }
+            when fmt>>9==0 {
+                do RichText.span(edit tree,edit frame,base+id,parent,cell,s,text[at..at+run.end],size,fmt&127,color)?;
+            }
+            at+run.end<end and text[at+run.end]!=10=>next at+run.end,i,0,y+line,id+1;
+            next at+run.end,i,offset+run.width,y,id+1;
+        };
+        loop;
+    }
+    // Page history stores byte offsets. Start a new history after changes
+    // to the document, type size or viewport width.
+    reset(edit pages:[u32])? noalloc = {
+        pages.size<3=>fail System.exhausted;
+        pages[0] -> 0;pages[1] -> 0;pages[2] -> 0;
+        0;
+    }
+    turn(edit pages:[u32],length,nextByte,back:bool)? noalloc = {
+        pages.size<3 or pages[0]>pages.size-3 or nextByte>length=>fail System.invalid;
+        pos=pages[0];at=pages[pos+2];
+        at>length=>fail System.invalid;
+        when back and pos!=0 {pages[0] -> pos-1;}
+        when !back and nextByte>at and nextByte<length {
+            when pos==pages.size-3 {
+                each i<pos {pages[i+2] -> pages[i+3];}
+                pages[pos+2] -> nextByte;
+            }
+            when pos<pages.size-3 {
+                pages[0] -> pos+1;pages[pos+3] -> nextByte;
+            }
+        }
+        pages[1] -> pages[pages[0]+2];
+        pages[1];
+    }
+    // The first four words hold text length, continuation, width and
+    // height. The remaining words store a bounded page history.
+    clear(edit state:[u32])? noalloc = {
+        state.size<8=>fail System.exhausted;
+        each i<4 {state[i] -> 0;}
+        reset(edit state[4..state.size])?;
+    }
+    update(tree:[u32],edit state:[u32],base,focused,e:Window.Event)? noalloc = {
+        state.size<8 or base==0 or base>65532=>fail System.invalid;
+        !Controls.enabled(tree,base)?=>0;
+        hit=e.kind==Window.action and (e.x==base+1 or e.x==base+2) and Controls.accepts(tree,e.x)?;
+        key=e.kind==Window.keyDown and e.y==0 and (focused==base+1 or focused==base+2);
+        wheel=e.kind==Window.scroll and e.y!=0;
+        when wheel {
+            b=Controls.visibleBox(tree,base)?;
+            x=Window.scrollColumn(e);
+            x==0 or x<=b.x or x>b.x+b.width=>0;
+        }
+        !hit and !wheel and (!key or e.x!=Input.pageUp and e.x!=Input.pageDown)=>0;
+        back=hit and e.x==base+1 or key and e.x==Input.pageUp or wheel and e.y>2147483647;
+        length=state[0];after=state[1];
+        turn(edit state[4..state.size],length,after,back)?;
+    }
+    draw(edit tree:[u32],edit frame:[u8],edit state:[u32],edit text:[u8],edit runs:[u32],edit stack:[u32],base,parent,b:Layout.Box,s:Widgets.Style,html:[u8],pt,limit,title:[u8])? noalloc = {
+        state.size<8 or pt<10 or pt>64 or b.width<2*pt+96 or b.height<pt+16 or b.width>65535 or b.height>65535 or limit==0 or limit>509 or !Layout.valid(b)=>fail System.invalid;
+        doc=parse(edit text,edit runs,edit stack,html)?;
+        when state[0]!=doc.size or state[2]!=b.width or state[3]!=b.height or state[5]>=doc.size {
+            do clear(edit state)?;
+            state[0] -> doc.size;state[2] -> b.width;state[3] -> b.height;
+        }
+        do Controls.reserve(tree,base,parent,limit+3)?;
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,0,b,pt,s.text,title)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0 or doc.size==0=>0;
+        tiny=b.height<58;
+        margin={tiny=>64;40;};
+        content=Layout.Box(b.x,b.y,b.width-margin,b.height);
+        p=page(edit tree,edit frame,base+3,base,content,s,text[0..doc.size],runs[0..doc.runs*2],state[5],pt,limit)?;
+        state[1] -> p.nextByte;
+        when state[4]!=0 or p.nextByte<doc.size {
+            left={state[4]==0=>Accessibility.disabled;0;};
+            right={p.nextByte==doc.size=>Accessibility.disabled;0;};
+            side={tiny=>24;b.height<72=>26;32;};
+            x={tiny=>b.x+b.width-54;b.x+b.width-side;};
+            y={tiny=>b.y+(b.height-side)/2;b.y+(b.height-side*2-4)/2;};
+            a=Layout.Box(x,y,side,side);
+            c={tiny=>Layout.Box(x+30,y,side,side);Layout.Box(x,y+side+4,side,side);};
+            do Widgets.pageButton(edit tree,edit frame,base+1,base,left,a,s,false,"文档上一页")?;
+            do Widgets.pageButton(edit tree,edit frame,base+2,base,right,c,s,true,"文档下一页")?;
+        }
+        p.nextByte;
+    }
+}

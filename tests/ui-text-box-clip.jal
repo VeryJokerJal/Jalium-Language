@@ -1,0 +1,32 @@
+// Interactive viewport fixture for ui-text-box-win32.py. The same field
+// crosses all four ancestor edges, then becomes completely visible.
+use Std.UI.View as UI;
+use Std.UI.Window as Win;
+use Std.UI.Layout as L;
+use Std.UI.Accessibility as A;
+
+buffer expanded[1]:u32;
+buffer typed[4096];
+buffer length[1]:u32;
+main noalloc = {
+    e=Win.receive()?;
+    e.kind==0 or UI.closed(e)=>0;
+    when UI.changed(e,10) {
+        n=UI.readText(e,edit typed)?;
+        length[0]->n;
+    }
+    toggle=UI.clicked(e,20);
+    when toggle {expanded[0]->1-expanded[0];}
+    s=UI.begin(e)?;
+    b=L.Box(24,40,300,56);
+    visible={expanded[0]!=0=>b;L.Box(104,52,176,32);};
+    do UI.addIn(1,0,A.group,0,L.Box(0,0,e.width,e.height))?;
+    do UI.emit(1,15,s.text,"Input viewport","")?;
+    do UI.addIn(2,1,A.group,0,visible)?;
+    do UI.emit(2,15,s.text,"Visible area","")?;
+    focus={toggle or e.state==0=>A.focus;0;};
+    do UI.textBoxHintIn(10,2,focus,b,"Value",typed[0..length[0]],"测试裁剪范围")?;
+    do UI.button(20,L.Box(24,122,168,40),"切换可见范围")?;
+    do UI.present()?;
+    0;
+}

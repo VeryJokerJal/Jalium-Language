@@ -10,12 +10,25 @@ module UI.Layout {
         n;
     }
     measure(w,h,minW,minH,maxW,maxH)? noalloc = Size(constrain(w,minW,maxW)?,constrain(h,minH,maxH)?);
+    valid(b:Box) noalloc = b.width<=0xffffffff-b.x and b.height<=0xffffffff-b.y;
+    // Per-side layout values in DIP. A Box passed to a control is its
+    // border box. Margin belongs outside it and never reduces the content.
+    record Thickness(left,top,right,bottom);
+    uniform(value) noalloc = Thickness(value,value,value,value);
+    deflate(b:Box,edges:Thickness)? noalloc = {
+        !valid(b) or edges.left>b.width or edges.right>b.width-edges.left or
+            edges.top>b.height or edges.bottom>b.height-edges.top => fail System.invalid;
+        Box(b.x+edges.left,b.y+edges.top,b.width-edges.left-edges.right,b.height-edges.top-edges.bottom);
+    }
+    content(b:Box,border:Thickness,padding:Thickness)? noalloc =
+        deflate(deflate(b,border)?,padding)?;
     inset(b:Box,pad)? noalloc = {
-        pad>b.width/2 or pad>b.height/2 => fail System.invalid;
+        !valid(b) or pad>b.width/2 or pad>b.height/2 => fail System.invalid;
         Box(b.x+pad,b.y+pad,b.width-2*pad,b.height-2*pad);
     }
     contains(b:Box,x,y) noalloc = x>=b.x and y>=b.y and x-b.x<b.width and y-b.y<b.height;
     intersect(a:Box,b:Box)? noalloc = {
+        !valid(a) or !valid(b) => fail System.invalid;
         x={a.x>b.x=>a.x;b.x;};
         y={a.y>b.y=>a.y;b.y;};
         right=constrain(a.x+a.width,0,b.x+b.width)?;
@@ -32,7 +45,7 @@ module UI.Layout {
         Range(index*gap+index*free/count,index*gap+(index+1)*free/count);
     }
     grid(b:Box,columns,rows,index,gap)? noalloc = {
-        columns==0 => fail System.invalid;
+        !valid(b) or columns==0 => fail System.invalid;
         x=_axis(b.width,columns,index%columns,gap)?;
         y=_axis(b.height,rows,index/columns,gap)?;
         Box(b.x+x.first,b.y+y.first,x.end-x.first,y.end-y.first);
@@ -40,12 +53,12 @@ module UI.Layout {
     row(b:Box,count,index,gap)? noalloc = grid(b,count,1,index,gap)?;
     column(b:Box,count,index,gap)? noalloc = grid(b,1,count,index,gap)?;
     split(b:Box,position,gap,second:bool)? noalloc = {
-        position>b.width or gap>b.width-position => fail System.invalid;
+        !valid(b) or position>b.width or gap>b.width-position => fail System.invalid;
         second => Box(b.x+position+gap,b.y,b.width-position-gap,b.height);
         Box(b.x,b.y,position,b.height);
     }
     scroll(count,item,viewport,offset)? noalloc = {
-        item==0 => fail System.invalid;
+        item==0 or count>0xffffffff/item => fail System.invalid;
         length=count*item;
         viewport>=length => 0;
         constrain(offset,0,length-viewport)?;
@@ -56,5 +69,13 @@ module UI.Layout {
         end=constrain(start+viewport,0,count*item)?;
         end%item==0 => Range(start/item,end/item);
         Range(start/item,end/item+1);
+    }
+    // Distribute a bounded sequence over rows or columns with a fixed gap.
+    wrap(b:Box,itemWidth,itemHeight,index,gap)? noalloc = {
+        !valid(b) or itemWidth==0 or itemHeight==0 or itemWidth>b.width or itemHeight>b.height or gap>65535 or b.width>65535 or b.height>65535 => fail System.invalid;
+        cols=(b.width+gap)/(itemWidth+gap);
+        rowIndex=index/cols;
+        rowIndex>=(b.height+gap)/(itemHeight+gap) => fail System.exhausted;
+        Box(b.x+(index%cols)*(itemWidth+gap),b.y+rowIndex*(itemHeight+gap),itemWidth,itemHeight);
     }
 }

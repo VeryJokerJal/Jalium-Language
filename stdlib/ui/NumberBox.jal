@@ -1,0 +1,465 @@
+module UI.NumberBox {
+    use System;
+    use Memory;
+    use Text;
+    use UI.Input;
+    use UI.Window;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.TextBox;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Motion;
+    use UI.Animation;
+
+    // Signed millionths. Intermediate products use i128, never floating
+    // point. The caller owns both the draft and a 384-word parse stack.
+    unit=1000000;
+    nearest=0;
+    floor=1;
+    ceiling=2;
+    truncate=3;
+    expressions=1;
+    commaDecimal=2;
+    wrap=4;
+    clamp=8;
+    live=16;
+    readOnly=32;
+    allowNull=64;
+    hidden=128;
+    grouped=256;
+    scientific=512;
+    idle=0;
+    committed=1;
+    invalid=2;
+    reverted=3;
+    cleared=4;
+    stepped=5;
+    record Options(places,rounding,flags);
+    _checked(n:i128)? noalloc = {
+        n>i128(9000000000000000000) or n<i128(-9000000000000000000)=>fail System.invalid;
+        i64.cast(n);
+    }
+    _mul(a:i64,b:i64)? noalloc = _checked(i128.cast(a)*i128.cast(b)/1000000)?;
+    _div(a:i64,b:i64)? noalloc = {
+        b==0=>fail System.invalid;
+        _checked(i128.cast(a)*1000000/i128.cast(b))?;
+    }
+    _apply(a:i64,b:i64,op)? noalloc = {
+        op==43=>_checked(i128.cast(a)+i128.cast(b))?;
+        op==45=>_checked(i128.cast(a)-i128.cast(b))?;
+        op==42=>_mul(a,b)?;
+        op==47=>_div(a,b)?;
+        op==37 and b!=0=>a%b;
+        op!=94 or b%1000000!=0 or b>64000000 or b< -64000000=>fail System.invalid;
+        base={b<0=>_div(i64(1000000),a)?;a;};
+        power={b<0=>i64(0)-b;b;};
+        product:=i64(1000000);
+        each i<u32.cast(power/1000000) {v=_mul(product,base)?;product -> v;}
+        product;
+    }
+    _priority(op) noalloc = {
+        op==94=>4;
+        op==126 or op==125=>3;
+        op==42 or op==47 or op==37=>2;
+        op==43 or op==45=>1;
+        0;
+    }
+    _reduce(edit stack:[i64],n,op)? noalloc = {
+        n==0=>fail System.invalid;
+        op==126=>{stack[n-1] -> i64(0)-stack[n-1];n;}
+        op==125=>n;
+        n<2=>fail System.invalid;
+        left=stack[n-2];right=stack[n-1];
+        result=_apply(left,right,op)?;
+        stack[n-2] -> result;
+        n-1;
+    }
+    _normalize(edit dst:[i64],src:[u8])? noalloc = {
+        src.size>768=>fail System.invalid;
+        count:=0;skip:=0;
+        each i,c in src {
+            when i>=skip {
+                count==256=>fail System.invalid;
+                wide=c==239 and i+2<src.size and (src[i+1]==188 and src[i+2]>=129 and src[i+2]<=191 or src[i+1]==189 and src[i+2]>=128 and src[i+2]<=158);
+                c>127 and !wide=>fail System.invalid;
+                ch={wide and src[i+1]==189=>src[i+2]-32;wide=>src[i+2]-96;c;};
+                when wide {skip -> i+3;}
+                dst[count] -> i64.cast(ch);
+                count -> count+1;
+            }
+        }
+        count;
+    }
+    _digit(c) noalloc = c>=48 and c<=57;
+    _literal(edit s:[i64],at,end,point)? noalloc = {
+        group={point==46=>44;46;};
+        n:=i128(0);digits:=0;fraction:=0;section:=0;
+        decimal:=false;grouped:=false;
+        pos [i=at] = {
+            i==end=>i;
+            c=u32.cast(s[i]);
+            c!=point and c!=group and !_digit(c)=>i;
+            when c==point {
+                decimal or grouped and section!=3=>fail System.invalid;
+                decimal -> true;
+            }
+            when c==group {
+                decimal or section==0 or section>3 or grouped and section!=3=>fail System.invalid;
+                section -> 0;grouped -> true;
+            }
+            when _digit(c) {
+                n>i128(9000000000000000000)=>fail System.invalid;
+                n -> n*10+i128.cast(c-48);
+                digits -> digits+1;
+                when decimal {fraction -> fraction+1;}
+                when !decimal {section -> section+1;}
+            }
+            next i+1;
+        };
+        digits==0 or grouped and section!=3=>fail System.invalid;
+        exponent:=0;negative:=false;stop:=pos;
+        when pos<end and (s[pos]==69 or s[pos]==101) {
+            start=pos+1;
+            negative -> start<end and s[start]==45;
+            first={negative or start<end and s[start]==43=>start+1;start;};
+            first==end or !_digit(u32.cast(s[first]))=>fail System.invalid;
+            finish [j=first] = {
+                j==end or !_digit(u32.cast(s[j]))=>j;
+                exponent>64=>fail System.invalid;
+                exponent -> exponent*10+u32.cast(s[j])-48;
+                next j+1;
+            };
+            stop -> finish;
+        }
+        exponent>64=>fail System.invalid;
+        multiply={negative=>6;6+exponent;};
+        divide={negative=>fraction+exponent;fraction;};
+        when multiply>divide {
+            each j<multiply-divide {
+                n>i128(900000000000000000)=>fail System.invalid;
+                n -> n*10;
+            }
+        }
+        when divide>multiply {
+            each j<divide-multiply {
+                when j+1==divide-multiply {n -> n+5;}
+                n -> n/10;
+            }
+        }
+        s[127] -> i64.cast(stop);
+        _checked(n)?;
+    }
+    // Iterative precedence parser. Unary signs bind below right-associative
+    // exponentiation. No recursion, external evaluator, or executable text.
+    evaluate(edit stack:[i64],src:[u8],flags)? noalloc = {
+        stack.size<384=>fail System.exhausted;
+        count=_normalize(edit stack[128..384],src)?;
+        end=128+count;
+        point={(flags&commaDecimal)!=0=>44;46;};
+        expr=(flags&expressions)!=0;
+        n:=0;ops:=0;depth:=0;operand:=true;skip:=128;
+        each i in 128..end+1 {
+            when i>=skip {
+                c={i==end=>0;u32.cast(stack[i]);};
+                i<end and c==0=>fail System.invalid;
+                number=_digit(c) or c==point;
+                space=c==32 or c==9 or c==10 or c==13;
+                when number {
+                    !operand or n>=63=>fail System.invalid;
+                    token=_literal(edit stack,i,end,point)?;
+                    stack[n] -> token;
+                    skip -> u32.cast(stack[127]);n -> n+1;operand -> false;
+                }
+                when !number and !space {
+                    unary=operand and (c==43 or c==45);
+                    !expr and c!=0 and (!unary or ops!=0)=>fail System.invalid;
+                    when c==40 or unary {
+                        !operand or ops>=63=>fail System.invalid;
+                        op={c==40=>40;c==45=>126;125;};
+                        when c==40 {depth -> depth+1;depth>16=>fail System.invalid;}
+                        stack[64+ops] -> i64.cast(op);ops -> ops+1;
+                    }
+                    when c!=40 and !unary {
+                        operand or c!=0 and c!=41 and _priority(c)==0=>fail System.invalid;
+                        remain [j=ops] = {
+                            j==0=>0;
+                            top=u32.cast(stack[63+j]);
+                            top==40 or _priority(top)<_priority(c) or top==94 and c==94=>j;
+                            size=_reduce(edit stack,n,top)?;
+                            n -> size;
+                            next j-1;
+                        };
+                        ops -> remain;
+                        c==0 and (ops!=0 or depth!=0 or n!=1)=>fail System.invalid;
+                        when c==41 {
+                            ops==0 or depth==0=>fail System.invalid;
+                            ops -> ops-1;depth -> depth-1;
+                        }
+                        when c!=0 and c!=41 {
+                            ops>=63=>fail System.invalid;
+                            stack[64+ops] -> i64.cast(c);
+                            ops -> ops+1;operand -> true;
+                        }
+                    }
+                }
+            }
+        }
+        stack[0];
+    }
+    _scale(places)? noalloc = {
+        places>6=>fail System.invalid;
+        v:=i64(1);
+        each i<6-places {v -> v*10;}
+        v;
+    }
+    _rounded(value:i64,step:i64,mode)? noalloc = {
+        mode>truncate or value>i64(9000000000000000000) or value<i64(-9000000000000000000)=>fail System.invalid;
+        rem=value%step;
+        base=value-rem;
+        rem==0=>base;
+        mode==floor and rem<0 or mode==nearest and rem*2<=i64(0)-step=>_checked(i128.cast(base)-i128.cast(step))?;
+        mode==ceiling and rem>0 or mode==nearest and rem*2>=step=>_checked(i128.cast(base)+i128.cast(step))?;
+        base;
+    }
+    round(value:i64,places,mode)? noalloc = _rounded(value,_scale(places)?,mode)?;
+    format(edit dst:[u8],value:i64,places,group:bool,comma:bool)? noalloc = {
+        v=round(value,places,nearest)?;
+        abs={v<0=>i64(0)-v;v;};
+        whole=abs/1000000;
+        digits [a=whole,k=1] = {a<10=>k;next a/10,k+1;};
+        sign={v<0=>1;0;};
+        gaps={group=>(digits-1)/3;0;};
+        tail={places>0=>places+1;0;};
+        end=sign+digits+gaps;
+        end+tail>dst.size=>fail System.exhausted;
+        when sign!=0 {dst[0] -> 45;}
+        sep={comma=>46;44;};
+        point={comma=>44;46;};
+        x:=whole;at:=end;
+        each i<digits {
+            when group and i>0 and i%3==0 {at -> at-1;dst[at] -> sep;}
+            at -> at-1;dst[at] -> 48+u32.cast(x%10);x -> x/10;
+        }
+        when places!=0 {
+            dst[end] -> point;
+            y:=abs%1000000;
+            each j<places {dst[end+1+j] -> 48+u32.cast(y/100000);y -> y%100000*10;}
+        }
+        end+tail;
+    }
+    // Display formatting is separate from editing. A suffix such as "%"
+    // leaves the magnitude unchanged (50 is displayed as 50%).
+    display(edit dst:[u8],value:i64,o:Options,prefix:[u8],suffix:[u8])? noalloc = {
+        !Text.validateUtf8(prefix) or !Text.validateUtf8(suffix) or o.places>6 or o.rounding>truncate=>fail System.invalid;
+        prefix.size>dst.size or suffix.size>dst.size-prefix.size=>fail System.exhausted;
+        scientificMode=(o.flags&scientific)!=0;
+        tail={scientificMode=>4;0;};
+        available=dst.size-prefix.size-suffix.size;
+        tail>=available=>fail System.exhausted;
+        v=_checked(i128.cast(value))?;
+        magnitude={v<0=>i64(0)-v;v;};
+        small=magnitude<1000000 and magnitude!=0;
+        abs:=magnitude;exponent:=0;factor:=i64(1);
+        when scientificMode and magnitude!=0 {
+            each i<12 {
+                when abs<1000000 {abs -> abs*10;exponent -> exponent+1;}
+                when abs>=10000000 {abs -> abs/10;factor -> factor*10;exponent -> exponent+1;}
+            }
+        }
+        signed={v<0=>i64(0)-abs;abs;};
+        // Round once, before division discards the last significant digit.
+        mantissa={factor==1=>round(signed,o.places,o.rounding)?;_rounded(v,_scale(o.places)?*factor,o.rounding)?/factor;};
+        carry=scientificMode and (mantissa==10000000 or mantissa== -10000000);
+        when carry and small {exponent -> exponent-1;}
+        when carry and !small {exponent -> exponent+1;}
+        number={carry=>mantissa/10;mantissa;};
+        n=format(edit dst[prefix.size..prefix.size+available-tail],number,o.places,(o.flags&grouped)!=0,(o.flags&commaDecimal)!=0)?;
+        do Memory.copy(edit dst,prefix)?;
+        end=prefix.size+n;
+        when scientificMode {
+            sign={small and exponent!=0=>45;43;};
+            dst[end] -> 69;dst[end+1] -> sign;
+            dst[end+2] -> 48+exponent/10;dst[end+3] -> 48+exponent%10;
+        }
+        do Memory.copy(edit dst[end+tail..dst.size],suffix)?;
+        end+tail+suffix.size;
+    }
+    evaluateDisplay(edit stack:[i64],src:[u8],flags,prefix:[u8],suffix:[u8])? noalloc = {
+        prefix.size>src.size or suffix.size>src.size-prefix.size=>fail System.invalid;
+        end=src.size-suffix.size;
+        src[0..prefix.size]!=prefix or src[end..src.size]!=suffix=>fail System.invalid;
+        evaluate(edit stack,src[prefix.size..end],flags)?;
+    }
+    // A transient sign, exponent or unfinished expression is not a
+    // validation error until the user explicitly commits it.
+    pending(edit stack:[i64],src:[u8],flags) noalloc = {
+        stack.size<256=>false;
+        n=_normalize(edit stack,src) catch err=>257;
+        n>256=>false;
+        expr=(flags&expressions)!=0;
+        last:=0;depth:=0;
+        point={(flags&commaDecimal)!=0=>44;46;};
+        each i<n {
+            c=u32.cast(stack[i]);
+            space=c==32 or c==9 or c==10 or c==13;
+            when !space {
+                when c==40 and expr {depth -> depth+1;depth>16=>false;}
+                when c==41 {depth==0=>false;depth -> depth-1;}
+                !_digit(c) and c!=69 and c!=101 and c!=point and c!=43 and c!=45 and c!=41 and c!=44 and c!=46
+                    and (!expr or c!=40 and (_priority(c)==0 or c>94))=>false;
+                (c==69 or c==101) and !_digit(last)=>false;
+                last -> c;
+            }
+        }
+        last==0 or last==43 or last==45 or last==point or last==69 or last==101 or depth>0 or expr and _priority(last)!=0;
+    }
+    // model[0..5] = value, lower, upper, small step, large step.
+    // Remaining words track null, wheel residue and a single repeat owner.
+    record Change(length,status,changed:bool);
+    _valid(model:[i64],o:Options) noalloc = model.size>=10 and model[1]<=model[2]
+        and model[1]>=i64(-9000000000000000000) and model[2]<=i64(9000000000000000000)
+        and model[3]>0 and model[4]>0 and o.places<=6 and o.rounding<=truncate;
+    _bound(v:i64,lo:i64,hi:i64) noalloc = {v<lo=>lo;v>hi=>hi;v;}
+    _step(v:i64,delta:i64,lo:i64,hi:i64,back:bool,cycle:bool) noalloc = {
+        back and i128.cast(v)-i128.cast(delta)<i128.cast(lo)=>{cycle=>hi;lo;}
+        !back and i128.cast(v)+i128.cast(delta)>i128.cast(hi)=>{cycle=>lo;hi;}
+        back=>v-delta;
+        v+delta;
+    }
+    _write(edit draft:[u8],v:i64,o:Options)? noalloc =
+        format(edit draft,v,o.places,false,(o.flags&commaDecimal)!=0)?;
+    reset(edit model:[i64],edit draft:[u8],o:Options)? noalloc = {
+        !_valid(model,o)=>fail System.invalid;
+        v=_bound(round(_bound(model[0],model[1],model[2]),o.places,o.rounding)?,model[1],model[2]);
+        n=_write(edit draft,v,o)?;
+        model[0] -> v;
+        each i in 5..10 {model[i] -> 0;}
+        n;
+    }
+    // A parse error never replaces the last accepted value. Reformat only
+    // on commit, so partial IME input and editor selection are left alone.
+    numberInput(tree:[u32],base,edit model:[i64],edit draft:[u8],edit stack:[i64],length,o:Options,e:Window.Event,focused)? noalloc = {
+        !_valid(model,o) or length>draft.size or base==0 or base>65532=>fail System.invalid;
+        same=Change(length,idle,false);
+        when (o.flags&hidden)!=0 {model[7] -> 0;model[9] -> 0;}
+        (o.flags&readOnly)!=0 or !Controls.enabled(tree,base)?=>{model[7] -> 0;model[9] -> 0;same;}
+        field=base+1;
+        key=e.kind==Window.keyDown and focused==field;
+        when key and e.x==Input.escape {
+            model[7] -> 0;
+            n={model[5]!=0=>0;_write(edit draft,model[0],o)?;};
+            true=>Change(n,reverted,false);
+        }
+        when Motion.contact()==1 and (o.flags&hidden)==0 {
+            model[7] -> 0;
+            each i<2 {
+                id=base+2+i;
+                when Controls.accepts(tree,id)? and Motion.held(Controls.visibleBox(tree,id)?) {
+                    model[7] -> i64.cast(id);model[8] -> i64.cast(Motion.holdDelay());model[9] -> 0;
+                }
+            }
+        }
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or Motion.contact()==3 {model[7] -> 0;model[9] -> 0;}
+        when Motion.contact()==2 {model[7] -> 0;}
+        repeat:=false;
+        when e.kind==Window.tick and model[7]!=0 {
+            id=u32.cast(model[7]);
+            when !Controls.accepts(tree,id)? {model[7] -> 0;true=>same;}
+            when Motion.held(Controls.visibleBox(tree,id)?) {
+                model[8] -> model[8]-i64.cast(e.x);
+                when model[8]<=0 {
+                    delay={model[9]>=10=>Motion._max(16,Motion.holdInterval()*4/7);Motion.holdInterval();};
+                    model[8] -> i64.cast(delay);model[9] -> model[9]+1;repeat -> true;
+                }
+            }
+        }
+        click=e.kind==Window.action and (e.x==base+2 or e.x==base+3) and Controls.accepts(tree,e.x)?;
+        when click and model[9]!=0 {model[9] -> 0;true=>same;}
+        stepKey=key and (e.x==Input.upKey or e.x==Input.downKey or e.x==Input.pageUp or e.x==Input.pageDown);
+        jump=key and (e.y&Input.control)!=0 and (e.x==Input.home or e.x==Input.endKey);
+        wheel=e.kind==Window.scroll and focused==field and e.y!=0;
+        spinning=click or stepKey or wheel or repeat;
+        typing=e.kind==Window.changed and e.x==field;
+        commit=key and e.x==Input.enter or e.kind==Window.focusOut and e.x==field;
+        !spinning and !jump and !commit and !typing=>same;
+        when length==0 and (o.flags&allowNull)!=0 and !spinning and !jump {
+            changed=model[5]==0;
+            when commit or (o.flags&live)!=0 {model[5] -> 1;true=>Change(0,cleared,changed);}
+            true=>same;
+        }
+        signedWheel={e.y>0x7fffffff=>i64(0)-i64.cast(0-%e.y);i64.cast(e.y);};
+        when wheel {
+            model[6] -> model[6]+signedWheel;
+            model[6]> -40 and model[6]<40=>same;
+        }
+        decreasing={repeat=>model[7]==i64.cast(base+2);click=>e.x==base+2;wheel=>model[6]>0;e.x==Input.downKey or e.x==Input.pageDown;};
+        steps={wheel=>model[6]/40;i64(1);};
+        when wheel {model[6] -> model[6]%40;}
+        parsed={jump or model[5]!=0 and length==0=>model[0];evaluate(edit stack,draft[0..length],o.flags) catch err=>i64(9100000000000000000);};
+        bad=parsed==i64(9100000000000000000);
+        repair=(o.flags&clamp)!=0;
+        bad and typing and pending(edit stack,draft[0..length],o.flags)=>same;
+        when bad and repair and commit {
+            n=_write(edit draft,model[0],o)?;
+            true=>Change(n,reverted,false);
+        }
+        bad=>Change(length,invalid,false);
+        value=round(parsed,o.places,o.rounding)?;
+        low=model[1];high=model[2];
+        !repair and (value<low or value>high)=>Change(length,invalid,false);
+        typing and (o.flags&live)==0=>same;
+        v:=_bound(value,low,high);
+        when jump {target={e.x==Input.home=>low;high;};v -> target;}
+        when spinning {
+            delta={stepKey and (e.x==Input.pageDown or e.x==Input.pageUp)=>model[4];model[3];};
+            count={steps<0=>i64(0)-steps;steps;};
+            capped={count>32=>32;u32.cast(count);};
+            each j<capped {
+                nextValue=_step(v,delta,low,high,decreasing,(o.flags&wrap)!=0);
+                v -> nextValue;
+            }
+        }
+        result=_bound(round(v,o.places,o.rounding)?,low,high);
+        changed=result!=model[0] or model[5]!=0;
+        n={typing=>length;_write(edit draft,result,o)?;};
+        model[0] -> result;model[5] -> 0;
+        status={spinning or jump=>stepped;committed;};
+        Change(n,status,changed);
+    }
+    decimalBox(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,model:[i64],o:Options,error:bool,title:[u8],draft:[u8])? noalloc = {
+        hide=(o.flags&hidden)!=0;
+        !_valid(model,o) or b.height<32 or b.width<48 or !hide and b.width<116=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,4)?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,flags&251,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,"")?;
+        w={b.width>=150=>36;30;};
+        width={hide=>b.width;b.width-2*w-12;};
+        field=Layout.Box(b.x,b.y,width,b.height);
+        locked=(o.flags&readOnly)!=0;
+        tag={locked=>16;0;};
+        selection={error=>2;Motion.focused()==base+1=>1;0;};
+        hover=Motion.sample(edit frame,base+1,field,!Controls.enabled(tree,base)?,selection,false)?;
+        border=Animation.color(s.border,s.accent,hover.hover/2)?;
+        focus=Animation.color(border,s.accent,hover.check)?;
+        edge=Animation.color(focus,Widgets.errorInk(s),hover.mixed)?;
+        colors=Widgets.Style(s.text,s.secondary,s.control,s.base,s.accent,s.onAccent,edge,s.track);
+        modes={locked=>TextBox.readOnly;0;};
+        invalid={error=>TextBox.invalid;0;};
+        brushes=Widgets._fieldColors(colors,true);
+        do TextBox.templatedTextBox(edit tree,edit frame,base+1,base,Accessibility.numeric|tag|(flags&Accessibility.focus),
+            field,TextBox.current(),brushes,modes|invalid,title,draft,"")?;
+        when error {do Widgets.validationMark(tree,edit frame,base+1,brushes.errorBorder)?;}
+        hide=>0;
+        cycle=(o.flags&wrap)!=0;
+        off=locked or model[1]==model[2];
+        lo={off or !cycle and model[0]<=model[1]=>Accessibility.disabled;0;};
+        hi={off or !cycle and model[0]>=model[2]=>Accessibility.disabled;0;};
+        do Widgets.iconButton(edit tree,edit frame,base+2,base,lo,Layout.Box(b.x+b.width-2*w-6,b.y,w,b.height),s,Widgets.minus,"减小数值")?;
+        do Widgets.iconButton(edit tree,edit frame,base+3,base,hi,Layout.Box(b.x+b.width-w,b.y,w,b.height),s,Widgets.plus,"增大数值")?;
+        when model[7]!=0 {do Motion.inputClock(edit frame)?;}
+        base;
+    }
+}

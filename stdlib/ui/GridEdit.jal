@@ -1,0 +1,266 @@
+module UI.GridEdit {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.GridSource;
+    use UI.GridRules;
+    use UI.GridBatch;
+    use UI.GridHistory;
+    use UI.GridSelection;
+    use UI.Workspace;
+    use Memory;
+    use System;
+
+    idle=0;
+    starting=1;
+    editing=2;
+    ending=3;
+    pending=4;
+    cell=0;
+    row=1;
+    newRow=2;
+    byCode=0;
+    singleTap=1;
+    doubleTap=2;
+    f2=3;
+    typing=4;
+    keep=0;
+    commit=1;
+    cancelEdit=2;
+    record Proposal(token,key,row,column,mode,validator);
+    // A draft contains the uncommitted row, a frozen snapshot, and the
+    // pre-edit errors. Recycling a container never destroys the draft.
+    bytes(s:[u32]) noalloc = s[GridState.columns]*(2*s[GridState.stride]+1);
+    _width(s:[u32]) noalloc = s[GridState.columns]*s[GridState.stride];
+    _next(edit s:[u32]) noalloc = {
+        s[GridState.editableReason]->0;
+        token=GridState._bump(s[GridState.editToken]);s[GridState.editToken]->token;
+        token;
+    }
+    _same(s:[u32]) noalloc = GridState.live(s,s[GridState.editRow]) and GridState.keyOf(s,s[GridState.editRow])==s[GridState.editKey];
+    active(s:[u32],token) noalloc = GridState.ready(s) and s[GridState.editMode]!=idle and token!=0 and s[GridState.editToken]==token and _same(s);
+    unchanged(s:[u32]) noalloc = _same(s) and s[GridState.row(s,s[GridState.editRow])+GridState.rRevision]==s[GridState.editRevision];
+    info(s:[u32]) noalloc = {
+        c=s[GridState.editColumn];v={c<s[GridState.columns]=>s[GridState.col(c)+GridState.cValidator];0;};
+        Proposal(s[GridState.editToken],s[GridState.editKey],s[GridState.editRow],c,s[GridState.editFlags]&3,v);
+    }
+    change(s:[u32],draft:[u8],c)? noalloc = {
+        !GridState.ready(s) or s[GridState.editMode]<editing or !unchanged(s) or c>=s[GridState.columns] or draft.size<bytes(s)=>fail System.invalid;
+        b=c*s[GridState.stride];a=_width(s)+b;
+        draft[a]>=s[GridState.stride] or draft[b]>=s[GridState.stride]=>fail System.invalid;
+        GridBatch.Change(s[GridState.editKey],s[GridState.editRow],c,(s[GridState.editFlags]>>8)&255,a+1,draft[a],b+1,draft[b]);
+    }
+    request(edit s:[u32],r,c,mode,trigger)? noalloc = {
+        !GridState.ready(s) or s[GridState.editMode]!=idle or mode>newRow or trigger>typing=>fail System.invalid;
+        target=GridState.origin(s,r,c);
+        !GridState.editable(s,target.row,target.column)=>fail GridRules.readOnly;
+        when trigger!=byCode and mode!=newRow and s[GridState.groupDepth]!=0 {
+            !GridState.focusable(s,target.row,target.column)=>fail GridRules.readOnly;
+        }
+        p=GridState.row(s,target.row);
+        s[GridState.editRow]->target.row;s[GridState.editColumn]->target.column;s[GridState.editKey]->s[p+GridState.rKey];
+        s[GridState.editMode]->starting;s[GridState.editError]->0;s[GridState.abortCode]->0;s[GridState.editFlags]->mode|(trigger<<8);
+        s[GridState.editRevision]->s[p+GridState.rRevision];
+        token=_next(edit s);
+        do GridState.post(edit s,GridEvents.beginningEdit,target.row,target.column,token);
+        token;
+    }
+    _close(edit s:[u32],accepted:bool) noalloc = {
+        r=s[GridState.editRow];c=s[GridState.editColumn];result={accepted=>1;0;};
+        do GridState.post(edit s,GridEvents.cellEditEnded,r,c,result);
+        when (s[GridState.editFlags]&3)!=cell {do GridState.post(edit s,GridEvents.rowEditEnded,r,GridState.none,result);}
+        do _next(edit s);
+        s[GridState.editMode]->idle;s[GridState.editError]->0;s[GridState.editKey]->0;
+        s[GridState.editRow]->GridState.none;s[GridState.editColumn]->GridState.none;s[GridState.pendingFocus]->0;s[GridState.editFlags]->0;
+        accepted;
+    }
+    approve(edit s:[u32],edit draft:[u8],cells:[u8],token,allow:bool)? noalloc = {
+        !active(s,token) or s[GridState.editMode]!=starting=>false;
+        !allow=>_close(edit s,false);
+        !GridState.dataFits(s,cells) or draft.size<bytes(s)=>fail System.exhausted;
+        r=s[GridState.editRow];c=s[GridState.editColumn];
+        !unchanged(s) or !GridState.editable(s,r,c)=>_close(edit s,false);
+        width=_width(s);base=(r+1)*width;
+        each j<s[GridState.columns] {cells[base+j*s[GridState.stride]]>=s[GridState.stride]=>fail System.invalid;}
+        do Memory.copy(edit draft[0..width],cells[base..base+width])?;
+        do Memory.copy(edit draft[width..width*2],cells[base..base+width])?;
+        each j<s[GridState.columns] {
+            v=GridRules.error(s,r,j);
+            draft[width*2+j]->v;
+        }
+        s[GridState.editMode]->editing;s[GridState.pendingFocus]->1;
+        when GridState.focusable(s,r,c) {do GridSelection.focus(edit s,r,c,true)?;}
+        do GridState.post(edit s,GridEvents.preparingCellForEdit,r,c,token);
+        true;
+    }
+    begin(edit s:[u32],edit draft:[u8],cells:[u8],r,c,mode,trigger)? noalloc = {
+        !GridState.dataFits(s,cells) or draft.size<bytes(s)=>fail System.exhausted;
+        token=request(edit s,r,c,mode,trigger)?;
+        !approve(edit s,edit draft,cells,token,true)?=>0;
+        token;
+    }
+    insert(edit s:[u32],edit draft:[u8],edit cells:[u8],position,key,c,copyFrom)? noalloc = {
+        !GridState.dataFits(s,cells) or draft.size<bytes(s) or s[GridState.editMode]!=idle or c>=s[GridState.columns]=>fail System.invalid;
+        r=GridSource.insert(edit s,edit cells,position,key,copyFrom)?;
+        when !GridState.editable(s,r,c) {
+            do GridSource.erase(edit s,edit cells,r)?;
+            true=>fail GridRules.readOnly;
+        }
+        begin(edit s,edit draft,cells,r,c,newRow,byCode)?;
+    }
+    selectColumn(edit s:[u32],c)? noalloc = {
+        !GridState.ready(s) or s[GridState.editMode]!=editing or (s[GridState.editFlags]&3)==cell=>fail System.invalid;
+        r=s[GridState.editRow];!GridState.editable(s,r,c)=>fail GridRules.readOnly;
+        s[GridState.editColumn]->c;s[GridState.pendingFocus]->1;
+        when GridState.focusable(s,r,c) {do GridSelection.focus(edit s,r,c,false)?;}
+        token=_next(edit s);
+        do GridState.post(edit s,GridEvents.preparingCellForEdit,r,c,token);
+        token;
+    }
+    set(edit s:[u32],edit draft:[u8],c,value:[u8])? noalloc = {
+        !GridState.ready(s) or s[GridState.editMode]!=editing or draft.size<bytes(s) or !unchanged(s)=>fail GridRules.conflict;
+        r=s[GridState.editRow];
+        (s[GridState.editFlags]&3)==cell and c!=s[GridState.editColumn] or !GridState.editable(s,r,c)=>fail GridRules.readOnly;
+        code=GridRules._checkText(value,s[GridState.stride]);
+        when code!=0 {
+            s[GridState.editableReason]->0;s[GridState.editError]->code;s[GridState.abortCode]->code;
+            do GridRules.mark(edit s,r,c,code);
+            true=>fail code;
+        }
+        do Workspace.editCell(edit draft,s[GridState.stride],c,value)?;
+        s[GridState.editError]->0;s[GridState.abortCode]->0;
+        _next(edit s);
+    }
+    input(edit s:[u32],edit draft:[u8],edit engine:[u32],config:[u8],c,value:[u8])? noalloc = {
+        do set(edit s,edit draft,c,value)?;
+        r=s[GridState.editRow];
+        reason=GridRules.check(edit engine,s,config,r,c,value)?;
+        s[GridState.editError]->reason;
+        GridRules.mark(edit s,r,c,reason);
+    }
+    // A failed submit retains focus, typed text and the original snapshot.
+    _failed(edit s:[u32],reason) noalloc = {
+        r=s[GridState.editRow];c=s[GridState.editColumn];
+        s[GridState.editMode]->editing;s[GridState.editError]->reason;s[GridState.pendingFocus]->1;
+        do GridRules.mark(edit s,r,c,reason);
+        do GridState.post(edit s,GridEvents.commitFailed,r,c,reason);
+        do _next(edit s);
+        0;
+    }
+    _stage(edit s:[u32],edit data:[u8],cells:[u8],draft:[u8],r,c)? noalloc = {
+        width=_width(s);stride=s[GridState.stride];all=(s[GridState.editFlags]&3)!=cell;
+        each j<s[GridState.columns] {
+            a=j*stride;b=width+a;size=draft[a];
+            size>=stride or draft[b]>=stride=>fail System.invalid;
+            changed=size!=draft[b] or draft[a+1..a+1+size]!=draft[b+1..b+1+draft[b]];
+            when j==c or all and changed {
+                do GridBatch.add(edit s,edit data,cells,r,j,draft[a+1..a+1+size])?;
+            }
+        }
+        0;
+    }
+    prepare(edit s:[u32],edit data:[u8],edit engine:[u32],cells:[u8],draft:[u8],config:[u8])? noalloc = {
+        !GridState.dataFits(s,cells) or s[GridState.editMode]!=editing or draft.size<bytes(s)=>fail System.invalid;
+        s[GridState.abortCode]!=0=>0;
+        !unchanged(s)=>_failed(edit s,GridRules.conflict);
+        r=s[GridState.editRow];c=s[GridState.editColumn];mode=s[GridState.editFlags]&3;
+        !GridState.editable(s,r,c)=>_failed(edit s,GridRules.readOnly);
+        flags={mode==newRow=>GridBatch.newRow;0;};
+        do GridBatch.begin(edit s,edit data,flags)?;
+        do _stage(edit s,edit data,cells,draft,r,c)?;
+        passed={mode==cell=>GridBatch.check(edit s,edit data,edit engine,cells,config)?;
+            GridBatch.validateRow(edit s,edit data,edit engine,cells,config,r)?;};
+        when !passed {
+            reason=data[GridBatch.firstError:le32];
+            s[GridState.editError]->reason;s[GridState.pendingFocus]->1;
+            when mode!=cell and s[GridState.firstError]==r {s[GridState.editColumn]->s[GridState.firstErrorColumn];}
+            true=>0;
+        }
+        token=_next(edit s);
+        s[GridState.editMode]->ending;s[GridState.editError]->0;
+        do GridState.post(edit s,GridEvents.cellEditEnding,r,c,token);
+        when mode!=cell {do GridState.post(edit s,GridEvents.rowEditEnding,r,GridState.none,token);}
+        token;
+    }
+    defer(edit s:[u32],token) noalloc = {
+        !active(s,token) or s[GridState.editMode]!=ending=>false;
+        r=s[GridState.editRow];c=s[GridState.editColumn];s[GridState.editMode]->pending;
+        do GridState.post(edit s,GridEvents.editPending,r,c,token);
+        true;
+    }
+    veto(edit s:[u32],token) noalloc = {
+        !active(s,token) or s[GridState.editMode]!=ending and s[GridState.editMode]!=pending=>false;
+        s[GridState.editMode]->editing;s[GridState.pendingFocus]->1;
+        do _next(edit s);
+        true;
+    }
+    reject(edit s:[u32],token,reason) noalloc = {
+        !active(s,token) or s[GridState.editMode]!=ending and s[GridState.editMode]!=pending=>false;
+        when !unchanged(s) {do _failed(edit s,GridRules.conflict);true=>false;}
+        code={reason==0=>GridRules.source;reason;};
+        do _failed(edit s,code);
+        true;
+    }
+    // Opt in by reserving message.size additional draft bytes. Late
+    // responses must not change either the text or the active error.
+    rejectMessage(edit s:[u32],edit draft:[u8],token,reason,message:[u8])? noalloc = {
+        !active(s,token) or s[GridState.editMode]!=ending and s[GridState.editMode]!=pending=>false;
+        n=message.size;at=bytes(s);
+        n>255 or at+n>draft.size=>fail System.exhausted;
+        GridRules._checkText(message,256)!=0=>fail System.invalid;
+        !reject(edit s,token,reason)=>false;
+        do Memory.copy(edit draft[at..at+n],message)?;
+        s[GridState.editableReason]->n;
+        true;
+    }
+    errorText(edit dst:[u8],s:[u32],draft:[u8])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        n=s[GridState.editableReason];at=bytes(s);
+        n>0 and n<=255 and at+n<=draft.size and s[GridState.editMode]==editing and s[GridState.editError]!=0=>Memory.copy(edit dst,draft[at..at+n])?;
+        GridRules.message(edit dst,s[GridState.editError])?;
+    }
+    _commit(edit s:[u32],edit cells:[u8],edit log:[u8],edit data:[u8])? noalloc = {
+        do GridHistory.commit(edit s,edit cells,edit log,edit data)?;
+        0;
+    }
+    accept(edit s:[u32],edit cells:[u8],edit log:[u8],edit data:[u8],token)? noalloc = {
+        !active(s,token) or s[GridState.editMode]!=ending and s[GridState.editMode]!=pending=>false;
+        when !unchanged(s) {
+            do _failed(edit s,GridRules.conflict);
+            true=>false;
+        }
+        code=_commit(edit s,edit cells,edit log,edit data) catch err=>err;
+        when code!=0 {
+            do _failed(edit s,code);
+            true=>false;
+        }
+        r=s[GridState.editRow];c=s[GridState.editColumn];
+        do GridState.post(edit s,GridEvents.commitSucceeded,r,c,token);
+        _close(edit s,true);
+    }
+    cancel(edit s:[u32],edit cells:[u8],edit data:[u8],draft:[u8],allow:bool)? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        s[GridState.editMode]==idle=>false;
+        r=s[GridState.editRow];c=s[GridState.editColumn];mode=s[GridState.editFlags]&3;
+        do GridState.post(edit s,GridEvents.cellEditEnding,r,c,0);
+        when mode!=cell {do GridState.post(edit s,GridEvents.rowEditEnding,r,GridState.none,0);}
+        !allow=>false;
+        when s[GridState.editMode]!=starting and _same(s) {
+            draft.size<bytes(s)=>fail System.exhausted;
+            width=_width(s);
+            when GridBatch.valid(data) and data[GridBatch.phase:le32]!=GridBatch.done {do GridBatch.cancel(edit s,edit data)?;}
+            each j<s[GridState.columns] {
+                when j==c or mode!=cell {do GridRules.mark(edit s,r,j,draft[width*2+j]);}
+            }
+        }
+        remove=mode==newRow and unchanged(s);
+        do _close(edit s,false);
+        when remove {do GridSource.erase(edit s,edit cells,r)?;}
+        true;
+    }
+    visible(s:[u32]) noalloc = s[GridState.editMode]!=idle and _same(s) and GridState.position(s,s[GridState.editRow])!=GridState.none and GridState.columnPosition(s,s[GridState.editColumn])!=GridState.none
+        and (s[GridState.row(s,s[GridState.editRow])+GridState.rGroupLevel]>>16)!=1;
+    blur(s:[u32],popup:bool,policy) noalloc = {
+        popup or s[GridState.editMode]!=editing or policy>cancelEdit=>keep;
+        policy;
+    }
+}

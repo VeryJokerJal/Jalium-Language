@@ -1,0 +1,224 @@
+module UI.DevTools {
+    use UI.Controls;
+    use UI.Inspector;
+    use UI.Layout;
+    use UI.Window;
+    use UI.Widgets;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Animation;
+    use UI.Panels;
+    use System;
+    use Text;
+    use Convert;
+    use Memory;
+
+    // Captures contain summary statistics and command byte offsets. Never
+    // copy field values, document contents, passwords or event payloads.
+    record Capture(commands,elements,interactive,bytes,text,depth);
+    record Command(op,offset,bytes,id,role,flags);
+    record Query(mode,id,x,y);
+    record Event(kind,focus,width,height);
+    capture(edit stats:[u32],edit offsets:[u32],frame:[u8])? noalloc = {
+        n=Inspector.profile(edit stats,frame)?;
+        n>offsets.size=>fail System.exhausted;
+        at:=16;
+        each i<n {
+            offsets[i] -> at;
+            end=Inspector.nextCommand(frame,at)?;
+            at -> end;
+        }
+        Capture(n,stats[6],stats[11],stats[10],stats[12],stats[13]);
+    }
+    command(frame:[u8],offsets:[u32],index)? noalloc = {
+        index>=offsets.size=>fail System.invalid;
+        at=offsets[index];
+        end=Inspector.nextCommand(frame,at)?;
+        op=frame[at:le32];
+        op!=6 and op!=18 and op!=21=>Command(op,at,end-at,0,0,0);
+        Command(op,at,end-at,frame[at+20:le32]&65535,frame[at+24],frame[at+25]);
+    }
+    // Resolve node identity instead of assuming tree and frame ordinals
+    // agree. A hidden element, for example, may emit no command at all.
+    name(edit dst:[u8],frame:[u8],offsets:[u32],id)? noalloc = {
+        id==0=>fail System.invalid;
+        each i<offsets.size {
+            cmd=command(frame,offsets,i)?;
+            when cmd.id==id {
+                at=cmd.offset;
+                bytes=frame[at+28:le32];
+                cmd.role==5 and (cmd.flags&Accessibility.password)!=0=>Memory.copy(edit dst,"•••")?;
+                src=frame[at+40..at+40+bytes];
+                loop [pos=0] = {
+                    pos==src.size=>Memory.copy(edit dst,src)?;
+                    nextAt=Text.nextBoundary(src,pos)?;
+                    nextAt>dst.size=>Memory.copy(edit dst,src[0..pos])?;
+                    next nextAt;
+                };
+                true=>loop;
+            }
+        }
+        fail System.missing;
+    }
+    breadcrumb(edit path:[u32],tree:[u32],id)? noalloc = {
+        first=Controls.find(tree,id)?;
+        first==0=>fail System.missing;
+        at:=first;n:=0;
+        each i<tree[0] {
+            when at!=0 {
+                n==path.size=>fail System.exhausted;
+                path[n] -> tree[at];
+                n -> n+1;
+                parent=tree[at+1];
+                parent>=at or parent!=0 and (parent-1)%Controls.stride!=0=>fail System.invalid;
+                at -> parent;
+            }
+        }
+        each i<n/2 {
+            k=path[i];
+            path[i] -> path[n-i-1];
+            path[n-i-1] -> k;
+        }
+        n;
+    }
+    // Topmost visible semantic node, including non-interactive labels.
+    pick(tree:[u32],x,y)? noalloc = {
+        n=Controls.count(tree)?;
+        each i<n {
+            at=1+(n-1-i)*Controls.stride;
+            b=Layout.Box(tree[at+8],tree[at+9],tree[at+10],tree[at+11]);
+            (tree[at+3]&Accessibility.hidden)==0 and Layout.contains(b,x,y)=>tree[at];
+        }
+        0;
+    }
+    // A read-only query language. There is no shell, eval or file access.
+    query(src:[u8])? noalloc = {
+        src=="tree"=>Query(1,0,0,0);
+        src=="stats"=>Query(2,0,0,0);
+        src=="events"=>Query(3,0,0,0);
+        src.size>1 and src[0]==35=>Query(4,Convert.parseU32(src[1..src.size])?,0,0);
+        when src.size>5 and src[0..4]=="hit " {
+            each i in 4..src.size {
+                src[i]==32=>Query(5,0,Convert.parseU32(src[4..i])?,Convert.parseU32(src[i+1..src.size])?);
+            }
+        }
+        fail System.invalid;
+    }
+    // Newest event is index 0. The counter saturates at ring capacity.
+    log(edit ring:[u32],e:Window.Event,focus)? noalloc = {
+        ring.size<6 or (ring.size-2)%4!=0=>fail System.invalid;
+        cap=(ring.size-2)/4;
+        head=ring[0];
+        head>=cap or ring[1]>cap=>fail System.invalid;
+        at=head*4+2;
+        ring[at] -> e.kind;ring[at+1] -> focus;
+        ring[at+2] -> e.width;ring[at+3] -> e.height;
+        ring[0] -> (head+1)%cap;
+        when ring[1]<cap {ring[1] -> ring[1]+1;}
+        ring[1];
+    }
+    event(ring:[u32],i)? noalloc = {
+        ring.size<6 or (ring.size-2)%4!=0=>fail System.invalid;
+        cap=(ring.size-2)/4;
+        ring[0]>=cap or ring[1]>cap or i>=ring[1]=>fail System.invalid;
+        at=2+(ring[0]+cap-i-1)%cap*4;
+        Event(ring[at],ring[at+1],ring[at+2],ring[at+3]);
+    }
+    // Samples are supplied in microseconds by the application's clock.
+    // Empty, suspended and zero-duration frames are not invented.
+    graph(edit frame:[u8],b:Layout.Box,s:Widgets.Style,samples:[u32],budget)? noalloc = {
+        !Layout.valid(b) or b.height<8 or b.height>4096 or b.width>65535 or b.width<samples.size or budget==0 or samples.size==0=>fail System.invalid;
+        peak:=budget;
+        each v in samples {when v>peak {peak -> v;}}
+        shift [j=0] = {peak>>j<=65535=>j;next j+1;};
+        hi=peak>>shift;
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,4,s.base)?;
+        each i,v in samples {
+            when v>0 {
+                c=Layout.row(b,samples.size,i,0)?;
+                h=Layout.constrain((v>>shift)*b.height/hi,1,b.height)?;
+                w={c.width>3=>c.width-2;c.width;};
+                color={v>budget=>0xffdf8051;s.accent;};
+                do Drawing.rect(edit frame,c.x,b.y+b.height-h,w,h,color)?;
+            }
+        }
+        dy=Layout.constrain((budget>>shift)*b.height/hi,1,b.height)?;
+        do Drawing.rect(edit frame,b.x,b.y+b.height-dy,b.width,1,s.secondary)?;
+        peak;
+    }
+    // Reveal layout bounds and effective clip, including invisible overflow.
+    boxModel(edit frame:[u8],tree:[u32],id,s:Widgets.Style)? noalloc = {
+        box=Controls.bounds(tree,id)?;
+        clipped=Controls.visibleBox(tree,id)?;
+        when box.width>0 and box.height>0 {
+            do Drawing.rect(edit frame,box.x,box.y,box.width,box.height,(s.secondary&0xffffff)|0x27000000)?;
+        }
+        clipped.width==0 or clipped.height==0=>0;
+        do Drawing.rect(edit frame,clipped.x,clipped.y,clipped.width,clipped.height,(s.accent&0xffffff)|0x33000000)?;
+        r=clipped;
+        do Drawing.rect(edit frame,r.x,r.y,r.width,1,s.accent)?;
+        do Drawing.rect(edit frame,r.x,r.y+r.height-1,r.width,1,s.accent)?;
+        do Drawing.rect(edit frame,r.x,r.y,1,r.height,s.accent)?;
+        do Drawing.rect(edit frame,r.x+r.width-1,r.y,1,r.height,s.accent)?;
+        1;
+    }
+    meter(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,value,limit,title:[u8])? noalloc = {
+        !Layout.valid(b) or b.width<126 or b.height<30 or b.width>65535 or limit==0 or value>limit=>fail System.invalid;
+        n=Convert.formatInto(edit scratch,value)?;
+        area=Layout.Box(b.x,b.y,b.width-94,b.height-6);
+        readout=Layout.Box(b.x+b.width-90,b.y,90,b.height-6);
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.label,0,area,13,s.secondary,title)?;
+        do Widgets.label(edit tree,edit frame,base+1,parent,Accessibility.status,Accessibility.monospace,readout,13,s.text,scratch[0..n])?;
+        do Drawing.rounded(edit frame,b.x,b.y+b.height-4,b.width,4,2,s.track)?;
+        value==0=>0;
+        shift [k=0] = {limit>>k<=65535=>k;next k+1;};
+        width=Layout.constrain((value>>shift)*b.width/(limit>>shift),1,b.width)?;
+        r=Layout.constrain(2,0,width/2)?;
+        Drawing.rounded(edit frame,b.x,b.y+b.height-4,width,4,r,s.accent)?;
+    }
+    stackedBar(edit frame:[u8],b:Layout.Box,values:[u32],colors:[u32])? noalloc = {
+        values.size==0 or colors.size!=values.size or b.height==0 or b.width>65535 or !Layout.valid(b)=>fail System.invalid;
+        total:=0;
+        each v in values {
+            v>65535-total=>fail System.invalid;
+            total -> total+v;
+        }
+        total==0=>0;
+        used:=0;
+        each i,v in values {
+            start=used*b.width/total;
+            end=(used+v)*b.width/total;
+            when end>start {do Drawing.rect(edit frame,b.x+start,b.y,end-start,b.height,colors[i])?;}
+            used -> used+v;
+        }
+        total;
+    }
+    // Source and output trees are separate, so the inspector never
+    // measures its own controls or changes the focus order under inspection.
+    treeView(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,source:[u32],scene:[u8],offsets:[u32],first,selected,title:[u8])? noalloc = {
+        n=Controls.count(source)?;
+        first>n or b.width<80 or !Layout.valid(b)=>fail System.invalid;
+        rows=Layout.constrain(n-first,0,b.height/32)?;
+        do Controls.reserve(tree,base,parent,rows+1)?;
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,Accessibility.listBox,b,14,s.text,title)?;
+        each i<rows {
+            idx=first+i;
+            el=Inspector.element(source,idx)?;
+            depth [p=1+idx*Controls.stride,level=0] = {
+                parentAt=source[p+1];
+                parentAt==0 or parentAt>=p or level==12=>level;
+                next parentAt,level+1;
+            };
+            inset=Layout.constrain(depth*12,0,b.width-80)?;
+            row=Layout.Box(b.x+inset,b.y+i*32,b.width-inset,30);
+            len=name(edit scratch,scene,offsets,el.id) catch err=>0;
+            flags={el.id==selected=>Accessibility.selected|Accessibility.padded;Accessibility.padded;};
+            when len!=0 {do Widgets.selectionRow(edit tree,edit frame,base+1+i,base,Accessibility.item,flags,row,s,0,scratch[0..len])?;}
+            when len==0 {
+                bytes=Convert.formatInto(edit scratch,el.id)?;
+                do Widgets.selectionRow(edit tree,edit frame,base+1+i,base,Accessibility.item,flags,row,s,0,scratch[0..bytes])?;
+            }
+        }
+        rows;
+    }
+}

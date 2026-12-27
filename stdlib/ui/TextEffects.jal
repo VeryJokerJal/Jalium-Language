@@ -1,0 +1,70 @@
+module UI.TextEffects {
+    use System;
+    use Text;
+    use UI.Animation;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.RichText;
+    fade=0;
+    typewriter=1;
+    riseSettle=2;
+    waveBounce=3;
+    pulseBlur=4;
+    stagger=5;
+
+    reveal(src:[u8],progress)? noalloc = {
+        progress>1000=>fail System.invalid;
+        count=Text.length(src)?;
+        n=Animation.mix(0,count,progress)?;
+        Text.offset(src,n)?;
+    }
+    _wave(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],pt,p,bounce:bool)? noalloc = {
+        n=Text.length(src)?;
+        count=Layout.constrain(n,0,Layout.constrain(b.width/12,1,64)?)?;
+        w=Layout.constrain(b.width/count,1,pt+4)?;
+        x=b.x+(b.width-w*count)/2;
+        lift=Layout.constrain(b.height/5,0,15)?;
+        at:=0;
+        each i<count {
+            z=Text.nextBoundary(src,at)?;
+            delay=440*i/count;
+            t={p<=delay=>0;Layout.constrain(p-delay,0,560)?;};
+            offset={bounce=>lift*t*(560-t)/78400;0;};
+            color={bounce=>s.text;Animation.color(s.accent,s.text,t*1000/560)?;};
+            cell=Layout.Box(x+w*i,b.y+lift-offset,w,b.height-lift);
+            size=Layout.constrain(pt,1,w)?;
+            do Widgets.label(edit tree,edit frame,base+i,parent,Accessibility.label,Accessibility.centered,cell,size,color,src[at..z])?;
+            at -> z;
+        }
+        at;
+    }
+    draw(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],pt,effect,progress,reduced:bool)? noalloc = {
+        effect>stagger or progress>1000 or pt<8 or pt>128 or !Layout.valid(b) or b.width<12 or b.height<pt or b.width>65535=>fail System.invalid;
+        src.size==0=>0;
+        p={reduced=>1000;progress;};
+        !reduced and (effect==waveBounce or effect==stagger)=>_wave(edit tree,edit frame,base,parent,b,s,src,pt,p,effect==waveBounce)?;
+        visible={effect==typewriter=>reveal(src,p)?;src.size;};
+        visible==0=>0;
+        dy={effect==riseSettle=>((1000-p)*(1000-p))*Layout.constrain(b.height-pt,0,22)?/1000000;0;};
+        r=Layout.Box(b.x,b.y+dy,b.width,b.height-dy);
+        glow={effect==pulseBlur=>p*(1000-p)/250;0;};
+        when glow>=160 and b.height>=pt+12 {
+            m=RichText.measure(src,pt,0,b.width)?;
+            radius=glow/180+1;
+            when m.width+radius*2<=b.width and m.end==src.size {
+                color=Animation.color(s.control,s.text,glow/6)?;
+                x=b.x+(b.width-m.width)/2;
+                y=b.y+(b.height-pt)/2;
+                do Drawing.text(edit frame,x-radius,y,pt,color,src)?;
+                do Drawing.text(edit frame,x+radius,y,pt,color,src)?;
+                do Drawing.text(edit frame,x,y-radius,pt,color,src)?;
+                do Drawing.text(edit frame,x,y+radius,pt,color,src)?;
+            }
+        }
+        color={effect==fade or effect==riseSettle=>Animation.color(s.control,s.text,p)?;glow!=0=>Animation.color(s.text,s.secondary,glow*3/4)?;s.text;};
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.label,Accessibility.centered,r,pt,color,src[0..visible])?;
+        visible;
+    }
+}

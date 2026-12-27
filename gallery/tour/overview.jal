@@ -1,0 +1,126 @@
+// A wide window puts each group's introduction beside the three examples.
+// On a phone it becomes a single heading above the same three controls.
+tourSection(k,x,y,w,h,name:[u8],desc:[u8])? noalloc = {
+    side=h>80;
+    compact=!side and (h<46 or w<450);
+    when side {
+        mid=y+h/2;
+        do mark(pick(k==0,familyCommand,pick(k==1,familyCheck,familyRange)),x+4,mid-40,textColor(),pageColor())?;
+        do rect(x+32,mid-40,w-50,1,dividerColor())?;
+        do tourNode(150+k,A.heading,A.bold,L.Box(x+2,mid-21,w-4,34),22,textColor(),name,"")?;
+        when k==0 {do tourLabel(154+k,x+2,mid+19,w-4,24,14,secondaryColor(),0,"触发操作或切换选项。")?;}
+        when k==1 {do tourLabel(154+k,x+2,mid+19,w-4,24,14,secondaryColor(),0,"设置偏好和布局。")?;}
+        when k==2 {do tourLabel(154+k,x+2,mid+19,w-4,24,14,secondaryColor(),0,"编辑内容并查看变化。")?;}
+    }
+    when !side {
+        do tourNode(150+k,A.heading,A.bold,L.Box(x+2,y,w-4,pick(compact,h,26)),pick(compact,17,20),textColor(),name,"")?;
+        when !compact {do tourLabel(154+k,x+2,y+26,w-4,20,13,secondaryColor(),0,desc)?;}
+    }
+    0;
+}
+tourGroupTitle(k,x,y,w,h)? noalloc = {
+    k==0=>tourSection(k,x,y,w,h,"按钮与命令","触发操作、切换收藏状态，或在一组命令中选择时间范围。")?;
+    k==1=>tourSection(k,x,y,w,h,"选择与开关","勾选偏好、选择一种布局，或开启自动保存。")?;
+    tourSection(k,x,y,w,h,"输入与反馈","编辑文字、调节亮度，观察数值和进度的变化。")?;
+}
+tourCardTitle(i,x,y,w,name:[u8],link:[u8])? noalloc = {
+    do tourLabel(160+i,x+16,y,w-108,34,pick(w<280,15,17),textColor(),A.bold,name)?;
+    bx=x+w-89;
+    catalogueButton(10+i,tourFlags(10+i,A.centered|A.bold),L.Box(bx,y,76,34),7,
+        controlColor(),accentColor(),13,"查看代码",link)?;
+}
+tourCard(i,x,y,w,h)? noalloc = {
+    do tourPanel(x,y,w,h)?;
+    top=y+pick(h>=140,13,pick(h>=120,8,2));
+    when i==0 {do tourCardTitle(i,x,top,w,"Button","按钮代码教程")?;}
+    when i==1 {do tourCardTitle(i,x,top,w,"TextBox","文本框代码教程")?;}
+    when i==2 {do tourCardTitle(i,x,top,w,"ToggleButton","切换按钮代码教程")?;}
+    when i==3 {do tourCardTitle(i,x,top,w,"ToggleSwitch","开关代码教程")?;}
+    when i==4 {do tourCardTitle(i,x,top,w,"CheckBox","复选框代码教程")?;}
+    when i==5 {do tourCardTitle(i,x,top,w,"RadioButton","单选框代码教程")?;}
+    when i==6 {do tourCardTitle(i,x,top,w,"Segment","分段选择代码教程")?;}
+    when i==7 {do tourCardTitle(i,x,top,w,"Slider","滑块代码教程")?;}
+    when i==8 {do tourCardTitle(i,x,top,w,"ProgressBar","进度条代码教程")?;}
+    offset={h>=140=>60;h>=120=>42;34;};
+    when h>=140 {do rect(x+16,y+offset,w-32,1,dividerColor())?;}
+    tourDemo(i,x,y+offset,w,h-offset-6)?;
+}
+tourThemeButton(x,y)? noalloc =
+    UI.toggleSwitchIn(3,catalogueParent(),0,L.Box(x,y,118,36),hub[tourBase+1]==1,
+        "深色模式")?;
+// On small windows keep the live control in view while its index scrolls.
+tourChoice(i,row:L.Box,list:L.Box,title:[u8])? noalloc = {
+    s=galleryStyle();
+    active=i==hub[tourBase+0];
+    buttonBox=L.Box(row.x+row.width-84,row.y+5,82,row.height-10);
+    entry=L.Box(row.x,row.y,row.width-90,row.height);
+    do UI.clip(list.x,list.y,list.width,list.height)?;
+    when active {
+        do pill(entry,8,selectedColor())?;
+        do pill(L.Box(entry.x,entry.y+13,3,entry.height-26),1,s.accent)?;
+    }
+    do pill(buttonBox,7,controlColor())?;
+    do UI.restore()?;
+    do UI.clippedRowIn(180+i,catalogueParent(),A.button,A.padded|tourSelected(active),entry,list,
+        15,pick(active,s.accent,s.text),title,"交互预览")?;
+    UI.clippedRowIn(10+i,catalogueParent(),A.button,tourFlags(10+i,A.centered),buttonBox,list,
+        14,s.text,"查看代码",title)?;
+}
+tourCompact(x,w,h,top,resetAll:bool)? noalloc = {
+    i=hub[tourBase+0];
+    ph=min(174,max(98,(h-top)/3));
+    do tourPreview(i,x,top,w,ph)?;
+    when resetAll {
+        do tourAction(7,L.Box(x+w-178,top+pick(ph<165,3,11),86,34),8,controlColor(),secondaryColor(),A.centered,"全部重置")?;
+    }
+    y=top+ph+12;
+    height=h-y-10;
+    old=reflowView(9,1,tourStep,4,height,hub[tourBase+8],1,tourStep,hub[tourHeight])?;
+    hub[tourHeight] -> height;
+    reveal=hub[tourBase+6]!=0;
+    offset={reveal=>SV.reveal(old,hub[tourBase+7],height,4)?;old.offset;};
+    view=SV.view(9,1,tourStep-4,4,height,offset)?;
+    hub[tourBase+8] -> view.offset;
+    list=L.Box(x,y,w-pick(view.extent>height,21,0),height);
+    when view.extent>height {
+        do contentClock(4)?;
+        do UI.scrollTrackAreaIn(tourRail,catalogueParent(),0,L.Box(x+w-16,y,16,height),list,
+            view.extent,height,view.offset,true,"入门示例滚动条",catalogueParent())?;
+    }
+    each j<view.end-view.first {
+        at=view.first+j;
+        k=tourControlAt(at);
+        row=rowBox(view,list,at,0,4)?;
+        when k==0 {do tourChoice(k,row,list,"Button")?;}
+        when k==1 {do tourChoice(k,row,list,"TextBox")?;}
+        when k==2 {do tourChoice(k,row,list,"ToggleButton")?;}
+        when k==3 {do tourChoice(k,row,list,"ToggleSwitch")?;}
+        when k==4 {do tourChoice(k,row,list,"CheckBox")?;}
+        when k==5 {do tourChoice(k,row,list,"RadioButton")?;}
+        when k==6 {do tourChoice(k,row,list,"Segment")?;}
+        when k==7 {do tourChoice(k,row,list,"Slider")?;}
+        when k==8 {do tourChoice(k,row,list,"ProgressBar")?;}
+    }
+    0;
+}
+tourOverview(x,w,h,head,resetAll:bool)? noalloc = {
+    top=head+pick(h>=640,18,6);
+    w<744 or h<540=>tourCompact(x,w,h,top,resetAll)?;
+    hub[tourHeight] -> 0;
+    stride=(h-top-10)/3;
+    titleH=pick(stride<186,32,48);
+    gap=pick(stride<186,6,12);
+    side=w>=1020;
+    lead=pick(side,min(228,w/5),0);
+    each j<3 {
+        y=top+j*stride;
+        do tourGroupTitle(j,x,y,pick(side,lead,w),pick(side,stride,titleH))?;
+        dy=pick(side,0,titleH);
+        body=L.Box(x+lead,y+dy+gap,w-lead,stride-dy-gap*2);
+        each k<3 {
+            b=L.grid(body,3,1,k,pick(side,16,12))?;
+            do tourCard(tourControlAt(j*3+k),b.x,b.y,b.width,b.height)?;
+        }
+    }
+    0;
+}

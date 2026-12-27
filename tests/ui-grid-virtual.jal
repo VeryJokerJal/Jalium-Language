@@ -1,0 +1,103 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridLayout as V;
+use Std.UI.GridRows as R;
+use Std.UI.GridSelection as A;
+use Std.UI.GridDetails as T;
+use Std.UI.GridEdit as D;
+use Std.UI.GridRules as Q;
+use Std.UI.GridSource as S;
+use Std.UI.GridMotion as M;
+buffer s[12500]:u32;
+buffer cells[24768];
+buffer draft[224];
+buffer skin[16]:u32;
+layout()? noalloc = V.arrange(edit s,464,278)?;
+seen(kind,key)? noalloc = {
+    each i<E.count(s) {
+        x=E.peek(s,i)?;
+        when x.kind==kind and x.key==key {true=>true;}
+    }
+    false;
+}
+linear() noalloc = {
+    sum:=0;
+    each i<s[G.visible] {
+        r=G.item(s,i);height=R.total(s,r);
+        when V.edge(s,i,true)!=sum {true=>false;}
+        when height!=0 and (R.index(s,sum)!=i or R.index(s,sum+height-1)!=i) {true=>false;}
+        sum->sum+height;
+    }
+    s[G.contentHeight]==sum and R.index(s,sum)==s[G.visible] and V.edge(s,s[G.visible],true)==sum;
+}
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(257,12,8,20),257)?;
+    each c<12 {do G.configure(edit s,c,G.Column(G.text,G.enabledColumn|G.wrapped,G.fixed,96,42,160))?;}
+    do R.configure(edit s,40,18,236,false)?;
+    do V.freeze(edit s,1,1,1,1)?;
+    s[G.bufferRows]->0;s[G.bufferColumns]->0;
+    do A.choose(edit s,190,9,0)?;
+    do layout()?;
+    at=V.cellBox(s,190,9);
+    at.width!=96 or at.height!=40 or s[G.pendingReveal]!=0 or s[G.scrollY]==0 or s[G.scrollX]==0=>1;
+    G.realized(s)!=6 or V.columnCount(s)!=5 or V.columnAt(s,4)!=11 or G.realizedIndex(s,5)!=256=>2;
+    do V.reveal(edit s,12,G.none)?;
+    V.cellBox(s,12,9).height!=40 or V.cellBox(s,12,9).width!=96=>3;
+    do V.reveal(edit s,G.none,2)?;
+    V.cellBox(s,12,2).width!=96 or V.cellBox(s,12,2).height!=40=>4;
+    do A.choose(edit s,120,7,0)?;
+    V.cellBox(s,120,7).width==0 or V.cellBox(s,120,7).height==0=>5;
+    do V.save(edit s);
+    do T.show(edit s,120,42,false)?;
+    do T.height(edit s,120,42)?;
+    do layout()?;
+    do D.begin(edit s,edit draft,cells,120,7,D.cell,D.f2)?;
+    do D.set(edit s,edit draft,7,"draft")?;
+    do Q.mark(edit s,120,6,9);
+    s[G.pointerRow]->120;s[G.hoveredKey]->121;s[G.pointerColumn]->7;s[G.hoverMillis]->300;
+    s[G.bufferRows]->5;s[G.bufferColumns]->3;
+    do E.clear(edit s)?;
+    do V.scroll(edit s,32,679)?;
+    s[G.fastScroll]==0 or G.realized(s)>7 or V.columnCount(s)>6=>6;
+    s[G.pointerRow]!=G.none or s[G.hoveredKey]!=0 or s[G.hoverMillis]!=0 or !seen(E.unloadingRow,121)?=>7;
+    !A.contains(s,120,7) or T.phase(s,120)!=T.open or Q.error(s,120,6)!=9 or s[G.editKey]!=121=>8;
+    do E.clear(edit s)?;
+    do V.scroll(edit s,32,679)?;
+    s[G.fastScroll]!=0 or G.realized(s)!=17 or V.columnCount(s)!=8 or seen(E.scrollChanged,0)?=>9;
+    do E.clear(edit s)?;
+    do V.restore(edit s)?;
+    !seen(E.loadingRow,121)? or V.cellBox(s,120,7).width==0 or s[G.current]!=120 or !D.visible(s)=>10;
+    old=M.key(s,120,7,4);
+    do S.erase(edit s,edit cells,120)?;
+    newRow=S.insert(edit s,edit cells,120,701,G.none)?;
+    newRow!=120 or M.key(s,120,7,4)==old or Q.error(s,120,6)!=0 or T.phase(s,120)!=T.closed=>11;
+    s[G.errorCount]!=0 or s[G.editKey]!=0 or A.any(s,120) or cells[G.at(s,120,7)]!=0=>12;
+    do layout()?;
+    prior=s[G.heightUpdates];
+    each i<73 {
+        r=(i*51+62)%257;
+        do R.resize(edit s,r,18+(i*39)%215)?;
+        when s[G.reflowFrom]!=257 or !linear() {true=>13;}
+    }
+    s[G.heightUpdates]-prior<70=>14;
+    do G.setFlags(edit s,33,G.none,G.hidden)?;
+    do layout()?;
+    !linear()=>15;
+    do V.scroll(edit s,0,0)?;
+    do R.configure(edit s,40,18,236,true)?;
+    do layout()?;
+    do V.fitStyled(edit s,cells,skin)?;
+    count=s[G.measuredRows];
+    count==0=>161;
+    count>G.realized(s)+3=>162;
+    R.height(s,202)!=40=>16;
+    each i<30 {do V.fitStyled(edit s,cells,skin)?;}
+    s[G.measuredRows]!=count=>17;
+    do G.put(edit s,edit cells,0,2,"x\ny\nz")?;
+    do layout()?;
+    do V.fitStyled(edit s,cells,skin)?;
+    R.height(s,0)<60 or s[G.measuredRows]!=count+1 or !linear()=>18;
+    0;
+}

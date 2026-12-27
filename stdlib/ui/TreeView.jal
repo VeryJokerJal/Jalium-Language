@@ -1,0 +1,165 @@
+module UI.TreeView {
+    use UI.Choices;
+    use UI.Controls;
+    use UI.Window;
+    use UI.Input;
+    use UI.Layout;
+    use UI.Accessibility;
+    use UI.Widgets;
+    use UI.Drawing;
+    use Convert;
+    use System;
+
+    none = 0xffffffff;
+    record View(first,row,focus,changed);
+    branch(parents:[u32],row) noalloc = row<parents.size and row+1<parents.size and parents[row+1]==row+1;
+    // Preorder parent links are one-based. Zero means a root. Levels are
+    // also one-based, with zero reserved for hidden descendants.
+    flatten(edit rows:[u32],edit levels:[u32],parents:[u32],expanded:[u32])? noalloc = {
+        n=parents.size;
+        levels.size<n or rows.size<n or expanded.size<n => fail System.exhausted;
+        each i,p in parents {
+            p>i or expanded[i]>1 => fail System.invalid;
+            // The parent has to be on the still-open ancestor chain.
+            valid [link=i] = {
+                p==link or p==0 => true;
+                link<p => false;
+                next parents[link-1];
+            };
+            !valid => fail System.invalid;
+        }
+        count:=0;
+        each i,p in parents {
+            level={p==0=>1;levels[p-1]==0 or expanded[p-1]==0=>0;levels[p-1]+1;};
+            levels[i] -> level;
+            when level>0 {rows[count] -> i;count -> count+1;}
+        }
+        count;
+    }
+    expandTo(edit expanded:[u32],parents:[u32],row)? noalloc = {
+        row>=parents.size or expanded.size<parents.size => fail System.invalid;
+        verify [i=row] = {
+            p=parents[i];
+            p==0=>0;
+            p>i=>fail System.invalid;
+            next p-1;
+        };
+        open [i=row] = {
+            p=parents[i];
+            p==0=>0;
+            expanded[p-1] -> 1;
+            next p-1;
+        };
+        open+verify;
+    }
+    position(rows:[u32],row) noalloc [lo=0,hi=rows.size] = {
+        lo>=hi=>none;
+        mid=lo+(hi-lo)/2;
+        rows[mid]==row=>mid;
+        row<rows[mid]=>next lo,mid;
+        next mid+1,hi;
+    }
+    // When a parent is collapsed, keep selection on the nearest visible ancestor.
+    select(rows:[u32],parents:[u32],first,row,visible)? noalloc = {
+        visible==0 or visible>511 => fail System.invalid;
+        rows.size==0=>View(0,none,0,0);
+        chosen [i=row] = {
+            i>=parents.size => 0;
+            found=position(rows,i);
+            found!=none=>found;
+            p=parents[i];
+            p==0=>0;
+            p>i=>fail System.invalid;
+            next p-1;
+        };
+        rows[chosen]>=parents.size=>fail System.invalid;
+        View(Input.reveal(first,chosen,rows.size,visible)?,rows[chosen],0,0);
+    }
+    _count(rows:[u32],first,visible,base)? noalloc = {
+        visible==0 or visible>511 or base==0 or base>65535-visible => fail System.invalid;
+        first>rows.size or rows.size<=visible and first!=0 or rows.size>visible and first>rows.size-visible => fail System.invalid;
+        rows.size<visible=>rows.size;
+        visible;
+    }
+    // Return changed=2 when the parent mask changed. Rebuild the shared
+    // visible rows before calling draw or the tree-data-grid presenter.
+    update(tree:[u32],edit expanded:[u32],base,parents:[u32],rows:[u32],visible,v:View,e:Window.Event,focused)? noalloc = {
+        count=_count(rows,v.first,visible,base)?;
+        expanded.size<parents.size => fail System.invalid;
+        unchanged=View(v.first,v.row,0,0);
+        count==0 or !Controls.enabled(tree,base)? => unchanged;
+        key=e.kind==Window.keyDown and e.y==0;
+        id={key=>focused;e.x;};
+        when e.kind==Window.scroll and rows.size>count {
+            column=Window.scrollColumn(e);b=Controls.bounds(tree,base)?;
+            column==0 and !Controls.belongsTo(tree,focused,base)? => unchanged;
+            column!=0 and (column-1<b.x or column-1>=b.x+b.width) => unchanged;
+            dist={e.y>0x7fffffff=>0-%e.y;e.y;};
+            move=(dist+31)/32;end=rows.size-count;
+            start={e.y>0x7fffffff and move>v.first=>0;e.y>0x7fffffff=>v.first-move;
+                move>=end-v.first=>end;v.first+move;};
+            true=>View(start,v.row,0,0);
+        }
+        !key and e.kind!=Window.action or id<=base or id>base+count or !Controls.accepts(tree,id)? => unchanged;
+        pos=v.first+(id-base-1);row=rows[pos];
+        row>=parents.size or parents[row]>row=>fail System.invalid;
+        branchHere=branch(parents,row);
+        open=expanded[row]!=0;
+        branchHere and (!key or e.x==Input.right and !open or e.x==Input.left and open) => {
+            expanded[row] -> expanded[row]^1;
+            View(v.first,row,id,2);
+        }
+        !key => View(v.first,row,id,1);
+        !Input.forward(e.x) and !Input.backward(e.x) => unchanged;
+        dest={e.x==Input.left and parents[row]!=0=>position(rows,parents[row]-1);
+            e.x==Input.left or e.x==Input.right and !branchHere=>pos;
+            Input.travel(pos,rows.size,visible,e.x)?;};
+        dest>=rows.size or rows[dest]>=parents.size => fail System.invalid;
+        first=Input.reveal(v.first,dest,rows.size,visible)?;
+        View(first,rows[dest],base+1+(dest-first),1);
+    }
+    row(edit tree:[u32],edit frame:[u8],edit scratch:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,level,hasChildren:bool,expanded:bool,title:[u8])? noalloc = {
+        level==0 or b.width<48 or b.height<24 => fail System.invalid;
+        depth=Layout.constrain(level-1,0,(b.width-48)/16)?;
+        pad=depth*16;
+        bounds=Layout.Box(b.x+pad,b.y,b.width-pad,b.height);
+        bits={hasChildren and expanded=>Accessibility.treeIcon|Accessibility.expanded;hasChildren=>Accessibility.treeIcon;Accessibility.padded;};
+        role={hasChildren=>Accessibility.branch;Accessibility.item;};
+        do Controls.add(edit tree,id,parent,role,flags|bits,bounds)?;
+        when pad!=0 and tree.size>=Controls.layoutWords {
+            padding=Controls.paddingOf(tree,id)?;
+            do Controls.setBoxModel(edit tree,id,Layout.Thickness(pad,0,0,0),Layout.uniform(0),padding)?;
+        }
+        f=Controls.flagsOf(tree,id)?;
+        (f&Accessibility.hidden)!=0=>0;
+        selected=(f&Accessibility.selected)!=0;
+        color={(f&Accessibility.disabled)!=0=>s.secondary;selected=>s.accent;s.text;};
+        when selected {do Drawing.rounded(edit frame,bounds.x,bounds.y,bounds.width,bounds.height,8,(s.accent&0xffffff)|0x20000000)?;}
+        when depth!=0 {do Drawing.rect(edit frame,b.x+pad-7,b.y,1,b.height,s.track)?;}
+        when hasChildren {
+            arrow={expanded=>Widgets.down;Widgets.right;};
+            do Widgets.icon(edit frame,Layout.Box(bounds.x+2,b.y,18,b.height),arrow,color)?;
+        }
+        n=Convert.formatInto(edit scratch,level)?;
+        Controls.emit(tree,edit frame,id,14,color,title,scratch[0..n])?;
+    }
+    draw(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,flags,b:Layout.Box,s:Widgets.Style,parents:[u32],expanded:[u32],rows:[u32],levels:[u32],names:[u8],items:[u32],visible,v:View,title:[u8])? noalloc = {
+        n=_count(rows,v.first,visible,base)?;
+        parents.size!=Choices.count(items)? or expanded.size<parents.size or levels.size<parents.size or b.width<48 or b.height/visible<24 => fail System.invalid;
+        do Controls.reserve(tree,base,parent,n+1)?;
+        do Controls.add(edit tree,base,parent,Accessibility.group,flags|Accessibility.tree,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        do Controls.emit(tree,edit frame,base,14,s.text,title,"")?;
+        each i<n {
+            model=rows[v.first+i];
+            model>=parents.size => fail System.invalid;
+            text=Choices.item(items,model,names.size)?;
+            id=base+1+i;
+            on={model==v.row=>Accessibility.selected|Accessibility.bold;0;};
+            focus={id==v.focus=>Accessibility.focus;0;};
+            box=Layout.column(b,visible,i,0)?;
+            do row(edit tree,edit frame,edit scratch,id,base,on|focus,box,s,levels[model],branch(parents,model),expanded[model]!=0,names[text.first..text.end])?;
+        }
+        n;
+    }
+}

@@ -1,0 +1,162 @@
+module UI.GridSort {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.GridValues;
+    use UI.GridPaging;
+    use System;
+
+    // Group comparisons run before the ordinary priority list. A rank
+    // vector can encode any application-defined total preorder per column.
+    value=0;
+    year=1;
+    month=2;
+    day=3;
+    initial=4;
+    custom=5;
+    localStream=1;
+    words(s:[u32]) noalloc = s[GridState.capacity]+s[GridState.columns]*2;
+    clear(edit s:[u32]) noalloc = {
+        each c<s[GridState.columns] {
+            p=GridState.col(c);s[p+GridState.cPriority]->0;s[p+GridState.cSortFlags]->s[p+GridState.cSortFlags]&0xfffffffc;
+        }
+        s[GridState.sortCount]->0;
+        0;
+    }
+    set(edit s:[u32],c,order,options,add:bool)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns] or order>2 or options>127=>fail System.invalid;
+        p=GridState.col(c);(s[p+GridState.cFlags]&GridState.sortable)==0=>fail System.invalid;
+        do GridState.post(edit s,GridEvents.sorting,GridState.none,c,order);
+        when !add {do clear(edit s);}
+        priority=s[p+GridState.cPriority];
+        when order==0 and priority!=0 {
+            each j<s[GridState.columns] {
+                at=GridState.col(j)+GridState.cPriority;
+                when s[at]>priority {s[at]->s[at]-1;}
+            }
+            s[p+GridState.cPriority]->0;s[GridState.sortCount]->s[GridState.sortCount]-1;
+        }
+        when order!=0 and priority==0 {
+            s[GridState.sortCount]->s[GridState.sortCount]+1;s[p+GridState.cPriority]->s[GridState.sortCount];
+        }
+        s[p+GridState.cSortFlags]->(options&124)|order;
+        order;
+    }
+    nextOrder(s:[u32],c)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns]=>fail System.invalid;
+        now=s[GridState.col(c)+GridState.cSortFlags]&3;
+        now<2=>now+1;
+        s[GridState.sortMode]==2=>1;
+        0;
+    }
+    cycle(edit s:[u32],c,add:bool)? noalloc = {
+        order=nextOrder(s,c)?;
+        flags=s[GridState.col(c)+GridState.cSortFlags];
+        set(edit s,c,order,flags,add)?;
+    }
+    group(edit s:[u32],c,level,rule)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns] or level>16 or rule>custom or (s[GridState.col(c)+GridState.cFlags]&GridState.groupable)==0=>fail System.invalid;
+        p=GridState.col(c);old=s[p+GridState.cGroupLevel]&255;
+        count={old==0=>s[GridState.groupDepth];s[GridState.groupDepth]-1;};
+        level>count+1=>fail System.invalid;
+        do GridState.post(edit s,GridEvents.grouping,GridState.none,c,level);
+        each j<s[GridState.columns] {
+            a=GridState.col(j)+GridState.cGroupLevel;
+            when j!=c and (s[a]&255)!=0 {
+                when old!=0 and (s[a]&255)>old {s[a]->s[a]-1;}
+                when level!=0 and (s[a]&255)>=level {s[a]->s[a]+1;}
+            }
+        }
+        s[p+GridState.cGroupLevel]->0;s[GridState.groupDepth]->count;
+        when level!=0 {s[p+GridState.cGroupLevel]->level|(rule<<8);s[GridState.groupDepth]->count+1;}
+        s[GridState.groupDepth];
+    }
+    groupColumn(s:[u32],level) noalloc = {
+        each c<s[GridState.columns] {when (s[GridState.col(c)+GridState.cGroupLevel]&255)==level {true=>c;}}
+        GridState.none;
+    }
+    _group(a:[u8],b:[u8],mode,flags) noalloc = {
+        flip=(flags&3)==GridValues.descending;
+        left={mode==initial=>GridValues.fold(GridValues.scalar(a,0));GridValues.date(a);};
+        right={mode==initial=>GridValues.fold(GridValues.scalar(b,0));GridValues.date(b);};
+        div={mode==year=>10000;mode==month=>100;1;};
+        n=GridValues.order(left/div,right/div);
+        flip=>2-n;
+        n;
+    }
+    compare(s:[u32],cells:[u8],ranks:[u32],x,y,c,grouped:bool) noalloc = {
+        p=GridState.col(c);flags=s[p+GridState.cSortFlags];mode={grouped=>s[p+GridState.cGroupLevel]>>8;value;};
+        when mode==custom or (flags&GridValues.customRank)!=0 and mode==value {
+            a=ranks[x*s[GridState.columns]+c];b=ranks[y*s[GridState.columns]+c];
+            (flags&3)==GridValues.descending=>GridValues.order(b,a);
+            true=>GridValues.order(a,b);
+        }
+        a=GridState.at(s,x,c);b=GridState.at(s,y,c);l=cells[a];r=cells[b];
+        when mode!=value and l!=0 and r!=0 {
+            true=>_group(cells[a+1..a+1+l],cells[b+1..b+1+r],mode,flags);
+        }
+        GridValues.compare(cells[a+1..a+1+l],cells[b+1..b+1+r],s[p+GridState.cKind],flags);
+    }
+    _before(s:[u32],cells:[u8],ranks:[u32],tmp:[u32],x,y) noalloc = {
+        depth=s[GridState.groupDepth];at=s[GridState.capacity];
+        each j<depth+s[GridState.sortCount] {
+            cmp=compare(s,cells,ranks,x,y,tmp[at+j],j<depth);
+            cmp!=GridValues.same=>cmp==GridValues.less;
+        }
+        true;
+    }
+    _prepare(edit tmp:[u32],s:[u32],cells:[u8],ranks:[u32])? noalloc = {
+        tmp.size<words(s)=>fail System.exhausted;
+        n=s[GridState.columns];offset=s[GridState.capacity];depth=s[GridState.groupDepth];
+        each c<n {
+            p=GridState.col(c);g=s[p+GridState.cGroupLevel]&255;priority=s[p+GridState.cPriority];
+            g>depth or priority>s[GridState.sortCount]=>fail System.invalid;
+            when g!=0 {tmp[offset+g-1]->c;}
+            when priority!=0 {tmp[offset+depth+priority-1]->c;}
+            when g!=0 or priority!=0 {
+                ((s[p+GridState.cSortFlags]&GridValues.customRank)!=0 or s[p+GridState.cGroupLevel]>>8==custom) and ranks.size<s[GridState.capacity]*n=>fail System.exhausted;
+                each i<s[GridState.rowCount] {
+                    r=s[GridState.source(s)+i];a=GridState.at(s,r,c);cells[a]>=s[GridState.stride]=>fail System.invalid;
+                }
+            }
+        }
+        depth+s[GridState.sortCount];
+    }
+    _merge(edit s:[u32],edit tmp:[u32],cells:[u8],ranks:[u32],n) noalloc [width=1] = {
+        width>=n=>n;
+        a=GridState.result(s);
+        each pair<(n+width*2-1)/(width*2) {
+            start=pair*width*2;mid=GridState._min(n,start+width);end=GridState._min(n,mid+width);
+            x:=start;y:=mid;
+            each i in start..end {
+                left=y>=end or x<mid and _before(s,cells,ranks,tmp,s[a+x],s[a+y]);
+                when left {tmp[i]->s[a+x];x->x+1;}
+                when !left {tmp[i]->s[a+y];y->y+1;}
+            }
+        }
+        each i<n {s[a+i]->tmp[i];}
+        next width*2;
+    }
+    remote(s:[u32]) noalloc = s[GridState.pageMode]==GridPaging.server or s[GridState.pageMode]==GridPaging.stream and (s[GridState.dataPolicy]&localStream)==0;
+    apply(edit s:[u32],edit tmp:[u32],cells:[u8],ranks:[u32],reset:bool)? noalloc = {
+        !GridState.dataFits(s,cells)=>fail System.invalid;
+        remote(s)=>GridPaging.query(edit s)?;
+        active=_prepare(edit tmp,s,cells,ranks)?;
+        a=GridState.source(s);b=GridState.result(s);
+        n:=0;
+        each i<s[GridState.rowCount] {
+            r=s[a+i];p=GridState.row(s,r);
+            when (s[p+GridState.rFlags]&(GridState.hidden|GridState.excluded))==0 {
+                s[b+n]->r;n->n+1;
+            }
+        }
+        when active!=0 {do _merge(edit s,edit tmp,cells,ranks,n);}
+        s[GridState.matched]->n;
+        when !reset and s[GridState.pageMode]==GridPaging.local and s[GridState.current]!=GridState.none {
+            each i<n {when s[b+i]==s[GridState.current] {s[GridState.pageIndex]->i/s[GridState.pageSize];}}
+        }
+        do GridPaging.refresh(edit s,reset)?;
+        s[GridState.animationEpoch]->GridState._bump(s[GridState.animationEpoch]);
+        do GridState.post(edit s,GridEvents.sorted,GridState.none,GridState.none,n);
+        n;
+    }
+}

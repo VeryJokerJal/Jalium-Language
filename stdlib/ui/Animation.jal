@@ -1,5 +1,6 @@
 module UI.Animation {
     use UI.Drawing;
+    use UI.FrameCommands;
     stopped=0;
     playing=1;
     paused=2;
@@ -8,6 +9,10 @@ module UI.Animation {
     easeIn=1;
     easeOut=2;
     smooth=3;
+    outCubic=4;
+    inOutCubic=5;
+    outQuart=6;
+    outQuint=7;
     // Caller-owned track. Milliseconds, one traversal per iteration, 0 repeats forever.
     // Store direction separately so a long-running animation never wraps a clock.
     start(edit track:[u32],duration,iterations,alternate:bool,reduced:bool)? noalloc = {
@@ -68,11 +73,74 @@ module UI.Animation {
         playing;
     }
     ease(value,curve)? noalloc = {
-        value>1000 or curve>smooth => fail 65;
+        value>1000 or curve>outQuint => fail 65;
         curve==easeIn => value*value/1000;
         curve==easeOut => value*(2000-value)/1000;
         curve==smooth => value*value*(3000-2*value)/1000000;
+        u=1000-value;
+        curve==outCubic=>1000-u*u*u/1000000;
+        curve==inOutCubic and value<500=>value*value*value/250000;
+        curve==inOutCubic=>1000-u*u*u/250000;
+        curve==outQuart=>1000-u*u*u/1000*u/1000000;
+        curve==outQuint=>1000-u*u*u/1000*u/1000*u/1000000;
         value;
+    }
+    // Chart geometry uses millionths throughout the timeline. Rounding a
+    // cubic to thousandths first loses the last tenth of its running time.
+    // Leave the exact endpoint to the tick which crosses the deadline.
+    _phase(time,duration,delay,curve) noalloc = {
+        duration==0 or time>=delay+duration=>1000000;
+        time<=delay=>0;
+        v=i64.cast(time-delay)*1000000/i64.cast(duration);
+        u=i64(1000000)-v;
+        p={
+            curve==easeIn=>v*v/1000000;
+            curve==easeOut=>v*(2000000-v)/1000000;
+            curve==smooth=>v*v*(3000000-2*v)/1000000000000;
+            curve==outCubic=>1000000-u*u*u/1000000000000;
+            curve==inOutCubic and v<500000=>v*v*v/250000000000;
+            curve==inOutCubic=>1000000-u*u*u/250000000000;
+            curve==outQuart=>1000000-u*u*u/1000000*u/1000000000000;
+            curve==outQuint=>1000000-u*u*u/1000000*u/1000000*u/1000000000000;
+            v;
+        };
+        p>=1000000=>999999;
+        u32.cast(p);
+    }
+    _blend(a,b,p) noalloc =
+        u32.cast((i64.cast(a)*i64.cast(1000000-p)+i64.cast(b)*i64.cast(p)+500000)/1000000);
+    // Geometric tracks may overshoot. Keep colour interpolation strictly
+    // bounded, and expose the overshoot explicitly in per-mille units.
+    outBack(value)? noalloc = {
+        value>1000=>fail 65;
+        a=1000-value;
+        1000+1702*a/1000*a/1000-2702*a/1000*a/1000*a/1000;
+    }
+    spring(value)? noalloc = {
+        value>1000=>fail 65;
+        value<=540=>1085*ease(value*1000/540,smooth)?/1000;
+        value<=820=>1085-100*ease((value-540)*1000/280,smooth)?/1000;
+        985+15*ease((value-820)*1000/180,smooth)?/1000;
+    }
+    // Invert x(t) in 17-bit parameter space before rounding y(t). With
+    // a denominator of 2^51 even the largest allowed control fits i64.
+    // Rounding x to per-mille too early loses steep starts and flat ends.
+    _bezierAt(t,a,b) noalloc = {
+        v=i64.cast(t);u=i64(131072)-v;
+        v*(3*u*(u*i64.cast(a)+v*i64.cast(b))+1000*v*v);
+    }
+    bezier(value,x1,y1,x2,y2)? noalloc = {
+        value>1000 or x1>1000 or x2>1000 or y1>2000 or y2>2000=>fail 65;
+        value==0 or value==1000=>value;
+        target=i64.cast(value)*2251799813685248;
+        l:=0;h:=131072;
+        each i<17 {
+            t=(l+h)/2;
+            below=_bezierAt(t,x1,x2)<target;
+            when below {l->t+1;}
+            when !below {h->t;}
+        }
+        u32.cast((_bezierAt(h,y1,y2)+1125899906842624)/2251799813685248);
     }
     progress(t:[u32],curve)? noalloc = {
         !_valid(t) => fail 65;
@@ -95,5 +163,12 @@ module UI.Animation {
         alpha<<24|r<<16|g<<8|z;
     }
     // One-shot request. Re-issue only while a track is active.
-    request(edit dst:[u8])? noalloc = Drawing.command(edit dst,8,0,0,0,0,0,0,0)?;
+    // Multiple active controls still publish just one clock request.
+    request(edit dst:[u8])? noalloc [at=16] = {
+        dst.size<16 or dst[4:le32]!=le"JUI1" or dst[0:le32]>dst.size=>fail 65;
+        at==dst[0:le32]=>Drawing.command(edit dst,8,0,0,0,0,0,0,0)?;
+        end=FrameCommands._next(dst,at)?;
+        dst[at:le32]==8=>dst[0:le32];
+        next end;
+    }
 }

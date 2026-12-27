@@ -1,0 +1,139 @@
+use Std.UI.Motion as M;
+use Std.UI.Animation as A;
+use Std.UI.Window as W;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.ChartView as C;
+use Std.UI.DecimalModel as N;
+use Std.UI.SwipeAction as S;
+use Std.UI.GridState as G;
+use Std.UI.GridGroups as H;
+use Std.UI.GridSort as Q;
+use Std.UI.DataGrid;
+
+buffer frame[4096];
+buffer grid[1280]:u32;
+buffer groups[128]:u32;
+buffer cells[160];
+buffer order[16]:u32;
+step(k,x,y,flags)? noalloc = {
+    do W._observe(k,x,y,flags,0);
+    D.beginFrame(edit frame,0,0)?;
+}
+tick(ms)? noalloc = step(W.tick,ms,0,0)?;
+settings()? noalloc = {
+    M.speed()!=100 or M.reach()!=22 or M.offset()!=2 or M.hideDelay()!=850=>1;
+    M.buttonFactor()!=1030 or M.checkFactor()!=1080 or M.thumbFactor()!=1220 or M.pressedFactor()!=1400=>2;
+    M.hoverTime()!=155 or M.pressTime()!=72 or M.releaseTime()!=210 or M.colourTime()!=165=>3;
+    M.popupTime()!=240 or M.swipeTime()!=300 or M.chartTime()!=440 or M.detailTime()!=220=>4;
+    M.holdDelay()!=420 or M.holdInterval()!=70=>5;
+    do M.configure(true,100,0,0,0)?;
+    M.reach()!=0 or M.offset()!=0 or M.hideDelay()!=0=>6;
+    do M.scales(1045,1100,1210,1430)?;
+    v=M.State(1000,0,0,0,8000,8000,0,0,0,0,0,0);
+    d=M.State(1000,1000,0,0,8000,8000,0,0,0,0,0,0);
+    M._project(v).sx!=1045 or M.checkScale(v)!=1100 or M.thumbScale(v)!=1210 or M.thumbScale(d)!=1430=>7;
+    do M.timing(160,98,300,180,202,266,250,405,52)?;
+    do M.timeline(350,15,A.outQuint)?;
+    c=C.timing();n=N.options(N.wrap);g=S.gesture();
+    c.duration!=350 or c.delay!=15 or c.curve!=A.outQuint=>8;
+    n.delay!=405 or n.period!=52 or g.duration!=266 or g.hold!=405=>9;
+    do G.init(edit grid,DataGrid.Table(3,1,24,3),3)?;
+    do Q.group(edit grid,0,1,Q.value)?;
+    do Q.apply(edit grid,edit order,cells,groups[0..0],false)?;
+    do H.build(edit grid,edit groups,cells,order,false)?;
+    groups[H.duration]!=250 or M.popupTime()!=202 or M.colourTime()!=180=>10;
+    (M.timing(1,1,1,1,1,1,1,1,0) catch e=>e)!=65 or M.hoverTime()!=160=>11;
+    (M.scales(1040,1050,1500,1430) catch e=>e)!=65 or M.buttonFactor()!=1045=>12;
+    (M.configure(true,0,22,3,1000) catch e=>e)!=65 or M.speed()!=100=>13;
+    0;
+}
+face() noalloc=L.Box(20,20,120,32);
+sample()? noalloc=M.sample(edit frame,42,face(),false,0,false)?;
+fade(show:bool)? noalloc=M.visibility(edit frame,29,8,show,120)?;
+states()? noalloc={
+    do step(W.pointerMove,50,31,0)?;
+    do sample()?;
+    do tick(80)?;
+    a=sample()?;b=sample()?;
+    a.hover!=500 or b.hover!=a.hover or a.dx!=b.dx=>14;
+    fade(true)?!=500 or fade(true)?!=500=>15;
+    do M.pause();
+    do tick(600)?;
+    fade(false)?!=500 or sample()?.hover!=500 or frame[0:le32]!=16=>16;
+    do M.resume();
+    do tick(80)?;
+    fade(false)?!=1000 or sample()?.hover!=1000=>17;
+    do tick(160)?;
+    fade(false)?!=0 or sample()?.hover!=1000=>18;
+    do step(W.pointerDown,40,25,0)?;
+    do sample()?;
+    do tick(49)?;
+    sample()?.press!=500 or sample()?.age!=50=>19;
+    !M.forget(42) or M._sampled(42)!=0=>20;
+    revived=sample()?;
+    revived.press!=0 or revived.age!=0=>21;
+    do step(W.cancelled,0,0,0)?;
+    do tick(10)?;
+    sample()?.age!=0 or frame[0:le32]!=16=>22;
+    0;
+}
+track(goal,priority)? noalloc=M.priorityTween(edit frame,51,0,goal,200,0,A.linear,priority)?;
+transitions()? noalloc={
+    do tick(0)?;
+    track(1000,10)?!=0=>23;
+    do tick(80)?;
+    track(1000,10)?!=400 or track(100,2)?!=400=>24;
+    do tick(20)?;
+    track(1000,10)?!=500=>25;
+    do tick(40)?;
+    track(0,2)?!=400=>26;
+    do tick(40)?;
+    track(900,2)?!=500=>27;
+    !M.stopTween(51) or track(900,2)?!=0=>28;
+    do tick(80)?;
+    track(900,2)?!=360=>29;
+    do tick(40)?;
+    do tick(40)?;
+    track(900,2)?!=0=>30;
+    do M.configure(true,10,22,2,850)?;
+    total:=0;
+    each i<25 {
+        do tick(4)?;
+        dt=M.elapsed();total->total+dt;
+    }
+    total!=10=>31;
+    do M.configure(false,100,22,2,850)?;
+    do tick(16)?;
+    track(300,2)?!=300 or frame[0:le32]!=16 or !M.reduced()=>32;
+    do M.configure(true,100,22,2,850)?;
+    do step(W.tick,16,0,W.reducedMotion)?;
+    track(85,2)?!=85 or !M.reduced()=>33;
+    do step(W.pointerMove,30,25,W.contrast)?;
+    v=sample()?;
+    !M.highContrast() or M._project(v).sx!=1000 or M.checkScale(v)!=1000 or M.thumbScale(v)!=1000=>34;
+    0;
+}
+first(n)? noalloc=M.positionIn(edit frame,1,face(),n,false)?;
+second(n)? noalloc=M.positionIn(edit frame,2,L.Box(20,80,120,32),n,false)?;
+capture()? noalloc={
+    do step(W.redraw,0,0,0)?;
+    first(10)?!=10 or second(10)?!=10=>35;
+    do step(W.pointerDown,36,30,0)?;
+    first(1000)?!=1000 or second(1000)?!=10=>36;
+    do tick(80)?;
+    first(1000)?!=1000 or second(1000)?!=876=>37;
+    do step(W.pointerMove,75,90,0)?;
+    first(330)?!=330 or second(1000)?!=876=>38;
+    do step(W.pointerUp,80,90,0)?;
+    first(420)?!=420 or second(1000)?!=876=>39;
+    do tick(80)?;
+    first(500)?!=490 or second(1000)?!=1000=>40;
+    0;
+}
+main noalloc = {
+    a=settings()?;a!=0=>a;
+    b=states()?;b!=0=>b;
+    c=transitions()?;c!=0=>c;
+    capture()?;
+}

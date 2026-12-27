@@ -1,0 +1,52 @@
+use Std.System;
+use Std.UI.View as UI;
+use Std.UI.Window;
+use Std.UI.Accessibility as A;
+
+// Application declarations can reuse private names without aliasing a view.
+buffer _viewNodes[1]:u32;
+buffer _viewBytes[1];
+buffer _viewTheme[1];
+buffer _viewOpen[1];
+
+main noalloc = {
+    e=Window.Event(Window.action,640,480,7,0,1000,0,0);
+    !UI.clicked(e,7) or UI.clicked(e,8) or UI.changed(e,7) or UI.closed(e)=>1;
+    b=UI.box(12,12,320,42);
+    _viewNodes[0] -> 42;
+    _viewOpen[0] -> 1;
+    (UI.present() catch err=>err)!=System.invalid=>2;
+    (UI.button(7,b,"提前绘制") catch err=>err)!=System.invalid=>3;
+    s=UI.begin(e)?;
+    s.text!=UI.style().text or UI.count()?!=0 or UI.frameBytes()!=16=>4;
+    do UI.primary(7,UI.row(b,2,0)?,"确定")?;
+    !UI.accepts(7)? or UI.hit(18,18)?!=7=>5;
+    (UI.button(7,b,"重复") catch err=>err)!=System.exists=>6;
+    saved=UI.mark()?;
+    do UI.labelIn(8,0,A.group,A.disabled,b,14,s.text,"只读")?;
+    do UI.buttonIn(9,8,0,UI.row(b,2,1)?,false,"撤销","")?;
+    UI.accepts(9)? or UI.parentOf(9)?!=8 or UI.count()?!=3=>7;
+    do UI.rewind(saved)?;
+    UI.count()?!=1 or UI.frameBytes()!=saved.bytes or UI.find(8)?!=0=>8;
+    do UI.styled(s,2)?;
+    UI.count()?!=0 or UI.frameBytes()!=16=>9;
+    do UI.checkBox(10,b,true,"自动保存")?;
+    n=UI.frameBytes();
+    UI.present()?!=n or UI.count()?!=1 or UI.hit(18,18)?!=10=>10;
+    (UI.present() catch err=>err)!=System.invalid=>11;
+    (UI.primary(11,b,"已提交") catch err=>err)!=System.invalid=>12;
+    _viewNodes[0]!=42 or _viewOpen[0]!=1 or _viewBytes[0]!=0 or _viewTheme[0]!=0=>13;
+    Window.textRenderingMode()!=Window.textAuto=>14;
+    do Window.setTextRenderingMode(Window.textClearType)?;
+    do Window.allowCompact();
+    Window.textRenderingMode()!=Window.textClearType=>15;
+    (Window.setTextRenderingMode(3) catch err=>err)!=65 or Window.textRenderingMode()!=Window.textClearType=>16;
+    do Window.setTextRenderingMode(Window.textGrayscale)?;
+    Window.textRenderingMode()!=Window.textGrayscale=>17;
+    do UI.begin(e)?;
+    do UI.fitLabelIn(12,0,A.heading,A.bold,b,21,s.text,"Jalium UI Mini")?;
+    // With no font host the caller's allocation is still valid.
+    UI.bounds(12)?.width!=b.width or UI.bounds(12)?.height!=b.height=>18;
+    (UI.fitLabelIn(13,0,A.button,0,b,14,s.text,"操作") catch err=>err)!=System.invalid=>19;
+    0;
+}

@@ -111,7 +111,7 @@ with tempfile.TemporaryDirectory(prefix="Jalium M17 Metal ") as tmp:
     runpy.run_path(str(root/"tests/stdlib-release.py"))["extract"](sys.argv[1],dest)
     (dest/"trace.mm").write_text(src)
     subprocess.run(["xcrun","clang++","-std=c++17","-mmacosx-version-min=12","-O2","-fobjc-arc",
-                    "-framework","Metal","-framework","QuartzCore","-framework","Cocoa","-I",root/"ui/native",
+                    "-framework","Metal","-framework","QuartzCore","-framework","Cocoa","-framework","UniformTypeIdentifiers","-I",root/"ui/native",
                     dest/"trace.mm","-o",dest/"profile"],check=True)
     starts = []
     for i in range(10):

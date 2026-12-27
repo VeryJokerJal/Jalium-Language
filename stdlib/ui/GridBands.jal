@@ -1,0 +1,160 @@
+module UI.GridBands {
+    use UI.GridState;
+    use UI.GridLayout;
+    use UI.GridGroups;
+    use UI.GridRows;
+    use UI.GridDetails;
+    use UI.GridPaint;
+    use UI.GridMotion;
+    use UI.GridStyle;
+    use UI.GridPaging;
+    use UI.GridRules;
+    use UI.GridColumns;
+    use UI.Controls;
+    use UI.Animation;
+    use UI.Motion;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use Convert;
+    use Memory;
+    use System;
+
+    stickyHeaders=1024;
+    customDetails=2048;
+    customGroups=4096;
+    _append(edit buf:[u8],p,value:[u8])? noalloc = {
+        p>buf.size or value.size>buf.size-p=>fail System.exhausted;
+        n=Memory.copy(edit buf[p..p+value.size],value)?;
+        p+n;
+    }
+    groupTitle(edit buf:[u8],s:[u32],groups:[u32],cells:[u8],id,footer:bool)? noalloc = {
+        !GridGroups.valid(s,groups) or !GridState.dataFits(s,cells) or id==0 or id>groups[GridGroups.count]=>fail System.invalid;
+        p=GridGroups.node(id);c=groups[p+GridGroups.column];first=groups[p+GridGroups.first];n=groups[p+GridGroups.end]-first;
+        a=GridState.at(s,s[GridState.result(s)+first],c);h=c*s[GridState.stride];
+        cells[h]>=s[GridState.stride] or cells[a]>=s[GridState.stride]=>fail System.invalid;
+        lead={footer=>_append(edit buf,0,"小计  ")?;_append(edit buf,0,cells[h+1..h+1+cells[h]])?;};
+        gap=_append(edit buf,lead,"  ")?;
+        b={cells[a]==0=>_append(edit buf,gap,"（空）")?;_append(edit buf,gap,cells[a+1..a+1+cells[a]])?;};
+        pos=_append(edit buf,b,"    ·    ")?;
+        count=Convert.formatInto(edit buf[pos..buf.size],n)?;
+        _append(edit buf,pos+count," 条")?;
+    }
+    _face(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],groups:[u32],skin:[u32],cells:[u8],w:Widgets.Style,id,b:Layout.Box,footer:bool)? noalloc = {
+        b.height==0 or b.width==0 or id==0 or id>groups[GridGroups.count]=>0;
+        p=GridGroups.node(id);level=groups[p+GridGroups.level];open=groups[p+GridGroups.phase]!=0;
+        tint={footer=>35;105;};
+        face=Animation.color(w.control,w.accent,tint)?;
+        do Drawing.rect(edit dst,b.x,b.y,b.width,b.height,face)?;
+        do Drawing.rect(edit dst,b.x,b.y+b.height-1,b.width,1,Animation.color(w.border,w.control,585)?)?;
+        (s[GridState.modeFlags]&customGroups)!=0=>0;
+        offset=12+GridState._min(16,level-1)*16;
+        room=GridStyle.band(skin,b);
+        when !footer and room.height>=16 and room.width>=offset+16 {
+            icon={open=>Widgets.down;Widgets.right;};
+            do Widgets.icon(edit dst,Layout.Box(room.x+offset,b.y,16,b.height),icon,w.accent)?;
+        }
+        n=groupTitle(edit buf,s,groups,cells,id,footer)?;
+        label=GridPaint.inset(room,offset+24,8);
+        GridStyle._label(edit nodes,edit dst,s,skin,s[GridState.gridId],label,13,w.text,16,4,GridStyle.note,0,0,buf[0..n])?;
+    }
+    groupBox(s:[u32],r,line,footer:bool) noalloc = {
+        i=GridState.position(s,r);i==GridState.none=>Layout.Box(0,0,0,0);
+        band=GridLayout.band(s,i,i,true);
+        size={footer=>s[GridState.groupFooterHeight]*GridRows.scale(s,r)/1000;s[GridState.groupHeaderHeight];};
+        base={footer=>GridLayout._sub(band.extent,GridRows.footer(s,r)*GridRows.scale(s,r)/1000);0;};
+        part=GridLayout.subband(band,base+line*size,size);
+        GridPaint.screen(s,Layout.Box(0,part.start,s[GridState.width],part.pixels));
+    }
+    detailBox(s:[u32],r) noalloc=GridPaint.screen(s,GridDetails.box(s,r));
+    _detail(edit nodes:[u32],edit dst:[u8],s:[u32],skin:[u32],w:Widgets.Style,r)? noalloc = {
+        box=detailBox(s,r);phase=GridDetails.phase(s,r);
+        box.height==0 or box.width==0=>0;
+        color=Animation.color(w.control,w.accent,65)?;
+        do Drawing.rect(edit dst,box.x,box.y,box.width,box.height,color)?;
+        do Drawing.rect(edit dst,box.x,box.y,GridState._min(3,box.width),box.height,w.accent)?;
+        body=GridPaint.inset(box,16,16);
+        phase==GridDetails.failed=>GridStyle._label(edit nodes,edit dst,s,skin,s[GridState.gridId],body,13,Widgets.errorInk(w),0,4,GridStyle.note,0,0,"详情加载失败，点击重试")?;
+        when phase==GridDetails.loading {
+            t=Motion.activity(edit dst,1100)?;
+            when body.width>48 and body.height>12 {
+                length=body.width/3;
+                do Drawing.rounded(edit dst,body.x+(body.width-length)*t/1000,body.y+body.height/2-3,length,6,3,Animation.color(w.base,w.accent,360)?)?;
+            }
+            true=>0;
+        }
+        (s[GridState.modeFlags]&customDetails)!=0=>0;
+        GridStyle._label(edit nodes,edit dst,s,skin,s[GridState.gridId],body,13,w.secondary,0,4,GridStyle.note,0,0,"行详情")?;
+    }
+    _row(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],groups:[u32],skin:[u32],cells:[u8],w:Widgets.Style,r)? noalloc = {
+        p=GridState.row(s,r);
+        when s[p+GridState.rDetailHeight]!=0 {do _detail(edit nodes,edit dst,s,skin,w,r)?;}
+        level=s[p+GridState.rGroupLevel];
+        (level&65535)==0 or !GridGroups.valid(s,groups)=>0;
+        each i<(level&255) {
+            id=GridGroups.headerAt(s,groups,r,i);
+            do _face(edit nodes,edit dst,edit buf,s,groups,skin,cells,w,id,groupBox(s,r,i,false),false)?;
+        }
+        current:=s[p+GridState.rGroupId];
+        each i<((level>>8)&255) {
+            when current!=0 {
+                do _face(edit nodes,edit dst,edit buf,s,groups,skin,cells,w,current,groupBox(s,r,i,true),true)?;
+                up=groups[GridGroups.node(current)+GridGroups.parent];current->up;
+            }
+        }
+        0;
+    }
+    sticky(s:[u32],groups:[u32]) noalloc = {
+        (s[GridState.modeFlags]&stickyHeaders)==0 or s[GridState.groupDepth]==0 or !GridGroups.valid(s,groups) or s[GridState.paneHeight]<s[GridState.groupHeaderHeight]*2=>0;
+        i=GridLayout.index(s,s[GridState.paneY],true);r=GridState.item(s,i);r==GridState.none=>0;
+        id=s[GridState.row(s,r)+GridState.rGroupId];id==0=>0;
+        head=GridGroups.ancestor(groups,id,1);head==0=>0;
+        top=s[GridState.result(s)+groups[GridGroups.node(head)+GridGroups.first]];
+        band=groupBox(s,top,0,false);
+        band.height==s[GridState.groupHeaderHeight]=>0;
+        head;
+    }
+    _sticky(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],groups:[u32],skin:[u32],cells:[u8],w:Widgets.Style)? noalloc = {
+        id=s[GridState.currentGroup];id==0=>0;
+        box=GridPaint.screen(s,Layout.Box(0,s[GridState.paneY],s[GridState.width],s[GridState.groupHeaderHeight]));
+        _face(edit nodes,edit dst,edit buf,s,groups,skin,cells,w,id,box,false)?;
+    }
+    _stub(edit dst:[u8],s:[u32],w:Widgets.Style,b:Layout.Box)? noalloc = {
+        phase=Motion.activity(edit dst,1400)?;
+        n=GridState._min(12,b.height/38);
+        each i<n {
+            at=(phase+1000-i*40)%1000;
+            tint=190+GridState._min(at,1000-at)/3;
+            color=Animation.color(w.control,w.border,tint)?;
+            length=b.width*(50+(i*71)%40)/100;
+            when length>=14 {do Drawing.rounded(edit dst,b.x,b.y+i*38+12,length,12,6,color)?;}
+        }
+        0;
+    }
+    _empty(edit nodes:[u32],edit dst:[u8],s:[u32],skin:[u32],w:Widgets.Style)? noalloc = {
+        b=GridPaint.screen(s,Layout.Box(0,s[GridState.effectiveHeader],s[GridState.width],s[GridState.viewportHeight]));
+        when s[GridState.loaderPhase]==GridPaging.loading {
+            when s[GridState.visible]==0 {true=>_stub(edit dst,s,w,GridPaint.inset(b,20,20))?;}
+            phase=Motion.activity(edit dst,1200)?;
+            width=b.width/4;width==0=>0;
+            true=>Drawing.rect(edit dst,b.x+(b.width-width)*phase/1000,b.y,width,2,w.accent)?;
+        }
+        when s[GridState.loaderPhase]==GridPaging.failed {
+            box=GridPaint.middle(b,228,32);
+            GridStyle.covered(skin,box) or GridStyle.tooltip(skin,box) or box.width<48 or box.height<32=>0;
+            id=s[GridState.gridId];
+            when box.width<148 {true=>Widgets.button(edit nodes,edit dst,id+31,id,0,box,w,true,"重试","")?;}
+            true=>Widgets.button(edit nodes,edit dst,id+31,id,0,box,w,true,"加载失败，点击重试","")?;
+        }
+        when s[GridState.addHeight]!=0 and s[GridState.contentHeight]<b.height {
+            h=GridState._min(s[GridState.addHeight],b.height-s[GridState.contentHeight]);
+            box=Layout.Box(b.x,b.y+s[GridState.contentHeight],b.width,h);
+            do Drawing.rect(edit dst,box.x,box.y,box.width,box.height,w.base)?;
+            do GridStyle._label(edit nodes,edit dst,s,skin,s[GridState.gridId],GridPaint.inset(box,16,8),13,w.accent,16,4,GridStyle.note,0,0,"＋  新增一行")?;
+        }
+        s[GridState.visible]!=0 or b.height<=s[GridState.addHeight]+36=>0;
+        s[GridState.rowCount]==0=>GridStyle._label(edit nodes,edit dst,s,skin,s[GridState.gridId],b,14,w.secondary,0,5,GridStyle.note,0,0,"暂无数据")?;
+        GridStyle._label(edit nodes,edit dst,s,skin,s[GridState.gridId],b,14,w.secondary,0,5,GridStyle.note,0,0,"没有符合条件的记录")?;
+    }
+}

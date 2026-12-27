@@ -74,7 +74,7 @@ qSave() = {
     each i < 16384 {
         id=65536+i*16;
         pos=mem[qSummary(id):le32];
-        when pos>=Layout.source+mem[Query.body:le32]-1 and pos<Layout.source+mem[Query.tail:le32] and
+        when pos>=applicationStart()+mem[Query.body:le32]-1 and pos<applicationStart()+mem[Query.tail:le32] and
             qFunction(kind(id)) and mem[Query.growth + slot(id)/5]!=0 {mem[Query.blocked+1] -> 1;}
     }
     each i<here()/5 {mem[Query.growth+i] -> 0;}
@@ -101,17 +101,22 @@ qParse(size, phase) = {
     mem[196:le32] -> 'Q';
     mem[136:le32] -> 1;
     mem[504:le32] -> Layout.singleLabels;
-    mem[128:le32] -> Layout.source;
-    mem[132:le32] -> Layout.source + size;
+    mem[128:le32] -> applicationStart();
+    mem[132:le32] -> applicationStart() + size;
     mem[sourceEnd():le32] -> 0;
     mem[sourceEnd() + 4:le32] -> 0;
     parseSource();
 }
 completionQuery() = {
     read into mem[Query.base..Query.base + 24] != 24 => stop 64;
-    begin = Layout.source;
-    size = read into mem[begin..begin + Query.limit];
-    size == Query.limit and read != 256 => stop 64;
+    begin = applicationStart();
+    // Queries do not use the rotating directories. Reserve one extra
+    // byte for an empty replacement and eight for scanner lookahead.
+    begin + 9 > Layout.instructions => failTooLarge();
+    room = Layout.instructions - begin - 9;
+    limit = { room < Query.limit => room; Query.limit; };
+    size = read into mem[begin..begin + limit];
+    size == limit and read != 256 => failTooLarge();
     do checkSourceBytes(begin,size);
     a = mem[Query.offset:le32];
     b = mem[Query.end:le32];
@@ -139,13 +144,14 @@ completionQuery() = {
         mem[begin + from] -> '0';
         mem[begin + from + 1] -> ';';
         length = stdSize();
+        enabled = mem[8556];
         do qParse(total,1);
         do qSave();
         copy mem[saved..saved + last - from] into mem[begin + from];
         // Restore a cold front end without overwriting the package bytes.
         each i < Layout.source / 4 { mem[i * 4:le32] -> 0; }
         mem[8552:le32] -> length;
-        when length != 0 { mem[8556] -> 1; }
+        mem[8556] -> enabled;
     }
     do qParse(total,2);
     stop 65;
@@ -540,12 +546,12 @@ qForward(owner) = {
     each i<16384 {
         id = 65536+i*16;
         p = qSummary(id);
-        when mem[p+13]!=0 and mem[p:le32] >= Layout.source+mem[Query.tail:le32] and
+        when mem[p+13]!=0 and mem[p:le32] >= applicationStart()+mem[Query.tail:le32] and
             mem[p+8:le32]==owner and mem[Query.rows:le32]<256 and
             ((qOptions() & 64)==0 or (mem[p+12]==0 and mem[Query.blocked]==0)) {
             at = mem[p+4:le32];
             count = mem[p+14];
-            when at>=Layout.source and at<stdBase and qMatch(at) and qCallFits(count,0,count) {
+            when at>=applicationStart() and at<Layout.addressSpace and qMatch(at) and qCallFits(count,0,count) {
                 saved = mem[id:le32];
                 mem[id:le32] -> at;
                 do qLabel(id,'F');

@@ -1,0 +1,352 @@
+module UI.NumberEditor {
+    use UI.DecimalModel;
+    use UI.DecimalMath;
+    use UI.DecimalText;
+    use UI.NumberBox;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Window;
+    use UI.Input;
+    use UI.Widgets;
+    use UI.TextBox;
+    use UI.Layout;
+    use UI.Feedback;
+    use UI.Motion;
+    use UI.Animation;
+    use UI.Drawing;
+    use System;
+    record Result(events,handled:bool,remaining);
+    _unchanged(e:Window.Event) noalloc = {
+        raw={e.kind!=Window.scroll=>0;e.y==0=>e.x;e.y;};
+        Result(0,false,raw);
+    }
+    _stop(edit s:[u32]) noalloc = {
+        s[12]->0;s[13]->0;s[14]->0;
+        0;
+    }
+    _off(m:[i128],s:[u32],o:DecimalModel.Options,dir) noalloc = {
+        DecimalModel.locked(o) or m[1]==m[2]=>true;
+        (o.flags&DecimalModel.wrap)!=0 or s[2]!=0 or s[4]!=0=>false;
+        dir==DecimalModel.decrease=>m[0]<=m[1];
+        m[0]>=m[2];
+    }
+    _pressed(tree:[u32],id)? noalloc = Controls.accepts(tree,id)? and Motion.held(Controls.visibleBox(tree,id)?);
+    _cadence(period,repeats) noalloc = Motion._max(16,period*100/(100+Motion._min(150,repeats*8)));
+    _wheelKind(keys) noalloc = {(keys&Input.alt)!=0=>DecimalModel.fine;(keys&(Input.control|Input.shift))!=0=>DecimalModel.large;DecimalModel.small;}
+    _hold(tree:[u32],edit s:[u32],base,e:Window.Event,o:DecimalModel.Options)? noalloc = {
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.resized or e.kind==Window.closing
+            or Motion.contact()==3 or o.placement==DecimalModel.hidden {
+            active=s[12]!=0;do _stop(edit s);
+            when active {true=>DecimalModel.spinCompleted;}
+            true=>0;
+        }
+        when Motion.contact()==1 {
+            do _stop(edit s);
+            each i<2 {
+                id=base+2+i;
+                when _pressed(tree,id)? {
+                    s[12]->id;s[13]->o.delay;
+                    true=>DecimalModel.spinStarted;
+                }
+            }
+        }
+        when Motion.contact()==2 and s[12]!=0 {
+            s[12]->0;true=>DecimalModel.spinCompleted;
+        }
+        e.kind!=Window.tick or s[12]==0=>0;
+        when !Controls.accepts(tree,s[12])? {
+            s[12]->0;
+            true=>DecimalModel.spinCompleted;
+        }
+        !_pressed(tree,s[12])?=>0;
+        when e.x<s[13] {s[13]->s[13]-e.x;true=>0;}
+        s[14]->Motion._min(10000,s[14]+1);
+        delay=_cadence(o.period,s[14]);
+        s[13]->delay;
+        65536;
+    }
+    _wheel(m:[i128],edit s:[u32],o:DecimalModel.Options,raw,keys) noalloc = {
+        v=i64.cast(i32.fromBits(s[11]))+i64.cast(i32.fromBits(raw));
+        back=v>0;
+        dir={back=>DecimalModel.decrease;DecimalModel.increase;};
+        when _off(m,s,o,dir) {
+            s[11]->0;s[24]->raw;
+            true=>DecimalModel.idle();
+        }
+        delta={back=>v;i64(0)-v;};
+        threshold=i64.cast(o.wheelUnit);
+        count=Motion._min(256,u32.cast(delta/threshold));
+        kind=_wheelKind(keys);
+        // Hand unconsumed increments to a scrolling parent at a boundary.
+        actual:=count;
+        when (o.flags&DecimalModel.wrap)==0 and s[4]==0 {
+            room={back=>m[0]-m[1];m[2]-m[0];};
+            step=m[3+kind];
+            cap=(room+step-1)/step;
+            when cap<i128.cast(count) {actual->u32.cast(cap);}
+        }
+        remaining=delta-i64.cast(actual)*threshold;
+        bits=u32.cast(remaining);
+        signed={back=>bits;0-%bits;};
+        when remaining>=threshold {s[24]->signed;s[11]->0;}
+        when remaining<threshold {s[24]->0;s[11]->signed;}
+        DecimalModel.Spin(dir,actual,kind);
+    }
+    _key(e:Window.Event) noalloc = {
+        key=e.x;
+        edge=(e.y&Input.control)!=0 and (key==Input.home or key==Input.endKey);
+        page=key==Input.pageUp or key==Input.pageDown;
+        !page and !edge and key!=Input.upKey and key!=Input.downKey=>DecimalModel.idle();
+        kind={edge=>DecimalModel.extreme;page=>DecimalModel.large;(e.y&Input.alt)!=0=>DecimalModel.fine;DecimalModel.small;};
+        dir={key==Input.endKey or key==Input.upKey or key==Input.pageUp=>DecimalModel.increase;DecimalModel.decrease;};
+        DecimalModel.Spin(dir,1,kind);
+    }
+    _spin(tree:[u32],m:[i128],edit s:[u32],base,o:DecimalModel.Options,e:Window.Event,repeat:bool)? noalloc = {
+        when repeat {
+            dir={s[12]==base+2=>DecimalModel.decrease;DecimalModel.increase;};
+            true=>DecimalModel.Spin(dir,1,DecimalModel.small);
+        }
+        when e.kind==Window.action and (e.x==base+2 or e.x==base+3) and Controls.accepts(tree,e.x)? {
+            when s[14]!=0 {do _stop(edit s);true=>DecimalModel.idle();}
+            dir={e.x==base+2=>DecimalModel.decrease;DecimalModel.increase;};
+            kind={(e.y&Input.alt)!=0=>DecimalModel.fine;(e.y&Input.control)!=0=>DecimalModel.large;DecimalModel.small;};
+            s[22]->1;
+            true=>DecimalModel.Spin(dir,1,kind);
+        }
+        e.kind==Window.keyDown and s[3]!=0=>_key(e);
+        when e.kind==Window.scroll and (s[3]!=0 or (o.flags&DecimalModel.hoverWheel)!=0 and Motion.pointer(Controls.visibleBox(tree,base)?)) {
+            keys=Window.scrollModifiers(e);
+            raw={e.y==0 and (keys&Input.shift)!=0=>e.x;e.y;};
+            when raw!=0 {true=>_wheel(m,edit s,o,raw,keys);}
+        }
+        DecimalModel.idle();
+    }
+    _commit(edit m:[i128],edit s:[u32],edit draft:[u8],edit calc:[i128],edit scratch:[u8],d:DecimalText.Spec,o:DecimalModel.Options,fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8],spin:DecimalModel.Spin)? noalloc =
+        DecimalModel.commit(edit m,edit s,edit draft,edit calc,edit scratch,d,o,fmt,prefix,suffix,unit,spin)?;
+    // Input is the host's unmodified edit buffer. Composition must have
+    // completed. The draft remains available verbatim until submission.
+    numberProposal(tree:[u32],base,edit m:[i128],edit s:[u32],edit draft:[u8],edit calc:[i128],edit scratch:[u8],input:[u8],d:DecimalText.Spec,o:DecimalModel.Options,fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8],e:Window.Event)? noalloc = {
+        !DecimalModel._ready(m,s,draft,d,o) or base==0 or base>65527 or s[6]!=0=>fail DecimalModel.configuration;
+        field=base+1;rest=_unchanged(e);
+        when e.kind==Window.keyDown and s[12]==0 {s[14]->0;}
+        s[22]->0;s[24]->rest.remaining;
+        when e.kind==Window.tick {s[17]->s[17]-Motion._min(s[17],Motion.tickTime(e.x));}
+        when Controls.find(tree,base)?==0 or !Controls.enabled(tree,base)? or (o.flags&DecimalModel.disabled)!=0 {
+            completed={s[12]!=0=>DecimalModel.spinCompleted;0;};
+            s[3]->0;s[15]->0;s[11]->0;
+            do _stop(edit s);
+            true=>Result(completed,false,rest.remaining);
+        }
+        when e.kind==Window.focusIn {
+            when e.x==field and s[3]==0 {
+                s[3]->1;s[11]->0;
+                true=>Result(DecimalModel.editingStarted,false,0);
+            }
+            when e.x<base or e.x>base+4 {s[15]->0;}
+        }
+        blur=e.kind==Window.focusOut and e.x==field;
+        when blur {s[3]->0;s[11]->0;}
+        when e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.closing {s[15]->0;s[11]->0;}
+        when DecimalModel.locked(o) {
+            completed={s[12]!=0=>DecimalModel.spinCompleted;0;};
+            blurEvents={blur=>DecimalModel.editingCompleted;0;};
+            do _stop(edit s);s[15]->0;s[11]->0;
+            true=>Result(completed|blurEvents,false,rest.remaining);
+        }
+        when e.kind==Window.action and e.x==base+4 and o.placement==DecimalModel.compact {
+            s[15]->s[15]^1;
+            true=>Result(0,true,0);
+        }
+        key=e.kind==Window.keyDown and s[3]!=0;
+        when e.kind==Window.keyDown and e.x==Input.escape and (key or s[15]!=0) {
+            s[15]->0;
+            events=DecimalModel.restore(edit m,edit s,edit draft,d)?;
+            true=>Result(events,true,0);
+        }
+        when e.kind==Window.changed and e.x==field {
+            events=DecimalModel.typed(edit m,edit s,edit draft,edit calc,edit scratch,input,d,o,fmt,prefix,suffix,unit)?;
+            true=>Result(events,true,0);
+        }
+        h=_hold(tree,edit s,base,e,o)?;
+        when blur {
+            when s[12]!=0 or (o.trigger&DecimalModel.onBlur)==0 or s[4]==0 {true=>Result(DecimalModel.editingCompleted,false,0);}
+            events=_commit(edit m,edit s,edit draft,edit calc,edit scratch,d,o,fmt,prefix,suffix,unit,DecimalModel.idle())?;
+            true=>Result(events|DecimalModel.editingCompleted,false,0);
+        }
+        when key and e.x==Input.enter and (o.trigger&DecimalModel.onEnter)!=0 {
+            events=_commit(edit m,edit s,edit draft,edit calc,edit scratch,d,o,fmt,prefix,suffix,unit,DecimalModel.idle())?;
+            true=>Result(events,true,0);
+        }
+        spin=_spin(tree,m,edit s,base,o,e,h==65536)?;
+        when spin.steps==0 {
+            handled=spin.direction!=0 and s[24]==0;
+            true=>Result(h&65535,handled,s[24]);
+        }
+        events=_commit(edit m,edit s,edit draft,edit calc,edit scratch,d,o,fmt,prefix,suffix,unit,spin)?;
+        extra={h==65536 or e.kind==Window.action and Motion.pointer(Controls.visibleBox(tree,base)?)=>0;DecimalModel.spinStarted|DecimalModel.spinCompleted;};
+        Result(events|extra,true,s[24]);
+    }
+    editNumber(tree:[u32],base,edit m:[i128],edit s:[u32],edit draft:[u8],edit calc:[i128],edit scratch:[u8],input:[u8],d:DecimalText.Spec,o:DecimalModel.Options,fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8],e:Window.Event)? noalloc = {
+        r=numberProposal(tree,base,edit m,edit s,edit draft,edit calc,edit scratch,input,d,o,fmt,prefix,suffix,unit,e)?;
+        (r.events&DecimalModel.changing)==0=>r;
+        outcome=DecimalModel.approve(edit m,edit s,edit draft,d,true)?;
+        Result(outcome|r.events,r.handled,r.remaining);
+    }
+    _error(edit tree:[u32],edit frame:[u8],id,base,b:Layout.Box,s:Widgets.Style,issue,message:[u8])? noalloc = {
+        color=Widgets.errorInk(s);
+        message.size!=0=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,message)?;
+        issue==DecimalModel.required=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"请输入数值")?;
+        issue==DecimalModel.outside=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"数值超出允许范围")?;
+        issue==DecimalMath.divisionByZero=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"除数不能为零")?;
+        issue==DecimalMath.overflow or issue==DecimalMath.underflow=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"超出可表示的精度或范围")?;
+        issue==DecimalText.incomplete=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"请补全数字或表达式")?;
+        issue==DecimalText.excessPlaces=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"小数位数过多")?;
+        issue==DecimalText.fractionDenied=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"请输入整数")?;
+        issue==DecimalText.negativeDenied=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"请输入非负数")?;
+        issue==DecimalText.grouping=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"请检查数字分组")?;
+        issue==DecimalText.tooLong or issue==DecimalText.tooDeep=>Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"表达式过长或嵌套过深")?;
+        Feedback.errorNote(edit tree,edit frame,id,base,base+1,b,color,13,"请检查数字或表达式")?;
+    }
+    _button(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,w:Widgets.Style,dir,kind,disabled:bool,progress)? noalloc = {
+        when progress<1000 {
+            when progress!=0 {
+                ink=Animation.color(w.control,w.accent,progress)?;
+                fill=Animation.color(w.control,w.track,progress/2)?;
+                do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,8,fill)?;
+                do Widgets.icon(edit frame,b,kind,ink)?;
+            }
+            true=>0;
+        }
+        off={disabled=>Accessibility.disabled;0;};
+        dir==DecimalModel.increase=>Widgets.iconButton(edit tree,edit frame,id,parent,off,b,w,kind,"增大数值")?;
+        Widgets.iconButton(edit tree,edit frame,id,parent,off,b,w,kind,"减小数值")?;
+    }
+    // Use these two independently when the spin buttons are outside the
+    // editor's layout panel. The same input route handles the action IDs.
+    spinButton(edit tree:[u32],edit frame:[u8],base,parent,flags,b:Layout.Box,w:Widgets.Style,m:[i128],s:[u32],o:DecimalModel.Options,increase:bool)? noalloc = {
+        m.size<DecimalModel.values or s.size<DecimalModel.words or b.width<24 or b.height<24=>fail System.invalid;
+        dir={increase=>2;1;};kind={increase=>Widgets.plus;Widgets.minus;};
+        off=(flags&Accessibility.disabled)!=0 or _off(m,s,o,dir);
+        when (flags&Accessibility.hidden)!=0 {true=>0;}
+        _button(edit tree,edit frame,base+1+dir,parent,b,w,dir,kind,off,1000)?;
+    }
+    _buttons(edit tree:[u32],edit frame:[u8],base,b:Layout.Box,w:Widgets.Style,m:[i128],s:[u32],o:DecimalModel.Options,paint:bool)? noalloc = {
+        mode=o.placement;
+        mode==DecimalModel.hidden or mode==DecimalModel.standalone=>b;
+        compact=mode==DecimalModel.compact;
+        grouped=mode==DecimalModel.stack;
+        split=mode==DecimalModel.split;
+        gap=4;size={b.width<168=>28;34;};
+        more={compact=>size+gap;0;};
+        visible=!compact or s[15]!=0;
+        target={visible=>1000;0;};
+        t=Motion.tween(edit frame,0x09000000|base,target,target,Motion.popupTime(),0,Animation.outCubic)?;
+        occupied={grouped=>size+gap;2*(size+gap);};
+        full=more+occupied;
+        full+40>b.width or grouped and b.height<50=>fail System.invalid;
+        left={split=>size+gap;0;};
+        reserve={compact=>(occupied*t+500)/1000;occupied;};
+        area=Layout.Box(b.x+left,b.y,b.width-more-reserve,b.height);
+        !paint=>area;
+        end=b.x+b.width-more;
+        when compact {
+            off={DecimalModel.locked(o)=>Accessibility.disabled;0;};
+            do Widgets.iconButton(edit tree,edit frame,base+4,base,off,Layout.Box(end+gap,b.y,size,b.height),w,Widgets.more,"切换步进按钮")?;
+        }
+        downX={split=>b.x;grouped=>end-size;end-2*size-gap;};
+        h={grouped=>(b.height-2)/2;b.height;};downY=b.y+b.height-h;
+        low={grouped=>Widgets.down;Widgets.minus;};high={grouped=>Widgets.up;Widgets.plus;};
+        ifLow=_off(m,s,o,1);ifHigh=_off(m,s,o,2);
+        // A compact popup can close on the same frame that switches to
+        // a permanent placement. Its tween must not suppress live buttons.
+        progress={!compact=>1000;visible=>t;Motion._min(999,t);};
+        progress==0 or reserve==0=>area;
+        moving=compact and progress<1000;
+        when moving {do Drawing.clip(edit frame,end-reserve,b.y,reserve,b.height)?;}
+        do _button(edit tree,edit frame,base+2,base,Layout.Box(downX,downY,size,h),w,1,low,ifLow,progress)?;
+        do _button(edit tree,edit frame,base+3,base,Layout.Box(end-size,b.y,size,h),w,2,high,ifHigh,progress)?;
+        when moving {do Drawing.restore(edit frame)?;}
+        area;
+    }
+    _field(edit tree:[u32],edit frame:[u8],base,flags,b:Layout.Box,w:Widgets.Style,s:[u32],o:DecimalModel.Options,title:[u8],text:[u8],placeholder:[u8])? noalloc = {
+        id=base+1;disabled=!Controls.enabled(tree,base)?;
+        selection={s[5]!=0=>2;s[3]!=0=>1;0;};
+        v=Motion.sample(edit frame,id,b,disabled,selection,false)?;
+        hover=Animation.color(w.border,w.accent,v.hover*2/3)?;
+        focus=Animation.color(hover,w.accent,v.check)?;
+        edge=Animation.color(focus,Widgets.errorInk(w),v.mixed)?;
+        style=Widgets.Style(w.text,w.secondary,w.control,w.base,w.accent,w.onAccent,edge,w.track);
+        readFlag={(o.flags&DecimalModel.readOnly)!=0=>Accessibility.bold;0;};
+        autoFlag={(o.flags&DecimalModel.selectAll)!=0=>Accessibility.selectOnFocus;0;};
+        focusFlag={s[22]!=0=>Accessibility.focus;flags&Accessibility.focus;};
+        t=TextBox.current();colors=Widgets._fieldColors(style,true);
+        lock={readFlag!=0=>TextBox.readOnly;0;};error={s[5]!=0=>TextBox.invalid;0;};
+        do TextBox.templatedTextBox(edit tree,edit frame,id,base,Accessibility.numeric|readFlag|autoFlag|focusFlag,
+            b,t,colors,lock|error,title,text,placeholder)?;
+        when !Window.fieldPresenter() and text.size==0 and s[3]==0 and placeholder.size!=0 {
+            do Widgets.label(edit tree,edit frame,base+6,base,Accessibility.label,0,TextBox.content(b,t)?,t.size,colors.placeholder,placeholder)?;
+        }
+        when s[5]!=0 and s[3]!=0 and t.chrome==TextBox.outline {
+            do Feedback.focus(tree,edit frame,id,0,t.radius,2,colors.errorBorder)?;
+        }
+        when s[17]!=0 and s[5]==0 and !Motion.reduced() and !Motion.paused() {
+            n=Motion._min(180,s[17]);
+            shift=6*(180-n)/180;
+            cy={s[16]==DecimalModel.increase=>b.y+b.height/2+3-shift;b.y+b.height/2+shift-3;};
+            tint=Animation.color(w.control,w.accent,n*1000/180)?;
+            do Drawing.rounded(edit frame,b.x+3,cy-4,3,8,1,tint)?;
+            do Motion._wake(edit frame)?;
+        }
+        when s[12]!=0 {do Motion.inputClock(edit frame)?;}
+        0;
+    }
+    _metadata(edit scratch:[u8],m:[i128],s:[u32],d:DecimalText.Spec,o:DecimalModel.Options)? noalloc = {
+        scratch.size<160=>fail System.exhausted;
+        tag="JAL:number";
+        each i,c in tag {scratch[i]->c;}
+        plain=DecimalText.spec(d.precision,d.precision,0);
+        at:=tag.size;
+        each j<3 {
+            scratch[at]->9;at->at+1;
+            omitted=j==0 and (o.flags&DecimalModel.noMinimum)!=0 and (d.flags&DecimalText.nonnegative)==0 or j==1 and (o.flags&DecimalModel.noMaximum)!=0 or j==2 and s[2]!=0;
+            when !omitted {
+                n=DecimalText.editable(edit scratch[at..scratch.size],m[(j+1)%3],plain)?;
+                at->at+n;
+            }
+        }
+        at;
+    }
+    // base+0..7 reserve the group, field, two steppers, expander, header,
+    // placeholder and status. An empty header/description saves its space.
+    numberEditor(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,flags,b:Layout.Box,w:Widgets.Style,m:[i128],s:[u32],draft:[u8],d:DecimalText.Spec,o:DecimalModel.Options,title:[u8],header:[u8],description:[u8],placeholder:[u8],fmt:[u8],prefix:[u8],suffix:[u8],unit:[u8],message:[u8])? noalloc = {
+        !DecimalModel._ready(m,s,draft,d,o) or !Layout.valid(b) or b.width<40 or b.height<32 or title.size==0=>fail System.invalid;
+        do Controls.reserve(tree,base,parent,8)?;
+        off={(o.flags&DecimalModel.disabled)!=0=>Accessibility.disabled;0;};
+        do Controls.add(edit tree,base,parent,Accessibility.group,(flags&251)|off,b)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        meta=_metadata(edit scratch,m,s,d,o)?;
+        do Controls.emit(tree,edit frame,base,14,w.text,title,scratch[0..meta])?;
+        minH={o.placement==DecimalModel.stack=>50;32;};
+        head={header.size==0=>0;24;};
+        b.height<head+minH=>fail System.invalid;
+        tail={b.height>=head+minH+22 and (description.size!=0 or s[5]!=0)=>22;0;};
+        when head!=0 {do Widgets.label(edit tree,edit frame,base+5,base,Accessibility.label,Accessibility.bold,Layout.Box(b.x,b.y,b.width,head),14,w.text,header)?;}
+        controls=Layout.Box(b.x,b.y+head,b.width,b.height-head-tail);
+        field=_buttons(edit tree,edit frame,base,controls,w,m,s,o,false)?;
+        when s[3]!=0 or s[4]!=0 or s[5]!=0 {
+            do _field(edit tree,edit frame,base,flags,field,w,s,o,title,draft[0..s[1]],placeholder)?;
+        }
+        when s[3]==0 and s[4]==0 and s[5]==0 {
+            n={s[2]!=0=>0;DecimalText.format(edit scratch,m[0],d,fmt,prefix,suffix,unit)?;};
+            do _field(edit tree,edit frame,base,flags,field,w,s,o,title,scratch[0..n],placeholder)?;
+        }
+        do _buttons(edit tree,edit frame,base,controls,w,m,s,o,true)?;
+        when tail!=0 {
+            line=Layout.Box(b.x,b.y+b.height-tail,b.width,tail);
+            when s[5]!=0 {do _error(edit tree,edit frame,base+7,base,line,w,s[5],message)?;}
+            when s[5]==0 {do Widgets.label(edit tree,edit frame,base+7,base,Accessibility.label,0,line,13,w.secondary,description)?;}
+        }
+        when s[5]!=0 and tail==0 {do Widgets.validationMark(tree,edit frame,base+1,Widgets.fieldColors(w).errorBorder)?;}
+        base;
+    }
+}

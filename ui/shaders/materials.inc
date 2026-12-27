@@ -54,6 +54,11 @@ cbuffer Dispatch:register(b0){uint job;};
 #define param args[job+8]
 #endif
 float clip01(float a){return max(0.f,min(1.f,a));}
+// Exact overlap of a half-open interval with a destination pixel.
+// The min/max form also covers a subpixel interval inside one pixel.
+float intervalMask(float center,float first,float last){
+    return max(0.f,min(center+.5f,last)-max(center-.5f,first));
+}
 float ramp(float a){a=clip01(a);return a*a*(3.f-2.f*a);}
 float4 channels(uint v){
 #ifdef SOFTWARE_FX
@@ -144,6 +149,269 @@ float roundedDistance(float x,float y,float a,float b,float r){
     float dx=abs(x)-a+r,dy=abs(y)-b+r;
     float u=max(dx,0.f),v=max(dy,0.f);
     return sqrt(u*u+v*v)+min(max(dx,dy),0.f)-r;
+}
+// Shared by the native compute pipeline and the software fragment kernel.
+// Static atlas indices occupy the low byte. The shape tag is generated in
+// JAL, never read from an unchecked packet as an atlas address.
+// Integrate the absolute difference between the trace and its baseline
+// over the visible part of a pixel. If the trace crosses the baseline,
+// the two triangular pieces contribute independently. The caller applies
+// the pixel's rectangular coverage to the normalized result.
+float signedAreaMask(float x,float y,float a,float b,float delta,float zero,
+                     float dx,float dy,float spanX,float spanY){
+    float t=min(1.0f,max(0.0f,0.5f+0.5f*(x+dx+spanX*0.5f)/a));
+    float level=(zero==0.0f?1.0f-abs(delta):0.0f)+abs(delta)*(delta<0.0f?1.0f-t:t);
+    float scale=1.0f/max(spanY,0.000001f);
+    float rise=abs(delta)*b*spanX*scale/a;
+    float sampleY=b+y+dy;
+    float traceY=(level*2.0f*b-sampleY)*scale;
+    float baseY=min(1.0f,max(0.0f,(zero*2.0f*b-sampleY)*scale));
+    float leftY=traceY-rise*0.5f,rightY=traceY+rise*0.5f;
+    float u0=min(1.0f,max(0.0f,leftY))-baseY,u1=min(1.0f,max(0.0f,rightY))-baseY;
+    float inner=0.5f*(u1*abs(u1)-u0*abs(u0));
+    float outer=min(rise,max(0.0f,-leftY))*baseY+min(rise,max(0.0f,rightY-1.0f))*(1.0f-baseY);
+    return rise<0.001f?abs(min(1.0f,max(0.0f,traceY))-baseY):(inner+outer)/max(0.001f,rise);
+}
+// Elliptical signed distance in screen pixels. Keep the turn polynomial
+// synchronized with UI.Plots.hitRing and the JAL snapshot renderer.
+float sectorMask(float x,float y,float a,float b,float inner,float first,float after,bool joined){
+    float u=x/a,v=y/b,k=sqrt(u*u+v*v);
+    float radius=min(a,b),gx=u/a,gy=v/b;
+    float grad=sqrt(gx*gx+gy*gy);
+    float px=grad>0.0f?k/grad:radius;
+    float radial=min(1.0f,max(0.0f,(1.0f-k)*px+0.5f));
+    if(inner>0.0f)radial-=min(1.0f,max(0.0f,(inner/radius-k)*px+0.5f));
+    if(radial<=0.0f||(first<0.5f&&after>3999.5f))return max(0.0f,radial);
+    float dx=abs(u),dy=abs(v),t=min(dx,dy)/max(0.00000001f,max(dx,dy)),q=t*t;
+    float phi=t*(636.535874f+q*(q*(114.762712f+q*(q*13.277836f-54.277507f))-210.298916f));
+    float angle=dx>dy?1000.0f-phi:phi;
+    if(v>0.0f)angle=2000.0f-angle;
+    if(u<0.0f)angle=4000.0f-angle;
+    float unit=max(0.0001f,k*radius*0.0015707963f);
+    if(joined){
+        // Extend the earlier slice below the next slice's one-pixel ramp.
+        if(after<3999.5f&&(angle-after)*unit>0.5f)return 0.0f;
+        return first<0.5f?radial:radial*min(1.0f,max(0.0f,0.5f+(angle-first)*unit));
+    }
+    float offset=abs(angle-(first+after)*0.5f);
+    float span=(after-first)*0.5f-min(offset,4000.0f-offset);
+    return radial*min(1.0f,max(0.0f,0.5f+span*unit));
+}
+// Match screen derivatives in a 2x2 fragment quad. Compute and Wasm have
+// no ddx/ddy. Take the neighbour on the same pixel pair, including for
+// helper lanes outside the visible scissor. Do this only in the AA band.
+float pairStep(uint p){return (p&1u)!=0u?-1.f:1.f;}
+float sdfCoverage(float d,float dx,float dy,bool clipEdge){
+    float aa=clipEdge?abs(dx)+abs(dy):sqrt(dx*dx+dy*dy);
+    return ramp(.5f-d/max(aa,.0001f));
+}
+#ifdef SOFTWARE_FX
+#define MASK_WORD(i) ((const uint*)UI_clipData)[i]
+#define MASK_FLOAT(i) __builtin_bit_cast(float,MASK_WORD(i))
+#else
+#define MASK_WORD(i) args[args[job+12]+(i)]
+#define MASK_FLOAT(i) FP(MASK_WORD(i))
+#endif
+float clipDistance(uint p,float x,float y,float a,float b){
+    // TL, TR, BR, BL, in device pixels. Radii were clamped before upload.
+    uint corner=x>0.f?(y>0.f?2u:1u):(y>0.f?3u:0u);
+    return roundedDistance(x,y,a,b,MASK_FLOAT(p+6+corner));
+}
+// Signed distance and the vector from the fragment to the closest edge.
+// Even-odd membership is independent of winding and repeated points.
+float4 polygonEdge(uint p,float x,float y){
+    uint count=MASK_WORD(p+2u);
+    float best=1.e30f,hx=0.f,hy=0.f;
+    bool inside=false;
+    float ax=MASK_FLOAT(p+1u+2u*count),ay=MASK_FLOAT(p+2u+2u*count);
+    for(uint i=0u;i<count&&i<128u;++i){
+        float bx=MASK_FLOAT(p+3u+i*2u),by=MASK_FLOAT(p+4u+i*2u);
+        // Use the same arithmetic in either winding direction.
+        bool swapEnds=ay>by||(ay==by&&ax>bx);
+        float ox=swapEnds?bx:ax,oy=swapEnds?by:ay;
+        float vx=(swapEnds?ax:bx)-ox,vy=(swapEnds?ay:by)-oy;
+        if((ay>y)!=(by>y)){
+            float cx=ox+(y-oy)*vx/vy;
+            if(x<cx)inside=!inside;
+        }
+        float along=clip01(((x-ox)*vx+(y-oy)*vy)/max(vx*vx+vy*vy,1.e-20f));
+        float u=(ox-x)+along*vx,v=(oy-y)+along*vy;
+        float dist=u*u+v*v;
+        if(dist<best){best=dist;hx=u;hy=v;}
+        ax=bx;ay=by;
+    }
+    float d=sqrt(best);
+    return V4(inside?-d:d,hx,hy,0.f);
+}
+float clipCoverage(uint p,uint px,uint py){
+    float coverage=1.f;
+    for(uint depth=0;p!=0u&&depth<17u;++depth){
+        if(MASK_WORD(p+1)>=3u){
+            float d=polygonEdge(p,float(px)+.5f,float(py)+.5f).x;
+            float k=clip01(.5f-d);
+            coverage=min(coverage,MASK_WORD(p+1)==4u?1.f-k:k);
+            if(coverage<=0.f)break;
+            p=MASK_WORD(p);
+            continue;
+        }
+        if(MASK_WORD(p+1)==2u){
+            coverage=min(coverage,intervalMask(float(px)+.5f,MASK_FLOAT(p+2),MASK_FLOAT(p+4))*
+                                 intervalMask(float(py)+.5f,MASK_FLOAT(p+3),MASK_FLOAT(p+5)));
+            p=MASK_WORD(p);
+            continue;
+        }
+        float x=float(px)+.5f-MASK_FLOAT(p+2),y=float(py)+.5f-MASK_FLOAT(p+3);
+        float a=MASK_FLOAT(p+4),b=MASK_FLOAT(p+5);
+        float d=clipDistance(p,x,y,a,b);
+        float k=d<0.f?1.f:0.f;
+        if(abs(d)<1.f){
+            float dx=clipDistance(p,x+pairStep(px),y,a,b)-d;
+            float dy=clipDistance(p,x,y+pairStep(py),a,b)-d;
+            k=sdfCoverage(d,dx,dy,true);
+        }
+        if(MASK_WORD(p+1)!=0u)k=1.f-k;
+        coverage=min(coverage,k);
+        if(coverage<=0.f)break;
+        p=MASK_WORD(p);
+    }
+    return coverage;
+}
+uint maskedLayer(uint before,uint after,uint p,uint px,uint py){
+    if(p==0u)return after;
+    return encode(blend4(decode(before),decode(after),clipCoverage(p,px,py)));
+}
+// BloomTaper in logical units, including the projection of the inner
+// glow onto the rounded rim. Both the CPU and GPU run this implementation.
+float bloomHalo(float d,float size){
+    float u=d/size,k=1.f/(1.f+u*u);
+    return k*k;
+}
+float bloomArrival(float q){
+    return 1080.f*q/(1.33f+sqrt(max(0.f,1.7689f-1.32f*q)));
+}
+float bloomTaper(float gap,float progress){
+    float tip=.045f+.955f*ramp((gap+1.f)/48.f);
+    return tip+(1.f-tip)*ramp((progress-.84f)/.16f);
+}
+float4 bloomPaint(float4 paint,float4 data,float px,float py,
+                  float l,float t,float right,float bottom,float corner,uint slot,uint contour){
+    float inv=1.f/max(.00001f,data.z);
+    float x=(px-(l+right)*.5f)*inv,y=(py-(t+bottom)*.5f)*inv;
+    float a=(right-l)*.5f*inv,b=(bottom-t)*.5f*inv,r=corner*inv;
+    bool polygon=contour!=0u&&MASK_WORD(contour+1u)==3u;
+    float4 nearest=V4(0.f,0.f,0.f,0.f);
+    if(polygon)nearest=polygonEdge(contour,px,py);
+    float sd=polygon?nearest.x*inv:roundedDistance(x,y,a,b,r);
+    // At a half-covered edge, fused arithmetic can put sd on either
+    // side of zero. Let the continuous mask own the entire AA fringe.
+    if(sd*data.z>=.5f)return V4(0.f,0.f,0.f,0.f);
+    float age=float(slot&2047u),clockMs=float((slot>>11)&2047u);
+    float fade=data.w,progress=clip01(age/540.f);
+    float strength=fade*ramp(age/55.f);
+    float dx=(px-data.x)*inv,dy=(py-data.y)*inv;
+    // The reference reserves 80 DIP vertically on its 82 DIP face.
+    // Keep that travel and still cover a press on the extreme edge.
+    float farX=a+abs(x-dx),farY=max(b+abs(y-dy),2.f*b-2.f);
+    float reach=sqrt(farX*farX+farY*farY)+26.f;
+    float front=reach*progress*(1.33f-.33f*progress);
+    float dist=sqrt(dx*dx+dy*dy),edge=dist-front;
+    float lit=ramp((40.f-edge)/70.f),endFade=ramp((progress-.64f)/.36f);
+    float ahead=ramp((edge+6.f)/55.f),tail=ramp((-edge-6.f)/93.f);
+    float flash=bloomHalo(dist,62.f)*(1.f-ramp(progress/.42f));
+    float peak=(.38f*(1.f-ahead)*(1.f-tail)+.16f*flash)*(1.f-endFade);
+    lit+=(1.f-lit)*endFade;
+    // Source-over a 56% black veil to leave 44% of the unlit face.
+    // Replacing it with the pressed highlight (not tinting the old face)
+    // makes the settled colour independent of the previous button state.
+    // Keep everything premultiplied, including the moving white shoulder.
+    float4 white=V4(paint.w,paint.w,paint.w,paint.w);
+    float4 dark=V4(0.f,0.f,0.f,.56f*paint.w);
+    float4 face=blend4(blend4(dark,paint,lit),white,peak)*fade;
+    if(sd>-23.f){
+        float nx=x-min(a-r,max(r-a,x)),ny=y-min(b-r,max(r-b,y));
+        float normal=1.f/max(.001f,sqrt(nx*nx+ny*ny));
+        float ex=dx-sd*nx*normal,ey=dy-sd*ny*normal;
+        if(polygon){ex=dx+nearest.y*inv;ey=dy+nearest.z*inv;}
+        float border=sqrt(ex*ex+ey*ey),gap=front-border;
+        float elapsed=clockMs-bloomArrival(border/reach);
+        float localLight=strength*ramp((gap+5.f)/14.f);
+        float hit=localLight*ramp((elapsed+5.f)/32.f)*(1.f-ramp((elapsed-30.f)/390.f));
+        float z=-sd/(23.f*bloomTaper(gap,progress));
+        float spread=(.48f*bloomHalo(z,.26f)+.35f*bloomHalo(z,.70f))*ramp((1.f-z)*2.f);
+        float light=spread*(.56f*localLight+.88f*hit)+.28f*hit*bloomHalo(z,.65f)*ramp((1.f-z)*2.f);
+        face.x=min(face.w,face.x+paint.x*light);
+        face.y=min(face.w,face.y+paint.y*light);
+        face.z=min(face.w,face.z+paint.z*light);
+    }
+    if(sd>-2.2f){
+        float pulseAge=clockMs-bloomArrival(dist/reach);
+        float pulse=ramp((pulseAge+6.f)/24.f)*(1.f-ramp((pulseAge-24.f)/390.f));
+        float reached=strength*ramp((front-dist+4.f)/11.f);
+        float gain=reached*(.24f+.49f*pulse);
+        // The button already has its resting outline. Only the reached
+        // part of that outline gets the transient, tapered stroke.
+        float tip=clip01(.75f+1.45f*bloomTaper(front-dist,progress)+sd);
+        float band=.45f*clip01(2.2f+sd)*reached+.55f*tip*clip01(reached*(1.f+pulse));
+        face=blend4(face,blend4(paint,white,gain)*fade,band);
+    }
+    return face*(polygon?1.f:clip01(.5f-sd*data.z));
+}
+// Foreground stops are measured from 64 DIP behind the wave front.
+// The original mask and brush opacity still own coverage at the edges.
+float4 waveInk(uint at,float x,float y,float opacity){
+    float dx=x-MASK_FLOAT(at+1u),dy=y-MASK_FLOAT(at+2u);
+    float d=sqrt(dx*dx+dy*dy)/MASK_FLOAT(at+4u)-MASK_FLOAT(at+3u)+64.f;
+    uint band=MASK_WORD(at+9u);
+    float a=float(band&255u),b=float(band>>8);
+    uint i=d<a?0u:(d<b?1u:2u);
+    float left=d<a?0.f:(d<b?a:b),right=d<a?a:(d<b?b:104.f);
+    return blend4(asColor(MASK_WORD(at+5u+i)),asColor(MASK_WORD(at+6u+i)),
+                  clip01((d-left)/(right-left)))*opacity;
+}
+float shapeMask(float x,float y,float a,float b,float r,uint slot,uint px,uint py,float4 bounds){
+    if((slot&0x20000000u)!=0u){
+        float u=a-r-.5f,v=(b-r-.5f)*((slot&1u)!=0u?-1.f:1.f);
+        float t=max(-1.f,min(1.f,(x*u+y*v)/max(u*u+v*v,1.e-8f)));
+        x-=t*u;y-=t*v;
+        return clip01(r+.5f-sqrt(x*x+y*y));
+    }
+    if((slot&0x10000000u)!=0u){
+        float t=clip01(.5f+.5f*x/a);
+        if((slot&0x08000000u)!=0u){
+            uint high=slot>>13;
+            float upper=float(slot&4095u)/4095.f*((slot&4096u)!=0u?-1.f:1.f);
+            float lower=float(high&4095u)/4095.f*((high&4096u)!=0u?-1.f:1.f);
+            if((slot&0x04000000u)!=0u){
+                float part=float(slot&0x007fffffu)/8388607.f;
+                float spread=(slot&0x01800000u)!=0u?part:1.f;
+                float delta=(slot&0x02000000u)!=0u?-spread:spread;
+                float zero=(slot&0x01000000u)!=0u?0.f:(slot&0x00800000u)!=0u?1.f:part;
+                float l=max(float(px),bounds.x),top=max(float(py),bounds.y);
+                float sx=min(float(px+1u),bounds.z)-l,sy=min(float(py+1u),bounds.w)-top;
+                return signedAreaMask(x,y,a,b,delta,zero,l-float(px)-.5f,top-float(py)-.5f,sx,sy);
+            }
+            float f=t*t*(3.f-2.f*t),slope=6.f*t*(1.f-t)*b/a;
+            float u=y+b-abs(upper)*(2.f*b)*(upper<0.f?f:1.f-f);
+            float z=b-y-abs(lower)*(2.f*b)*(lower<0.f?f:1.f-f);
+            float top=clip01(.5f+u/sqrt(1.f+upper*upper*slope*slope));
+            float bottom=clip01(.5f+z/sqrt(1.f+lower*lower*slope*slope));
+            return max(0.f,top+bottom-1.f);
+        }
+        float dy=(float(slot&65535u)/65535.f)*(2.f*b);
+        float start=dy*((slot&65536u)!=0u?1.f-t:t);
+        return clip01(y+b-start+.5f)*clip01((b-y)/max(.0001f,2.f*b-start));
+    }
+    if((slot&0xfe000000u)==0x08000000u)
+        return sectorMask(x,y,a,b,r,float(slot&4095u),float((slot>>12)&4095u),(slot&0x01000000u)!=0u);
+    float halfStroke=(slot&0x40000000u)!=0u?float(slot&65535u)/512.f:0.f;
+    a=max(.0001f,a-halfStroke);b=max(.0001f,b-halfStroke);
+    r=min(max(0.f,r-halfStroke),min(a,b));
+    float d=roundedDistance(x,y,a,b,r);
+    float sd=halfStroke>0.f?abs(d)-halfStroke:d;
+    if(abs(sd)>=1.f)return sd<0.f?1.f:0.f;
+    float dx=roundedDistance(x+pairStep(px),y,a,b,r)-d;
+    float dy=roundedDistance(x,y+pairStep(py),a,b,r)-d;
+    return sdfCoverage(sd,dx,dy,false);
 }
 float ipow(float a,uint n){
     float p=1.f;
@@ -384,14 +652,23 @@ uint quadsAt(uint x,uint y,uint tile){
     float px=float(x)+.5f,py=float(y)+.5f;
     for(uint i=0;i<n;++i){
         uint q=args[offset+i];
-        if(px<Q(4)||py<Q(5)||px>=Q(6)||py>=Q(7))continue;
+        float area=intervalMask(px,Q(4),Q(6))*intervalMask(py,Q(5),Q(7));
+        if(area<=0.f)continue;
         float u=(px-Q(0))/(Q(2)-Q(0)),v=(py-Q(1))/(Q(3)-Q(1));
         float4 a=V4(Q(8),Q(9),Q(10),Q(11)),b=V4(Q(12),Q(13),Q(14),Q(15));
-        float4 c=blend4(a,b,v);
+        float4 c=blend4(a,b,clip01(v));
         float mask=1.f;
-        if(Q(16)>0.f)mask=clip01(.5f-roundedDistance(px-(Q(0)+Q(2))*.5f,py-(Q(1)+Q(3))*.5f,
-                                              (Q(2)-Q(0))*.5f,(Q(3)-Q(1))*.5f,Q(16)));
-        if(args[q+17]!=0)mask=glyphMask(args[q+17],u,v);
+        uint slot=args[q+17];
+        uint contour=0u;
+        if(args[job+12]!=0u)contour=MASK_WORD((q-65536u)/18u);
+        uint brush=contour>>16;contour&=65535u;
+        if(brush!=0u)c=waveInk(brush,px,py,c.w);
+        if((slot&0xff000000u)==0x04000000u)c=bloomPaint(a,b,px,py,Q(0),Q(1),Q(2),Q(3),Q(16),slot,contour);
+        else if(slot>0u&&slot<256u)mask=glyphMask(slot,u,v);
+        else if(slot!=0u||Q(16)>0.f)mask=shapeMask(px-(Q(0)+Q(2))*.5f,py-(Q(1)+Q(3))*.5f,
+                                                   (Q(2)-Q(0))*.5f,(Q(3)-Q(1))*.5f,Q(16),slot,x,y,V4(Q(4),Q(5),Q(6),Q(7)));
+        mask*=area;
+        if(contour!=0u)mask*=clipCoverage(contour,x,y);
         dst=encode(c*mask+decode(dst)*(1.f-mask*c.w));
     }
     return dst;
@@ -403,8 +680,10 @@ void run(uint tx,uint ty){
     if(op==0)image[at]=quadsAt(x,y,ty/16*args[job+9]+tx/16);
     else if(op==1)image[at+plane]=blurAt(x,y,false);
     else if(op==2)image[at+2*plane]=blurAt(x,y,true);
-    else if(op==3)image[at]=compositeAt(x,y);
-    else if(op==5)image[at]=meshAt(x,y);
+    else if(op==3||op==5){
+        uint result=op==3?compositeAt(x,y):meshAt(x,y);
+        image[at]=maskedLayer(image[at],result,args[job+11],x,y);
+    }
     else{
         uint pixel=image[at];
         if(param!=0)pixel=(pixel&0xff00ff00u)|((pixel&255u)<<16)|((pixel>>16)&255u);

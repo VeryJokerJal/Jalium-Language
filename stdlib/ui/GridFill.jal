@@ -1,0 +1,114 @@
+module UI.GridFill {
+    use UI.GridState;
+    use UI.GridBatch;
+    use UI.GridRules;
+    use UI.GridValues;
+    use UI.DecimalText;
+    use UI.DecimalMath;
+    use UI.Calendar;
+    use System;
+
+    down=0;
+    up=1;
+    right=2;
+    left=3;
+    copy=0;
+    automatic=1;
+    numbers=2;
+    dates=3;
+    record Plan(direction,edge,mode,policy);
+    preview(s:[u32],area:GridState.Area,plan:Plan)? noalloc = {
+        a=area.firstRow;b=area.lastRow;l=area.firstColumn;r=area.lastColumn;
+        a>b or l>r or b>=s[GridState.visible] or r>=s[GridState.shown] or plan.direction>left or plan.mode>dates=>fail System.invalid;
+        d=plan.direction;end=plan.edge;
+        d==down and end>b and end<s[GridState.visible]=>GridState.Area(b+1,l,end,r);
+        d==up and end<a=>GridState.Area(end,l,a-1,r);
+        d==right and end>r and end<s[GridState.shown]=>GridState.Area(a,r+1,b,end);
+        d==left and end<l=>GridState.Area(a,end,b,l-1);
+        fail System.invalid;
+    }
+    _places(value:[u8]) noalloc = {
+        n=GridValues.decimal(value);n.sign==3=>31;
+        n.sign==1=>{n.point<n.end=>n.end-n.point-1;0;}
+        point={n.point>=n.first and n.point<n.end=>1;0;};
+        size=n.end-n.first-point+1000000;
+        size>n.power=>size-n.power;
+        0;
+    }
+    _number(edit dst:[u8],edit stack:[i128],edit code:[u8],prev:[u8],last:[u8],hasPrevious:bool,back:bool,k)? noalloc = {
+        precision=GridState._max(_places(prev),_places(last));precision>30=>fail GridRules.notNumber;
+        spec=DecimalText.spec(precision,precision,DecimalText.strictPlaces);
+        end=DecimalText.parse(edit stack,edit code,last,spec,"","","")?;
+        start={hasPrevious=>DecimalText.parse(edit stack,edit code,prev,spec,"","","")?;end;};
+        unit=DecimalMath.unit(precision)?;
+        step={hasPrevious=>end-start;back=>i128(0)-unit;unit;};
+        delta=DecimalMath.ratio(step,i128.cast(k),i128(1),0)?;
+        value=DecimalMath.check(end+delta)?;
+        DecimalText.editable(edit dst,value,spec)?;
+    }
+    _date(edit dst:[u8],prev:[u8],last:[u8],hasPrevious:bool,back:bool,k)? noalloc = {
+        d=GridValues.date(last);end=GridValues.ordinal(d)?;
+        first={hasPrevious=>GridValues.ordinal(GridValues.date(prev))?;end;};
+        older={hasPrevious=>first>end;back;};
+        distance={hasPrevious=>GridState._diff(first,end);1;};
+        limit={older=>end;GridValues.ordinal(Calendar.lastDate)?-end;};
+        distance!=0 and k>limit/distance=>fail GridRules.badRange;
+        target=Calendar.shiftDay(d,k*distance,older)?;
+        Calendar.formatDate(edit dst,target)?;
+    }
+    _cell(s:[u32],v:bool,i,j) noalloc = {
+        v=>GridState.Cell(GridState.item(s,i),GridState.nextColumn(s,j));
+        GridState.Cell(GridState.item(s,j),GridState.nextColumn(s,i));
+    }
+    _mode(mode,kind,src:[u8]) noalloc = {
+        mode!=automatic=>mode;
+        kind==GridState.date and GridValues.date(src)!=GridState.none=>dates;
+        GridValues.numeric(kind) and GridValues.decimal(src).sign!=3=>numbers;
+        0;
+    }
+    _lane(edit s:[u32],edit data:[u8],edit scratch:[u8],edit stack:[i128],edit code:[u8],cells:[u8],area:GridState.Area,plan:Plan,lane)? noalloc = {
+        v=plan.direction<=up;back=plan.direction==up or plan.direction==left;
+        start={v=>area.firstRow;area.firstColumn;};end={v=>area.lastRow;area.lastColumn;};
+        anchor={back=>start;end;};
+        neighbor={start==end=>anchor;back=>start+1;end-1;};
+        at=_cell(s,v,anchor,lane);before=_cell(s,v,neighbor,lane);
+        a=GridState.at(s,at.row,at.column);b=GridState.at(s,before.row,before.column);
+        cells[a]>=s[GridState.stride] or cells[b]>=s[GridState.stride]=>fail System.invalid;
+        last=cells[a+1..a+1+cells[a]];prev=cells[b+1..b+1+cells[b]];
+        mode=_mode(plan.mode,GridState.kindOf(s,at.column),last);
+        count=GridState._diff(anchor,plan.edge);
+        each i<count {
+            pos={back=>anchor-1-i;anchor+1+i;};
+            dest=_cell(s,v,pos,lane);
+            when GridState.spanId(s,dest.row,dest.column)!=0 {
+                do GridBatch.failure(edit s,edit data,dest.row,dest.column,GridRules.incompatible);
+            }
+            when GridState.spanId(s,dest.row,dest.column)==0 {
+                when mode==copy {
+                    offset=i%(end-start+1);
+                    source={back=>end-offset;start+offset;};
+                    cell=_cell(s,v,source,lane);
+                    p=GridState.at(s,cell.row,cell.column);size=cells[p];
+                    size>=s[GridState.stride]=>fail System.invalid;
+                    do GridBatch.add(edit s,edit data,cells,dest.row,dest.column,cells[p+1..p+1+size])?;
+                }
+                when mode!=copy {
+                    size={mode==dates=>_date(edit scratch,prev,last,start!=end,back,i+1) catch e=>GridState.none;
+                        _number(edit scratch,edit stack,edit code,prev,last,start!=end,back,i+1) catch e=>GridState.none;};
+                    when size==GridState.none {do GridBatch.failure(edit s,edit data,dest.row,dest.column,GridRules.badRange);}
+                    when size!=GridState.none {do GridBatch.add(edit s,edit data,cells,dest.row,dest.column,scratch[0..size])?;}
+                }
+            }
+        }
+        count;
+    }
+    stage(edit s:[u32],edit data:[u8],edit scratch:[u8],edit stack:[i128],edit code:[u8],cells:[u8],area:GridState.Area,plan:Plan)? noalloc = {
+        !GridState.dataFits(s,cells) or scratch.size<64 or stack.size<128 or code.size<256=>fail System.invalid;
+        target=preview(s,area,plan)?;
+        v=plan.direction<=up;
+        first={v=>target.firstColumn;target.firstRow;};last={v=>target.lastColumn;target.lastRow;};
+        do GridBatch.begin(edit s,edit data,plan.policy|GridBatch.fill)?;
+        each i in first..last+1 {do _lane(edit s,edit data,edit scratch,edit stack,edit code,cells,area,plan,i)?;}
+        data[GridBatch.count:le32];
+    }
+}

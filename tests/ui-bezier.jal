@@ -1,0 +1,62 @@
+use Std.UI.Animation as A;
+use Std.UI.Motion as M;
+use Std.UI.Window as W;
+use Std.UI.Drawing as D;
+buffer frame[1024];
+// Independent reference from the compiler's real cubic equation support.
+// Keep the solver out of the frame loop used in production.
+reference(value,x1,y1,x2,y2)? noalloc = {
+    a=f64.cast(x1)*3.0-f64.cast(x2)*3.0+1000.0;
+    b=f64.cast(x2)*3.0-f64.cast(x1)*6.0;
+    c=f64.cast(x1)*3.0;
+    d=f64.cast(value);
+    answer:=3000;
+    each a*?t^3+b*?t^2+c*?t=d {
+        when t>=0.0 and t<=1.0 {
+            v=f64.cast(1.0)-t;
+            p=t*(3.0*v*(v*f64.cast(y1)+t*f64.cast(y2))+1000.0*t*t);
+            answer->u32.cast(p+0.5);
+        }
+    }
+    actual=A.bezier(value,x1,y1,x2,y2)?;
+    actual<=answer+1 and answer<=actual+1;
+}
+frameAt(ms,id,start,target,overshoot)? noalloc = {
+    do W._observe(W.tick,ms,0,0,0);
+    do D.beginFrame(edit frame,0,0)?;
+    M.bezierTween(edit frame,id,start,target,200,20,500,overshoot,500,overshoot)?;
+}
+motion()? noalloc = {
+    frameAt(0,12,200,1000,1500)?!=200 or frame[0:le32]!=48=>8;
+    frameAt(20,12,0,1000,1500)?!=200=>9;
+    frameAt(100,12,0,1000,1500)?!=1200=>10;
+    do M.pause();
+    frameAt(800,12,0,1000,1500)?!=1200 or frame[0:le32]!=16=>11;
+    do M.resume();
+    frameAt(0,12,0,300,500)?!=1200=>12;
+    frameAt(120,12,0,300,500)?!=750=>13;
+    frameAt(0,12,0,300,1000)?!=750=>14;
+    frameAt(1000,12,0,300,1000)?!=300 or frame[0:le32]!=16=>15;
+    do frameAt(0,18,0,0xffffffff,1500)?;
+    frameAt(120,18,0,0xffffffff,1500)?!=0xffffffff or frame[0:le32]!=48=>16;
+    frameAt(300,18,0,0xffffffff,1500)?!=0xffffffff or frame[0:le32]!=16=>17;
+    do frameAt(0,30,0xffffffff,0,1500)?;
+    frameAt(120,30,0xffffffff,0,1500)?!=0=>18;
+    do M.configure(false,100,22,2,850)?;
+    frameAt(0,30,900,30,1000)?!=30 or frame[0:le32]!=16=>19;
+    do M.configure(true,100,22,2,850)?;
+    frameAt(20,30,0,30,1000)?!=30=>20;
+    (frameAt(20,30,0,30,2001) catch e=>e)!=65=>21;
+    A.bezier(1,0,1000,0,1000)?!=271=>22;
+    0;
+}
+main noalloc = {
+    !reference(1,0,1000,0,1000)?=>1;
+    !reference(999,1000,0,1000,0)?=>2;
+    !reference(765,250,20,750,1000)?=>3;
+    !reference(330,682,1240,760,1300)?=>4;
+    !reference(100,999,1400,0,500)?=>5;
+    A.bezier(0,0,10,0,0)?!=0 or A.bezier(1000,1000,1100,500,500)?!=1000=>6;
+    (A.bezier(1,1001,1,1,1) catch e=>e)!=65 or (A.bezier(1,1,2001,1,1) catch e=>e)!=65=>7;
+    motion()?;
+}

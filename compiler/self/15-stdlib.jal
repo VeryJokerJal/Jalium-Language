@@ -1,8 +1,6 @@
-// S <decimal byte count> LF <Std package> <ordinary request>. Keep the
-// immutable package above the application and image windows. Only
-// the import plan and requested declarations use the rule arena.
-stdBase = Layout.addressSpace;
-stdSize() = mem[8552:le32];
+// S <decimal byte count> LF <Std package> <ordinary request>.
+// The installed core package stays in its own region. Larger packages
+// (e.g. UI) share the expandable input area with the application.
 stdBad() = { do location(); print "damaged Std package; reinstall Std.jalpkg"; stop 65; }
 stdMissing() = { do location(); print "missing Std package; install Std.jalpkg"; stop 65; }
 stdVersion() = { do location(); print "incompatible Std package; install Std2"; stop 65; }
@@ -11,28 +9,32 @@ standardLength() = {
     count [size = 0, digits = 0] = {
         c = read;
         c == 10 and digits != 0 => size;
-        digits == 7 or !isDigit(c) => stdBad();
-        next size * 10 + c - '0', digits + 1;
+        digits == 10 or !isDigit(c) or size > 429496729
+            or size == 429496729 and c > '5' => stdBad();
+        // Subtract the ASCII bias before adding a final digit near u32.max.
+        next size * 10 + (c - '0'), digits + 1;
     };
-    count > Layout.stdBytes => stdBad();
+    count > Layout.inputEnd - Layout.source - 8 => failTooLarge();
     count;
 }
 standardBody(count) = {
-    read into mem[stdBase..stdBase + count] != count => stdBad();
+    dest = packageBase(count);
+    read into mem[dest..dest + count] != count => stdBad();
     count;
 }
 readStandard() = standardBody(standardLength());
-stdIndexed() = stdSize() >= 4 and mem[stdBase + 3] == '2';
+stdIndexed() = stdSize() >= 4 and mem[packageBase(stdSize()) + 3] == '2';
 stdHeader() = {
+    base = packageBase(stdSize());
     stdSize() == 0 => stdMissing();
-    end = stdBase + stdSize();
-    stdSize() < 8 or (mem[stdBase:le32] & 16777215) != le"Std" => stdBad();
-    mem[stdBase + 3] != '1' and !stdIndexed() => stdVersion();
-    mem[stdBase + 4] != 10 => stdBad();
-    start [at = stdBase + 5, value = 0] = {
+    end = base + stdSize();
+    stdSize() < 8 or (mem[base:le32] & 16777215) != le"Std" => stdBad();
+    mem[base + 3] != '1' and !stdIndexed() => stdVersion();
+    mem[base + 4] != 10 => stdBad();
+    start [at = base + 5, value = 0] = {
         at >= end => stdBad();
         c = mem[at];
-        c == 10 and at > stdBase + 5 => {
+        c == 10 and at > base + 5 => {
             sum := 0;
             each i in at + 1..end {
                 mem[i] == 0 => stdBad();
@@ -41,7 +43,7 @@ stdHeader() = {
             sum != value => stdBad();
             at + 1;
         }
-        !isDigit(c) or at >= stdBase + 15 or value > 429496729
+        !isDigit(c) or at >= base + 15 or value > 429496729
             or value == 429496729 and c > '5' => stdBad();
         next at + 1, value * 10 + (c - '0');
     };
@@ -117,7 +119,7 @@ stdStopTable() = {
 // Each hit still calls the lexer on the next meaningful token. No token,
 // binding, package order, dependency or absolute line number is cached.
 stdSpanBase() = {
-    mem[204] == 0 or sourceEnd() < Layout.source + 256*1024 or !stdIndexed() => 0;
+    mem[204] == 0 or sourceEnd() < applicationStart() + 256*1024 or !stdIndexed() => 0;
     directoryStart() + Layout.MiB + stdOrder - 16384;
 }
 stdSpanReset(changedEnd) = {
@@ -199,7 +201,7 @@ stdDirectory() = {
     line = lineNumber();
     prev = token();
     mem[128:le32] -> begin;
-    mem[132:le32] -> stdBase + stdSize();
+    mem[132:le32] -> packageBase(stdSize()) + stdSize();
     // Skip unrequested module bodies without interning their declarations.
     entries [count = 0] = {
         cursor() == sourceEnd() => count;
@@ -229,7 +231,7 @@ stdDirectory() = {
     };
     entries == 0 => stdBad();
     // Keep the ordinary token stream for small files and editor queries.
-    when last >= Layout.source+8192 and target() != 'Q' and target() != 'D' { do stdStopTable(); }
+    when last >= applicationStart()+8192 and target() != 'Q' and target() != 'D' { do stdStopTable(); }
     mem[128:le32] -> saved;
     mem[132:le32] -> last;
     mem[136:le32] -> line;
@@ -341,7 +343,7 @@ stdLoad(raw) = {
     saved = cursor();
     last = sourceEnd();
     line = lineNumber();
-    mem[132:le32] -> stdBase + stdSize();
+    mem[132:le32] -> packageBase(stdSize()) + stdSize();
     mem[136:le32] -> 3;
     found = {
         stdIndexed() => {
@@ -546,9 +548,11 @@ stdCollect() [depth = 0, previous = 0] = {
 prepareStandard() = {
     mem[8556] == 0 => 0;
     mem[8564:le32] -> 0;
-    end = stdBase + stdSize();
-    mem[end:le32] -> 0;
-    mem[end + 4:le32] -> 0;
+    end = packageBase(stdSize()) + stdSize();
+    when stdSize() != 0 {
+        mem[end:le32] -> 0;
+        mem[end + 4:le32] -> 0;
+    }
     plan = stdPlan();
     mem[8232:le32] -> plan + 2064;
     mem[stdStops+127] -> 0;
@@ -574,7 +578,7 @@ prepareStandard() = {
         }
         next mem[item + 12:le32];
     };
-    mem[128:le32] -> Layout.source;
+    mem[128:le32] -> applicationStart();
     mem[136:le32] -> 1;
     0;
 }

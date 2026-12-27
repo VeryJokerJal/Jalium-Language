@@ -1,0 +1,340 @@
+// A compact grid in the catalogue uses the same typed records and cell
+// commands as an application. Row identity survives sorting and scrolling.
+jobRows=7;
+jobBase=109;
+jobTop=72;
+jobRow=73;
+jobColumn=74;
+jobFocus=75;
+jobEditing=76;
+jobSort=77;
+jobError=78;
+jobEditor=79;
+jobTable(b:L.Box) noalloc = DG.Table(jobRows,3,64,min(jobRows,max(2,b.height/36)-1));
+startJobs()? noalloc = {
+    do DG.load(edit recordsData,64,3,"工序\t数量\t复核\n排版\t32\t1\n插图\t49\t0\n校对\t41\t1\n制版\t72\t0\n印刷\t56\t1\n装订\t64\t0\n质检\t90\t0")?;
+    do DG.identity(edit model[32..39],jobRows)?;
+    model[80]->DG.text;model[81]->DG.number;model[82]->DG.check;
+    model[83]->4;model[84]->3;model[85]->3;
+    0;
+}
+orderJobs(t:DG.Table)? noalloc = {
+    key=model[jobSort];
+    do DG.identity(edit model[32..39],jobRows)?;
+    key==0=>0;
+    c=(key&0x7fffffff)-1;
+    DG.sort(edit model[32..39],edit scratch[0..7],recordsData,t,c,c==1,(key&DG.descending)!=0)?;
+}
+jobPosition() noalloc = {
+    pos=DG.location(model[32..39],model[jobRow]);
+    111+4*(pos-model[jobTop]+1)+model[jobColumn];
+}
+revealJob(t:DG.Table)? noalloc = {
+    v=DG.select(model[32..39],t,model[jobTop],model[jobRow],model[jobColumn])?;
+    model[jobTop]->v.first;
+    0;
+}
+storeJob(t:DG.Table)? noalloc = {
+    c=model[jobColumn];n=indexState[10];
+    n==0 or n>=64=>false;
+    do DG.set(edit recordsData,t,model[jobRow],c,model[80+c],value[0..n])?;
+    true;
+}
+endJobEdit(t:DG.Table,save:bool,focus:bool)? noalloc = {
+    when save {
+        accepted=storeJob(t) catch err=>false;
+        when !accepted {
+            model[jobError]->1;
+            when focus {model[jobFocus]->model[jobEditor];}
+            true=>0;
+        }
+        do orderJobs(t)?;
+        do revealJob(t)?;
+    }
+    model[jobError]->0;model[jobEditing]->0;
+    when focus {model[jobFocus]->jobPosition();}
+    0;
+}
+jobsInput(e:Window.Event,b:L.Box)? noalloc = {
+    t=jobTable(b);
+    model[jobFocus]->0;
+    first=min(model[jobTop],jobRows-t.page);
+    model[jobTop]->first;
+    editing=model[jobEditing]!=0;
+    when editing and e.kind==Window.resized {
+        do revealJob(t)?;
+        id=jobPosition();
+        model[jobEditor]->id;model[jobFocus]->id;
+        true=>0;
+    }
+    editing and e.kind==Window.changed and e.x==model[jobEditor]=>{model[jobError]->0;0;}
+    editing and e.kind==Window.focusOut and e.x==model[jobEditor]=>endJobEdit(t,true,false)?;
+    UI.find(jobBase)?==0=>0;
+    v=DG.View(first,model[jobRow],model[jobColumn],0,DG.idle);
+    r=UI.dataGridInput(jobBase,t,model[32..39],model[80..83],v,e,indexState[7],editing)?;
+    r.action==DG.commit or r.action==DG.cancel=>endJobEdit(t,r.action==DG.commit,true)?;
+    model[jobTop]->r.first;model[jobFocus]->r.focus;
+    r.action==DG.idle=>0;
+    when r.action==DG.sortColumn {
+        key=DG.cycleSort(model[jobSort],r.column)?;
+        model[jobSort]->key;model[jobTop]->0;
+        true=>orderJobs(t)?;
+    }
+    model[jobRow]->r.row;model[jobColumn]->r.column;
+    when r.action==DG.editText {
+        n=DG.readInto(edit value,recordsData,t,r.row,r.column)?;
+        indexState[10]->n;model[jobEditing]->1;model[jobEditor]->r.focus;
+    }
+    when r.action==DG.toggle {
+        do DG.flip(edit recordsData,t,r.row,r.column)?;
+        when (model[jobSort]&0x7fffffff)==3 {
+            do orderJobs(t)?;
+            do revealJob(t)?;
+            model[jobFocus]->jobPosition();
+        }
+    }
+    0;
+}
+jobs(b:L.Box)? noalloc = {
+    t=jobTable(b);
+    v=DG.View(min(model[jobTop],jobRows-t.page),model[jobRow],model[jobColumn],model[jobFocus],DG.idle);
+    UI.dataGridIn(jobBase,catalogueParent(),0,b,t,recordsData,model[32..39],model[80..83],model[83..86],
+        v,model[jobSort],model[jobEditing]!=0,value[0..indexState[10]],"工序复核")?;
+}
+jobsFooter(b:L.Box,s:W.Style)? noalloc = {
+    slot=L.Box(b.x,b.y,b.width-76,b.height);
+    when model[jobError]!=0 {
+        id=model[jobEditor];
+        model[jobColumn]==1=>UI.fieldErrorIn(95,catalogueParent(),id,slot,W.errorInk(s),13,"请输入非负整数")?;
+        true=>UI.fieldErrorIn(95,catalogueParent(),id,slot,W.errorInk(s),13,"请输入简短工序名称")?;
+    }
+    model[jobEditing]!=0=>label(95,slot,13,s.secondary,"Enter 保存，Esc 取消")?;
+    label(95,slot,13,s.secondary,"单击表头排序，F2 编辑")?;
+}
+table(b:L.Box,s:W.Style)? noalloc = {
+    isType("DataGrid")=>jobs(b)?;
+    count=min(7,b.height/30-1);
+    pickRow=options[1]%count;
+    treeGrid=isType("TreeDataGrid") or isType("TreeDataGridRow");
+    do V.order(edit scratch,plotData[0..count],options[0]==1)?;
+    do UI.table(b,3,count,pickRow)?;
+    do node(111,A.button,A.centered,V.cell(b,3,count,0,0)?,14,s.text,"编号","")?;
+    do node(112,A.button,A.centered,V.cell(b,3,count,1,0)?,14,s.text,"数值 ↕","按数值排序")?;
+    do caption(113,V.cell(b,3,count,2,0)?,14,s.text,"启用")?;
+    each i<count {
+        idx=scratch[i];
+        active=i==pickRow;
+        ink=pick(active,s.onAccent,s.text);
+        n=Convert.formatInto(edit digits,idx+1)?;
+        cell=V.cell(b,3,count,0,i+1)?;
+        when !treeGrid {do node(121+i,A.button,A.centered,cell,14,ink,digits[0..n],"")?;}
+        when treeGrid {do UI.treeItemIn(121+i,catalogueParent(),cell,i%2,active,(options[13]&(1<<idx))!=0,
+            digits[0..n])?;}
+        do num(131+i,V.cell(b,3,count,1,i+1)?,15,ink,plotData[idx])?;
+        check=V.cell(b,3,count,2,i+1)?;
+        enabled=(options[13]&(1<<idx))!=0;
+        when enabled {do node(141+i,A.button,A.centered|A.selected|A.selectable,check,14,ink,"已启用","切换启用状态")?;}
+        when !enabled {do node(141+i,A.button,A.centered|A.selectable,check,14,ink,"未启用","切换启用状态")?;}
+    }
+    0;
+}
+treeView(b:L.Box,s:W.Style)? noalloc = {
+    rowH=min(38,b.height/5);
+    expand=(options[13]&1)!=0;
+    json=isType("JsonTreeViewer") or isType("JsonNode");
+    head=L.Box(b.x,b.y,b.width,rowH);
+    when json {do UI.treeItemIn(120,catalogueParent(),head,0,options[1]==0,expand,"project   { 3 }")?;}
+    when !json {do UI.treeItemIn(120,catalogueParent(),head,0,options[1]==0,expand,"Jalium")?;}
+    when expand {
+        each i<3 {
+            box=L.Box(b.x+27,b.y+(i+1)*rowH,b.width-27,rowH);
+            on=options[1]==i+1;
+            when !json and i==0 {do item(121,box,s,on,"Std.UI")?;}
+            when !json and i==1 {do item(122,box,s,on,"Std.Text")?;}
+            when !json and i==2 {do item(123,box,s,on,"Std.Math")?;}
+            when json and i==0 {do item(121,box,s,on,"name    Jalium")?;}
+            when json and i==1 {do item(122,box,s,on,"version    2")?;}
+            when json and i==2 {do item(123,box,s,on,"active    true")?;}
+        }
+    }
+    do item(124,L.Box(b.x,b.y+pick(expand,4,1)*rowH,b.width,rowH),s,options[1]==4,"示例")?;
+    0;
+}
+visibleColumns(b:L.Box) noalloc = {
+    isType("VirtualWrap")=>min(5,(b.width-12)/72);
+    1;
+}
+listView(b:L.Box,s:W.Style)? noalloc = {
+    cols=max(1,visibleColumns(b));
+    // Keep the virtualized cells within IDs 120..199, including both edges.
+    step=pick(isType("VirtualList"),28,pick(isType("ScrollViewer"),44,32));
+    stride=max(step,(b.height+14)/15);
+    view=reflowView(10000,cols,stride,3,b.height,options[11],model[69],model[70],model[68])?;
+    area=listArea(b,view,catalogueParent())?;
+    detail=isType("ListView") or isType("ListViewItem");
+    each i<view.end-view.first {
+        v=i+view.first;
+        cell=rowBox(view,area,v,3,3)?;
+        len=Convert.formatInto(edit digits,v+1)?;
+        on=v==options[1];
+        do listCell(120+i,A.item,0,cell,area,s,on,digits[0..len])?;
+        when on or detail {
+            do UI.clip(area.x,area.y,area.width,area.height)?;
+            when on {do rect(cell.x+6,cell.y+cell.height/2-6,2,12,s.onAccent)?;}
+            when detail {
+                w=cell.width/4;
+                box=L.Box(cell.x+cell.width-w-8,cell.y+cell.height/2-3,w,6);
+                do pill(box,3,s.track)?;
+                do pill(L.Box(box.x,box.y,8+(w-8)*(v%13)/12,6),3,pick(on,s.onAccent,s.accent))?;
+            }
+            do UI.restore()?;
+        }
+    }
+    when isType("ScrollViewer") {do rect(b.x,b.y,3,b.height,s.border)?;}
+    0;
+}
+tabs(b:L.Box,s:W.Style)? noalloc = {
+    pos=options[1]%3;
+    rail=isType("NavigationView") or isType("NavigationViewItem") or isType("NavigationViewItemHeader") or isType("NavigationViewItemSeparator") or isType("PageHistory");
+    when rail {
+        strip=L.Box(b.x,b.y,84,min(132,b.height));
+        do UI.itemsIn(120,catalogueParent(),strip,"常规\n外观\n通知",A.tab,pos,0,3,false)?;
+        do UI.separator(L.Box(b.x+87,b.y,4,b.height),s.border,true)?;
+    }
+    bar=L.Box(b.x,b.y,b.width,40);
+    when !rail {do UI.tabsIn(120,catalogueParent(),bar,"常规\n外观\n通知",pos)?;}
+    area={rail=>L.Box(b.x+98,b.y,b.width-98,b.height);L.Box(b.x,b.y+44,b.width,b.height-44);};
+    c=center(area,268,64);
+    on=(options[0]&(1<<pos))!=0;
+    pos==0 => UI.toggleSwitchIn(123,catalogueParent(),0,c,on,"自动保存")?;
+    pos==1 => UI.toggleSwitchIn(123,catalogueParent(),0,c,on,"紧凑布局")?;
+    UI.toggleSwitchIn(123,catalogueParent(),0,c,on,"声音提醒")?;
+}
+toolbar() noalloc = isType("ToolBar") or isType("ToolBarTray") or isType("CommandBar") or isType("WindowCommandBar") or isType("RibbonQuickAccessToolBar") or isType("CommandBarFlyout");
+ribbon() noalloc = isType("Ribbon") or isType("RibbonTab") or isType("RibbonGroup") or isType("RibbonContextualTabGroup");
+commandRow(b:L.Box,s:W.Style)? noalloc = {
+    line=L.Box(b.x,b.y,b.width,38);
+    hasMore=b.width<380 or isType("CommandBarFlyout");
+    cols=pick(hasMore,3,4);
+    do item(120,L.row(line,cols,0,4)?,s,(options[0]&1)!=0,"粗体")?;
+    do item(121,L.row(line,cols,1,4)?,s,(options[0]&2)!=0,"居中")?;
+    when hasMore {do button(122,L.row(line,cols,2,4)?,s,options[12]!=0,"更多")?;}
+    when !hasMore {
+        do item(123,L.row(line,cols,2,4)?,s,(options[0]&4)!=0,"强调")?;
+        do button(124,L.row(line,cols,3,4)?,s,false,"清除")?;
+    }
+    hasMore and options[12]!=0 => {
+        second=L.Box(b.x,b.y+44,b.width,36);
+        do item(123,L.row(second,2,0,4)?,s,(options[0]&4)!=0,"强调")?;
+        button(124,L.row(second,2,1,4)?,s,false,"清除")?;
+    }
+    flags=pick((options[0]&1)!=0,A.bold,0)|pick((options[0]&2)!=0,A.centered,0);
+    node(152,A.label,flags,L.Box(b.x,b.y+50,b.width,b.height-50),20,pick((options[0]&4)!=0,s.accent,s.text),"山海之间","")?;
+}
+menus(b:L.Box,s:W.Style)? noalloc = {
+    toolbar() => commandRow(b,s)?;
+    ribbon() => {
+        do UI.tabsIn(140,catalogueParent(),L.Box(b.x,b.y,b.width,34),"开始\n视图",options[11])?;
+        part=L.Box(b.x,b.y+42,b.width,b.height-42);
+        options[11]==0 => commandRow(part,s)?;
+        do UI.checkBoxIn(145,catalogueParent(),0,L.Box(part.x,part.y,part.width,38),
+            options[16]==1,"显示标尺")?;
+        when options[16]==1 {do UI.ticks(L.Box(part.x,part.y+52,part.width,16),40,5,s.secondary)?;}
+        0;
+    }
+    bar=L.Box(b.x,b.y,b.width,36);
+    opened=options[12];
+    do button(120,L.row(bar,3,0,6)?,s,opened==1,"文件")?;
+    do button(121,L.row(bar,3,1,6)?,s,opened==2,"编辑")?;
+    do button(122,L.row(bar,3,2,6)?,s,opened==3,"查看")?;
+    opened==0 => {do caption(151,center(b,b.width,30),14,s.secondary,"上次选择")?;num(152,L.Box(b.x,b.y+b.height/2+20,b.width,30),18,s.text,options[10])?;}
+    panel=L.Box(b.x+(b.width-156)*(opened-1)/2,b.y+40,156,min(126,b.height-40));
+    do pill(panel,10,s.base)?;
+    opened==1 => UI.menuListIn(130,catalogueParent(),panel,"新建\n打开\n保存")?;
+    opened==2 => UI.menuListIn(130,catalogueParent(),panel,"撤销\n复制\n粘贴")?;
+    UI.menuListIn(130,catalogueParent(),panel,"放大\n缩小\n适合窗口")?;
+}
+notice(b:L.Box,s:W.Style)? noalloc = {
+    isType("MenuFlyoutSeparator")=>{
+        card=center(b,236,148);
+        do UI.panel(card,10,s.border,s.base)?;
+        m=L.inset(card,7)?;
+        h=(m.height-12)/3;
+        do UI.itemsIn(120,catalogueParent(),L.Box(m.x,m.y,m.width,h*2),"复制\n粘贴",A.menuItem,
+            options[10],0,2,false)?;
+        do UI.separator(L.Box(m.x+6,m.y+2*h,m.width-12,12),s.border,false)?;
+        UI.selectionRowIn(122,catalogueParent(),A.menuItem,
+            A.centered|pick(options[10]==2,A.selected,0),
+            L.Box(m.x,m.y+2*h+12,m.width,h),0,"全选")?;
+    }
+    isType("RibbonSeparator")=>{
+        strip=center(b,282,104);
+        tools=L.Box(strip.x,strip.y,strip.width,38);
+        do UI.separator(L.inset(tools,3)?,s.border,true)?;
+        do UI.checkBoxIn(120,catalogueParent(),0,L.row(tools,2,0,28)?,options[12]==1,"加粗")?;
+        do UI.checkBoxIn(121,catalogueParent(),0,L.row(tools,2,1,28)?,options[0]==1,"斜体")?;
+        f=A.centered|pick(options[12]==1,A.bold,0)|pick(options[0]==1,A.italic,0);
+        node(122,A.label,f,L.Box(strip.x,strip.y+48,strip.width,48),22,s.text,"Jalium UI Mini","")?;
+    }
+    when isType("AppBarSeparator") {
+        strip=center(b,276,40);
+        do UI.separator(L.inset(strip,6)?,s.border,true)?;
+        do button(120,L.row(strip,2,0,24)?,s,options[12]==1,"正面")?;
+        do button(121,L.row(strip,2,1,24)?,s,options[12]==0,"背面")?;
+        true=>0;
+    }
+    when isType("Separator") or isType("SeparatorLinePanel") {
+        area=center(b,300,152);
+        when options[12]!=0 {
+            do caption(122,L.column(area,3,0,4)?,15,s.text,"合计 ¥120    优惠 ¥12")?;
+            line=L.column(area,3,1,4)?;
+            when isType("SeparatorLinePanel") {do UI.dividerIn(123,catalogueParent(),line,"付款信息")?;}
+            when !isType("SeparatorLinePanel") {do UI.separator(line,s.border,false)?;}
+            do button(120,center(L.column(area,3,2,4)?,168,36),s,false,"收起明细  ¥108")?;
+        }
+        when options[12]==0 {do button(120,center(area,168,36),s,false,"查看明细  ¥108")?;}
+        true=>0;
+    }
+    box=center(b,342,144);
+    isType("ToolTip") => {
+        anchor=center(b,136,36);
+        do button(120,anchor,s,false,"查看提示")?;
+        when options[12]!=0 or indexState[7]==120 and options[30]==0 {
+            tip=U.popup(anchor,b,164,36)?;
+            do pill(tip,7,s.text)?;
+            do caption(121,tip,14,s.control,"按 Esc 关闭提示")?;
+        }
+        0;
+    }
+    isType("StatusBar") or isType("StatusBarItem") => {
+        area=center(b,348,138);
+        p=options[10]%6;
+        do UI.progressBarIn(123,catalogueParent(),0,L.Box(area.x,area.y+10,area.width,6),p,5,
+            "同步进度","")?;
+        line=L.Box(area.x,area.y+24,area.width,42);
+        digits[0] -> '0'+p;digits[1] -> '/';digits[2] -> '5';
+        when isType("StatusBarItem") {
+            when p==5 {do UI.statusItemIn(121,catalogueParent(),line,s.accent,"文件已同步")?;}
+            when p!=5 {do UI.statusItemIn(121,catalogueParent(),line,s.secondary,"正在同步文件")?;}
+        }
+        when isType("StatusBar") {
+            when p==5 {do UI.statusBarIn(121,catalogueParent(),line,s.accent,"同步完成",digits[0..3],64)?;}
+            when p!=5 {do UI.statusBarIn(121,catalogueParent(),line,s.secondary,"同步文件",digits[0..3],64)?;}
+        }
+        c=L.Box(area.x+(area.width-132)/2,area.y+area.height-36,132,36);
+        p==5=>button(120,c,s,false,"重新同步")?;
+        button(120,c,s,true,"同步下一份")?;
+    }
+    options[12]==0 => button(120,center(b,156,40),s,true,"打开")?;
+    isType("ContentDialog") or isType("FontDialogWindow") or isType("Window") => UI.dialogIn(120,catalogueParent(),box,"是否保留更改？","仅修改当前预览","确定","取消")?;
+    toast=isType("ToastNotificationHost") or isType("ToastNotificationItem");
+    when toast and clock[4]==Anim.playing {do UI.request()?;}
+    when toast and clock[4]==Anim.finished and options[29]==0 {
+        options[12] -> 0;
+        do button(120,center(b,156,40),s,true,"打开")?;
+    }
+    options[12]==0=>0;
+    isType("ToastNotificationItem")=>UI.infoBarIn(122,catalogueParent(),center(b,290,60),"文档已保存","关闭通知")?;
+    line={toast=>L.Box(b.x+b.width-box.width,b.y+b.height-58,box.width,58);center(box,box.width,58);};
+    UI.infoBarIn(122,catalogueParent(),line,"内容已更新","关闭通知")?;
+}

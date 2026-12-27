@@ -1,0 +1,145 @@
+use Std.UI.Animation as A;
+use Std.UI.Motion as M;
+use Std.UI.Window as W;
+use Std.UI.Layout as L;
+use Std.UI.Drawing as D;
+use Std.UI.Plots as P;
+use Std.UI.ChartView as G;
+use Std.UI.Inspector as I;
+buffer frame[8192];
+buffer stats[14]:u32;
+buffer data[8]:u32;
+buffer table[88]:u32;
+buffer ids[2]:u32;
+buffer signed[2]:i64;
+tick(ms,flags)? noalloc = {
+    do W._observe(W.tick,ms,0,flags,0);
+    D.beginFrame(edit frame,0,0)?;
+}
+phase()? noalloc = {
+    each curve<8 {
+        prior:=0;
+        each ms<441 {
+            p=A._phase(ms,400,40,curve);
+            ms<=40 and p!=0 or p<prior or ms<440 and p>=1000000=>1;
+            prior->p;
+        }
+        prior!=1000000=>2;
+    }
+    A._phase(396,440,0,A.outCubic)!=999000=>3;
+    A._blend(0,0xffffffff,1000000)!=0xffffffff or A._blend(0xffffffff,0,1000000)!=0=>4;
+    0;
+}
+track(ms,flags,goal)? noalloc = {
+    do tick(ms,flags)?;
+    M.plot(edit frame,73,0,goal)?;
+}
+clock()? noalloc = {
+    do M.timeline(440,20,A.outCubic)?;
+    track(0,0,1)?!=0 or frame[0:le32]!=48=>5;
+    track(20,0,1)?!=0=>6;
+    // The integer sample can round up before the timeline has ended.
+    track(400,0,1)?!=1 or frame[0:le32]!=48=>7;
+    do M.pause();
+    track(999,0,1)?!=1 or frame[0:le32]!=16=>8;
+    do M.resume();
+    track(39,0,1)?!=1 or frame[0:le32]!=48=>9;
+    track(1,0,1)?!=1 or frame[0:le32]!=16=>10;
+    track(40,0,1)?!=1 or frame[0:le32]!=16=>11;
+    do M.timeline(400,0,A.linear)?;
+    track(0,0,1001)?!=1 or track(100,0,1001)?!=251=>12;
+    track(0,0,51)?!=251 or track(100,0,51)?!=201=>13;
+    track(0,W.reducedMotion,51)?!=51 or frame[0:le32]!=16=>14;
+    track(16,0,51)?!=51 or frame[0:le32]!=16=>15;
+    0;
+}
+bar(key,n)? noalloc = {
+    do M.chartKey(key)?;
+    P.horizontalBars(edit frame,L.Box(12,8,400,80),data[0..n],4,8,0xff123456,0xffabcdef)?;
+}
+identity()? noalloc = {
+    data[0]->1;data[1]->2;data[2]->4;
+    do tick(0,0)?;
+    do bar(1,1)?;
+    data[0]->3;
+    do bar(2,2)?;
+    do tick(100,0)?;
+    do M.anonymous();
+    do bar(2,3)?;
+    frame[60:le32]!=75=>16;
+    data[0]->1;
+    do bar(1,1)?;
+    frame[frame[0:le32]-20:le32]!=25=>17;
+    // The same ID sampled twice in one tick does not advance twice.
+    do bar(1,1)?;
+    frame[frame[0:le32]-20:le32]!=25=>18;
+    do tick(100,0)?;
+    do bar(1,1)?;
+    frame[60:le32]!=50=>19;
+    do tick(100,0)?;
+    data[0]->3;
+    do bar(2,1)?;
+    frame[0:le32]!=48=>20;
+    (M.chartKey(8192) catch e=>e)!=65=>21;
+    0;
+}
+gantt(ms,flags)? noalloc = {
+    do tick(ms,flags)?;
+    do P.gantt(edit frame,L.Box(61440,61440,4096,4096),data[0..4],65535,0xff334455,0xffaa0000)?;
+    I.profile(edit stats,frame)?;
+}
+limits()? noalloc = {
+    data[0]->65534;data[1]->65535;data[2]->0;data[3]->65535;
+    do gantt(0,0)?;
+    do gantt(1,0)?;
+    frame[48+4:le32]!=65535 or frame[48+12:le32]!=1=>22;
+    do gantt(399,0)?;
+    frame[16:le32]!=1 or frame[60:le32]!=4096=>23;
+    do gantt(16,W.contrast)?;
+    frame[0:le32]!=80=>24;
+    do gantt(16,0)?;
+    frame[0:le32]!=80=>25;
+    data[2]->65535;data[3]->65534;
+    (gantt(1,0) catch e=>e)==0 or frame[0:le32]!=16=>26;
+    0;
+}
+sync(ms,flags)? noalloc = {
+    do tick(ms,flags)?;
+    G.sync(edit table,ids,signed,i64(-1),i64(1),true,G.Timing(400,0,0,A.linear),ms)?;
+}
+points()? noalloc = {
+    ids[0]->7;ids[1]->8;signed[0]->1;signed[1]-> -1;
+    b=L.Box(0,0,414,414);
+    do sync(0,0)?;
+    do sync(100,0)?;
+    G.point(table,b,7)?.y!=157 or G.point(table,b,8)?.y!=257=>27;
+    signed[0]-> -1;
+    do sync(0,0)?;
+    G.point(table,b,7)?.y!=157=>28;
+    do sync(80,0)?;
+    G.point(table,b,7)?.y!=207=>29;
+    do sync(0,W.reducedMotion)?;
+    G.moving(table) or G.point(table,b,7)?.y!=407=>30;
+    do sync(8,0)?;
+    G.moving(table) or G.point(table,b,7)?.y!=407=>31;
+    do G.sync(edit table,ids,signed,i64(-1),i64(1),true,G.Timing(900,0,0,A.smooth),0)?;
+    G.moving(table) or G.point(table,b,7)?.y!=407=>33;
+    signed[0]->1;
+    do sync(100,0)?;
+    before=G.point(table,b,7)?.y;
+    do G.sync(edit table,ids,signed,i64(-1),i64(1),true,G.Timing(900,0,0,A.outQuart),0)?;
+    !G.moving(table) or G.point(table,b,7)?.y!=before=>34;
+    signed[0]->1000000000;signed[1]-> -1000000000;
+    do G.sync(edit table,ids,signed,i64(-1000000000),i64(1000000000),true,
+        G.Timing(60000,60000,1000,A.outQuint),3600000)?;
+    large=L.Box(61440,61440,4096,4096);
+    G.moving(table) or G.point(table,large,7)?.y!=61447 or G.point(table,large,8)?.y!=65529=>32;
+    0;
+}
+main noalloc = {
+    a=phase()?;a!=0=>a;
+    b=clock()?;b!=0=>b;
+    c=identity()?;c!=0=>c;
+    d=limits()?;d!=0=>d;
+    points()?;
+}

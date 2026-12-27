@@ -1,5 +1,6 @@
 module UI.Window {
     use Text;
+    use Memory;
     action = 6;
     changed = 7;
     focusIn = 8;
@@ -16,7 +17,25 @@ module UI.Window {
     resumed = 19;
     opened = 20;
     documentResult = 21;
+    serviceResult = 22; // x is the service button ID, y is a Platform status
+    // On supporting hosts guardClose applies to this presented frame. A user
+    // close gesture then requests a normal frame instead of destroying the
+    // scene. Keep guarding while a save is pending. closing remains final.
+    closeRequested = 23;
+    localResult = 24; // Std.UI.LocalFiles, window-scoped file operations
+    localChanged = 25; // x is the watched folder scope, no mailbox payload
+    closeGuardSupported() noalloc = (Memory._event(11)&0x04000000)!=0;
+    guardClose() noalloc = Memory._guardClose();
+    // Opt in per frame for function keys, non-editing Ctrl+letter commands
+    // in text fields and Ctrl+Enter/Delete on swipe rows. Native editing
+    // keys, AltGr and active IME composition retain their normal behavior.
+    forwardShortcuts() noalloc = Memory._forwardShortcuts();
+    finishClose() noalloc = Memory._finishClose();
     documents = 32;
+    // Wheel packets use bits 13..15 for modifiers. Keep the capability
+    // observed on other events stable through a scroll gesture.
+    transfers = 8192;
+    textOcclusion = 32768;
     touch = 64;
     reducedMotion = 8;
     darkMode = 16;
@@ -28,50 +47,170 @@ module UI.Window {
     solid = 2;
     contrast = 4;
     record Event(kind,width,height,x,y,scale,flags,state);
+    // Opt in on the first frame if every page supports 280 x 306 DIPs.
+    // Legacy windows retain the taller minimum when narrow.
+    allowCompact() noalloc = Memory._allowCompact();
+    // Release Tab to the host at the edge of a composite control.
+    exitTab() noalloc = Memory._exitTab();
+    resizeColumn=1;
+    resizeRow=2;
+    move=3;
+    crosshair=4;
+    link=5;
+    textCursor=6;
+    cursor(shape) noalloc = Memory._cursor(shape);
+    // Windows text rasterization. Other hosts retain their platform defaults.
+    // Auto uses grayscale unless the Windows host requests ClearType.
+    textAuto = 0;
+    textGrayscale = 1;
+    textClearType = 2;
+    setTextRenderingMode(mode)? noalloc = {
+        mode>textClearType=>fail 65;
+        Memory._textRendering(mode);
+    }
+    textRenderingMode() noalloc = (Memory._event(11)>>16)&3;
+    // Earlier hosts still accept the original semantic input node.
+    fieldPresenter() noalloc = (Memory._event(11)&0x01000000)!=0;
+    // Only the UI scene builder enables this constant for debug builds.
+    _debugBuild = false;
+    useDeveloperTools() noalloc = {
+        _debugBuild => Memory._useDeveloperTools();
+        0;
+    }
+    // On a wheel event x and y remain signed deltas. Hosts can also report
+    // the pointer column in DIPs, plus one. Zero means location unavailable.
+    // Shift, Ctrl and Alt on a wheel retain the normal Input bit order.
+    // Bit 6 on a wheel packet means the device supplies intermediate
+    // positions. On pointer packets the same bit identifies touch.
+    preciseScroll = 64;
+    isPreciseScroll(e:Event) noalloc = e.kind==scroll and (e.flags&preciseScroll)!=0;
+    scrollModifiers(e:Event) noalloc = {e.kind==scroll=>(e.flags>>13)&7;0;}
+    pointerModifiers(e:Event) noalloc = {
+        e.kind==pointerDown or e.kind==pointerUp or e.kind==pointerMove=>(e.flags>>16)&15;
+        0;
+    }
+    // The first down is one, subsequent nearby presses are two or three.
+    // Hosts without multi-click reporting still produce a single press.
+    pointerClicks(e:Event) noalloc = {
+        e.kind!=pointerDown=>0;
+        count=(e.flags>>21)&3;
+        count<3=>count+1;
+        1;
+    }
+    secondary(e:Event) noalloc = e.kind==pointerUp and (e.flags&0x100000)!=0;
+    scrollColumn(e:Event) noalloc = {e.kind==scroll=>e.flags>>16;0;}
+    // Transparent keyboard handles pass the press to the canvas. During
+    // this dispatch the event mailbox still holds the original hit point.
+    _pressed(x,y,w,h) noalloc = {
+        Memory._event(10)!=pointerDown=>false;
+        px=Memory._event(3);py=Memory._event(4);
+        px>=x and py>=y and px-x<w and py-y<h;
+    }
     // The primary active contact owns the pointer stream until up/cancel.
-    isTouch(e:Event) noalloc = (e.flags&touch)!=0;
-    // Synchronous little-endian events. scale is in thousandths of a DIP.
-    word()? noalloc = {
-        a=read;
-        b=read;
-        c=read;
-        d=read;
-        (a|b|c|d)>255 => fail 65;
-        a | b<<8 | c<<16 | d<<24;
-    }
+    isTouch(e:Event) noalloc = e.kind!=scroll and (e.flags&touch)!=0;
+    // One call to main consumes one event. A loop requesting the next
+    // event yields to its host until that window is called again.
     receive()? noalloc = {
-        tag=read;
-        tag==256 => Event(0,0,0,0,0,0,0,0);
-        tag<1 or tag==5 or tag>21 => fail 65;
-        read!=74 or read!=85 or read!=49 => fail 65;
-        w=word()?;
-        h=word()?;
-        x=word()?;
-        y=word()?;
-        scale=word()?;
-        flags=word()?;
-        state=word()?;
+        kind=Memory._takeEvent();
+        kind==0 => Event(0,0,0,0,0,0,0,0);
+        kind==5 or kind>localChanged or kind==closeRequested and !closeGuardSupported() or
+            kind==localChanged and (Memory._event(11)&0x20000000)==0 or
+            kind==localResult and (Memory._event(11)&0x10000000)==0 => fail 65;
+        w=Memory._event(1);h=Memory._event(2);
+        scale=Memory._event(5);n=Memory._event(7);
         w==0 or h==0 or w>16384 or h>16384 or scale==0 or scale>8000 => fail 65;
-        Event(tag,w,h,x,y,scale,flags,state);
+        hasText=kind==changed or kind==opened;
+        n>4096 or (!hasText and n!=0) => fail 65;
+        y={hasText=>n;Memory._event(4);};
+        flags=Memory._event(6);
+        x=Memory._event(3);
+        // Only redraw packets use the high word for passive contact samples.
+        // Do not turn a native button press into an application drag or click.
+        phase={kind==redraw=>flags>>16;0;};
+        do _observe(kind,x,y,flags,phase);
+        phase>=1 and phase<=5=>Event(redraw,w,h,0,0,scale,flags&65535,Memory._event(8));
+        Event(kind,w,h,x,y,scale,flags,Memory._event(8));
     }
-    // changed and opened carry UTF-8 bytes. Consume before requesting a new event.
-    readText(e:Event,edit dst:[u8])? noalloc = {
-        (e.kind!=changed and e.kind!=opened) or e.y>4096 => fail 65;
-        each i<e.y {
-            c=read;
-            c==0 or c>255 => fail 65;
-            when i<dst.size { dst[i] -> c; }
+    // A native button can lose keyboard focus after another control
+    // acquired the pointer. Host cancellation is a separate event.
+    _captureBlur(kind,id) noalloc = kind==focusOut and (id==0 or Memory._motion(9)==0);
+    _observe(kind,x,y,flags,phase) noalloc = {
+        serial=Memory._motion(0)+%1;
+        generation={serial==0=>1;serial;};
+        delta={kind==tick=>x;0;};
+        activated={kind==action=>x;0;};
+        do Memory._motionSet(0,generation);
+        do Memory._motionSet(1,flags&65535);
+        when kind!=scroll {do Memory._motionSet(46,flags&transfers);}
+        when kind!=scroll {do Memory._motionSet(56,flags&textOcclusion);}
+        // Carry fractional milliseconds between high-refresh ticks at low
+        // speed so every control observes the same elapsed time.
+        rate={Memory._motion(12)==0=>100;Memory._motion(13);};
+        dt={Memory._motion(20)!=0=>0;delta>3600000=>3600000;delta;};
+        amount=dt*rate+Memory._motion(21);
+        do Memory._motionSet(2,amount/100);
+        do Memory._motionSet(21,amount%100);
+        do Memory._motionSet(3,activated);
+        do Memory._motionSet(4,0);
+        do Memory._motionSet(5,0);
+        // Plot keys and plot ordinals are independent of anonymous widgets.
+        do Memory._motionSet(59,0);
+        do Memory._motionSet(60,0);
+        do Memory._motionSet(23,Memory._motion(24));
+        do Memory._motionSet(24,0);
+        end=kind==cancelled or kind==closing or kind==suspended or kind==resized or phase==5;
+        when end or phase==4 {
+            do Memory._motionSet(6,0);
         }
-        e.y>dst.size => fail 75;
-        !Text.validateUtf8(dst[0..e.y]) => fail 65;
-        e.y;
+        // A host may move focus with Tab without forwarding the key itself.
+        when kind==keyDown or kind==focusIn and (flags&focused)!=0 {do Memory._motionSet(22,1);}
+        when kind==pointerMove or kind==pointerDown or kind==pointerUp or phase>=1 and phase<=3 {
+            do Memory._motionSet(22,0);
+            do Memory._motionSet(6,1);
+            do Memory._motionSet(7,x);
+            do Memory._motionSet(8,y);
+        }
+        down=kind==pointerDown or phase==2;
+        blur=_captureBlur(kind,x);
+        when down or end or kind==pointerUp or phase==3 or blur {
+            // A rail arrow can move behind its thumb while repeating.
+            // Keep its original zone until release, cancellation or blur.
+            do Memory._motionSet(57,0);
+            do Memory._motionSet(58,0);
+        }
+        when down or end or blur {
+            do Memory._motionSet(40,0);
+            do Memory._motionSet(41,0);
+        }
+        when down or end or kind==pointerUp or phase==3 {
+            contact={down=>1;0;};transition={down=>1;end=>3;2;};
+            do Memory._motionSet(9,contact);
+            do Memory._motionSet(10,transition);
+        }
+        when kind==focusIn or kind==focusOut {focusId={kind==focusIn=>x;0;};do Memory._motionSet(11,focusId);}
+        when !down and !end and kind!=pointerUp and phase!=3 {do Memory._motionSet(10,0);}
+        when kind==suspended or kind==closing {do Memory._motionSet(6,0);do Memory._motionSet(11,0);}
+        0;
+    }
+    // On a masked edit the host supplies the number of unchanged bullets
+    // after the caret plus one in the otherwise unused Y word. Zero means
+    // unavailable. Event.y remains the committed UTF-8 byte count.
+    editTail(e:Event) noalloc = {
+        e.kind!=changed or e.x!=Memory._event(3) => 0;
+        Memory._event(4);
+    }
+    readText(e:Event,edit dst:[u8])? noalloc = {
+        (e.kind!=changed and e.kind!=opened) or e.y!=Memory._event(7) => fail 65;
+        n=Memory._takeText(e.kind,edit dst)?;
+        !Text.validateUtf8(dst[0..n]) => {do Memory.fill(edit dst[0..n],0)?;fail 65;}
+        n;
     }
     hit(e:Event,x,y,w,h) noalloc = e.kind==click and e.x>=x and e.x-x<w and e.y>=y and e.y-y<h;
     present(batch:[u8])? noalloc = {
         batch.size<16 => fail 65;
         n=batch[0:le32];
         n<16 or n>batch.size or n>262144 => fail 75;
-        write batch[0..n];
-        n;
+        batch[4:le32]!=0x3149554a => fail 65;
+        Memory._publish(batch,n)?;
     }
 }

@@ -1,0 +1,633 @@
+module UI.GridPanel {
+    use UI.GridState;
+    use UI.GridDates;
+    use UI.GridFilter;
+    use UI.GridFind;
+    use UI.GridPattern;
+    use UI.GridValues;
+    use UI.GridSelection;
+    use UI.GridEditor;
+    use UI.GridStyle;
+    use UI.GridLayout;
+    use UI.GridBatch;
+    use UI.GridHistory;
+    use UI.GridRules;
+    use UI.GridBands;
+    use UI.Workspace;
+    use UI.Window;
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use UI.Drawing;
+    use UI.Motion;
+    use UI.Animation;
+    use Convert;
+    use Memory;
+    use System;
+
+    // Separate drafts keep the live filter unchanged until Apply.
+    find=6;
+    filter=7;
+    first=680;
+    header=32;
+    bytes=512;
+    column=0;
+    operation=1;
+    flags=2;
+    scope=3;
+    focus=4;
+    due=5;
+    total=6;
+    shown=7;
+    start=8;
+    amount=9;
+    current=10;
+    matches=11;
+    row=12;
+    col=13;
+    left=14;
+    right=15;
+    error=16;
+    loaded=17;
+    epoch=18;
+    done=19;
+    count=20;
+    mark=21;
+    stored=22;
+    picking=23;
+    menuStart=24;
+    depth=25;
+    branch=26;
+    join=27;
+    touched=28;
+    original=29;
+    terms=30;
+    global=31;
+    // UI-only commands. Persist typed predicates, never panel state.
+    minimumValue=28;
+    maximumValue=29;
+    calendarTree=30;
+    allData=0;
+    thisColumn=1;
+    selection=2;
+    thisPage=3;
+    // Return values from input. Search and change requests stay separate
+    // so the owner can validate, defer or veto an entire change.
+    previous=1;
+    nextHit=2;
+    replace=3;
+    replaceAll=4;
+    apply=5;
+    clear=6;
+    dismiss=7;
+    _ops="按值选择\t等于\t不等于\t包含\t不包含\t开头为\t结尾为\t为空\t不为空\t大于\t大于等于\t小于\t小于等于\t介于\t不在范围内\t今天\t昨天\t明天\t本周\t上周\t本月\t上月\t本年\t按年\t按月\t按日\t自定义\t无匹配\t最小值\t最大值\t按年月日选择";
+    _scopes="整个表格\t当前列\t选中区域\t当前页";
+    words(s:[u32]) noalloc = header+2*s[GridState.rowCount];
+    visible(s:[u32]) noalloc=s[GridState.overlay]==find or s[GridState.overlay]==filter;
+    _reset(edit p:[u32]) noalloc = {
+        p[current]->0;p[matches]->0;p[row]->GridState.none;p[col]->GridState.none;
+        p[left]->0;p[right]->0;p[error]->0;p[done]->0;
+        0;
+    }
+    close(edit s:[u32],edit skin:[u32])? noalloc = {
+        s[GridState.overlay]->0;s[GridState.pendingFocus]->2;
+        GridStyle.highlight(edit skin,GridState.none,GridState.none,0,0)?;
+    }
+    beginFind(edit s:[u32],edit p:[u32],edit fields:[u8])? noalloc = {
+        !GridState.ready(s) or p.size<header or fields.size<bytes=>fail System.exhausted;
+        s[GridState.overlay]->find;
+        each i<header {p[i]->0;}
+        c={s[GridState.column]<s[GridState.columns]=>s[GridState.column];GridState.nextColumn(s,0);};
+        p[column]->c;p[focus]->1;
+        fields[0]->0;fields[256]->0;
+        _reset(edit p);
+    }
+    hit(p:[u32]) noalloc=GridFind.Hit(p[row],p[col],p[left],p[right],p[current],p[matches]);
+    query(p:[u32]) noalloc = {
+        c={p[scope]==thisColumn=>p[column];GridState.none;};
+        area={p[scope]==thisPage=>GridSelection.currentPage;GridSelection.allData;};
+        GridFind.Query(area,c,p[flags],p[scope]==selection);
+    }
+    locate(edit s:[u32],edit p:[u32],edit skin:[u32],edit engine:[u32],cells:[u8],fields:[u8],back:bool)? noalloc = {
+        p.size<header or fields.size<bytes=>fail System.exhausted;
+        p[due]->0;
+        when fields[0]==0 {do _reset(edit p);do GridStyle.highlight(edit skin,GridState.none,GridState.none,0,0)?;true=>0;}
+        prev=hit(p);q=query(p);
+        found=GridFind.step(edit s,edit engine,cells,q,fields[1..1+fields[0]],prev,back)?;
+        p[row]->found.row;p[col]->found.column;p[left]->found.start;p[right]->found.end;
+        p[current]->found.index;p[matches]->found.total;p[error]->0;
+        p[epoch]->s[GridState.modelEpoch];p[loaded]->s[GridState.revision];
+        do GridStyle.highlight(edit skin,found.row,found.column,found.start,found.end)?;
+        found.total;
+    }
+    changes(edit s:[u32],edit p:[u32],edit batch:[u8],edit engine:[u32],edit buf:[u8],cells:[u8],fields:[u8],all:bool,policy)? noalloc = {
+        p.size<header or fields.size<bytes=>fail System.exhausted;
+        p[matches]==0 or p[due]!=0 or fields[0]==0=>0;
+        p[epoch]!=s[GridState.modelEpoch] or p[loaded]!=s[GridState.revision]=>fail GridRules.conflict;
+        q=query(p);result=hit(p);
+        total=GridFind.stage(edit s,edit batch,edit engine,edit buf,cells,q,fields[1..1+fields[0]],fields[257..257+fields[256]],result,all,policy)?;
+        p[done]->total;
+        total;
+    }
+    _list(s:[u32],edit p:[u32],cells:[u8],fields:[u8])? noalloc = {
+        n=p[total];c=p[column];
+        p.size<header+2*n or !GridState.dataFits(s,cells) or c>=s[GridState.columns]=>fail System.invalid;
+        out:=0;
+        each i<n {
+            r=p[header+i]&0x7fffffff;
+            !GridState.live(s,r)=>fail GridRules.conflict;
+            at=GridState.at(s,r,c);len=cells[at];len>=s[GridState.stride]=>fail System.invalid;
+            when fields[0]==0 or GridPattern.literal(cells[at+1..at+1+len],fields[1..1+fields[0]],p[flags]&GridFilter.sensitive,0).start!=GridState.none {
+                p[header+n+out]->i;out->out+1;
+            }
+        }
+        p[shown]->out;p[start]->0;p[due]->0;
+        out;
+    }
+    _existing(edit p:[u32],edit fields:[u8],s:[u32],cells:[u8],rules:[u8],c)? noalloc = {
+        n=GridFilter.size(rules);n==0=>0;
+        !GridFilter._valid(rules)=>fail System.invalid;
+        step [at=GridFilter._head,terms=0] = {
+            at==n=>terms;
+            end=GridFilter._next(rules,at);
+            rules[at:le32]!=c=>next end,terms;
+            op=rules[at+8];opts=rules[at+4:le32];a=at+GridFilter._rule;b=a+rules[at+9];
+            when terms==0 {
+                p[flags]->opts&(GridPattern.sensitive|GridPattern.regex);
+                when op!=GridFilter.equals and op!=GridFilter.never or (opts&GridFilter.regex)!=0 {
+                    p[operation]->op;
+                    do Workspace.editCell(edit fields,256,0,rules[a..b])?;
+                    do Workspace.editCell(edit fields,256,1,rules[b..end])?;
+                    true=>1;
+                }
+                p[mark]->1;
+                each i<p[total] {p[header+i]->p[header+i]&0x7fffffff;}
+            }
+            when op==GridFilter.equals {
+                each i<p[total] {
+                    r=p[header+i]&0x7fffffff;slot=GridState.at(s,r,c);len=cells[slot];
+                    when GridValues.text(cells[slot+1..slot+1+len],rules[a..b],opts&GridFilter.sensitive)==1 {
+                        p[header+i]->r|GridFilter.checked;
+                    }
+                }
+            }
+            next end,terms+1;
+        };
+        step;
+    }
+    _terms(edit p:[u32],rules:[u8],c) noalloc = {
+        n=GridFilter.size(rules);
+        step [at=GridFilter._head,i=0] = {
+            at>=n=>i;
+            when rules[at:le32]==c {p[stored]->p[stored]+1;}
+            next GridFilter._next(rules,at),i+1;
+        };
+        p[terms]->step;
+        step;
+    }
+    beginFilter(edit s:[u32],edit p:[u32],edit fields:[u8],edit map:[u32],cells:[u8],rules:[u8],c)? noalloc = {
+        !GridState.dataFits(s,cells) or c>=s[GridState.columns] or (s[GridState.col(c)+GridState.cFlags]&GridState.filterable)==0=>fail System.invalid;
+        p.size<words(s) or fields.size<bytes=>fail System.exhausted;
+        each i<header {p[i]->0;}
+        fields[0]->0;fields[256]->0;
+        p[column]->c;p[focus]->1;p[epoch]->s[GridState.modelEpoch];p[loaded]->s[GridState.revision];
+        n=GridFilter.values(edit p[header..p.size],edit map,s,cells,c,"",GridFilter.sensitive)?;
+        p[total]->n;
+        do GridFilter.mark(edit p[header..header+n],GridFilter.all)?;
+        do _existing(edit p,edit fields,s,cells,rules,c)?;
+        do _terms(edit p,rules,c);p[original]->p[operation];
+        do _list(s,edit p,cells,fields)?;
+        s[GridState.overlay]->filter;
+        n;
+    }
+    _mark(edit p:[u32],op) noalloc = {
+        n=p[total];
+        each i<p[shown] {
+            at=header+p[header+n+i];
+            value=p[at];
+            bit={op==GridFilter.all or op==GridFilter.inverse and (value&GridFilter.checked)==0=>GridFilter.checked;0;};
+            p[at]->(value&0x7fffffff)|bit;
+        }
+        p[mark]->1;p[touched]->1;
+        0;
+    }
+    // Keep unrelated column filters. Callers apply the draft first,
+    // then copy it over the original only once validation succeeds.
+    draft(edit out:[u8],s:[u32],p:[u32],fields:[u8],cells:[u8],rules:[u8],reset:bool)? noalloc = {
+        p.size<header or fields.size<bytes or p.size<header+2*p[total]=>fail System.exhausted;
+        !GridState.dataFits(s,cells) or p[column]>=s[GridState.columns]=>fail System.invalid;
+        p[epoch]!=s[GridState.modelEpoch] or p[loaded]!=s[GridState.revision]=>fail GridRules.conflict;
+        c={p[global]!=0=>GridState.none;p[column];};op=p[operation];
+        do GridFilter.copy(edit out,rules)?;
+        !reset and p[stored]!=0 and p[touched]==0 and op==p[original] and p[join]==0 and p[global]==0=>GridFilter.size(out);
+        when reset or p[join]==0 {do GridFilter.remove(edit out,c)?;}
+        reset=>GridFilter.size(out);
+        before=GridFilter.size(out);
+        when op==0 or op==calendarTree {
+            n=p[total];selected:=0;
+            each i<n {when (p[header+i]&GridFilter.checked)!=0 {selected->selected+1;}}
+            selected==n=>GridFilter.size(out);
+            do GridFilter.selected(edit out,s,cells,p[header..header+n],c,GridFilter.sensitive)?;
+        }
+        when op==minimumValue or op==maximumValue {
+            do GridFilter.extreme(edit out,s,cells,c,op==maximumValue)?;
+        }
+        when op!=0 and op!=calendarTree and op!=minimumValue and op!=maximumValue {
+            opts={op<=GridFilter.endsWith=>p[flags];0;};
+            do GridFilter.add(edit out,c,op,opts,fields[1..1+fields[0]],fields[257..257+fields[256]])?;
+        }
+        when p[join]==2 and before>GridFilter._head and before<GridFilter.size(out) {
+            out[before+4:le32]->out[before+4:le32]|GridFilter.orPrevious;
+        }
+        GridFilter.size(out);
+    }
+    region(s:[u32],bounds:Layout.Box) noalloc = {
+        !visible(s) or bounds.width<244 or bounds.height<258=>Layout.Box(0,0,0,0);
+        w=GridState._min(374,bounds.width);target={s[GridState.overlay]==filter=>476;268;};h=GridState._min(bounds.height,target);
+        x={s[GridState.overlay]==filter=>GridState._clamp(s[GridState.menuX],bounds.x,bounds.x+bounds.width-w);bounds.x+bounds.width-w;};
+        y={s[GridState.overlay]==filter=>GridState._clamp(s[GridState.menuY],bounds.y,bounds.y+bounds.height-h);bounds.y;};
+        Layout.Box(x,y,w,h);
+    }
+    // Keep the origin stable while filtering. Changing the search text
+    // never moves the search field, even when only one value matches.
+    fit(s:[u32],p:[u32],bounds:Layout.Box) noalloc = {
+        full=region(s,bounds);
+        full.width==0 or s[GridState.overlay]!=filter or p.size<header=>full;
+        h={p[picking]!=0=>280;p[operation]==calendarTree=>340;p[operation]==0=>208+33*GridState._min(8,p[total]);258;};
+        Layout.Box(full.x,full.y,full.width,GridState._min(full.height,GridState._max(258,h)));
+    }
+    _listSize(b:Layout.Box) noalloc = GridState._min(8,GridLayout._sub(b.height,208)/33);
+    _page(edit p:[u32],up:bool,n) noalloc = {
+        value={up=>GridLayout._sub(p[start],n);GridState._min(GridLayout._sub(p[shown],n),p[start]+n);};
+        p[start]->value;
+        0;
+    }
+    _change(s:[u32],edit p:[u32],edit fields:[u8],slot,v:[u8])? noalloc = {
+        when v.size>255 {p[error]->GridRules.tooLong;true=>0;}
+        do Workspace.editCell(edit fields,256,slot,v)?;
+        when p[operation]!=0 {p[touched]->1;}
+        when slot==0 {
+            do _reset(edit p);
+            p[due]->160;
+        }
+        when slot==1 {p[error]->0;}
+        0;
+    }
+    _dates(k) noalloc = k==GridState.date or k==GridState.dateTime;
+    _countOps(k) noalloc = {_dates(k)=>23;GridValues.numeric(k)=>13;k==GridState.time=>11;9;}
+    _op(k,i) noalloc = {
+        when _dates(k) {
+            i==0=>0;
+            i==1=>calendarTree;
+            i<=3=>i-1;
+            i<=17=>i+5;
+            i<=19=>i-11;
+            true=>i+3;
+        }
+        when GridValues.numeric(k) or k==GridState.time {
+            i<=2=>i;
+            i<=8=>i+6;
+            i==9 and k!=GridState.time=>minimumValue;
+            i==10 and k!=GridState.time=>maximumValue;
+            true=>{k==GridState.time=>i-2;i-4;};
+        }
+        i;
+    }
+    _menuSize(b:Layout.Box) noalloc=2*GridState._min(4,GridLayout._sub(b.height,128)/37);
+    _opPage(edit p:[u32],s:[u32],b:Layout.Box,back:bool) noalloc = {
+        n=_countOps(GridState.kindOf(s,p[column]));amount=_menuSize(b);
+        when amount!=0 {
+            when back {p[menuStart]->GridLayout._sub(p[menuStart],amount);}
+            when !back and p[menuStart]+amount<n {p[menuStart]->p[menuStart]+amount;}
+        }
+        0;
+    }
+    _treeSize(b:Layout.Box) noalloc=GridState._min(_listSize(b),4);
+    _level(edit p:[u32],s:[u32],cells:[u8])? noalloc = {
+        c=p[column];n=p[total];d=p[depth];v=p[branch];
+        size=GridDates.level(edit p[header..p.size],s,cells,c,n,d,v)?;
+        p[shown]->size;p[start]->0;p[due]->0;
+        0;
+    }
+    _treeAction(edit p:[u32],s:[u32],cells:[u8],b:Layout.Box,id)? noalloc = {
+        n=p[total];d=p[depth];v=p[branch];size=_treeSize(b);
+        when id==1 and d>0 {
+            parent={d==2=>v/100;0;};
+            p[depth]->d-1;p[branch]->parent;
+            true=>_level(edit p,s,cells)?;
+        }
+        id==15 or id==16=>_page(edit p,id==15,size);
+        when id>=28 and id-28<size and id-28+p[start]<p[shown] and d<2 {
+            key=p[header+n+p[start]+id-28]&GridDates.keyMask;
+            p[depth]->d+1;p[branch]->key;
+            true=>_level(edit p,s,cells)?;
+        }
+        leaf=id>=20 and id-20<size and id-20+p[start]<p[shown];
+        !leaf and (id<10 or id>12)=>0;
+        item={leaf=>p[header+n+p[start]+id-20];0;};
+        op={leaf and GridDates.state(item)==1=>GridFilter.reset;leaf or id==10=>GridFilter.all;id==11=>GridFilter.inverse;GridFilter.reset;};
+        c=p[column];
+        do GridDates.select(edit p[header..p.size],s,cells,c,n,d,v,item&GridDates.keyMask,op)?;
+        p[mark]->1;p[touched]->1;
+        0;
+    }
+    _selectOp(edit p:[u32],edit fields:[u8],s:[u32],cells:[u8],op)? noalloc = {
+        old=p[operation];
+        p[picking]->0;p[error]->0;p[due]->0;p[menuStart]->0;
+        old==op=>0;
+        p[operation]->op;p[touched]->1;p[global]->0;
+        when op==0 or old==0 or old==calendarTree or op==calendarTree {
+            fields[0]->0;fields[256]->0;
+        }
+        when op==calendarTree {
+            p[depth]->0;p[branch]->0;
+            n=p[total];c=p[column];
+            do GridDates.prepare(edit p[header..header+n],s,cells,c,n)?;
+            true=>_level(edit p,s,cells)?;
+        }
+        p[focus]->1;
+        when op==0 {do _list(s,edit p,cells,fields)?;}
+        0;
+    }
+    _filterAction(edit p:[u32],edit fields:[u8],s:[u32],cells:[u8],b:Layout.Box,id)? noalloc = {
+        k=GridState.kindOf(s,p[column]);limit=_countOps(k);
+        when id==9 {
+            p[picking]->1-p[picking];p[menuStart]->0;
+            true=>0;
+        }
+        when p[picking]!=0 {
+            id==15 or id==16=>_opPage(edit p,s,b,id==15);
+            id<20 or id>=28=>0;
+            index=p[menuStart]+id-20;index>=limit=>0;
+            true=>_selectOp(edit p,edit fields,s,cells,_op(k,index))?;
+        }
+        when id==5 or id==6 {
+            index [i=0]={i==limit=>0;_op(k,i)==p[operation]=>i;next i+1;};
+            direction={id==5=>limit-1;1;};
+            true=>_selectOp(edit p,edit fields,s,cells,_op(k,(index+direction)%limit))?;
+        }
+        id==7=>apply;
+        id==8=>clear;
+        p[operation]==calendarTree=>_treeAction(edit p,s,cells,b,id)?;
+        when id==28 {p[join]->(p[join]+1)%3;true=>0;}
+        when id==29 {p[global]->1-p[global];p[touched]->1;true=>0;}
+        op={id==10=>GridFilter.all;id==11=>GridFilter.inverse;GridFilter.reset;};
+        id>=10 and id<=12=>_mark(edit p,op);
+        id==15 or id==16=>_page(edit p,id==15,_listSize(b));
+        when id>=20 and id<28 and id-20+p[start]<p[shown] {
+            pos=p[header+p[total]+p[start]+id-20];
+            p[header+pos]->p[header+pos]^GridFilter.checked;p[mark]->1;p[touched]->1;
+        }
+        0;
+    }
+    input(s:[u32],edit p:[u32],edit fields:[u8],edit buf:[u8],cells:[u8],base,b:Layout.Box,e:Window.Event)? noalloc = {
+        !GridState.ready(s) or !visible(s)=>0;
+        p.size<header or fields.size<bytes=>fail System.exhausted;
+        search=s[GridState.overlay]==find;
+        when !search and (s[GridState.modelEpoch]!=p[epoch] or s[GridState.revision]!=p[loaded]) {p[error]->GridRules.conflict;true=>dismiss;}
+        when e.kind==Window.tick and p[due]!=0 {
+            p[due]->GridLayout._sub(p[due],e.x);
+            when p[due]==0 {
+                search=>nextHit;
+                when p[operation]==0 {do _list(s,edit p,cells,fields)?;}
+            }
+            true=>0;
+        }
+        when !search and p[picking]!=0 {
+            when e.kind==Window.keyDown and e.x==27 {p[picking]->0;true=>0;}
+            e.kind==Window.keyDown and (e.x==33 or e.x==34)=>_opPage(edit p,s,b,e.x==33);
+            e.kind==Window.scroll and e.y!=0=>_opPage(edit p,s,b,e.y>0x7fffffff);
+            e.kind==Window.keyDown and e.x==13=>0;
+        }
+        b.width==0 or e.kind==Window.pointerDown and !Layout.contains(b,e.x,e.y) or e.kind==Window.keyDown and e.x==27=>dismiss;
+        when e.kind==Window.keyDown and e.x==13 {
+            !search=>apply;
+            (e.y&1)!=0=>previous;
+            true=>nextHit;
+        }
+        when e.kind==Window.scroll and !search and (p[operation]==0 or p[operation]==calendarTree) and e.y!=0 {
+            size={p[operation]==0=>_listSize(b);_treeSize(b);};
+            true=>_page(edit p,e.y>0x7fffffff,size);
+        }
+        root=base+first;
+        when e.kind==Window.changed and (e.x==root+1 or e.x==root+2) {
+            n=Window.readText(e,edit buf)?;
+            true=>_change(s,edit p,edit fields,e.x-root-1,buf[0..n])?;
+        }
+        e.kind!=Window.action=>0;
+        e.x<root or e.x>=root+32=>dismiss;
+        id=e.x-root;
+        id==4=>dismiss;
+        when id==13 or id==14 or id==12 and search {
+            bit={id==13=>GridPattern.sensitive;id==14=>GridPattern.regex;GridPattern.exact;};
+            p[flags]->p[flags]^bit;p[touched]->1;
+            do _reset(edit p);p[due]->160;
+            true=>0;
+        }
+        !search=>_filterAction(edit p,edit fields,s,cells,b,id)?;
+        when id==10 {
+            p[scope]->(p[scope]+1)%4;
+            do _reset(edit p);p[due]->160;
+            true=>0;
+        }
+        id==5=>previous;
+        id==6=>nextHit;
+        id==7=>replace;
+        id==8=>replaceAll;
+        0;
+    }
+    _button(edit nodes:[u32],edit dst:[u8],root,id,b:Layout.Box,w:Widgets.Style,on:bool,blocked:bool,title:[u8])? noalloc = {
+        flags={blocked=>1;0;};
+        Widgets.button(edit nodes,edit dst,root+id,root,flags,b,w,on,title,"")?;
+    }
+    _toggle(edit nodes:[u32],edit dst:[u8],root,id,b:Layout.Box,w:Widgets.Style,on:bool,title:[u8])? noalloc =
+        Widgets.toggleButton(edit nodes,edit dst,root+id,root,0,b,w,on,title)?;
+    _line(b:Layout.Box,y) noalloc=Layout.Box(b.x+12,b.y+y,b.width-24,32);
+    _side(b:Layout.Box,y,n,k)? noalloc=Layout.row(_line(b,y),n,k,5)?;
+    _select(edit nodes:[u32],edit dst:[u8],root,id,b:Layout.Box,w:Widgets.Style,text:[u8],index)? noalloc = {
+        part=GridEditor._part(text,index);
+        _button(edit nodes,edit dst,root,id,b,w,false,false,text[part.start..part.end])?;
+    }
+    _status(edit buf:[u8],p:[u32])? noalloc = {
+        p[error]==GridPattern.syntax=>Memory.copy(edit buf,"表达式格式错误")?;
+        p[error]!=0=>GridRules.message(edit buf,p[error])?;
+        a=Convert.formatInto(edit buf,p[current])?;
+        end=GridBands._append(edit buf,a," / ")?;
+        k=Convert.formatInto(edit buf[end..buf.size],p[matches])?;
+        end+k;
+    }
+    _findBody(edit nodes:[u32],edit dst:[u8],edit buf:[u8],p:[u32],fields:[u8],w:Widgets.Style,root,b:Layout.Box)? noalloc = {
+        a=_line(b,44);width=a.width-72;
+        wantFocus={p[focus]!=0=>Accessibility.focus;0;};
+        do Widgets.textBox(edit nodes,edit dst,root+1,root,wantFocus,Layout.Box(a.x,a.y,width,32),w,"查找内容",fields[1..1+fields[0]])?;
+        do Widgets.iconButton(edit nodes,edit dst,root+5,root,0,Layout.Box(a.x+width+4,a.y,32,32),w,Widgets.up,"上一个匹配")?;
+        do Widgets.iconButton(edit nodes,edit dst,root+6,root,0,Layout.Box(a.x+width+40,a.y,32,32),w,Widgets.down,"下一个匹配")?;
+        do Widgets.textBox(edit nodes,edit dst,root+2,root,0,_line(b,84),w,"替换内容",fields[257..257+fields[256]])?;
+        do _select(edit nodes,edit dst,root,10,_side(b,124,2,0)?,w,_scopes,p[scope])?;
+        do _toggle(edit nodes,edit dst,root,13,_side(b,124,2,1)?,w,(p[flags]&GridPattern.sensitive)!=0,"区分大小写")?;
+        do _toggle(edit nodes,edit dst,root,12,_side(b,162,2,0)?,w,(p[flags]&GridPattern.exact)!=0,"完整匹配")?;
+        do _toggle(edit nodes,edit dst,root,14,_side(b,162,2,1)?,w,(p[flags]&GridPattern.regex)!=0,"正则表达式")?;
+        n=_status(edit buf,p)?;
+        color={p[error]!=0=>Widgets.errorInk(w);w.secondary;};
+        do Widgets.label(edit nodes,edit dst,root+9,root,Accessibility.status,Accessibility.centered,Layout.Box(b.x+12,b.y+195,b.width-24,24),13,color,buf[0..n])?;
+        disabled=p[error]!=0 or p[matches]==0 or p[due]!=0;
+        do _button(edit nodes,edit dst,root,7,_side(b,b.height-39,2,0)?,w,true,disabled,"替换")?;
+        _button(edit nodes,edit dst,root,8,_side(b,b.height-39,2,1)?,w,false,disabled,"全部替换")?;
+    }
+    _options(edit nodes:[u32],edit dst:[u8],s:[u32],p:[u32],cells:[u8],root,b:Layout.Box,w:Widgets.Style)? noalloc = {
+        n=_listSize(b);size=p[shown];len=GridState._min(n,GridLayout._sub(size,p[start]));
+        paged=size>n;
+        c=p[column];
+        area=Layout.Box(b.x+12,b.y+160,b.width-24,n*33);
+        right={paged and n==1=>64;paged=>32;0;};
+        when paged {
+            top={p[start]==0=>Accessibility.disabled;0;};
+            bottom={p[start]+len>=size=>Accessibility.disabled;0;};
+            do Widgets.iconButton(edit nodes,edit dst,root+15,root,top,Layout.Box(area.x+area.width-right,area.y,30,30),w,Widgets.up,"上一页")?;
+            do Widgets.iconButton(edit nodes,edit dst,root+16,root,bottom,Layout.Box(area.x+area.width-30,area.y+area.height-31,30,30),w,Widgets.down,"下一页")?;
+        }
+        when len==0 {true=>Widgets.label(edit nodes,edit dst,root+17,root,Accessibility.status,Accessibility.centered,area,13,w.secondary,"没有匹配的值")?;}
+        do Controls.add(edit nodes,root+19,root,Accessibility.group,0,area)?;
+        do Controls.emit(nodes,edit dst,root+19,14,w.text,"筛选值","")?;
+        each i<len {
+            pos=p[header+p[total]+p[start]+i];code=p[header+pos];r=code&0x7fffffff;
+            at=GridState.at(s,r,c);count=cells[at];count>=s[GridState.stride]=>fail System.invalid;
+            selected=(code&GridFilter.checked)!=0;
+            box=Layout.Box(area.x,area.y+i*33,area.width-right,32);
+            when count==0 {do Widgets.checkBox(edit nodes,edit dst,root+20+i,root+19,0,box,w,selected,"（空）")?;}
+            when count!=0 {do Widgets.checkBox(edit nodes,edit dst,root+20+i,root+19,0,box,w,selected,cells[at+1..at+1+count])?;}
+        }
+        len;
+    }
+    _picker(edit nodes:[u32],edit dst:[u8],s:[u32],p:[u32],root,b:Layout.Box,w:Widgets.Style)? noalloc = {
+        k=GridState.kindOf(s,p[column]);startIndex=p[menuStart];n=_countOps(k);size=_menuSize(b);
+        a=_line(b,42);
+        back={startIndex==0=>Accessibility.disabled;0;};
+        more={startIndex+size>=n=>Accessibility.disabled;0;};
+        do Widgets.iconButton(edit nodes,edit dst,root+15,root,back,Layout.Box(a.x,a.y,32,32),w,Widgets.left,"上一页条件")?;
+        do Widgets.iconButton(edit nodes,edit dst,root+16,root,more,Layout.Box(a.x+a.width-32,a.y,32,32),w,Widgets.right,"下一页条件")?;
+        do _button(edit nodes,edit dst,root,9,Layout.Box(a.x+38,a.y,a.width-76,32),w,false,false,"返回筛选")?;
+        each i<GridState._min(size,GridLayout._sub(n,startIndex)) {
+            op=_op(k,startIndex+i);tag=GridEditor._part(_ops,op);
+            do _button(edit nodes,edit dst,root,20+i,_side(b,81+i/2*37,2,i%2)?,w,op==p[operation],false,_ops[tag.start..tag.end])?;
+        }
+        _button(edit nodes,edit dst,root,4,_line(b,b.height-41),w,false,false,"取消")?;
+    }
+    _dateLabel(edit buf:[u8],v,d)? noalloc = {
+        year={d==0=>v;d==1=>v/100;v/10000;};
+        month={d==1=>v%100;(v/100)%100;};
+        k=Convert.formatInto(edit buf,year)?;
+        a=GridBands._append(edit buf,k,"年")?;
+        d==0=>a;
+        m=Convert.formatInto(edit buf[a..buf.size],month)?;
+        h=GridBands._append(edit buf,a+m,"月")?;
+        d==1=>h;
+        t=Convert.formatInto(edit buf[h..buf.size],v%100)?;
+        GridBands._append(edit buf,h+t,"日")?;
+    }
+    _branches(edit nodes:[u32],edit dst:[u8],edit buf:[u8],p:[u32],root,b:Layout.Box,w:Widgets.Style)? noalloc = {
+        a=_line(b,81);d=p[depth];size=_treeSize(b);n=p[shown];firstShown=p[start];
+        count=GridState._min(size,GridLayout._sub(n,firstShown));
+        prev={firstShown==0=>Accessibility.disabled;0;};
+        more={firstShown+size>=n=>Accessibility.disabled;0;};
+        exit={d==0=>Accessibility.disabled;0;};
+        do Widgets.iconButton(edit nodes,edit dst,root+1,root,exit,Layout.Box(a.x,a.y,32,32),w,Widgets.left,"上一级")?;
+        do Widgets.iconButton(edit nodes,edit dst,root+15,root,prev,Layout.Box(a.x+a.width-68,a.y,32,32),w,Widgets.up,"上一页")?;
+        do Widgets.iconButton(edit nodes,edit dst,root+16,root,more,Layout.Box(a.x+a.width-32,a.y,32,32),w,Widgets.down,"下一页")?;
+        crumb={d==0=>Memory.copy(edit buf,"全部年份")?;_dateLabel(edit buf,p[branch],d-1)?;};
+        do Widgets.label(edit nodes,edit dst,root+2,root,Accessibility.status,Accessibility.centered,Layout.Box(a.x+36,a.y,a.width-108,32),14,w.text,buf[0..crumb])?;
+        count==0=>Widgets.label(edit nodes,edit dst,root+17,root,Accessibility.status,Accessibility.centered,_line(b,160),13,w.secondary,"没有可选日期")?;
+        each i<count {
+            v=p[header+p[total]+firstShown+i];line=_line(b,160+i*33);
+            limit={d<2=>line.width-40;line.width;};
+            k=_dateLabel(edit buf,v&GridDates.keyMask,d)?;
+            do Widgets.triCheckBox(edit nodes,edit dst,root+20+i,root,0,Layout.Box(line.x,line.y,limit,32),w,GridDates.state(v),buf[0..k])?;
+            when d==0 {do Widgets.iconButton(edit nodes,edit dst,root+28+i,root,0,Layout.Box(line.x+limit+8,line.y,32,32),w,Widgets.right,"进入月份")?;}
+            when d==1 {do Widgets.iconButton(edit nodes,edit dst,root+28+i,root,0,Layout.Box(line.x+limit+8,line.y,32,32),w,Widgets.right,"进入日期")?;}
+        }
+        count;
+    }
+    _tests(edit nodes:[u32],edit dst:[u8],p:[u32],fields:[u8],root,b:Layout.Box,w:Widgets.Style)? noalloc = {
+        op=p[operation];wantFocus={p[focus]!=0=>Accessibility.focus;0;};
+        pair=op==GridFilter.between or op==GridFilter.outside;
+        field=op<=GridFilter.endsWith or op>=GridFilter.greater and op<=GridFilter.outside or op>=GridFilter.byYear and op<=GridFilter.custom;
+        when field {
+            do Widgets.textBox(edit nodes,edit dst,root+1,root,wantFocus,_line(b,81),w,"筛选条件",fields[1..1+fields[0]])?;
+        }
+        when !field {
+            when op==minimumValue or op==maximumValue {
+                do Widgets.label(edit nodes,edit dst,root+17,root,Accessibility.status,Accessibility.centered,_line(b,81),13,w.secondary,"保留本列中所有相同的极值")?;
+            }
+            when op>=GridFilter.today and op<=GridFilter.thisYear {
+                do Widgets.label(edit nodes,edit dst,root+17,root,Accessibility.status,Accessibility.centered,_line(b,81),13,w.secondary,"按当前日期匹配所选时段")?;
+            }
+        }
+        when pair {do Widgets.textBox(edit nodes,edit dst,root+2,root,0,_line(b,120),w,"上限",fields[257..257+fields[256]])?;}
+        text=op<=GridFilter.endsWith;
+        when text {
+            do _toggle(edit nodes,edit dst,root,13,_side(b,120,2,0)?,w,(p[flags]&GridPattern.sensitive)!=0,"区分大小写")?;
+            do _toggle(edit nodes,edit dst,root,14,_side(b,120,2,1)?,w,(p[flags]&GridPattern.regex)!=0,"正则表达式")?;
+            do _toggle(edit nodes,edit dst,root,29,_side(b,159,2,1)?,w,p[global]!=0,"搜索所有列")?;
+        }
+        when p[terms]!=0 {
+            do _select(edit nodes,edit dst,root,28,_side(b,159,2,0)?,w,"替换条件\t与上项组合\t或上项组合",p[join])?;
+        }
+        0;
+    }
+    _filterBody(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],p:[u32],fields:[u8],cells:[u8],w:Widgets.Style,root,b:Layout.Box)? noalloc = {
+        when p[picking]!=0 {true=>_picker(edit nodes,edit dst,s,p,root,b,w)?;}
+        a=_line(b,42);op=p[operation];wantFocus={p[focus]!=0=>Accessibility.focus;0;};
+        do Widgets.iconButton(edit nodes,edit dst,root+5,root,0,Layout.Box(a.x,a.y,32,32),w,Widgets.left,"上一个条件")?;
+        do Widgets.iconButton(edit nodes,edit dst,root+6,root,0,Layout.Box(a.x+a.width-32,a.y,32,32),w,Widgets.right,"下一个条件")?;
+        tag=GridEditor._part(_ops,op);
+        do _button(edit nodes,edit dst,root,9,Layout.Box(a.x+38,a.y,a.width-76,32),w,false,false,_ops[tag.start..tag.end])?;
+        when op==0 {
+            do Widgets.textBox(edit nodes,edit dst,root+1,root,wantFocus,_line(b,81),w,"搜索筛选值",fields[1..1+fields[0]])?;
+            do _options(edit nodes,edit dst,s,p,cells,root,b,w)?;
+        }
+        when op==calendarTree {do _branches(edit nodes,edit dst,edit buf,p,root,b,w)?;}
+        when op==0 or op==calendarTree {
+            do _button(edit nodes,edit dst,root,10,_side(b,120,3,0)?,w,false,false,"全选")?;
+            do _button(edit nodes,edit dst,root,11,_side(b,120,3,1)?,w,false,false,"反选")?;
+            do _button(edit nodes,edit dst,root,12,_side(b,120,3,2)?,w,false,false,"清空")?;
+        }
+        when op!=0 and op!=calendarTree {do _tests(edit nodes,edit dst,p,fields,root,b,w)?;}
+        do _button(edit nodes,edit dst,root,8,_side(b,b.height-41,3,0)?,w,false,false,"重置")?;
+        do _button(edit nodes,edit dst,root,4,_side(b,b.height-41,3,1)?,w,false,false,"取消")?;
+        _button(edit nodes,edit dst,root,7,_side(b,b.height-41,3,2)?,w,true,false,"应用")?;
+    }
+    gridPanel(edit tree:[u32],edit frame:[u8],edit p:[u32],edit buf:[u8],s:[u32],fields:[u8],cells:[u8],base,b:Layout.Box,w:Widgets.Style)? noalloc = {
+        b.width<244 or b.height<258 or !visible(s)=>0;
+        base>64820 or !GridState.dataFits(s,cells) or p.size<header or fields.size<bytes or buf.size<128=>fail System.invalid;
+        root=base+first;search=s[GridState.overlay]==find;
+        do Widgets.panel(edit frame,b,14,w.border,w.control)?;
+        mode={search=>0;Accessibility.modal;};
+        do Controls.add(edit tree,root,0,Accessibility.dialog,mode,b)?;
+        title=Layout.Box(b.x+14,b.y+5,b.width-66,32);
+        when search {
+            do Controls.emit(tree,edit frame,root,16,w.text,"查找与替换","")?;
+            do Widgets.label(edit tree,edit frame,root+3,root,Accessibility.heading,16,title,16,w.text,"查找与替换")?;
+            do Widgets.iconButton(edit tree,edit frame,root+4,root,0,Layout.Box(b.x+b.width-42,b.y+5,32,32),w,Widgets.close,"关闭查找")?;
+            do _findBody(edit tree,edit frame,edit buf,p,fields,w,root,b)?;
+        }
+        when !search {
+            p.size<header+2*p[total] or p[column]>=s[GridState.columns]=>fail System.invalid;
+            do Controls.emit(tree,edit frame,root,16,w.text,"筛选","")?;
+            a=p[column]*s[GridState.stride];cells[a]>=s[GridState.stride]=>fail System.invalid;
+            pos=GridBands._append(edit buf,0,"筛选   ")?;
+            n=GridBands._append(edit buf,pos,cells[a+1..a+1+cells[a]])?;
+            when p[error]==0 {
+                do Widgets.label(edit tree,edit frame,root+3,root,Accessibility.heading,16,title,16,w.text,buf[0..n])?;
+            }
+            when p[error]!=0 {
+                k=_status(edit buf,p)?;
+                do Widgets.label(edit tree,edit frame,root+18,root,Accessibility.status,0,_line(b,5),13,Widgets.errorInk(w),buf[0..k])?;
+            }
+            do _filterBody(edit tree,edit frame,edit buf,s,p,fields,cells,w,root,b)?;
+        }
+        p[focus]->0;
+        when p[due]!=0 {do Motion.inputClock(edit frame)?;}
+        root;
+    }
+}

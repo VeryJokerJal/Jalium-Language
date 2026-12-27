@@ -1,0 +1,107 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridInput as I;
+use Std.UI.GridLayout as X;
+use Std.UI.GridMenu as M;
+use Std.UI.GridActions as A;
+use Std.UI.GridView as V;
+use Std.UI.GridStyle as S;
+use Std.UI.GridPaging as P;
+use Std.UI.Layout as L;
+use Std.UI.Window as W;
+use Std.UI.Widgets as U;
+use Std.UI.Drawing as D;
+use Std.UI.Controls as C;
+buffer s[2600]:u32;
+buffer cells[4096];
+buffer skin[160]:u32;
+buffer pixels[256];
+buffer nodes[6145]:u32;
+buffer history[256];
+buffer dst[98304];
+buffer buf[1152];
+buffer groups[360]:u32;
+bounds() noalloc=L.Box(10,10,612,308);
+area() noalloc=M.region(s,bounds());
+event(k,x,y)? noalloc=V.input(edit s,cells,W.Event(k,640,400,x,y,1000,0,0),bounds(),100)?;
+press(col,offset)? noalloc = {
+    b=X.cellBox(s,0,col);x=b.x+10+offset;y=b.y+10+b.height/2;
+    do event(W.pointerDown,x,y)?;
+    event(W.pointerUp,x,y)?;
+}
+draw()? noalloc = {
+    do W._observe(W.tick,16,0,0,0);
+    do C.begin(edit nodes)?;
+    do D.beginFrame(edit dst,0,0)?;
+    style=U.miniStyle(0,0)?;
+    do V.gridView(edit nodes,edit dst,edit s,edit groups,edit skin,edit buf,cells,100,0,0,bounds(),style,72,"操作列表")?;
+    !M.visible(s)=>0;
+    region=area();
+    M.gridMenu(edit nodes,edit dst,edit s,cells,history,100,region,style)?;
+}
+menu(k,x)? noalloc = {
+    region=area();
+    M.input(edit s,history,100,region,W.Event(k,640,400,x,0,1000,0,0))?;
+}
+main noalloc = {
+    do G.init(edit s,DataGrid.Table(7,6,64,6),2)?;
+    each i<6 {
+        type={i==0=>G.actions;i==1=>G.link;i==2=>G.button;i==3=>G.image;i==4=>G.selection;G.expander;};
+        width={i==0=>222;64;};
+        do G.configure(edit s,i,G.Column(type,G.enabledColumn,G.fixed,width,40,284))?;
+    }
+    do G.put(edit s,edit cells,0,0,"查看\t编辑\t收藏\t归档")?;
+    do G.put(edit s,edit cells,0,1,"地址")?;
+    do G.put(edit s,edit cells,0,2,"打开")?;
+    do S.define(edit skin,1,S.Format(0,0,0,13,4,5,0,0,0))?;
+    pixels[0]->190;pixels[1]->53;pixels[2]->216;pixels[3]->255;
+    do S.loadPicture(edit skin,1,64,8,8,pixels,true)?;
+    skin[64]!=0xffbe35d8=>1;
+    failImage=S.loadPicture(edit skin,1,64,8,7,pixels,false) catch err=>err;
+    failImage!=System.invalid or skin[64]!=0xffbe35d8 or skin[27]!=8=>2;
+    do S.decorate(edit s,0,3,1)?;
+    do draw()?;
+    do event(W.focusIn,101,0)?;
+    a=press(0,24)?;b=press(0,89)?;c=press(0,140)?;
+    a.kind!=I.invoke or a.value!=0 or b.kind!=I.invoke or b.value!=1 or c.value!=2=>3;
+    more=press(0,214)?;
+    more.kind!=I.menu or more.value!=A.menu+4=>4;
+    do M.open(edit s,more)?;
+    draw()?!=4 or C.roleOf(nodes,749)?!=12=>5;
+    do menu(W.keyDown,35)?;
+    s[G.focusPart]!=3=>6;
+    code=menu(W.action,749)?;
+    code!=A.first+3 or M.visible(s)=>7;
+    do E.clear(edit s)?;
+    !M.apply(edit s,cells,nodes,code)?=>8;
+    emitted=E.take(edit s)?;
+    emitted.kind!=E.commandInvoked or emitted.detail!=3 or emitted.key!=1=>9;
+    again=event(W.keyDown,13,0)?;
+    again.kind!=I.menu=>10;
+    do M.open(edit s,again)?;
+    do G.put(edit s,edit cells,0,0,"查看\t编辑\t收藏\t删除")?;
+    menu(W.action,749)?!=M.outside or M.visible(s) or M.apply(edit s,cells,nodes,code)?=>11;
+    press(1,24)?.kind!=I.invoke or event(W.keyDown,32,0)?.kind!=I.invoke=>12;
+    press(2,24)?.kind!=I.invoke or event(W.keyDown,13,0)?.kind!=I.invoke=>13;
+    do G.setFlags(edit s,0,2,G.disabled)?;
+    press(2,24)?.kind==I.invoke=>14;
+    do press(4,24)?;
+    s[G.selectionCount]!=6=>15;
+    press(5,24)?.kind!=I.details or event(W.keyDown,32,0)?.kind!=I.details=>16;
+    do G.configure(edit s,0,G.Column(G.actions,G.enabledColumn,G.fixed,52,40,82))?;
+    do draw()?;
+    press(0,13)?.kind!=I.menu=>17;
+    do G.init(edit s,DataGrid.Table(7,6,64,6),0)?;
+    do draw()?;
+    empty=dst[0:le32];
+    do P.configure(edit s,P.server,4,G.none,1)?;
+    token=P.request(edit s,0,4,true)?;
+    do draw()?;
+    dst[0:le32]==empty or !P.reject(edit s,token,89)=>18;
+    do draw()?;
+    click=event(W.pointerUp,10+s[G.width]/2,10+s[G.effectiveHeader]+s[G.viewportHeight]/2)?;
+    click.kind!=V.retry or P.retry(edit s)?==token=>19;
+    0;
+}

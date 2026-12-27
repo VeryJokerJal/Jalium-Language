@@ -1,0 +1,103 @@
+module UI.SheetStyles {
+    use UI.SheetXml;
+    use UI.Calendar;
+    use UI.GridState;
+    use UI.GridValues;
+    use Convert;
+    use Text;
+    use System;
+    // Reuse the first 768 words for DEFLATE. The rest cache the style
+    // index and number format classifications in the current workbook.
+    base=768;
+    maximum=1024;
+    formats=1792;
+    words=2816;
+    number=0;
+    date=1;
+    time=2;
+    dateTime=3;
+    _kind(pattern:[u8]) noalloc = {
+        quoted:=false;skip:=false;bracket:=false;d:=false;t:=false;
+        each c in pattern {
+            ignored=skip;skip->false;
+            when !ignored {
+                when c==34 {quoted->!quoted;}
+                when c==92 or c==95 or c==42 {skip->true;}
+                when c==91 {bracket->true;}
+                when c==93 {bracket->false;}
+                when !quoted and !bracket {
+                    cp=c|32;
+                    when cp==121 or cp==100 {d->true;}
+                    when cp==104 or cp==115 {t->true;}
+                }
+            }
+        }
+        d and t=>dateTime;d=>date;t=>time;number;
+    }
+    _builtin(id) noalloc = {
+        id>=14 and id<=17 or id>=27 and id<=36 or id>=50 and id<=58=>date;
+        id>=18 and id<=21 or id>=45 and id<=47=>time;
+        id==22=>dateTime;
+        number;
+    }
+    _id(src:[u8],t:SheetXml.Tag)? noalloc = {
+        id=SheetXml.attribute(src,t,"numFmtId")?;
+        id.start==id.end=>0;
+        Convert.parseU32(src[id.start..id.end])?;
+    }
+    parse(edit scratch:[u32],src:[u8])? noalloc = {
+        scratch.size<words=>fail System.exhausted;
+        each i<maximum {scratch[base+i]->0;scratch[formats+i]->0;}
+        total [p=0,inside=false,n=0] = {
+            tag=SheetXml.token(src,p)?;
+            tag.stop==0=>n;
+            SheetXml.isTag(src,tag,"cellXfs")=>next tag.end,!tag.closing and !tag.empty,n;
+            when !tag.closing and SheetXml.isTag(src,tag,"numFmt") {
+                id=_id(src,tag)?;
+                pattern=SheetXml.attribute(src,tag,"formatCode")?;
+                when id<maximum {
+                    kind=_kind(src[pattern.start..pattern.end]);
+                    scratch[formats+id]->kind;
+                }
+            }
+            !tag.closing and inside and SheetXml.isTag(src,tag,"xf")=>{
+                n>=maximum=>fail System.exhausted;
+                id=_id(src,tag)?;
+                kind={id<164=>_builtin(id);id<maximum=>scratch[formats+id];0;};
+                scratch[base+n]->kind;
+                next tag.end,inside,n+1;
+            }
+            next tag.end,inside,n;
+        };
+        total;
+    }
+    record Serial(day,minute);
+    _serial(value:[u8])? noalloc = {
+        at [i=0] = {i==value.size or value[i]==46=>i;next i+1;};
+        n=Convert.parseU32(value[0..at])?;
+        n>2958465=>fail System.invalid;
+        at==value.size=>Serial(n,0);
+        digits:=0;div:=1;
+        each i in at+1..value.size {
+            !GridValues.digit(value[i])=>fail System.invalid;
+            when div<1000000000 {digits->digits*10+value[i]-48;div->div*10;}
+        }
+        minutes=u32.cast((i64.cast(digits)*1440+i64.cast(div)/2)/i64.cast(div));
+        Serial(n+minutes/1440,minutes%1440);
+    }
+    format(edit dst:[u8],value:[u8],kind,mac:bool)? noalloc = {
+        n=_serial(value)?;
+        kind==time=>Calendar.formatTime(edit dst,n.minute)?;
+        // Day 60 of the 1900 date system denotes a non-existent leap day.
+        !mac and n.day==60 or n.day>2958465 or mac and n.day>2957003=>fail System.invalid;
+        baseDate={mac=>19040101;18991231;};
+        delta={!mac and n.day>60=>n.day-1;n.day;};
+        day=Calendar.shiftDay(baseDate,delta,false)?;
+        len=Calendar.formatDate(edit dst,day)?;
+        kind==date=>len;
+        dst.size<16=>fail System.exhausted;
+        dst[10]->32;
+        do Calendar.formatTime(edit dst[11..16],n.minute)?;
+        16;
+    }
+}

@@ -1,0 +1,117 @@
+module UI.SheetXml {
+    use Encoding;
+    use Text;
+    use Memory;
+    use System;
+    // Pull only the elements and attributes needed by SpreadsheetML.
+    // Namespaces are matched by local name. Declarations of external
+    // entities and document types are rejected, never dereferenced.
+    record Tag(start,name,stop,end,closing:bool,empty:bool);
+    _space(c) noalloc = c==32 or c==9 or c==10 or c==13;
+    _skip(src:[u8],pos,end) noalloc [i=pos] = {i>=end or !_space(src[i])=>i;next i+1;}
+    _index(src:[u8],pos,mark) noalloc [i=pos] = {i>=src.size or src[i]==mark=>i;next i+1;}
+    _local(src:[u8],pos,end) noalloc [i=pos] = {i>=end=>pos;src[i]==58=>i+1;next i+1;}
+    _tagEnd(src:[u8],pos)? noalloc [i=pos,q=0] = {
+        i>=src.size=>fail System.truncated;
+        ch=src[i];
+        q!=0 and ch==q=>next i+1,0;
+        q==0 and (ch==39 or ch==34)=>next i+1,ch;
+        q==0 and ch==62=>i;
+        ch==60=>fail System.invalid;
+        next i+1,q;
+    }
+    token(src:[u8],offset)? noalloc [pos=offset] = {
+        p=_index(src,pos,60);
+        p>=src.size=>Tag(src.size,0,0,src.size,false,false);
+        p+1>=src.size=>fail System.truncated;
+        c=src[p+1];
+        c==33=>{
+            src.size-p<4 or src[p..p+4]!="<!--"=>fail System.invalid;
+            end [j=p+4] = {j+2>=src.size=>fail System.truncated;src[j]==45 and src[j+1]==45 and src[j+2]==62=>j+3;next j+1;};
+            next end;
+        }
+        c==63=>next _tagEnd(src,p+2)?+1;
+        close=c==47;
+        first={close=>p+2;p+1;};
+        stop [i=first] = {i>=src.size or _space(src[i]) or src[i]==62 or src[i]==47=>i;next i+1;};
+        stop==first=>fail System.invalid;
+        name=_local(src,first,stop);
+        end=_tagEnd(src,stop)?;
+        Tag(p,name,stop,end+1,close,src[end-1]==47);
+    }
+    isTag(src:[u8],t:Tag,name:[u8]) noalloc = t.stop!=0 and src[t.name..t.stop]==name;
+    attribute(src:[u8],tag:Tag,key:[u8])? noalloc [pos=tag.stop] = {
+        i=_skip(src,pos,tag.end);
+        i>=tag.end or src[i]==47 or src[i]==62=>Text.Range(0,0);
+        stop [j=i] = {j>=tag.end or _space(src[j]) or src[j]==61=>j;next j+1;};
+        equal=_skip(src,stop,tag.end);
+        equal>=tag.end or src[equal]!=61=>fail System.invalid;
+        at=_skip(src,equal+1,tag.end);
+        at>=tag.end or src[at]!=34 and src[at]!=39=>fail System.invalid;
+        end=_index(src,at+1,src[at]);end>=tag.end=>fail System.invalid;
+        start=_local(src,i,stop);
+        src[start..stop]==key=>Text.Range(at+1,end);
+        next end+1;
+    }
+    _numeric(a:[u8],base)? noalloc = {
+        a.size==0=>fail System.invalid;
+        cp:=0;
+        each b in a {
+            digit={b>=48 and b<=57=>b-48;b>=65 and b<=70=>b-55;b>=97 and b<=102=>b-87;16;};
+            digit>=base or cp>0x10ffff/base=>fail System.invalid;
+            cp->cp*base+digit;
+        }
+        cp==0 or cp>0x10ffff or cp>=0xd800 and cp<=0xdfff=>fail System.invalid;
+        cp;
+    }
+    _entity(a:[u8])? noalloc = {
+        a=="lt"=>60;a=="gt"=>62;a=="quot"=>34;a=="apos"=>39;a=="amp"=>38;
+        a.size>=3 and a[0]==35 and a[1]==120=>_numeric(a[2..a.size],16)?;
+        a.size>=2 and a[0]==35=>_numeric(a[1..a.size],10)?;
+        fail System.invalid;
+    }
+    decode(edit dst:[u8],src:[u8])? noalloc [i=0,at=0] = {
+        i>=src.size=>at;
+        at>=dst.size=>fail System.exhausted;
+        src[i]==0=>fail System.invalid;
+        src[i]==38=>{
+            end=_index(src,i+1,59);end==src.size=>fail System.invalid;
+            cp=_entity(src[i+1..end])?;
+            p=Encoding.encode(edit dst,at,cp,Encoding.utf8)?;
+            next end+1,p;
+        }
+        dst[at]->src[i];next i+1,at+1;
+    }
+    append(edit dst:[u8],offset,src:[u8])? noalloc = {
+        offset>dst.size=>fail System.exhausted;
+        n=Memory.copy(edit dst[offset..dst.size],src)?;
+        offset+n;
+    }
+    escape(edit dst:[u8],offset,value:[u8])? noalloc = {
+        !Text.validateUtf8(value)=>fail System.invalid;
+        at:=offset;
+        each ch in value {
+            ch<32 and ch!=9 and ch!=10 and ch!=13=>fail System.invalid;
+            at>=dst.size=>fail System.exhausted;
+            nextPos={ch==38=>append(edit dst,at,"&amp;")?;
+                ch==60=>append(edit dst,at,"&lt;")?;
+                ch==62=>append(edit dst,at,"&gt;")?;
+                ch==13=>append(edit dst,at,"&#13;")?;
+                dst[at]->ch;at+1;};
+            at->nextPos;
+        }
+        at;
+    }
+    // Concatenate rich text runs, excluding style and formula text.
+    content(edit dst:[u8],src:[u8],start,close:[u8])? noalloc [at=start,used=0] = {
+        t=token(src,at)?;
+        t.stop==0=>fail System.truncated;
+        t.closing and isTag(src,t,close)=>Text.Range(used,t.end);
+        !t.closing and !t.empty and (isTag(src,t,"t") or isTag(src,t,"v"))=>{
+            end=_index(src,t.end,60);
+            n=decode(edit dst[used..dst.size],src[t.end..end])?;
+            next end,used+n;
+        }
+        next t.end,used;
+    }
+}

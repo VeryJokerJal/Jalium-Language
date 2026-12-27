@@ -1,0 +1,435 @@
+module UI.SwipeSession {
+    use System;
+    use UI.SwipeAction;
+    use UI.SwipeItems;
+    use UI.Animation;
+    use UI.Window;
+    use UI.Widgets;
+    use UI.Drawing;
+    use UI.Controls;
+    use UI.Layout;
+    use UI.Motion;
+    use UI.Input;
+    use UI.Accessibility;
+
+    // Two 16-word state buffers (committed, proposed) followed by the
+    // binding key, generation, proposal and operation lifecycle. No pointer
+    // or command can survive recycling a row for a different data key.
+    words=64;
+    started=1;
+    changing=2;
+    completed=4;
+    opening=8;
+    opened=16;
+    closing=32;
+    closed=64;
+    reached=128;
+    exited=256;
+    invoking=512;
+    invoked=1024;
+    succeeded=2048;
+    failed=4096;
+    cancelled=8192;
+    tap=16384;
+    longPress=32768;
+    ask=65536;
+    removed=131072;
+    restored=262144;
+    yielded=524288;
+    consume=1048576;
+    doubleTap=2097152;
+    contextMenu=4194304;
+    vetoable=552; // opening | closing | invoking
+    idle=0;
+    confirming=1;
+    busy=2;
+    slidingOut=3;
+    absent=4;
+    slidingIn=5;
+    failure=6;
+    waiting=7;
+    record Job(state,key,id,command,parameter,token,options,error);
+    _serial(n) noalloc = {n==0xffffffff=>1;n+1;}
+    bind(edit t:[u32],key)? noalloc = {
+        t.size<words or key==0=>fail System.invalid;
+        t[32]==key=>false;
+        serial=_serial(t[33]);
+        each i<words {t[i]->0;}
+        t[32]->key;t[33]->serial;t[45]->1000;
+        true;
+    }
+    job(t:[u32])? noalloc = {
+        t.size<words or t[32]==0=>fail System.invalid;
+        Job(t[36],t[32],t[35],t[37],t[38],t[33],t[49],t[47]);
+    }
+    _quiet(e:Window.Event) noalloc = (e.flags&Window.reducedMotion)!=0 or Motion.reduced();
+    _copy(edit t:[u32],from,to) noalloc = {
+        each i<16 {t[to+i]->t[from+i];}
+        0;
+    }
+    _changed(t:[u32],release:bool,invoke:bool) noalloc = {
+        a=t[0];b=t[16];
+        was=a==SwipeAction.dragging or a==SwipeAction.armed;
+        now=b==SwipeAction.dragging or b==SwipeAction.armed;
+        emits:=0;
+        when !was and (now or release) {emits->emits|started;}
+        when t[2]!=t[18] or t[1]!=t[17] {emits->emits|changing;}
+        when release or was and !now {emits->emits|completed;}
+        when a!=SwipeAction.armed and (b==SwipeAction.armed or invoke) {emits->emits|reached;}
+        when a==SwipeAction.armed and b!=SwipeAction.armed and !invoke {emits->emits|exited;}
+        when a!=b {
+            when b==SwipeAction.opening or b==SwipeAction.opened and a!=SwipeAction.opening {emits->emits|opening;}
+            when b==SwipeAction.closing or b==SwipeAction.closed and a!=SwipeAction.closing and t[2]!=0 {emits->emits|closing;}
+            when b==SwipeAction.opened {emits->emits|opened;}
+            when b==SwipeAction.closed and (t[2]!=0 or a==SwipeAction.closing) {emits->emits|closed;}
+        }
+        emits;
+    }
+    _stage(edit t:[u32],events,id) noalloc = {
+        t[34]->events;t[52]->id;t[53]->1;
+        events;
+    }
+    _decline(edit t:[u32],lanes:[u32],quiet:bool)? noalloc = {
+        t[53]->0;t[52]->0;t[34]->0;t[42]->0;
+        when t[36]==confirming {t[36]->idle;}
+        when t[0]>=SwipeAction.tracking and t[0]<=SwipeAction.armed {
+            original=t[14];
+            when original>0 and t[5]!=0 and lanes[(original-1)*4]!=0 {do SwipeAction.open(edit t,lanes,original,quiet)?;true=>cancelled;}
+            do SwipeAction.close(edit t,quiet)?;
+        }
+        cancelled;
+    }
+    _dispatch(edit t:[u32],items:[u32],lanes:[u32],id,yes:bool,quiet:bool)? noalloc = {
+        !SwipeItems.canInvoke(items,id,t[1],false)=>_decline(edit t,lanes,quiet)?;
+        a=SwipeItems.get(items,SwipeItems.lookup(items,id))?;
+        t[35]->id;t[37]->a.command;t[38]->a.parameter;t[39]->a.after;
+        t[49]->a.options;t[47]->0;t[51]->t[1];
+        when !yes and (a.options&SwipeItems.confirm)!=0 {
+            t[36]->confirming;
+            true=>ask;
+        }
+        nextToken=_serial(t[33]);t[33]->nextToken;
+        do SwipeAction.beginAction(edit t,nextToken)?;
+        t[36]->busy;
+        invoked;
+    }
+    // Apply the most recent proposal once, after all cancellable listeners.
+    decide(edit t:[u32],items:[u32],lanes:[u32],allow:bool,quiet:bool)? noalloc = {
+        t.size<words or lanes.size<16 or t[53]==0=>fail System.invalid;
+        events=t[34];action=t[52];fast=t[54]!=0;
+        !allow and (events&vetoable)!=0 or action!=0 and !SwipeItems.canInvoke(items,action,t[17],fast)=>_decline(edit t,lanes,quiet)?;
+        do _copy(edit t,16,0);t[53]->0;t[52]->0;t[34]->0;
+        when t[0]==SwipeAction.closed and t[36]==failure {t[36]->idle;t[47]->0;}
+        when action!=0 {
+            result=_dispatch(edit t,items,lanes,action,false,quiet)?;
+            true=>events|result;
+        }
+        events;
+    }
+    answer(edit t:[u32],items:[u32],lanes:[u32],allow:bool,quiet:bool)? noalloc = {
+        t.size<words or lanes.size<16=>fail System.invalid;
+        t[36]!=confirming=>0;
+        !allow=>_decline(edit t,lanes,quiet)?;
+        id=t[35];
+        _dispatch(edit t,items,lanes,id,true,quiet)?;
+    }
+    _finish(edit t:[u32],after,quiet:bool)? noalloc = {
+        after>SwipeItems.custom=>fail System.invalid;
+        when after==SwipeItems.custom {t[36]->waiting;true=>succeeded;}
+        token=t[33];keep=after!=SwipeItems.collapse;
+        do SwipeAction.complete(edit t,token,true,keep,quiet or after==SwipeItems.remove)?;
+        t[36]->idle;
+        when after==SwipeItems.remove {
+            t[44]->0;t[46]->0;t[36]->slidingOut;
+            when quiet {total=Motion.swipeTime()+Motion.detailTime();t[44]->total;t[45]->0;t[46]->1000;t[36]->absent;do SwipeAction.reset(edit t)?;true=>succeeded|removed;}
+        }
+        after==SwipeItems.collapse=>{quiet=>succeeded|closing|closed;succeeded|closing;}
+        succeeded;
+    }
+    finish(edit t:[u32],token,error,quiet:bool)? noalloc = {
+        t.size<words=>fail System.invalid;
+        t[36]!=busy or t[33]!=token=>0;
+        when error!=0 {
+            do SwipeAction.complete(edit t,token,false,true,quiet)?;
+            t[36]->failure;t[47]->error;
+            true=>failed;
+        }
+        after=t[39];
+        _finish(edit t,after,quiet)?;
+    }
+    abort(edit t:[u32],token,quiet:bool)? noalloc = {
+        t.size<words=>fail System.invalid;
+        t[33]!=token or t[36]!=busy and t[36]!=waiting=>0;
+        do SwipeAction.complete(edit t,token,false,true,quiet)?;
+        t[36]->idle;t[47]->0;
+        cancelled;
+    }
+    resolve(edit t:[u32],token,after,quiet:bool)? noalloc = {
+        t.size<words or after>=SwipeItems.custom=>fail System.invalid;
+        t[36]!=waiting or t[33]!=token=>0;
+        _finish(edit t,after,quiet)?;
+    }
+    undo(edit t:[u32],key,quiet:bool)? noalloc = {
+        t.size<words=>fail System.invalid;
+        t[32]!=key or t[36]!=slidingOut and t[36]!=absent=>0;
+        do SwipeAction.reset(edit t)?;
+        when quiet {t[36]->idle;t[44]->0;t[45]->1000;t[46]->0;true=>restored;}
+        t[36]->slidingIn;
+        changing;
+    }
+    // Slide out first, then collapse height. Reversing midway preserves
+    // the same phase, including the row positions below this one.
+    _transition(edit t:[u32],e:Window.Event)? noalloc = {
+        duration=Motion.swipeTime();collapse=Motion.detailTime();
+        total=duration+collapse;ms=Motion._min(t[44],total);
+        reverse=t[36]==slidingIn;
+        delta={_quiet(e)=>total;e.kind==Window.tick=>Motion._min(total,Motion.tickTime(e.x));0;};
+        pos={reverse=>ms-Motion._min(ms,delta);Motion._min(total,ms+delta);};
+        slide=1000-Animation.ease(1000-Motion._min(pos,duration)*1000/duration,Animation.outCubic)?;
+        height={pos<=duration=>1000;1000-Animation.ease((pos-duration)*1000/collapse,Animation.outCubic)?;};
+        t[44]->pos;t[46]->slide;t[45]->height;
+        when !reverse and pos==total {t[36]->absent;do SwipeAction.reset(edit t)?;true=>removed;}
+        when reverse and pos==0 {t[36]->idle;true=>restored;}
+        changing;
+    }
+    rowHeight(t:[u32],height)? noalloc = {
+        t.size<words or height>65535 or t[45]>1000=>fail System.invalid;
+        height*t[45]/1000;
+    }
+    displacement(t:[u32],b:Layout.Box,rtl:bool)? noalloc = {
+        t.size<words or b.width>16384 or b.height>16384 or t[46]>1000=>fail System.invalid;
+        d=SwipeAction._physical(t[51],rtl);
+        n=SwipeAction._length(b,d)*t[46]/1000;
+        d==SwipeAction.left or d==SwipeAction.up=>0-%n;
+        n;
+    }
+    swipeClock(edit frame:[u8],t:[u32])? noalloc = {
+        t.size<words=>fail System.invalid;
+        animation=t[36]==slidingOut or t[36]==slidingIn or t[0]==SwipeAction.opening or t[0]==SwipeAction.closing;
+        physical=t[58]!=0 or t[42]!=0 or t[0]>=SwipeAction.tracking and t[0]<=SwipeAction.armed or t[55]!=0;
+        when physical {do Motion.inputClock(edit frame)?;}
+        when !physical and animation and !Motion.reduced() and !Motion.paused() {do Animation.request(edit frame)?;}
+        0;
+    }
+    // Multi-open lists can leave their siblings alone. In-flight commands
+    // are never silently abandoned by another row taking focus.
+    group(edit list:[u32],active,multiple:bool,quiet:bool)? noalloc = {
+        n=list.size/words;
+        list.size%words!=0 or active!=SwipeAction.none and active>=n=>fail System.invalid;
+        multiple and active!=SwipeAction.none=>true;
+        each i<n {
+            p=i*words;
+            when i!=active and list[p+32]!=0 and list[p+36]!=absent and list[p+36]!=idle and list[p+36]!=failure {true=>false;}
+        }
+        each i<n {
+            p=i*words;
+            when i!=active and list[p+32]!=0 and list[p+36]!=absent and list[p]!=SwipeAction.closed and list[p]!=SwipeAction.closing {
+                do SwipeAction.close(edit list[p..p+words],quiet)?;
+                list[p+42]->0;list[p+53]->0;list[p+58]->0;list[p+36]->idle;list[p+47]->0;
+            }
+        }
+        true;
+    }
+    _keyDirection(key,rtl:bool) noalloc = {
+        d={key==Input.left=>1;key==Input.right=>2;key==Input.upKey=>3;key==Input.downKey=>4;0;};
+        SwipeAction._physical(d,rtl);
+    }
+    _point(e:Window.Event,k,x,y) noalloc = Window.Event(k,e.width,e.height,x,y,e.scale,e.flags,e.state);
+    _abs(raw) noalloc = {raw>=0x80000000=>0-%raw;raw;}
+    _wheel(edit t:[u32],e:Window.Event) noalloc = {
+        dx=Motion._min(16384,_abs(e.x));
+        p={t[42]==0=>16385;t[42];};
+        raw={e.x>=0x80000000=>Motion._min(32769,p+dx);p-Motion._min(p-1,dx);};
+        t[42]->raw;t[43]->0;
+        _point(e,Window.pointerMove,raw-1,16384);
+    }
+    _step(edit t:[u32],lanes:[u32],b:Layout.Box,e:Window.Event,rtl:bool,enabled:bool,blocked:bool,g:SwipeAction.Gesture)? noalloc = {
+        wheel=e.kind==Window.scroll and _abs(e.x)>_abs(e.y) and Motion.pointer(b) and !blocked and enabled;
+        when wheel {
+            when t[42]==0 {
+                virtual=Layout.Box(16384,16384,b.width,b.height);
+                do SwipeAction.updateWith(edit t[16..32],lanes,virtual,_point(e,Window.pointerDown,16384,16384),rtl,true,false,g)?;
+            }
+            sample=_wheel(edit t,e);
+            true=>SwipeAction.updateWith(edit t[16..32],lanes,b,sample,rtl,true,false,g)?;
+        }
+        when t[42]!=0 {
+            when e.kind==Window.tick {
+                t[43]->t[43]+Motion._min(e.x,1000);
+                when t[43]>=100 {
+                    x=t[42]-1;t[42]->0;
+                    true=>SwipeAction.updateWith(edit t[16..32],lanes,b,_point(e,Window.pointerUp,x,16384),rtl,enabled,blocked,g)?;
+                }
+            }
+            when e.kind==Window.pointerMove {true=>SwipeAction._result(t,0,0);}
+            when e.kind!=Window.tick and e.kind!=Window.redraw {t[42]->0;}
+        }
+        SwipeAction.updateWith(edit t[16..32],lanes,b,e,rtl,enabled,blocked,g)?;
+    }
+    _tap(edit t:[u32],e:Window.Event) noalloc = {
+        twice=t[55]>0 and Motion._diff(t[56],e.x)<=8 and Motion._diff(t[57],e.y)<=8;
+        t[55]->350;t[56]->e.x;t[57]->e.y;
+        when twice {t[55]->0;true=>doubleTap;}
+        tap;
+    }
+    _submit(edit t:[u32],mask,action,fast:bool) noalloc = {
+        when (mask&vetoable)!=0 {
+            value={fast=>1;0;};t[54]->value;
+            true=>_stage(edit t,mask,action);
+        }
+        do _copy(edit t,16,0);
+        mask;
+    }
+    // A proposal containing a vetoable event must be resolved before the
+    // next input event. Other events commit immediately. The caller routes
+    // yielded orthogonal drag streams to its own scroll or selection model.
+    preview(edit t:[u32],items:[u32],lanes:[u32],b:Layout.Box,e:Window.Event,rtl:bool,enabled:bool,child:bool,focused:bool,g:SwipeAction.Gesture)? noalloc = {
+        t.size<words or t[32]==0 or t[53]!=0 or items.size%SwipeItems.stride!=0 or lanes.size<16 or !SwipeAction.validGesture(g)=>fail System.invalid;
+        t[36]==absent=>0;
+        t[36]==slidingOut or t[36]==slidingIn=>_transition(edit t,e)?;
+        quiet=_quiet(e);
+        t[36]==busy or t[36]==waiting=>0;
+        when t[36]==confirming {
+            when !enabled or e.kind==Window.cancelled or e.kind==Window.suspended or e.kind==Window.keyDown and e.x==Input.escape {
+                true=>_decline(edit t,lanes,quiet)?;
+            }
+            true=>0;
+        }
+        do _copy(edit t,0,16);
+        // Hosts report blur and focus separately. Defer a blur through
+        // one input clock so tabbing between actions leaves the row open.
+        when e.kind==Window.focusIn or e.kind==Window.cancelled or !enabled {
+            t[58]->0;t[59]->0;
+            when e.kind==Window.focusIn and (focused or SwipeItems.lookup(items,e.x)!=SwipeAction.none) {t[59]->e.x;}
+        }
+        when enabled and t[0]!=SwipeAction.disabled {
+            menuKey=focused and e.kind==Window.keyDown and (e.x==93 or e.x==121 and (e.y&Input.shift)!=0);
+            when menuKey or Window.secondary(e) and Layout.contains(b,e.x,e.y) and !child {
+                t[55]->0;t[42]->0;
+                when t[0]==SwipeAction.closed {true=>contextMenu;}
+                do SwipeAction.close(edit t[16..32],quiet)?;
+                events=_changed(t,false,false);
+                true=>_submit(edit t,events|contextMenu,0,false);
+            }
+            when e.kind==Window.focusOut and (focused or e.x==t[59] or SwipeItems.lookup(items,e.x)!=SwipeAction.none) {
+                t[58]->1;t[59]->0;
+            }
+            when t[58]!=0 and (e.kind==Window.tick or e.kind==Window.suspended) {
+                t[58]->0;
+                when !focused and (t[0]==SwipeAction.opened or t[0]==SwipeAction.opening) {
+                    do SwipeAction.close(edit t[16..32],quiet)?;
+                    events=_changed(t,false,false);
+                    true=>_submit(edit t,events,0,false);
+                }
+            }
+            when e.kind==Window.action and t[0]==SwipeAction.opened and SwipeItems.canInvoke(items,e.x,t[1],false) {
+                true=>_submit(edit t,invoking|consume,e.x,false);
+            }
+            when focused and e.kind==Window.keyDown {
+                d=_keyDirection(e.x,rtl);
+                when d!=0 and (e.y&Input.alt)!=0 and lanes[(d-1)*4]!=0 and lanes[(d-1)*4]<=SwipeAction._length(b,d) {
+                    do SwipeAction.toggle(edit t[16..32],lanes,d,quiet)?;
+                    mask=_changed(t,false,false)|consume;
+                    true=>_submit(edit t,mask,0,false);
+                }
+                when e.x==Input.enter and t[0]==SwipeAction.opened {
+                    each j<items.size/SwipeItems.stride {
+                        id=items[j*SwipeItems.stride];
+                        when SwipeItems.canInvoke(items,id,t[1],false) and (items[j*SwipeItems.stride+4]&SwipeItems.primary)!=0 {
+                            true=>_submit(edit t,invoking|consume,id,false);
+                        }
+                    }
+                }
+            }
+            when e.kind==Window.focusIn and !focused and SwipeItems.lookup(items,e.x)==SwipeAction.none and (t[0]==SwipeAction.opened or t[0]==SwipeAction.opening) {
+                do SwipeAction.close(edit t[16..32],quiet)?;
+                flags=_changed(t,false,false);
+                true=>_submit(edit t,flags,0,false);
+            }
+        }
+        when e.kind==Window.tick {
+            t[55]->t[55]-Motion._min(t[55],e.x);
+            when t[0]==SwipeAction.tracking and t[42]==0 and t[5]==0 and enabled and !child {
+                t[40]->t[40]+Motion._min(e.x,60000);
+                when t[40]>=g.hold {
+                    t[55]->0;do SwipeAction.reset(edit t)?;
+                    true=>longPress|consume;
+                }
+            }
+        }
+        when e.kind==Window.pointerDown {t[40]->0;}
+        when child and e.kind==Window.pointerDown and t[0]==SwipeAction.opened and Layout.contains(b,e.x,e.y) {
+            do SwipeAction.close(edit t[16..32],quiet)?;
+            mask=_changed(t,false,false)|consume;
+            true=>_submit(edit t,mask,0,false);
+        }
+        wheel=t[42]!=0 or e.kind==Window.scroll;
+        step=_step(edit t,lanes,b,e,rtl,enabled,child,g)?;
+        held=t[0]>=SwipeAction.tracking and t[0]<=SwipeAction.armed;
+        release=held and (e.kind==Window.pointerUp or wheel and e.kind==Window.tick and t[42]==0) and step.event!=SwipeAction.cancelled;
+        when step.event==SwipeAction.cancelled or !enabled {
+            t[42]->0;
+            when held and t[0]==SwipeAction.tracking and t[5]==0 and enabled and !child and !wheel {
+                when e.kind==Window.pointerUp and Motion._diff(e.x,t[3])<g.start and Motion._diff(e.y,t[4])<g.start and Layout.contains(b,e.x,e.y) {
+                    do _copy(edit t,16,0);
+                    true=>_tap(edit t,e);
+                }
+                when e.kind==Window.pointerMove {do _copy(edit t,16,0);true=>yielded;}
+            }
+            flags=_changed(t,false,false);
+            extra={held or t[0]!=t[16]=>cancelled;0;};
+            used={held and t[5]!=0 and e.kind==Window.pointerUp=>consume;0;};
+            when !enabled {t[36]->idle;t[47]->0;t[55]->0;}
+            true=>_submit(edit t,flags|extra|used,0,false);
+        }
+        when step.state==SwipeAction.dragging or step.state==SwipeAction.armed or release {t[55]->0;}
+        events=_changed(t,release,step.action!=0);
+        useIt={release or step.state==SwipeAction.dragging or step.state==SwipeAction.armed or t[42]!=0=>consume;0;};
+        when step.action!=0 and SwipeItems.canInvoke(items,step.action,step.direction,true) {
+            true=>_submit(edit t,events|invoking|useIt,step.action,true);
+        }
+        _submit(edit t,events|useIt,0,false);
+    }
+    update(edit t:[u32],items:[u32],lanes:[u32],b:Layout.Box,e:Window.Event,rtl:bool,enabled:bool,child:bool,focused:bool,g:SwipeAction.Gesture)? noalloc = {
+        events=preview(edit t,items,lanes,b,e,rtl,enabled,child,focused,g)?;
+        (events&vetoable)==0=>events;
+        decide(edit t,items,lanes,true,_quiet(e))?;
+    }
+    // Place this status next to the row or in a shared live region. A
+    // delayed response must match finish()'s token before it can be shown.
+    // Terminal outcomes can be retained by the owner until acknowledged.
+    swipeFeedback(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,t:[u32],events,pendingText:[u8],successText:[u8],failureText:[u8],cancelText:[u8])? noalloc = {
+        jobState=job(t)?;
+        state=jobState.state;
+        when state==busy or state==waiting {
+            do Widgets.label(edit tree,edit frame,id,parent,Accessibility.status,0,b,14,s.text,pendingText)?;
+            c=Controls.visibleBox(tree,id)?;
+            c.width<20 or c.height<22=>0;
+            phase=Motion.activity(edit frame,1000)?;
+            span={Motion.reduced()=>c.width;c.width/3;};
+            position=(c.width-span)*Motion._diff(phase,500)/500;
+            true=>Drawing.rounded(edit frame,c.x+position,c.y+c.height-2,span,2,1,s.accent)?;
+        }
+        state==failure or (events&failed)!=0=>Widgets.label(edit tree,edit frame,id,parent,Accessibility.status,0,b,14,Widgets.errorInk(s),failureText)?;
+        (events&cancelled)!=0=>Widgets.label(edit tree,edit frame,id,parent,Accessibility.status,0,b,14,s.secondary,cancelText)?;
+        (events&succeeded)!=0=>Widgets.label(edit tree,edit frame,id,parent,Accessibility.status,0,b,14,s.accent,successText)?;
+        0;
+    }
+    swipeHandle(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,title:[u8])? noalloc = {
+        title.size==0 or b.width<24 or b.height<24=>fail System.invalid;
+        do Controls.add(edit tree,id,parent,Accessibility.button,Accessibility.swipeHandle|(flags&69),b)?;
+        Controls.emit(tree,edit frame,id,14,0xff000000," ",title)?;
+    }
+    swipeChild(tree:[u32],e:Window.Event,handle)? noalloc = {
+        e.kind!=Window.pointerDown and e.kind!=Window.scroll and !Window.secondary(e)=>false;
+        n=Controls.count(tree)?;
+        x={e.kind==Window.scroll=>Motion.pointerX();e.x;};
+        y={e.kind==Window.scroll=>Motion.pointerY();e.y;};
+        each i<n {
+            a=1+(n-i-1)*Controls.stride;
+            tree[a]!=handle and Controls._enabled(tree,a) and Accessibility.focusable(tree[a+2])
+                and Layout.contains(Controls._box(tree,a+8),x,y)=>true;
+        }
+        false;
+    }
+}

@@ -1,0 +1,99 @@
+module UI.Ribbon {
+    use UI.Layout;
+    use UI.Widgets;
+    use UI.Controls;
+    use UI.Drawing;
+    use UI.Choices;
+    use UI.Commands;
+    use UI.Navigation;
+    use UI.Input;
+    use UI.Accessibility;
+    use UI.Window;
+    use System;
+
+    // Each tab declares a required context mask. Zero is always visible.
+    // Keep source IDs in the filtered index when a contextual group appears.
+    tabs(edit index:[u32],edit modes:[u32],titles:[u8],required:[u32],disabled:[u32],context,selected)? noalloc = {
+        total=Choices.filter(edit index,titles,"")?;
+        total!=required.size or total!=disabled.size or modes.size<total or total>511=>fail System.invalid;
+        n:=0;active:=Choices.none;
+        each i<total {
+            when (required[i]&context)==required[i] {
+                mode={disabled[i]!=0=>Navigation.disabled;Navigation.page;};
+                modes[n] -> mode;
+                index[3*n+1] -> index[3*i+1];
+                index[3*n+2] -> index[3*i+2];
+                index[3*n+3] -> i;
+                when mode==Navigation.page and (i==selected or active==Choices.none) {active -> n;}
+                n -> n+1;
+            }
+        }
+        index[0] -> n;
+        active;
+    }
+    tabStrip(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,titles:[u8],index:[u32],modes:[u32],required:[u32],active,focus,name:[u8])? noalloc = {
+        count=Choices.count(index)?;
+        count>modes.size or b.height<28 or b.width<36=>fail System.invalid;
+        count==0=>0;
+        do Navigation.strip(edit tree,edit frame,base,parent,b,s,titles,index,modes[0..count],active,focus,false,name)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        each i<count {
+            source=index[i*3+3];
+            source>=required.size=>fail System.invalid;
+            when required[source]!=0 {
+                rect=Controls.bounds(tree,base+1+i)?;
+                do Drawing.rounded(edit frame,rect.x+6,rect.y,rect.width-12,2,1,s.accent)?;
+            }
+        }
+        count;
+    }
+    // The application button and quick access bar share one row.
+    // The last action opens the overflow menu when its items do not fit.
+    quickAccess(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,app:[u8],titles:[u8],items:[u32],modes:[u32],widths:[u32],more:[u8])? noalloc = {
+        !Layout.valid(b) or b.width<112 or b.height<32=>fail System.invalid;
+        do Widgets.button(edit tree,edit frame,base,parent,0,Layout.Box(b.x,b.y,72,b.height),s,true,app,"")?;
+        r=Layout.Box(b.x+80,b.y,b.width-80,b.height);
+        Commands.commandBar(edit tree,edit frame,base+1,parent,0,r,s,titles,items,modes,widths,more)?;
+    }
+    group(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,name:[u8],titles:[u8],items:[u32],modes:[u32],widths:[u32],more:[u8])? noalloc = {
+        !Layout.valid(b) or b.width<48 or b.height<62=>fail System.invalid;
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,0,b,13,s.secondary,name)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>Commands.Bar(0,0,0);
+        do Drawing.rounded(edit frame,b.x,b.y,b.width,b.height,9,s.control)?;
+        top=Layout.Box(b.x+6,b.y+4,b.width-12,b.height-30);
+        bottom=Layout.Box(b.x+4,b.y+b.height-24,b.width-8,22);
+        do Widgets.label(edit tree,edit frame,base+1,base,Accessibility.label,Accessibility.centered,bottom,12,s.secondary,name)?;
+        Commands.commandBar(edit tree,edit frame,base+2,base,0,top,s,titles,items,modes,widths,more)?;
+    }
+    gallery(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,titles:[u8],items:[u32],colors:[u32],cols,first,current,focus,name:[u8])? noalloc = {
+        count=Choices.count(items)?;
+        count!=colors.size or cols==0 or cols>510 or !Layout.valid(b) or b.width/cols<44 or first>count or first%cols!=0 or b.height>65535=>fail System.invalid;
+        n=Layout.constrain(count-first,0,cols*(b.height/54))?;
+        do Controls.reserve(tree,base,parent,n+1)?;
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,Accessibility.listBox,b,14,s.text,name)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        each i<n {
+            index=first+i;
+            title=Choices.item(items,index,titles.size)?;
+            row=Layout.Box(b.x,b.y+i/cols*54,b.width,50);
+            cell=Layout.row(row,cols,i%cols,4)?;
+            active=current==title.index;
+            id=base+1+i;
+            state={active=>Accessibility.selected|Accessibility.bold;0;};
+            bits={id==focus=>Accessibility.focus;0;};
+            edge={active=>s.accent;s.border;};
+            do Widgets.panel(edit frame,cell,7,edge,s.control)?;
+            do Drawing.rounded(edit frame,cell.x+6,cell.y+5,cell.width-12,6,3,colors[index])?;
+            slot=cell;
+            do Controls.add(edit tree,id,base,Accessibility.item,Accessibility.centered|state|bits,slot)?;
+            do Controls.emit(tree,edit frame,id,13,s.text,titles[title.first..title.end],"")?;
+        }
+        n;
+    }
+    move(index,count,columns,rows,key)? noalloc = {
+        index>=count or rows==0 or columns==0 or columns>0xffffffff/rows=>fail System.invalid;
+        key==Input.upKey=>{columns>index=>index;index-columns;}
+        key==Input.downKey=>{columns>=count-index=>count-1;index+columns;}
+        Input.travel(index,count,columns*rows,key)?;
+    }
+}

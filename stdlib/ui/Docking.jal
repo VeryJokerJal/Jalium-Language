@@ -1,0 +1,186 @@
+module UI.Docking {
+    use System;
+    use UI.Layout;
+    use UI.Window;
+    use UI.Drawing;
+    use UI.Accessibility;
+    use UI.Controls;
+    use UI.Widgets;
+    use UI.Workspace;
+    use UI.DataViews;
+    use UI.Choices;
+    use UI.Input;
+
+    left=0;
+    right=1;
+    top=2;
+    bottom=3;
+    center=4;
+    none=0xffffffff;
+    record Drop(item,pane,zone,commit);
+    // Keep tab identity independent of visual order and the active pane.
+    // The order permutation also contains closed tabs, so reopening can
+    // restore a document without changing another document's control IDs.
+    init(edit order:[u32],edit owners:[u32],edit active:[u32])? noalloc = {
+        owners.size!=order.size or active.size==0 or order.size>511=>fail System.invalid;
+        each i<order.size {order[i] -> i;owners[i] -> 0;}
+        each i<active.size {active[i] -> none;}
+        when order.size>0 {active[0] -> 0;}
+        order.size;
+    }
+    _check(order:[u32],owners:[u32],active:[u32])? noalloc = {
+        order.size>511 or order.size!=owners.size or active.size==0=>fail System.invalid;
+        each i,k in order {
+            k>=owners.size or owners[k]!=none and owners[k]>=active.size=>fail System.invalid;
+            each j<i {order[j]==k=>fail System.invalid;}
+        }
+        each pane,k in active {
+            k!=none and (k>=owners.size or owners[k]!=pane)=>fail System.invalid;
+        }
+        order.size;
+    }
+    tabs(edit visible:[u32],order:[u32],owners:[u32],pane)? noalloc = {
+        order.size!=owners.size or pane==none=>fail System.invalid;
+        count:=0;
+        each k in order {
+            k>=owners.size=>fail System.invalid;
+            when owners[k]==pane {
+                count==visible.size=>fail System.exhausted;
+                visible[count] -> k;
+                count -> count+1;
+            }
+        }
+        count;
+    }
+    transfer(edit order:[u32],edit owners:[u32],edit active:[u32],item,to,before)? noalloc = {
+        n=_check(order,owners,active)?;
+        item>=n or to!=none and to>=active.size or before!=none and (before>=n or owners[before]!=to or to==none)=>fail System.invalid;
+        from=owners[item];
+        before==item=>item;
+        source:=0;target:=n;previous:=none;after:=none;found:=0;
+        each i,id in order {
+            when id==item {source -> i;found -> 1;}
+            when id==before {target -> i;}
+            when id!=item and owners[id]==from {
+                when found==0 {previous -> id;}
+                when found!=0 and after==none {after -> id;}
+            }
+        }
+        when from!=none and active[from]==item {
+            fallback={after!=none=>after;previous;};
+            active[from] -> fallback;
+        }
+        owners[item] -> to;
+        to==none=>item;
+        active[to] -> item;
+        dest={target>source=>target-1;target;};
+        do Workspace.reorder(edit order,source,dest)?;
+        item;
+    }
+    cycle(visible:[u32],current,key)? noalloc = {
+        n=visible.size;
+        n==0=>none;
+        key==Input.home=>visible[0];
+        key==Input.endKey=>visible[n-1];
+        each i,k in visible {
+            when k==current {
+                key==Input.left=>visible[(i+n-1)%n];
+                key==Input.right=>visible[(i+1)%n];
+                true=>current;
+            }
+        }
+        visible[0];
+    }
+    // Determine the closest edge in the outer quarter of a pane.
+    zone(b:Layout.Box,x,y)? noalloc = {
+        !Layout.valid(b) or b.width>65535 or b.height>65535=>fail System.invalid;
+        !Layout.contains(b,x,y)=>none;
+        dx=(x-b.x)*1000/b.width;dy=(y-b.y)*1000/b.height;
+        ax={dx<500=>dx;999-dx;};ay={dy<500=>dy;999-dy;};
+        ax>=250 and ay>=250=>center;
+        ax<=ay=>{dx<500=>left;right;}
+        dy<500=>top;
+        bottom;
+    }
+    preview(b:Layout.Box,edge,gap)? noalloc = {
+        !Layout.valid(b) or edge>center=>fail System.invalid;
+        edge==center=>b;
+        len={edge>=2=>b.height;b.width;};
+        gap>=len=>fail System.invalid;
+        DataViews.dock(b,edge,(len-gap)/2,gap,false)?;
+    }
+    indicator(edit frame:[u8],b:Layout.Box,edge,gap,s:Widgets.Style)? noalloc = {
+        r=preview(b,edge,gap)?;
+        r.width<8 or r.height<8=>fail System.invalid;
+        do Drawing.rounded(edit frame,r.x,r.y,r.width,r.height,4,(s.accent&0xffffff)|0x85000000)?;
+        Drawing.rounded(edit frame,r.x+2,r.y+2,r.width-4,r.height-4,2,(s.base&0xffffff)|0xb8000000)?;
+    }
+    // Capture is local to the calling window. Publish a drop only on up,
+    // and only after the pointer has crossed the drag threshold.
+    grab(edit state:[u32],tree:[u32],id,item,e:Window.Event)? noalloc = {
+        state.size<4 or item==none=>fail System.invalid;
+        e.kind!=Window.pointerDown or !Controls.accepts(tree,id)?=>0;
+        area=Controls.visibleBox(tree,id)?;
+        !Layout.contains(area,e.x,e.y)=>0;
+        state[0] -> item+1;state[1] -> e.x;state[2] -> e.y;state[3] -> 0;
+        1;
+    }
+    drag(edit state:[u32],e:Window.Event,boxes:[u32])? noalloc = {
+        state.size<4 or boxes.size%4!=0=>fail System.invalid;
+        empty=Drop(none,none,none,0);
+        when e.kind==Window.suspended or e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.closing {
+            state[0] -> 0;state[3] -> 0;
+        }
+        state[0]==0 or e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>empty;
+        item=state[0]-1;
+        dx={e.x<state[1]=>state[1]-e.x;e.x-state[1];};
+        dy={e.y<state[2]=>state[2]-e.y;e.y-state[2];};
+        moving=dx>=4 or dy>=4 or state[3]!=0;
+        when moving {state[3] -> 1;}
+        commit={e.kind==Window.pointerUp=>1;0;};
+        when commit!=0 {state[0] -> 0;state[3] -> 0;}
+        !moving=>empty;
+        each i<boxes.size/4 {
+            p=i*4;
+            target=Layout.Box(boxes[p],boxes[p+1],boxes[p+2],boxes[p+3]);
+            edge=zone(target,e.x,e.y)?;
+            edge!=none=>Drop(item,i,edge,commit);
+        }
+        empty;
+    }
+    // IDs stay bound to the model index when dragging or revealing tabs.
+    // Each visible tab has a selection, a close action and a grip whose
+    // keyboard label describes the same move command.
+    strip(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,labels:[u8],index:[u32],visible:[u32],first,active,focus,name:[u8],close:[u8],move:[u8])? noalloc = {
+        total=Choices.count(index)?;
+        base==0 or base>65535 or total>(65535-base)/3 or first>visible.size or b.height<36 or b.width<104=>fail System.invalid;
+        count=Layout.constrain(visible.size-first,0,b.width/104)?;
+        do Widgets.label(edit tree,edit frame,base,parent,Accessibility.group,Accessibility.tabList,b,14,s.text,name)?;
+        (Controls.flagsOf(tree,base)?&Accessibility.hidden)!=0=>0;
+        each j<count {
+            key=visible[first+j];
+            title=Choices.item(index,key,labels.size)?;
+            id=base+1+key*3;
+            c=Layout.row(b,count,j,3)?;
+            selected=key==active;
+            wash={selected=>s.control;s.base;};
+            ink={selected=>s.accent;s.secondary;};
+            do Drawing.rounded(edit frame,c.x,c.y,c.width,c.height,8,wash)?;
+            when selected {do Drawing.rounded(edit frame,c.x+12,c.y+c.height-3,c.width-24,3,1,s.accent)?;}
+            grip=Layout.Box(c.x,c.y,22,c.height);
+            panel=Layout.Box(c.x+22,c.y,c.width-54,c.height);
+            remove=Layout.Box(c.x+c.width-30,c.y+(c.height-24)/2,24,24);
+            bits={selected=>Accessibility.selected|Accessibility.bold;0;};
+            want={focus==id=>Accessibility.focus;0;};
+            do Controls.add(edit tree,id,base,Accessibility.tab,bits|want,panel)?;
+            do Controls.emit(tree,edit frame,id,14,ink,labels[title.first..title.end],"")?;
+            do Widgets.iconButton(edit tree,edit frame,id+1,base,0,remove,s,Widgets.close,close)?;
+            do Controls.add(edit tree,id+2,base,Accessibility.button,Accessibility.dragHandle,grip)?;
+            do Controls.emit(tree,edit frame,id+2,14,s.text," ",move)?;
+            each i<6 {
+                do Drawing.rounded(edit frame,c.x+8+i%2*5,c.y+c.height/2-6+i/2*5,2,2,1,s.secondary)?;
+            }
+        }
+        count;
+    }
+}

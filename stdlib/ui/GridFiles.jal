@@ -1,0 +1,486 @@
+module UI.GridFiles {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.GridSelection;
+    use UI.GridClipboard;
+    use UI.GridBinding;
+    use UI.GridRules;
+    use UI.GridValues;
+    use UI.GridBatch;
+    use UI.GridSource;
+    use UI.Delimited;
+    use Encoding;
+    use Serialization.Json;
+    use Text;
+    use Memory;
+    use Convert;
+    use System;
+
+    csv=1;
+    tsv=2;
+    json=3;
+    xlsx=4;
+    reading=1;
+    writing=2;
+    complete=3;
+    cancelled=4;
+    failed=5;
+    auto=3;
+    utf8=0;
+    utf16LE=1;
+    utf16BE=2;
+    // All parse and export buffers are application-owned. Progress
+    // events report consumed bytes for import and visited rows for export.
+    // Selected output has two bounded passes (bounds, then encoding). Keep
+    // the supplied column list and totals constant until completion.
+    record Result(token,status,done,total,reason,row,column);
+    result(s:[u32]) noalloc =
+        Result(s[GridState.jobEpoch],s[GridState.jobKind],s[GridState.jobDone],s[GridState.jobTotal],s[GridState.jobError],s[GridState.inspectRow],s[GridState.jobColumn]);
+    decode(edit dst:[u8],src:[u8],encoding)? noalloc = {
+        hasLE=src.size>=2 and src[0]==255 and src[1]==254;
+        hasBE=src.size>=2 and src[0]==254 and src[1]==255;
+        type={encoding!=auto=>encoding;hasLE=>utf16LE;hasBE=>utf16BE;utf8;};
+        begin={type==utf8=>Delimited.start(src);type==utf16LE and hasLE or type==utf16BE and hasBE=>2;0;};
+        Encoding.transcode(edit dst,src[begin..src.size],type,utf8)?;
+    }
+    encode(edit dst:[u8],src:[u8],encoding,bom:bool)? noalloc = {
+        encoding>utf16BE=>fail System.invalid;
+        start={!bom=>0;encoding==utf8=>3;2;};
+        start>dst.size=>fail System.exhausted;
+        n=Encoding.transcode(edit dst[start..dst.size],src,utf8,encoding)?;
+        when bom and encoding==utf8 {dst[0]->239;dst[1]->187;dst[2]->191;}
+        when bom and encoding==utf16LE {dst[0]->255;dst[1]->254;}
+        when bom and encoding==utf16BE {dst[0]->254;dst[1]->255;}
+        start+n;
+    }
+    _start(edit s:[u32],kind,total) noalloc = {
+        s[GridState.jobEpoch]->GridState._bump(s[GridState.jobEpoch]);s[GridState.jobKind]->kind;s[GridState.pendingJob]->s[GridState.jobEpoch];
+        s[GridState.jobColumns]->s[GridState.columnEpoch];
+        s[GridState.jobDone]->0;s[GridState.jobTotal]->total;s[GridState.jobColumn]->GridState.none;s[GridState.jobError]->0;
+        s[GridState.inspectRow]->0;s[GridState.inspectColumn]->0;s[GridState.awaitingSource]->s[GridState.viewEpoch];s[GridState.sourceFlags]->s[GridState.revision];
+        s[GridState.jobEpoch];
+    }
+    active(s:[u32],id) noalloc = id!=0 and s[GridState.pendingJob]==id;
+    cancel(edit s:[u32],id) noalloc = {
+        !active(s,id)=>false;
+        s[GridState.pendingJob]->0;s[GridState.jobKind]->cancelled;
+        do GridState.post(edit s,GridEvents.requestCancelled,GridState.none,GridState.none,id);
+        true;
+    }
+    _failed(edit s:[u32],reason,c) noalloc = {
+        s[GridState.pendingJob]->0;s[GridState.jobKind]->failed;s[GridState.jobError]->reason;s[GridState.jobColumn]->c;
+        do GridState.post(edit s,GridEvents.dataError,GridState.none,c,reason);
+        failed;
+    }
+    _advance(edit s:[u32],n,finished:bool) noalloc = {
+        s[GridState.jobDone]->n;
+        when finished {s[GridState.pendingJob]->0;s[GridState.jobKind]->complete;}
+        do GridState.post(edit s,GridEvents.progress,GridState.none,GridState.none,n);
+        s[GridState.jobKind];
+    }
+    _match(s:[u32],cells:[u8],title:[u8]) noalloc = {
+        each c<s[GridState.columns] {
+            p=c*s[GridState.stride];n=cells[p];
+            n!=0 and n<s[GridState.stride] and GridValues.text(cells[p+1..p+1+n],title,0)==1=>c;
+        }
+        GridState.none;
+    }
+    // Provide an explicit mapping to permit aliases and skipped source
+    // columns, or infer a mapping from the current headings.
+    map(edit targets:[u32],edit scratch:[u8],s:[u32],cells:[u8],src:[u8],sep)? noalloc = {
+        !GridState.dataFits(s,cells) or src.size==0=>fail System.invalid;
+        n [at=Delimited.start(src),i=0] = {
+            i>=targets.size=>fail System.exhausted;
+            f=Delimited.field(src,at,sep)?;
+            len=Delimited.readInto(edit scratch,src,f)?;
+            c=_match(s,cells,scratch[0..len]);
+            targets[i]->c;
+            f.rowEnd=>i+1;
+            next f.after,i+1;
+        };
+        n;
+    }
+    _mapping(s:[u32],targets:[u32])? noalloc = {
+        targets.size>4096=>fail System.invalid;
+        count:=0;
+        each i,c in targets {
+            when c!=GridState.none {
+                c>=s[GridState.columns]=>fail System.invalid;
+                each j<i {targets[j]==c=>fail System.invalid;}
+                count->count+1;
+            }
+        }
+        count==0=>fail System.invalid;
+        count;
+    }
+    beginImport(edit s:[u32],src:[u8],targets:[u32],sep,head:bool)? noalloc = {
+        !GridState.ready(s) or !Delimited.valid(sep)=>fail System.invalid;
+        do _mapping(s,targets)?;
+        first=Delimited.start(src);
+        pos [at=first,i=0] = {
+            !head or first==src.size=>first;
+            f=Delimited.field(src,at,sep)?;
+            f.rowEnd=>{i+1!=targets.size=>fail System.invalid;f.after;}
+            next f.after,i+1;
+        };
+        s[GridState.jobOptions]->sep;
+        id=_start(edit s,reading,src.size);
+        s[GridState.jobDone]->pos;
+        id;
+    }
+    _field(edit dst:[u8],scratch:[u8],kind,stride)? noalloc = {
+        invalid=GridRules._checkText(scratch,stride);invalid!=0=>invalid;
+        when scratch.size!=0 {
+            issue=GridRules._type(kind,scratch);issue!=0=>issue;
+        }
+        n=GridRules.convert(edit dst[1..stride],kind,scratch)?;
+        dst[0]->n;
+        0;
+    }
+    _record(edit s:[u32],edit dst:[u8],edit scratch:[u8],targets:[u32],src:[u8],sep)? noalloc = {
+        stride=s[GridState.stride];
+        each c<s[GridState.columns] {dst[c*stride]->0;}
+        end [at=s[GridState.jobDone],i=0] = {
+            i>=targets.size=>fail GridRules.badRange;
+            c=targets[i];s[GridState.jobColumn]->i;
+            f=Delimited.field(src,at,sep)?;
+            when c!=GridState.none {
+                f.length>=stride=>fail GridRules.tooLong;
+                n=Delimited.readInto(edit scratch,src,f)?;
+                p=c*stride;
+                issue=_field(edit dst[p..p+stride],scratch[0..n],GridState.kindOf(s,c),stride)?;
+                issue!=0=>fail issue;
+            }
+            f.rowEnd=>{i+1!=targets.size=>fail GridRules.badRange;f.after;}
+            next f.after,i+1;
+        };
+        s[GridState.jobDone]->end;s[GridState.inspectRow]->s[GridState.inspectRow]+1;s[GridState.jobColumn]->GridState.none;
+        0;
+    }
+    readRows(edit s:[u32],edit data:[u8],edit scratch:[u8],src:[u8],targets:[u32],sep,token,limit)? noalloc = {
+        !GridState.ready(s) or limit==0 or scratch.size<255=>fail System.invalid;
+        !active(s,token) or s[GridState.jobKind]!=reading=>cancelled;
+        src.size!=s[GridState.jobTotal] or s[GridState.jobOptions]!=sep or s[GridState.jobColumns]!=s[GridState.columnEpoch]=>_failed(edit s,GridRules.conflict,GridState.none);
+        do _mapping(s,targets)?;
+        width=s[GridState.columns]*s[GridState.stride];
+        each i<limit {
+            when s[GridState.jobDone]<src.size {
+                at=s[GridState.inspectRow];
+                at>=data.size/width=>_failed(edit s,GridRules.insufficient,GridState.none);
+                issue=_record(edit s,edit data[at*width..at*width+width],edit scratch,targets,src,sep) catch err=>err;
+                when issue!=0 {col=s[GridState.jobColumn];true=>_failed(edit s,issue,col);}
+            }
+        }
+        pos=s[GridState.jobDone];
+        _advance(edit s,pos,pos==src.size);
+    }
+    // Inspect the staged rows with the same cell validators as an edit.
+    // Only mapped target columns are touched, even for partial imports.
+    stage(edit s:[u32],edit batch:[u8],cells:[u8],data:[u8],targets:[u32],first,policy)? noalloc = {
+        !GridState.dataFits(s,cells) or s[GridState.jobKind]!=complete or first>s[GridState.visible]=>fail System.invalid;
+        do _mapping(s,targets)?;
+        n=s[GridState.inspectRow];width=s[GridState.columns]*s[GridState.stride];
+        n>data.size/width or n>s[GridState.visible]-first=>fail System.invalid;
+        s[GridState.viewEpoch]!=s[GridState.awaitingSource] or s[GridState.revision]!=s[GridState.sourceFlags] or s[GridState.columnEpoch]!=s[GridState.jobColumns]=>fail GridRules.conflict;
+        do GridBatch.begin(edit s,edit batch,policy)?;
+        each i<n {
+            r=GridState.item(s,i+first);
+            each c in targets {
+                when c!=GridState.none {
+                    p=i*width+c*s[GridState.stride];len=data[p];len>=s[GridState.stride]=>fail System.invalid;
+                    do GridBatch.add(edit s,edit batch,cells,r,c,data[p+1..p+1+len])?;
+                }
+            }
+        }
+        batch[GridBatch.count:le32];
+    }
+    beginJson(edit s:[u32],edit context:[u8],src:[u8])? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        // Validate one record at a time. The parser can yield or cancel
+        // before traversing the rest of a large array.
+        first=Json.readToken(edit context,src,0)?;
+        first.kind!=91 or first.end==src.size=>fail System.invalid;
+        s[GridState.jobOptions]->0;
+        token=_start(edit s,reading,src.size);
+        s[GridState.jobDone]->first.end;
+        token;
+    }
+    _jsonRecord(edit s:[u32],edit data:[u8],edit keys:[u32],edit context:[u8],edit work:[u8],src:[u8],paths:[u8],idPath:[u8])? noalloc = {
+        width=s[GridState.columns]*s[GridState.stride];
+        i=s[GridState.inspectRow];p=i*width;
+        at=s[GridState.jobDone];
+        first=Json.readToken(edit context,src,at)?;
+        when first.kind==93 {
+            each k in first.end..src.size {
+                v=src[k];
+                v!=32 and v!=9 and v!=13 and v!=10=>fail System.invalid;
+            }
+            s[GridState.jobDone]->src.size;true=>0;
+        }
+        i==0 and first.kind==44 or i!=0 and first.kind!=44=>fail System.invalid;
+        token={first.kind==44=>Json.readToken(edit context,src,first.end)?;first;};
+        token.kind==93 or token.kind==125 or token.kind==44 or token.kind==58=>fail System.invalid;
+        i>=data.size/width or i>=keys.size=>fail GridRules.insufficient;
+        end=GridBinding._record(edit data[p..p+width],edit context,edit work,s,paths,src,idPath,token.start,i+1)?;
+        end>=src.size=>fail System.invalid;
+        do Json.validate(edit context,src[token.start..end])?;
+        stride=s[GridState.stride];
+        each c<s[GridState.columns] {
+            off=p+c*stride;n=data[off];
+            when n!=0 {
+                s[GridState.jobColumn]->c;
+                do Memory.copy(edit work[0..256],data[off+1..off+1+n])?;
+                issue=_field(edit data[off..off+stride],work[0..n],GridState.kindOf(s,c),stride)?;
+                issue!=0=>fail issue;
+            }
+        }
+        s[GridState.jobColumn]->GridState.none;
+        keys[i]->work[1032:le32];s[GridState.jobDone]->end;s[GridState.inspectRow]->i+1;
+        0;
+    }
+    readJson(edit s:[u32],edit data:[u8],edit keys:[u32],edit context:[u8],edit work:[u8],src:[u8],paths:[u8],idPath:[u8],token,limit)? noalloc = {
+        !GridState.ready(s) or limit==0 or paths.size<s[GridState.columns]*GridBinding.pathBytes=>fail System.invalid;
+        !active(s,token) or s[GridState.jobKind]!=reading=>cancelled;
+        src.size!=s[GridState.jobTotal] or s[GridState.jobOptions]!=0 or s[GridState.jobColumns]!=s[GridState.columnEpoch]=>_failed(edit s,GridRules.conflict,GridState.none);
+        each i<limit {
+            when s[GridState.jobDone]<src.size {
+                issue=_jsonRecord(edit s,edit data,edit keys,edit context,edit work,src,paths,idPath) catch err=>err;
+                when issue!=0 {col=s[GridState.jobColumn];true=>_failed(edit s,issue,col);}
+            }
+        }
+        pos=s[GridState.jobDone];
+        _advance(edit s,pos,pos==src.size);
+    }
+    _put(edit dst:[u8],at,ch)? noalloc = {
+        at>=dst.size=>fail System.exhausted;
+        dst[at]->ch;at+1;
+    }
+    _jsonValue(edit dst:[u8],edit context:[u8],value:[u8],kind,selected:bool)? noalloc = {
+        !selected or value.size==0 and (GridValues.numeric(kind) or kind==GridState.check or kind==GridState.toggle)=>Memory.copy(edit dst,"null")?;
+        when kind==GridState.check or kind==GridState.toggle {
+            v=GridValues.boolean(value);
+            v==0=>Memory.copy(edit dst,"false")?;
+            v==1=>Memory.copy(edit dst,"true")?;
+        }
+        when GridValues.numeric(kind) and GridValues.decimal(value).sign!=3 {
+            status=Json.validate(edit context,value) catch err=>err;
+            status==0=>Memory.copy(edit dst,value)?;
+        }
+        Json.quoteInto(edit dst,value)?;
+    }
+    _jsonLine(edit dst:[u8],edit context:[u8],at,s:[u32],cells:[u8],summary:[u8],order:[u32],opts:GridClipboard.Options,box:GridClipboard.Columns,r,num)? noalloc = {
+        object=(opts.flags&GridClipboard.headers)!=0;
+        open={object=>123;91;};close={object=>125;93;};
+        pos:=_put(edit dst,at,open)?;
+        row=(opts.flags&GridClipboard.rowNumbers)!=0;
+        when row {
+            when object {l=Memory.copy(edit dst[pos..dst.size],"\"#\":")?;pos->pos+l;}
+            n={r==GridState.none=>Json.quoteInto(edit dst[pos..dst.size],"合计")?;Convert.formatInto(edit dst[pos..dst.size],num)?;};
+            pos->pos+n;
+        }
+        each i in box.first..box.end {
+            c=GridClipboard._column(s,order,i);
+            when i!=box.first or row {nextPos=_put(edit dst,pos,44)?;pos->nextPos;}
+            when object {
+                p=c*s[GridState.stride];n=cells[p];n==0 or n>=s[GridState.stride]=>fail System.invalid;
+                size=Json.quoteInto(edit dst[pos..dst.size],cells[p+1..p+1+n])?;
+                current=_put(edit dst,pos+size,58)?;pos->current;
+            }
+            bytes={
+                r==GridState.none=>{
+                    a=c*s[GridState.stride];length=summary[a];length>=s[GridState.stride]=>fail System.invalid;
+                    _jsonValue(edit dst[pos..dst.size],edit context,summary[a+1..a+1+length],GridState.kindOf(s,c),true)?;
+                }
+                a=GridState.at(s,r,c);length=cells[a];length>=s[GridState.stride]=>fail System.invalid;
+                cell=GridState.origin(s,r,c);
+                chosen=((opts.flags&GridClipboard.selected)==0 or GridClipboard._selected(s,r,c)) and cell.row==r and cell.column==c;
+                _jsonValue(edit dst[pos..dst.size],edit context,cells[a+1..a+1+length],GridState.kindOf(s,c),chosen)?;
+            };
+            pos->pos+bytes;
+        }
+        _put(edit dst,pos,close)?;
+    }
+    // Check unique fields once after the last parsed chunk. Index both the
+    // current rows (on append) and the staged rows without copying cells.
+    // Stable merges make the later row the error, even for equal decimal
+    // spellings, dates, booleans and case-folded text.
+    _compareRows(s:[u32],cells:[u8],data:[u8],old,c,i,j) noalloc = {
+        k=GridState.kindOf(s,c);width=s[GridState.columns]*s[GridState.stride];
+        when i<old {
+            a=GridState.at(s,s[GridState.source(s)+i],c);
+            when j<old {
+                b=GridState.at(s,s[GridState.source(s)+j],c);
+                true=>GridValues.compare(cells[a+1..a+1+cells[a]],cells[b+1..b+1+cells[b]],k,0);
+            }
+            b=(j-old)*width+c*s[GridState.stride];
+            true=>GridValues.compare(cells[a+1..a+1+cells[a]],data[b+1..b+1+data[b]],k,0);
+        }
+        a=(i-old)*width+c*s[GridState.stride];
+        when j<old {
+            b=GridState.at(s,s[GridState.source(s)+j],c);
+            true=>GridValues.compare(data[a+1..a+1+data[a]],cells[b+1..b+1+cells[b]],k,0);
+        }
+        b=(j-old)*width+c*s[GridState.stride];
+        GridValues.compare(data[a+1..a+1+data[a]],data[b+1..b+1+data[b]],k,0);
+    }
+    _duplicates(edit index:[u32],s:[u32],cells:[u8],data:[u8],old,c,n) noalloc = {
+        n<2=>GridState.none;
+        each i<n {index[i]->i;}
+        base [step=1,src=0,dst=n] = {
+            step>=n=>src;
+            end [start=0] = {
+                start>=n=>start;
+                mid=GridState._min(n,start+step);finish=GridState._min(n,mid+step);
+                left:=start;right:=mid;
+                each pos in start..finish {
+                    take=right>=finish or left<mid and _compareRows(s,cells,data,old,c,index[src+left],index[src+right])!=GridValues.greater;
+                    when take {index[dst+pos]->index[src+left];left->left+1;}
+                    when !take {index[dst+pos]->index[src+right];right->right+1;}
+                }
+                next finish;
+            };
+            next step*2,dst,src;
+        };
+        found:=GridState.none;
+        each pos in 1..n {
+            i=index[base+pos];
+            when i>=old and i-old<found {
+                at=((i-old)*s[GridState.columns]+c)*s[GridState.stride];
+                when data[at]!=0 and _compareRows(s,cells,data,old,c,index[base+pos-1],i)==GridValues.same {found->i-old;}
+            }
+        }
+        found;
+    }
+    inspectUnique(edit s:[u32],edit index:[u32],cells:[u8],data:[u8],count,append:bool)? noalloc = {
+        !GridState.ready(s) or append and !GridState.dataFits(s,cells)=>fail System.invalid;
+        stride=s[GridState.stride];width=stride*s[GridState.columns];old={append=>s[GridState.rowCount];0;};
+        count>data.size/width or count>s[GridState.capacity]-old=>fail System.exhausted;
+        n=old+count;
+        row:=GridState.none;col:=GridState.none;
+        each c<s[GridState.columns] {
+            when ((s[GridState.tableFlags]|s[GridState.col(c)+GridState.cFlags])&GridState.unique)!=0 {
+                index.size/2<n=>fail System.exhausted;
+                each i<old {cells[GridState.at(s,s[GridState.source(s)+i],c)]>=stride=>fail System.invalid;}
+                each i<count {data[i*width+c*stride]>=stride=>fail System.invalid;}
+                found=_duplicates(edit index,s,cells,data,old,c,n);
+                when found<row {row->found;col->c;}
+            }
+        }
+        when row!=GridState.none {s[GridState.inspectRow]->row;true=>_failed(edit s,GridRules.duplicate,col);}
+        complete;
+    }
+    // Run the same rules used for ordinary edits on staged rows, including
+    // missing required columns and relations. The live source stays intact.
+    inspect(edit s:[u32],edit engine:[u32],data:[u8],config:[u8],first,count)? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        width=s[GridState.columns]*s[GridState.stride];stride=s[GridState.stride];
+        first>data.size/width or count>data.size/width-first=>fail System.exhausted;
+        each i<count {
+            at=(first+i)*width;
+            each c<s[GridState.columns] {
+                p=at+c*stride;
+                when data[p]>=stride {s[GridState.inspectRow]->first+i;true=>_failed(edit s,GridRules.tooLong,c);}
+                value=data[p+1..p+1+data[p]];
+                issue=GridRules.incoming(edit engine,s,config,c,value)?;
+                when issue!=0 {s[GridState.inspectRow]->first+i;true=>_failed(edit s,issue,c);}
+                peer=GridRules.peer(config,c);
+                when peer!=GridState.none {
+                    when peer>=s[GridState.columns] {s[GridState.inspectRow]->first+i;true=>_failed(edit s,GridRules.missing,c);}
+                    other=at+peer*stride;
+                    when data[other]>=stride {s[GridState.inspectRow]->first+i;true=>_failed(edit s,GridRules.tooLong,peer);}
+                    code=GridRules.compare(config,c,GridState.kindOf(s,c),value,data[other+1..other+1+data[other]]);
+                    when code!=0 {s[GridState.inspectRow]->first+i;true=>_failed(edit s,code,c);}
+                }
+            }
+        }
+        complete;
+    }
+    beginExport(edit s:[u32],opts:GridClipboard.Options)? noalloc = {
+        !GridState.ready(s) or opts.scope>GridSelection.allData or opts.flags>127=>fail System.invalid;
+        n=GridSelection.count(s,opts.scope);
+        visits={(opts.flags&GridClipboard.selected)==0=>n;2*n;};
+        s[GridState.jobOptions]->opts.scope|(opts.flags<<2);
+        s[GridState.jobSelection]->s[GridState.selectionEpoch];
+        s[GridState.jobRange]->0;
+        _start(edit s,writing,visits);
+    }
+    _scan(edit s:[u32],order:[u32],opts:GridClipboard.Options,limit) noalloc = {
+        start=s[GridState.jobDone];n=s[GridState.jobTotal]/2;
+        stop=start+GridState._min(n-start,limit);
+        packed=s[GridState.jobRange];
+        prior=GridClipboard.Columns(packed&255,packed>>8);
+        box=GridClipboard._extend(s,order,opts,prior,start,stop);
+        s[GridState.jobRange]->box.first|(box.end<<8);
+        _advance(edit s,stop,false);
+    }
+    _export(edit s:[u32],edit dst:[u8],edit context:[u8],cells:[u8],order:[u32],summary:[u8],opts:GridClipboard.Options,kind,limit)? noalloc = {
+        useJson=kind==json;
+        selected=(opts.flags&GridClipboard.selected)!=0;
+        range=s[GridState.jobRange];
+        box={selected=>GridClipboard.Columns(range&255,range>>8);GridClipboard.Columns(0,GridClipboard._columns(s,order,opts.flags));};
+        pos:=s[GridState.inspectColumn];rows:=s[GridState.inspectRow];
+        base={selected=>s[GridState.jobTotal]/2;0;};
+        start=s[GridState.jobDone]-base;stop=GridState._min(s[GridState.jobTotal]-s[GridState.jobDone],limit)+start;
+        when start==0 {
+            when (opts.flags&GridClipboard.bom)!=0 {
+                dst.size<3=>fail System.exhausted;
+                dst[0]->239;dst[1]->187;dst[2]->191;pos->3;
+            }
+            when useJson {p=_put(edit dst,pos,91)?;pos->p;}
+            when !useJson and (opts.flags&GridClipboard.headers)!=0 and box.end>box.first {
+                p=GridClipboard._line(edit dst,pos,s,cells,order,opts,box,GridState.none,0,true)?;
+                pos->p;rows->rows+1;
+            }
+        }
+        each i in start..stop {
+            r=GridSelection.slot(s,opts.scope,i);
+            when box.end>box.first and GridClipboard._included(s,order,box,r,opts.flags) {
+                when rows>0 {
+                    separator={useJson=>44;10;};
+                    p=GridClipboard._separator(edit dst,pos,separator,true)?;
+                    pos->p;
+                }
+                num={opts.scope==GridSelection.currentPage=>s[GridState.scopeFirst]+i+1;i+1;};
+                nextPos={useJson=>_jsonLine(edit dst,edit context,pos,s,cells,summary,order,opts,box,r,num)?;
+                    GridClipboard._line(edit dst,pos,s,cells,order,opts,box,r,num,true)?;};
+                pos->nextPos;rows->rows+1;
+            }
+        }
+        when base+stop==s[GridState.jobTotal] {
+            when useJson and (opts.flags&GridClipboard.totals)!=0 and box.end>box.first {
+                when rows!=0 {separator=_put(edit dst,pos,44)?;pos->separator;}
+                p=_jsonLine(edit dst,edit context,pos,s,cells,summary,order,opts,box,GridState.none,0)?;
+                pos->p;
+            }
+            when useJson {p=_put(edit dst,pos,93)?;pos->p;}
+            when !useJson and (opts.flags&GridClipboard.totals)!=0 and box.end>box.first {
+                when rows!=0 {n=GridClipboard._separator(edit dst,pos,10,true)?;pos->n;}
+                p=GridClipboard._line(edit dst,pos,s,summary,order,opts,box,GridState.none,1,true)?;
+                pos->p;
+            }
+        }
+        s[GridState.inspectColumn]->pos;s[GridState.inspectRow]->rows;
+        finished=base+stop==s[GridState.jobTotal];do _advance(edit s,base+stop,finished);
+        0;
+    }
+    exportRows(edit s:[u32],edit dst:[u8],edit context:[u8],cells:[u8],order:[u32],summary:[u8],opts:GridClipboard.Options,kind,token,limit)? noalloc = {
+        !GridState.dataFits(s,cells) or limit==0 or kind<csv or kind>json or !Delimited.valid(opts.separator) or opts.scope>GridSelection.allData=>fail System.invalid;
+        !active(s,token) or s[GridState.jobKind]!=writing=>cancelled;
+        selected=(opts.flags&GridClipboard.selected)!=0;
+        options=opts.scope|(opts.flags<<2);
+        plan=options|(kind<<9)|(opts.separator<<11)|(order.size<<18);
+        s[GridState.revision]!=s[GridState.sourceFlags] or s[GridState.viewEpoch]!=s[GridState.awaitingSource] or s[GridState.jobColumns]!=s[GridState.columnEpoch]
+            or selected and s[GridState.selectionEpoch]!=s[GridState.jobSelection] or opts.flags>127
+            or s[GridState.jobOptions]!=options and s[GridState.jobOptions]!=plan=>_failed(edit s,GridRules.conflict,GridState.none);
+        order.size>s[GridState.columns] or (opts.flags&GridClipboard.totals)!=0 and summary.size<s[GridState.columns]*s[GridState.stride]=>fail System.invalid;
+        each i,c in order {
+            c>=s[GridState.columns]=>fail System.invalid;
+            each j<i {order[j]==c=>fail System.invalid;}
+        }
+        s[GridState.jobOptions]->plan;
+        selected and s[GridState.jobDone]<s[GridState.jobTotal]/2=>_scan(edit s,order,opts,limit);
+        issue=_export(edit s,edit dst,edit context,cells,order,summary,opts,kind,limit) catch e=>e;
+        issue!=0=>_failed(edit s,issue,GridState.none);
+        s[GridState.jobKind];
+    }
+}

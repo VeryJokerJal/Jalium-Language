@@ -1,0 +1,151 @@
+module UI.DiffViewer {
+    use System;
+    use UI.Reader;
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Accessibility;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.Animation;
+
+    same=0;
+    modified=1;
+    inserted=2;
+    removed=3;
+    record Summary(rows,added,deleted,changed);
+
+    _equal(a:[u8],lines:[u32],i,b:[u8],other:[u32],j)? noalloc = {
+        x=Reader.line(lines,a,i)?;
+        y=Reader.line(other,b,j)?;
+        a[x.first..x.end]==b[y.first..y.end];
+    }
+    _row(edit rows:[u32],at,left,right,key)? noalloc = {
+        at>=rows.size/3=>fail System.exhausted;
+        rows[at*3] -> left;
+        rows[at*3+1] -> right;
+        rows[at*3+2] -> key;
+        at+1;
+    }
+    // Keep one LCS score row and one bit per unequal pair. Identical
+    // leading and trailing lines require no matrix storage.
+    storage(n,m)? noalloc = {
+        n==0 or m==0=>0;
+        n>0xffffffff/m=>fail System.exhausted;
+        words=1+(n*m-1)/32;
+        m>=0xffffffff-words=>fail System.exhausted;
+        m+1+words;
+    }
+    _matrix(edit work:[u32],a:[u8],lines:[u32],b:[u8],other:[u32],base,n,m)? noalloc = {
+        need=storage(n,m)?;
+        need>work.size=>fail System.exhausted;
+        each i<need {work[i] -> 0;}
+        need==0=>0;
+        each k<n {
+            i=n-1-k;
+            diagonal:=0;
+            each q<m {
+                j=m-1-q;
+                down=work[j]; right=work[j+1];
+                equal=_equal(a,lines,base+i,b,other,base+j)?;
+                score={equal=>diagonal+1;down>=right=>down;right;};
+                when !equal and down<right {
+                    pos=i*m+j;
+                    at=m+1+pos/32;
+                    work[at] -> work[at]|(1<<(pos%32));
+                }
+                work[j] -> score;
+                diagonal -> down;
+            }
+        }
+        work[0];
+    }
+    // Rows contain 1-based indices on each side (0 for a gap) and a
+    // change kind. Pair adjacent deletions/insertions as replacements.
+    compare(edit rows:[u32],edit work:[u32],a:[u8],lines:[u32],b:[u8],other:[u32])? noalloc = {
+        x={a.size==0=>0;lines.size;};
+        y={b.size==0=>0;other.size;};
+        a.size!=0 and x==0 or b.size!=0 and y==0=>fail System.invalid;
+        start [i=0] = {
+            i==x or i==y or !_equal(a,lines,i,b,other,i)?=>i;
+            next i+1;
+        };
+        end [k=0] = {
+            k==x-start or k==y-start or !_equal(a,lines,x-k-1,b,other,y-k-1)?=>k;
+            next k+1;
+        };
+        n=x-start-end;m=y-start-end;
+        do _matrix(edit work,a,lines,b,other,start,n,m)?;
+        each i<start {do _row(edit rows,i,i+1,i+1,same)?;}
+        at:=start;
+        lastA:=0;lastB:=0;left:=0;right:=0;
+        added:=0;deleted:=0;changed:=0;
+        each t<n+m+1 {
+            finish=left==n and right==m;
+            matchLine=left<n and right<m and _equal(a,lines,start+left,b,other,start+right)?;
+            when finish or matchLine {
+                countA=left-lastA;countB=right-lastB;
+                count={countA>countB=>countA;countB;};
+                each i<count {
+                    l={i<countA=>start+lastA+i+1;0;};
+                    r={i<countB=>start+lastB+i+1;0;};
+                    key={l==0=>inserted;r==0=>removed;modified;};
+                    do _row(edit rows,at,l,r,key)?;
+                    when key==modified {changed -> changed+1;}
+                    when key==inserted {added -> added+1;}
+                    when key==removed {deleted -> deleted+1;}
+                    at -> at+1;
+                }
+                when finish {
+                    each i<end {do _row(edit rows,at+i,x-end+i+1,y-end+i+1,same)?;}
+                    true=>Summary(at+end,added,deleted,changed);
+                }
+                do _row(edit rows,at,start+left+1,start+right+1,same)?;
+                at -> at+1;
+                left -> left+1;
+                right -> right+1;
+                lastA -> left;lastB -> right;
+            }
+            when !matchLine {
+                pos=left*m+right;
+                takeB=left==n or right<m and (work[m+1+pos/32]>>(pos%32)&1)!=0;
+                when takeB {right -> right+1;}
+                when !takeB {left -> left+1;}
+            }
+        }
+        fail System.invalid;
+    }
+    nextChange(rows:[u32],current,back:bool)? noalloc = {
+        count=rows.size/3;
+        rows.size%3!=0 or current>=count=>fail System.invalid;
+        each i<count {
+            index={back=>(current+count-i-1)%count;(current+i+1)%count;};
+            rows[index*3+2]!=same=>index;
+        }
+        current;
+    }
+    _side(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,src:[u8],starts:[u32],index,key,right:bool,active:bool)? noalloc = {
+        index==0=>Drawing.rect(edit frame,b.x,b.y,b.width,b.height,s.base)?;
+        span=Reader.line(starts,src,index-1)?;
+        marker={right=>s.accent;0xffda6173;};
+        fill={active=>s.track;key==same=>s.control;Animation.color(s.control,marker,128)?;};
+        do Drawing.rect(edit frame,b.x,b.y,b.width,b.height,fill)?;
+        when key!=same {do Drawing.rect(edit frame,b.x,b.y,3,b.height,marker)?;}
+        r=Layout.Box(b.x+8,b.y,b.width-12,b.height);
+        do Controls.add(edit tree,id,parent,Accessibility.label,Accessibility.monospace,r)?;
+        span.first==span.end=>Controls.emit(tree,edit frame,id,14,s.text," ","")?;
+        Controls.emit(tree,edit frame,id,14,s.text,src[span.first..span.end],"")?;
+    }
+    draw(edit tree:[u32],edit frame:[u8],base,parent,b:Layout.Box,s:Widgets.Style,a:[u8],lines:[u32],other:[u8],starts:[u32],rows:[u32],first,active)? noalloc = {
+        b.width<80 or rows.size%3!=0 or first>rows.size/3 or !Layout.valid(b)=>fail System.invalid;
+        n=Layout.constrain(rows.size/3-first,0,b.height/28)?;
+        each j<n {
+            i=first+j;
+            r=Layout.Box(b.x,b.y+j*28,b.width,28);
+            key=rows[i*3+2];
+            key>removed=>fail System.invalid;
+            do _side(edit tree,edit frame,base+j*2,parent,Layout.row(r,2,0,2)?,s,a,lines,rows[3*i],key,false,active==i)?;
+            do _side(edit tree,edit frame,base+j*2+1,parent,Layout.row(r,2,1,2)?,s,other,starts,rows[3*i+1],key,true,active==i)?;
+        }
+        first+n;
+    }
+}

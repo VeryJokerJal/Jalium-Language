@@ -1,0 +1,51 @@
+tourDetail(x,w,h,flags,head)? noalloc = {
+    i=hub[tourBase+0];
+    gap=pick(h<600,10,18);
+    top=pick(head==0,pick(h<540,46,58),head);
+    when head==0 {
+        do tourAction(4,L.Box(x,top/2-18,52,36),8,pageColor(),accentColor(),A.bold,"‹  总览")?;
+        do tourThemeButton(x+w-118,top/2-18)?;
+    }
+    when head!=0 {
+        y=top+min(112,h/6)/2-18;
+        do tourAction(4,L.Box(x+w-108,y,108,36),9,controlColor(),accentColor(),A.centered|A.bold,"返回总览")?;
+    }
+    when h<456 {
+        a=min(395,w-260);
+        do tourHero(i,x,top,a,76)?;
+        do catalogueSection(60014,60013,L.Box(x,top+86,a,h-top-96),"交互预览")?;
+        do tourPreview(i,x,top+86,a,h-top-96)?;
+        do catalogueSection(60015,60013,L.Box(x+a+8,top,w-a-8,h-top-10),"教程内容")?;
+        do tourLesson(i,x+a+8,top,w-a-8,h-top-10,flags)?;
+    }
+    when h>=456 {
+        artH=min(112,h/6);
+        ph=min(230,h*28/100);
+        py=top+artH+pick(head==0,gap,0);
+        ly=py+ph+gap;
+        do tourHero(i,x,top,w-pick(head==0,0,120),artH)?;
+        do catalogueSection(60014,60013,L.Box(x,py,w,ph),"交互预览")?;
+        do tourPreview(i,x,py,w,ph)?;
+        do catalogueSection(60015,60013,L.Box(x,ly,w,h-ly-gap),"教程内容")?;
+        do tourLesson(i,x,ly,w,h-ly-gap,flags)?;
+    }
+    0;
+}
+tourPaint(e:Window.Event)? noalloc = {
+    do tourUpdate(e)?;
+    s=galleryStyle();
+    do UI.styled(s,1)?;
+    do UI.add(1,A.group,L.Box(0,0,e.width,e.height))?;
+    do UI.emit(1,16,textColor(),"Jalium UI Mini","")?;
+    margin={e.width<640=>10;e.width<900=>16;28;};
+    w=min(e.width-2*margin,1280);
+    x=(e.width-w)/2;
+    h=min(940,e.height);
+    overview=hub[tourBase+2]==0;
+    head=pick(overview or e.width>=760 and h>=540,galleryHead(e.width,h),0);
+    when head>0 {do galleryHeader(e.width,head,s,e.width>=660,compactHeader(h))?;}
+    do catalogueSection(60013,1,L.Box(0,head,e.width,h-head),"入门示例")?;
+    when overview {do tourOverview(x,w,h,head,e.width>=520 and e.width<650)?;}
+    when !overview {do tourDetail(x,w,h,e.flags,head)?;}
+    UI.present()?;
+}

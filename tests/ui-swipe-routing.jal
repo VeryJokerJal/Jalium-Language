@@ -1,0 +1,191 @@
+use Std.UI.SwipeAction as S;
+use Std.UI.SwipeSession as T;
+use Std.UI.SwipeItems as I;
+use Std.UI.Layout as L;
+use Std.UI.Window as E;
+use Std.UI.Controls as C;
+use Std.UI.Inspector;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Drawing as D;
+buffer items[40]:u32;
+buffer lanes[16]:u32;
+buffer t[64]:u32;
+buffer nodes[512]:u32;
+buffer frame[16384];
+buffer stats[14]:u32;
+buffer pixels[16]:u32;
+box() noalloc=L.Box(0,0,260,160);
+event(k,x,y,f) noalloc=E.Event(k,400,320,x,y,1000,f,0);
+start()? noalloc = {
+    do D.beginFrame(edit frame,0,0)?;
+    C.begin(edit nodes)?;
+}
+route(e:E.Event,focus:bool,child:bool)? noalloc = {
+    do E._observe(e.kind,e.x,e.y,e.flags,0);
+    T.update(edit t,items,lanes,box(),e,false,true,child,focus,S.gesture())?;
+}
+step(k,x,y)? noalloc=route(event(k,x,y,0),false,false)?;
+directions()? noalloc = {
+    each i<4 {
+        do I.put(edit items,i,I.Action(20+i,i+1,40+i,80+i,I.primary|I.allowFull,I.collapse),I.size(80,80))?;
+        do I.configure(edit lanes,items,i+1,S.reveal,32)?;
+    }
+    each i<4 {
+        do T.bind(edit t,1+i)?;
+        x={i==0=>65;i==1=>145;105;};
+        y={i==2=>40;i==3=>120;80;};
+        do step(E.pointerDown,105,80)?;
+        changes=step(E.pointerMove,x,y)?;
+        (changes&T.started)==0 or t[1]!=i+1 or t[2]!=40=>1;
+        do start()?;
+        z=S.layer(edit frame,t,box(),false)?;
+        i==0 and (z.dx!=0-%40 or z.width!=220 or z.x!=0)=>2;
+        i==1 and (z.dx!=40 or z.x!=40 or z.width!=220)=>3;
+        i==2 and (z.dy!=0-%40 or z.y!=0 or z.height!=120)=>4;
+        i==3 and (z.dy!=40 or z.y!=40 or z.height!=120)=>5;
+        do S.beginSwipe(edit frame,z)?;
+        do D.rect(edit frame,0,0,260,160,0xffcfdfe7)?;
+        do S.endSwipe(edit frame)?;
+        p=frame[0:le32];
+        do S.swipeLabel(edit nodes,edit frame,111,0,A.centered,box(),z,15,0xff303030,"文本")?;
+        last=frame[0:le32];
+        frame[p:le32]!=18 or frame[last-4:le32]!=(0x80000000|(160<<16)|260)=>6;
+        trim={i==0=>40;i==2=>40<<16;0;};
+        frame[last-8:le32]!=trim or Inspector.profile(edit stats,frame)?<6 or stats[13]!=2=>7;
+        v=C.bounds(nodes,111)?;
+        v.x!=z.x or v.y!=z.y or v.width!=z.width or v.height!=z.height=>8;
+        do step(E.pointerUp,x,y)?;
+        do step(E.tick,430,0)?;
+        t[0]!=S.opened or t[1]!=i+1 or t[2]!=80=>9;
+        slot=I.slot(items,i,t,lanes,box(),false,S.behind)?;
+        i==3 and (slot.y!=0 or slot.height!=80) or i==2 and slot.y!=80=>10;
+    }
+    0;
+}
+nested()? noalloc = {
+    do start()?;
+    s=W.miniStyle(1,0)?;
+    do W.checkBox(edit nodes,edit frame,2,0,0,L.Box(0,0,100,38),s,false,"复选")?;
+    do W.textBox(edit nodes,edit frame,3,0,0,L.Box(0,42,150,40),s,"编辑","文本")?;
+    do W.button(edit nodes,edit frame,4,0,0,L.Box(0,90,100,42),s,false,"操作","")?;
+    do C.add(edit nodes,5,0,A.button,A.dragHandle,L.Box(160,40,42,42))?;
+    do T.swipeHandle(edit nodes,edit frame,10,0,0,box(),"项目")?;
+    do T.bind(edit t,31)?;
+    each i<4 {
+        x={i==3=>177;22;};y={i==3=>45;20+43*i;};
+        down=event(E.pointerDown,x,y,0);
+        !T.swipeChild(nodes,down,10)? or route(down,false,true)?!=0=>11;
+        do step(E.pointerMove,213,27)?;
+        do step(E.pointerUp,213,27)?;
+        t[0]!=S.closed or T.job(t)?.state!=T.idle=>12;
+    }
+    T.swipeChild(nodes,event(E.pointerDown,236,89,0),10)?=>13;
+    menu=route(event(E.pointerUp,203,67,0x100000),false,false)?;
+    menu!=T.contextMenu or t[0]!=S.closed=>14;
+    route(event(E.keyDown,121,1,0),true,false)?!=T.contextMenu=>15;
+    do step(E.pointerDown,173,73)?;
+    do step(E.pointerMove,68,79)?;
+    right=route(event(E.pointerUp,60,79,0x100000),false,false)?;
+    (right&T.contextMenu)==0 or (right&T.invoking)!=0=>16;
+    do S.open(edit t,lanes,S.left,true)?;
+    do step(E.focusIn,20,0)?;
+    do step(E.focusOut,20,0)?;
+    do step(E.focusIn,21,0)?;
+    do step(E.tick,18,0)?;
+    t[0]!=S.opened=>17;
+    do step(E.focusOut,21,0)?;
+    do start()?;
+    do T.swipeClock(edit frame,t)?;
+    frame[0:le32]!=48 or (step(E.tick,16,0)?&T.closing)==0=>18;
+    do step(E.tick,350,0)?;
+    t[0]!=S.closed=>19;
+    do S.open(edit t,lanes,S.left,true)?;
+    (step(E.pointerDown,370,55)?&T.closing)==0=>20;
+    do S.open(edit t,lanes,S.right,true)?;
+    (route(event(E.pointerDown,24,64,0),false,true)?&T.consume)==0 or t[0]!=S.closing=>21;
+    0;
+}
+templates()? noalloc = {
+    do T.bind(edit t,50)?;
+    do step(E.pointerDown,230,60)?;
+    do step(E.pointerMove,190,60)?;
+    each mode<5 {
+        visible=I.slot(items,0,t,lanes,box(),false,mode)?;
+        full=I.source(items,0,t,lanes,box(),false,mode)?;
+        z=I.actionLayer(t,lanes,visible,false,mode)?;
+        mode==S.behind and (full.width!=80 or visible.width!=40 or z.dx!=0)=>22;
+        mode==S.drag and (full.width!=80 or visible.width!=40 or z.dx!=40)=>23;
+        mode==S.parallax and (full.width!=80 or z.dx!=20)=>24;
+        mode==S.drawer and visible.width!=20 or mode==S.stretch and visible.width!=40=>25;
+        do start()?;
+        face=I.Face(0xff10554b,0xfff7f7f7,0,0,0xff887766,0,6,4,13,A.bold,I.start,I.template,0);
+        body=I.swipeCommand(edit nodes,edit frame,14,0,0,items,0,t,lanes,box(),false,mode,face,"自定义",pixels[0..0],0)?;
+        body.width!=visible.width-8 or C.count(nodes)?!=0=>26;
+        do S.beginSwipe(edit frame,z)?;
+        do D.rect(edit frame,full.x+4,full.y+4,full.width-8,full.height-8,0xff102030)?;
+        do S.endSwipe(edit frame)?;
+        Inspector.profile(edit stats,frame)?==0 or stats[13]!=2=>27;
+    }
+    0;
+}
+feedback(events)? noalloc = {
+    do start()?;
+    do T.swipeFeedback(edit nodes,edit frame,31,0,L.Box(0,0,156,34),W.miniStyle(1,0)?,t,events,"Loading","Saved","Failed","Cancelled")?;
+    Inspector.profile(edit stats,frame)?;
+}
+status()? noalloc = {
+    do T.bind(edit t,100)?;
+    do S.open(edit t,lanes,S.left,true)?;
+    feedback(0)?!=0=>28;
+    do step(E.action,20,0)?;
+    token=T.job(t)?.token;
+    feedback(0)?<2 or stats[12]!=7 or C.roleOf(nodes,31)?!=A.status=>29;
+    done=T.finish(edit t,token,57,true)?;
+    feedback(done)?!=1 or stats[12]!=6 or T.job(t)?.error!=57 or t[0]!=S.opened=>30;
+    do step(E.action,20,0)?;
+    retry=T.job(t)?.token;
+    stale=T.finish(edit t,token,0,false)?;
+    retry==token or stale!=0 or feedback(stale)?<2 or stats[12]!=7=>31;
+    abort=T.abort(edit t,retry,true)?;
+    feedback(abort)?!=1 or stats[12]!=9 or t[0]!=S.opened=>32;
+    do step(E.action,20,0)?;
+    latest=T.job(t)?.token;
+    ok=T.finish(edit t,latest,0,true)?;
+    feedback(ok)?!=1 or stats[12]!=5 or t[0]!=S.closed=>33;
+    0;
+}
+style(k,x,y,flags,mode,align)? noalloc = {
+    do E._observe(k,x,y,0,0);
+    do start()?;
+    face=I.Face(0xff112233,0xffffffff,0xff224466,0xff335577,0xffcccccc,0xff000000,7,5,12,A.bold|A.monospace,align,mode,W.close);
+    area=I.swipeCommand(edit nodes,edit frame,24,0,flags,items,0,t,lanes,box(),false,S.behind,face,"X",pixels[0..0],0)?;
+    area.width!=70 or area.height!=70=>0;
+    n=Inspector.profile(edit stats,frame)?;
+    p:=16;
+    each i<n {
+        when frame[p:le32]==1 and frame[p+12:le32]==78 {true=>frame[p+20:le32];}
+        z=Inspector.nextCommand(frame,p)?;p->z;
+    }
+    0;
+}
+faces()? noalloc = {
+    do S.open(edit t,lanes,S.left,true)?;
+    style(E.redraw,0,0,0,I.textOnly,I.start)?!=0xff112233 or C.bounds(nodes,24)?.x!=185=>34;
+    do style(E.pointerMove,220,80,0,I.beside,I.middle)?;
+    style(E.tick,210,0,0,I.beside,I.middle)?!=0xff224466 or C.bounds(nodes,24)?.x!=205=>35;
+    C.flagsOf(nodes,24)?!=(A.centered|A.bold|A.monospace)=>36;
+    do style(E.pointerDown,222,79,0,I.above,I.middle)?;
+    style(E.tick,150,0,0,I.above,I.middle)?!=0xff335577 or C.bounds(nodes,24)?.y<63=>37;
+    do style(E.pointerUp,222,79,0,I.textOnly,I.end)?;
+    style(E.tick,320,0,0,I.textOnly,I.end)?!=0xff224466 or C.bounds(nodes,24)?.x<237=>38;
+    style(E.tick,350,0,A.disabled,I.iconOnly,I.end)?!=0xffcccccc or C.accepts(nodes,20)? or C.find(nodes,24)?!=0=>39;
+    0;
+}
+main noalloc = {
+    a=directions()?;a!=0=>a;
+    b=nested()?;b!=0=>b;
+    c=templates()?;c!=0=>c;
+    d=status()?;d!=0=>d;
+    faces()?;
+}

@@ -1,0 +1,260 @@
+use Std.UI.NumberEditor as X;
+use Std.UI.DecimalModel as D;
+use Std.UI.DecimalText as F;
+use Std.UI.Widgets as W;
+use Std.UI.Layout as L;
+use Std.UI.Window as E;
+use Std.UI.Controls as C;
+use Std.UI.Inspector as P;
+use Std.UI.Input as K;
+use Std.UI.Accessibility as A;
+use Std.UI.Motion as M;
+use Std.UI.Drawing as Draw;
+buffer m[8]:i128;
+buffer s[36]:u32;
+buffer scratch[512];
+buffer stack[128]:i128;
+buffer draft[512];
+buffer tree[481]:u32;
+buffer frame[32768];
+d() noalloc = F.spec(6,2,F.expressions);
+o() noalloc = D.options(D.selectAll);
+u() noalloc = i128(1000000);
+reset()? noalloc = D.init(edit m,edit s,edit draft,d(),o(),u(),i128(-10)*u(),10*u(),u()/10,u(),u()/100,false)?;
+place()? noalloc = {
+    do C.begin(edit tree)?;
+    do C.add(edit tree,10,0,A.group,0,L.Box(10,10,300,56))?;
+    do C.add(edit tree,11,10,A.field,A.numeric,L.Box(10,10,200,56))?;
+    do C.add(edit tree,12,10,A.button,0,L.Box(218,10,40,56))?;
+    do C.add(edit tree,13,10,A.button,0,L.Box(265,10,40,56))?;
+    0;
+}
+route(k,x,y,flags,phase,src:[u8],opt:D.Options)? noalloc = {
+    do E._observe(k,x,y,flags,phase);
+    e=E.Event(k,440,390,x,y,1000,flags,0);
+    X.editNumber(tree,10,edit m,edit s,edit draft,edit stack,edit scratch,src,d(),opt,"F2","",""," kg",e)?;
+}
+step(k,x,y)? noalloc = route(k,x,y,0,0,"",o())?;
+keys(key,mod)? noalloc = step(E.keyDown,key,mod)?;
+has(r:X.Result,mask) noalloc = (r.events&mask)==mask;
+keyboard()? noalloc = {
+    do reset()?;do place()?;
+    step(E.scroll,0,55)?.remaining!=55 or m[0]!=u()=>1;
+    !has(step(E.focusIn,11,0)?,D.editingStarted) or s[3]==0=>2;
+    !has(keys(K.upKey,0)?,D.changed|D.spinStarted|D.spinCompleted) or m[0]!=11*u()/10=>3;
+    do keys(K.downKey,0)?;
+    do keys(K.pageUp,0)?;
+    m[0]!=u()*2=>4;
+    do keys(K.pageDown,0)?;
+    keys(K.home,0)?.handled or keys(K.endKey,0)?.handled or m[0]!=u()=>5;
+    !has(keys(K.home,K.control)?,D.minimumReached) or m[0]!=i128(-10)*u()=>6;
+    step(E.scroll,0,58)?.remaining!=58 or m[0]!=i128(-10)*u()=>7;
+    !has(keys(K.endKey,K.control)?,D.maximumReached) or m[0]!=10*u()=>8;
+    !has(route(7,11,0,0,0,"3.2+2 kg",o())?,D.textChanged) or m[0]!=10*u()=>9;
+    !has(keys(K.enter,0)?,D.committed|D.changed) or m[0]!=52*u()/10=>10;
+    do route(7,11,0,0,0,"7+1",o())?;
+    !has(keys(K.escape,0)?,D.cancelled) or draft[0..s[1]]!="5.2"=>11;
+    do route(7,11,0,0,0,"2+1",o())?;
+    !has(step(E.focusOut,11,0)?,D.editingCompleted|D.committed|D.changed) or m[0]!=3*u()=>12;
+    0;
+}
+wheel()? noalloc = {
+    do reset()?;do place()?;
+    do route(1,21,41,0,1,"",o())?;
+    hover=D.options(D.hoverWheel);
+    a=route(14,0,15,0,0,"",hover)?;
+    !a.handled or a.remaining!=0 or m[0]!=u()=>13;
+    do route(14,0,25,0,0,"",hover)?;
+    m[0]!=9*u()/10=>14;
+    do step(8,11,0)?;
+    do route(14,0,0-%40,K.control<<13,0,"",o())?;
+    m[0]!=19*u()/10=>15;
+    do route(14,0,40,K.alt<<13,0,"",o())?;
+    m[0]!=189*u()/100=>16;
+    do keys(K.endKey,K.control)?;
+    do keys(K.downKey,0)?;
+    residual=step(E.scroll,0,0-%130)?;
+    residual.remaining!=0-%90 or !residual.handled or m[0]!=u()*10=>17;
+    do route(14,0,40,0,0,"",D.options(D.readOnly))?;
+    m[0]!=10*u()=>18;
+    0;
+}
+hold()? noalloc = {
+    do reset()?;do place()?;
+    !has(route(1,280,36,0,2,"",o())?,D.spinStarted) or s[12]!=13=>19;
+    do step(17,400,0)?;
+    m[0]!=u()=>20;
+    do route(1,338,70,0,1,"",o())?;
+    do step(17,500,0)?;
+    m[0]!=u() or s[13]!=20=>21;
+    do route(1,280,38,0,1,"",o())?;
+    do step(17,30,0)?;
+    m[0]!=11*u()/10 or s[13]>=70=>22;
+    each i<10 {do step(17,100,0)?;}
+    m[0]!=21*u()/10 or s[13]>40=>23;
+    !has(route(1,280,36,0,3,"",o())?,D.spinCompleted) or s[12]!=0=>24;
+    do step(6,13,0)?;
+    m[0]!=21*u()/10=>25;
+    do route(1,225,39,8,2,"",o())?;
+    do step(17,430,0)?;
+    !has(step(13,0,0)?,D.spinCompleted) or m[0]!=2*u() or s[12]!=0=>26;
+    do step(17,400,0)?;
+    m[0]!=2*u()=>27;
+    0;
+}
+draw(opt:D.Options)? noalloc = {
+    do C.begin(edit tree)?;
+    do Draw.beginFrame(edit frame,0,0)?;
+    w=W.miniStyle(1,0)?;
+    do X.numberEditor(edit tree,edit frame,edit scratch,10,0,0,L.Box(20,20,330,110),w,m,s,draft,d(),opt,"重量","采购重量","单位为千克","选填","N2","",""," kg","")?;
+    when opt.placement==D.standalone {
+        do X.spinButton(edit tree,edit frame,10,0,0,L.Box(20,150,35,35),w,m,s,opt,false)?;
+        do X.spinButton(edit tree,edit frame,10,0,0,L.Box(65,150,35,35),w,m,s,opt,true)?;
+    }
+    0;
+}
+placement()? noalloc = {
+    do reset()?;
+    each i<6 {
+        opt=D.Options(0,6,i,D.selectAll,420,70,40,34);
+        do draw(opt)?;
+        !C.accepts(tree,11)? or (C.flagsOf(tree,11)?&34)!=34=>28;
+        (i==D.hidden or i==D.compact)==C.accepts(tree,13)?=>29;
+        when i==D.split {
+            C.visibleBox(tree,12)?.x>=C.visibleBox(tree,11)?.x or C.visibleBox(tree,13)?.x<=C.visibleBox(tree,11)?.x=>30;
+        }
+        when i==D.stack {
+            C.visibleBox(tree,12)?.y<=C.visibleBox(tree,13)?.y or C.visibleBox(tree,12)?.height<24=>31;
+        }
+        when i==D.compact {
+            do route(6,14,0,0,0,"",opt)?;
+            do draw(opt)?;
+            do route(17,320,0,0,0,"",opt)?;
+            do draw(opt)?;
+            !C.accepts(tree,13)?=>32;
+        }
+    }
+    do draw(o())?;
+    do step(8,11,0)?;
+    do route(7,11,0,0,0,"1/0",o())?;
+    do draw(o())?;
+    (C.flagsOf(tree,17)?&A.errorFor)==0=>33;
+    do keys(K.escape,0)?;
+    do keys(K.endKey,K.control)?;
+    do draw(o())?;
+    C.accepts(tree,13)? or !C.accepts(tree,12)?=>34;
+    do draw(D.options(D.disabled))?;
+    C.accepts(tree,11)? or C.accepts(tree,12)?=>35;
+    0;
+}
+paused()? noalloc={
+    do reset()?;do place()?;
+    do route(1,280,36,0,2,"",o())?;
+    !has(route(17,600,0,0,0,"",D.options(D.disabled))?,D.spinCompleted) or s[12]!=0 or m[0]!=u()=>36;
+    do route(1,225,39,0,2,"",o())?;
+    !has(route(17,600,0,0,0,"",D.options(D.readOnly))?,D.spinCompleted) or s[12]!=0 or m[0]!=u()=>37;
+    do route(E.action,12,0,0,0,"",o())?;
+    m[0]!=9*u()/10 or s[22]!=1=>38;
+    do route(E.action,13,0,0,0,"",o())?;
+    m[0]!=u() or s[22]!=1=>39;
+    do step(E.focusIn,11,0)?;
+    do route(7,11,0,0,0,"3+1",o())?;
+    do route(E.action,13,0,0,0,"",o())?;
+    m[0]!=41*u()/10 or s[4]!=0=>40;
+    do route(7,11,0,0,0,"bad",o())?;
+    do route(E.action,12,0,0,0,"",o())?;
+    m[0]!=41*u()/10 or s[5]==0=>41;
+    do reset()?;
+    do step(E.cancelled,0,0)?;
+    do draw(D.options(0))?;
+    (C.flagsOf(tree,11)?&A.selectOnFocus)!=0 or C.find(tree,15)?==0 or C.find(tree,17)?==0=>42;
+    nullable=D.options(D.nullable);
+    do route(7,11,0,0,0,"",nullable)?;
+    do step(E.focusIn,11,0)?;
+    do route(E.focusOut,11,0,0,0,"",nullable)?;
+    do draw(nullable)?;
+    s[2]!=1 or C.find(tree,16)?==0=>43;
+    0;
+}
+find(w,h)? noalloc [p=16]={
+    p>=frame[0:le32]=>0;
+    frame[p:le32]==1 and frame[p+12:le32]==w and frame[p+16:le32]==h=>p;
+    after=P.nextCommand(frame,p)?;
+    next after;
+}
+edge(k,x,y)? noalloc={
+    do step(k,x,y)?;
+    do draw(o())?;
+    b=C.bounds(tree,11)?;
+    at=find(b.width,b.height)?;
+    at==0=>0;
+    frame[at+20:le32];
+}
+motion()? noalloc={
+    do reset()?;
+    do step(E.cancelled,0,0)?;
+    do step(E.tick,500,0)?;
+    do draw(o())?;
+    w=W.miniStyle(1,0)?;
+    edge(E.tick,500,0)?!=w.border=>44;
+    do edge(E.pointerMove,135,67)?;
+    first=edge(E.tick,35,0)?;
+    second=edge(E.tick,155,0)?;
+    first==w.border or first==second or second==w.accent=>45;
+    do edge(E.focusIn,11,0)?;
+    focus=edge(E.tick,60,0)?;
+    focus==second or focus==w.accent or edge(E.tick,300,0)?!=w.accent=>46;
+    do route(7,11,0,0,0,"1/0",o())?;
+    do draw(o())?;
+    edge(E.tick,300,0)?!=W.errorInk(w)=>47;
+    do route(7,11,0,0,0,"1",o())?;
+    do draw(o())?;
+    clearing=edge(E.tick,60,0)?;
+    clearing==W.errorInk(w) or clearing==w.accent or edge(E.tick,300,0)?!=w.accent=>48;
+    do edge(E.keyDown,K.upKey,0)?;
+    start=find(3,8)?;
+    start==0 or s[16]!=D.increase=>49;
+    y=frame[start+8:le32];
+    do edge(E.tick,92,0)?;
+    frame[find(3,8)?+8:le32]>=y=>50;
+    do edge(E.tick,140,0)?;
+    find(3,8)?!=0=>51;
+    opt=D.Options(0,6,D.compact,D.selectAll,420,70,40,34);
+    do step(E.cancelled,0,0)?;
+    do draw(opt)?;
+    do step(E.tick,300,0)?;
+    do draw(opt)?;
+    wide=C.bounds(tree,11)?.width;
+    do route(6,14,0,0,0,"",opt)?;
+    do draw(opt)?;
+    do step(E.tick,60,0)?;
+    do draw(opt)?;
+    middle=C.bounds(tree,11)?.width;
+    do step(E.tick,300,0)?;
+    do draw(opt)?;
+    narrow=C.bounds(tree,11)?.width;
+    wide<=middle or middle<=narrow or !C.accepts(tree,12)?=>52;
+    do route(6,14,0,0,0,"",opt)?;
+    do draw(opt)?;
+    do step(E.tick,60,0)?;
+    do draw(opt)?;
+    leaving=C.bounds(tree,11)?.width;
+    leaving>=wide or leaving<=narrow or C.accepts(tree,13)?=>53;
+    do step(E.tick,300,0)?;
+    do draw(opt)?;
+    C.bounds(tree,11)?.width!=wide=>54;
+    // Do not wait for a closed compact popup's tween in a split layout.
+    split=D.Options(0,6,D.split,D.selectAll,420,70,40,34);
+    do route(6,7,0,0,0,"",split)?;
+    do draw(split)?;
+    !C.accepts(tree,12)? or !C.accepts(tree,13)?=>55;
+    0;
+}
+main noalloc = {
+    a=keyboard()?;a!=0=>a;
+    b=wheel()?;b!=0=>b;
+    c=hold()?;c!=0=>c;
+    p=placement()?;p!=0=>p;
+    z=paused()?;z!=0=>z;
+    motion()?;
+}

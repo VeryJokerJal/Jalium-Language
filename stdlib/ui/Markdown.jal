@@ -1,0 +1,401 @@
+module UI.Markdown {
+    use Text;
+    use Memory;
+    use System;
+    use UI.Layout;
+    use UI.Drawing;
+    use UI.Widgets;
+    use UI.RichText;
+    use UI.Accessibility;
+    use UI.Controls;
+    use UI.Syntax;
+    use UI.Shapes;
+    use UI.Mermaid;
+
+    space=0;
+    paragraph=1;
+    heading=2;
+    quote=3;
+    bullet=4;
+    ordered=5;
+    ruleLine=6;
+    fence=7;
+    code=8;
+    jal=9;
+    table=10;
+    separator=11;
+    footnote=12;
+    figure=13;
+    diagram=14;
+    record Block(first,end,kind,level);
+    record Token(first,end,nextAt,style,target,limit);
+    record Page(row,offset,used,links,height);
+    _space(c) noalloc = c==32 or c==9;
+    _trim(src:[u8],a,z) noalloc = {
+        start [i=a] = {i==z or !_space(src[i])=>i;next i+1;};
+        end [i=z] = {i==start or !_space(src[i-1])=>i;next i-1;};
+        Layout.Range(start,end);
+    }
+    _after(src:[u8],at,c) noalloc [i=at] = {
+        i>=src.size or src[i]!=c=>i;
+        next i+1;
+    }
+    _find(src:[u8],at,c) noalloc [i=at] = {
+        i>=src.size or src[i]==c=>i;
+        src[i]==92 and i+1<src.size=>next i+2;
+        next i+1;
+    }
+    _marker(c) noalloc = c==42 or c==95 or c==96 or c==91 or c==126 or c==92 or c==33;
+    // Token offsets are relative to the supplied inline source. A URL
+    // is returned as data. No parsing step opens an external resource.
+    token(src:[u8],at)? noalloc = {
+        at>=src.size=>fail System.invalid;
+        c=src[at];
+        c==92 and at+1<src.size and (_marker(src[at+1]) or src[at+1]==124)=>Token(at+1,at+2,at+2,0,0,0);
+        picture=c==33 and at+1<src.size and src[at+1]==91;
+        when c==91 or picture {
+            first={picture=>at+2;at+1;};
+            end=_find(src,first,93);
+            when end>first and end+1<src.size and src[end+1]==40 {
+                last=_find(src,end+2,41);
+                last>end+2 and last<src.size=>Token(first,end,last+1,RichText.link,end+2,last);
+            }
+            when end>first+1 and end<src.size and src[first]==94 {
+                true=>Token(first+1,end,end+1,RichText.link,first,end);
+            }
+        }
+        when c==42 or c==95 or c==96 or c==126 {
+            times={c!=96 and at+1<src.size and src[at+1]==c=>2;1;};
+            first=at+times;
+            last=_find(src,first,c);
+            when last>first and last+times<=src.size and (times==1 or src[last+1]==c) and (c!=126 or times==2) {
+                style={c==96=>RichText.code;c==126=>RichText.strike;times==2=>RichText.bold;RichText.italic;};
+                true=>Token(first,last,last+times,style,0,0);
+            }
+        }
+        nextAt [i=at+1] = {i==src.size or _marker(src[i])=>i;next i+1;};
+        Token(at,nextAt,nextAt,0,0,0);
+    }
+    _kind(src:[u8],a,z)? noalloc = {
+        a==z=>Block(a,z,space,0);
+        c=src[a];
+        line=src[a..z];
+        when c==35 {
+            p=_after(line,0,c);
+            p<=6 and p<line.size and _space(line[p])=>Block(a+p+1,z,heading,p);
+        }
+        c==62=>{
+            skip={z>a+1 and _space(src[a+1])=>2;1;};
+            Block(a+skip,z,quote,0);
+        }
+        (c==45 or c==42 or c==95) and z-a>=3 and _after(line,0,c)==line.size=>Block(a,z,ruleLine,0);
+        z-a>1 and (c==45 or c==42 or c==43) and _space(src[a+1])=>Block(a+2,z,bullet,0);
+        when c>=48 and c<=57 {
+            p [i=a] = {i==z or src[i]<48 or src[i]>57=>i;next i+1;};
+            p-a<=9 and p+1<z and (src[p]==46 or src[p]==41) and _space(src[p+1])=>Block(a,z,ordered,p-a+1);
+        }
+        when c==91 and z-a>4 and src[a+1]==94 {
+            p=_find(line,2,93);
+            p>2 and p+1<line.size and line[p+1]==58=>Block(a,z,footnote,p+2);
+        }
+        when c==33 {
+            t=token(line,0)?;
+            t.target!=0 and t.nextAt==line.size=>Block(a,z,figure,0);
+        }
+        Block(a,z,paragraph,0);
+    }
+    // Optional border pipes are structural only when unescaped. Count
+    // backslashes from the right so a literal backslash can precede a border.
+    _end(src:[u8],a,z) noalloc = {
+        z<=a or src[z-1]!=124=>z;
+        start [i=z-1] = {i==a or src[i-1]!=92=>i;next i-1;};
+        (z-1-start)%2==0=>z-1;
+        z;
+    }
+    _columns(src:[u8],a,z) noalloc = {
+        lo={a<z and src[a]==124=>a+1;a;};
+        hi=_end(src,lo,z);
+        loop [i=lo,n=1] = {
+            i==hi=>n;
+            src[i]==92 and i+1<hi=>next i+2,n;
+            src[i]==124=>next i+1,n+1;
+            next i+1,n;
+        };
+        loop;
+    }
+    columns(src:[u8]) noalloc = {
+        span=_trim(src,0,src.size);
+        _columns(src,span.first,span.end);
+    }
+    _divider(src:[u8],a,z) noalloc = {
+        lo={a<z and src[a]==124=>a+1;a;};
+        hi=_end(src,lo,z);
+        loop [i=lo] = {
+            last=_find(src[0..hi],i,124);
+            span=_trim(src,i,last);
+            x={span.first<span.end and src[span.first]==58=>span.first+1;span.first;};
+            y={span.end>x and src[span.end-1]==58=>span.end-1;span.end;};
+            x>=y or _after(src[x..y],0,45)!=y-x=>false;
+            last==hi=>true;
+            next last+1;
+        };
+        loop;
+    }
+    _put(edit blocks:[u32],row,b:Block)? noalloc = {
+        row>=blocks.size/4=>fail System.exhausted;
+        p=row*4;
+        blocks[p] -> b.first;
+        blocks[p+1] -> b.end;
+        blocks[p+2] -> b.kind;
+        blocks[p+3] -> b.level;
+        row+1;
+    }
+    block(blocks:[u32],row)? noalloc = {
+        row>=blocks.size/4=>fail System.invalid;
+        i=row*4;
+        blocks[i]>blocks[i+1] or blocks[i+2]>diagram=>fail System.invalid;
+        Block(blocks[i],blocks[i+1],blocks[i+2],blocks[i+3]);
+    }
+    // One record per logical row. Fenced diagrams keep the source range
+    // of their whole body. A continuation page needs no fence state.
+    index(edit blocks:[u32],src:[u8])? noalloc = {
+        !Text.validateUtf8(src)=>fail System.invalid;
+        each c in src {c==0=>fail System.invalid;}
+        loop [at=0,n=0,mark=0,length=0,lang=0,body=0,cols=0] = {
+            at>=src.size and lang==diagram and body<at=>_put(edit blocks,n,Block(body,at,diagram,0))?;
+            at>=src.size=>n;
+            z [i=at] = {i==src.size or src[i]==10 or src[i]==13=>i;next i+1;};
+            nextAt={z==src.size=>z;src[z]==13 and z+1<src.size and src[z+1]==10=>z+2;z+1;};
+            r=_trim(src,at,z);
+            a=r.first;b=r.end;
+            c={a==b=>0;src[a];};
+            ticks={c==96 or c==126=>_after(src[a..b],0,c);0;};
+            when mark!=0 {
+                when c==mark and ticks>=length and ticks==b-a {
+                    rows={lang==diagram and at>body=>_put(edit blocks,n,Block(body,at,diagram,0))?;n;};
+                    do _put(edit blocks,rows,Block(a,b,fence,0))?;
+                    true=>next nextAt,rows+1,0,0,0,0,0;
+                }
+                lang==diagram=>next nextAt,n,mark,length,lang,body,0;
+                do _put(edit blocks,n,Block(at,z,lang,0))?;
+                true=>next nextAt,n+1,mark,length,lang,body,0;
+            }
+            when ticks>=3 {
+                r2=_trim(src,a+ticks,b);
+                name=src[r2.first..r2.end];
+                mode={name=="jal" or name=="JAL" or name=="jalium"=>jal;name=="mermaid"=>diagram;code;};
+                do _put(edit blocks,n,Block(a,b,fence,mode))?;
+                true=>next nextAt,n+1,c,ticks,mode,nextAt,0;
+            }
+            count=_columns(src,a,b);
+            when count>1 and count<=65535 and n!=0 and _divider(src,a,b) {
+                prev=block(blocks,n-1)?;
+                when prev.kind==paragraph and _columns(src,prev.first,prev.end)==count {
+                    do _put(edit blocks,n-1,Block(prev.first,prev.end,table,count|0x10000))?;
+                    do _put(edit blocks,n,Block(a,b,separator,count))?;
+                    true=>next nextAt,n+1,0,0,0,0,count;
+                }
+            }
+            when cols!=0 and count==cols {
+                do _put(edit blocks,n,Block(a,b,table,count))?;
+                true=>next nextAt,n+1,0,0,0,0,cols;
+            }
+            row=_kind(src,a,b)?;
+            do _put(edit blocks,n,row)?;
+            next nextAt,n+1,0,0,0,0,0;
+        };
+        loop;
+    }
+    cell(src:[u8],column)? noalloc = {
+        span=_trim(src,0,src.size);
+        a={span.first<span.end and src[span.first]==124=>span.first+1;span.first;};
+        z=_end(src,a,span.end);
+        loop [at=a,i=0] = {
+            end=_find(src[0..z],at,124);
+            i==column=>_trim(src,at,end);
+            end==z=>fail System.missing;
+            next end+1,i+1;
+        };
+        loop;
+    }
+    cellText(edit out:[u8],src:[u8])? noalloc [at=0,n=0] = {
+        at==src.size=>n;
+        n==out.size=>fail System.exhausted;
+        when src[at]==92 and at+1<src.size and (src[at+1]==124 or src[at+1]==92) {
+            out[n] -> src[at+1];
+            true=>next at+2,n+1;
+        }
+        out[n] -> src[at];
+        next at+1,n+1;
+    }
+    _target(edit actions:[u32],n,id,start,end)? noalloc = {
+        n>=actions.size/3=>fail System.exhausted;
+        actions[n*3] -> id;
+        actions[n*3+1] -> start;
+        actions[n*3+2] -> end;
+        n+1;
+    }
+    target(actions:[u32],id)? noalloc = {
+        actions.size%3!=0 or id==0=>fail System.invalid;
+        each i<actions.size/3 {
+            actions[3*i]==id=>Layout.Range(actions[3*i+1],actions[3*i+2]);
+        }
+        fail System.missing;
+    }
+    // A partial line retains the next byte in the original source, not
+    // the flattened display text. Restarting it recovers the style and URL.
+    inlineText(edit tree:[u32],edit frame:[u8],edit actions:[u32],base,parent,b:Layout.Box,s:Widgets.Style,line:[u8],origin,skip,pt,ink)? noalloc = {
+        !Layout.valid(b) or b.width<24 or pt<8 or pt>128 or b.width<pt*2 or b.width>65535 or skip>line.size or line.size>0xffffffff-origin=>fail System.invalid;
+        h=pt+12;
+        at:=0;x:=0;y:=0;used:=0;links:=0;
+        each j<line.size+1 {
+            at==line.size=>Page(1,0,used,links,y+h);
+            t=token(line,at)?;
+            when t.nextAt>skip {
+                pos:={skip>t.first=>skip;t.first;};
+                each k<t.end-t.first+1 {
+                    when pos<t.end {
+                        y>b.height or h>b.height-y=>Page(0,pos,used,links,y);
+                        pad={(t.style&RichText.code)!=0=>6;0;};
+                        room={b.width-x>pad=>b.width-x-pad;0;};
+                        w=RichText.wrapLine(line[pos..t.end],pt,t.style,room)?;
+                        w.end==0 and x==0=>fail System.invalid;
+                        when w.end!=0 {
+                            box=Layout.Box(b.x+x,b.y+y,w.width+pad,h);
+                            id=base+used;
+                            when t.target!=0 {
+                                do _target(edit actions,links,id,origin+t.target,origin+t.limit)?;
+                                links -> links+1;
+                            }
+                            do RichText.span(edit tree,edit frame,id,parent,box,s,line[pos..pos+w.end],pt,t.style,ink)?;
+                            x -> x+w.width+pad;
+                            used -> used+1;
+                            pos -> pos+w.end;
+                        }
+                        when pos<t.end {x -> 0;y -> y+h;}
+                    }
+                }
+            }
+            at -> t.nextAt;
+        }
+        fail System.invalid;
+    }
+    tableRow(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],columns,first,pt,header:bool)? noalloc = {
+        columns==0 or columns>65535 or first>=columns or pt<8 or pt>128 or b.width<pt*2 or b.width>65535 or b.height>65535 or !Layout.valid(b)=>fail System.invalid;
+        h=pt+14;
+        across=Layout.constrain(b.width/(pt*4),1,columns)?;
+        count=Layout.constrain(columns-first,0,across*(b.height/h))?;
+        each j<count {
+            strip=Layout.Box(b.x,b.y+(j/across)*h,b.width,h);
+            rect=Layout.row(strip,across,j%across,0)?;
+            bg={header=>s.track;s.control;};
+            do Drawing.rect(edit frame,rect.x,rect.y,rect.width,rect.height,bg)?;
+            do Drawing.rect(edit frame,rect.x,rect.y+h-1,rect.width,1,s.border)?;
+            when j%across!=0 {do Drawing.rect(edit frame,rect.x,rect.y,1,h,s.border)?;}
+            span=cell(src,j+first)?;
+            when span.first!=span.end {
+                flags={header=>Accessibility.bold;0;};
+                pos=Layout.Box(rect.x+6,rect.y,rect.width-12,h);
+                n=cellText(edit scratch,src[span.first..span.end])?;
+                do Widgets.label(edit tree,edit frame,base+j,parent,Accessibility.label,flags,pos,pt,s.text,scratch[0..n])?;
+            }
+        }
+        height=(count+across-1)/across*h;
+        first+count==columns=>Page(1,0,count,0,height);
+        Page(0,first+count,count,0,height);
+    }
+    codeBlock(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],skip,pt,night:bool,language:bool)? noalloc = {
+        pt<8 or pt>128 or !Layout.valid(b) or b.width<pt*2+20 or b.width>65535 or skip>src.size=>fail System.invalid;
+        h=pt+12;
+        when language {
+            scratch.size<100 or src.size>scratch.size-100=>fail System.exhausted;
+            do Syntax.palette(edit scratch,night)?;
+            do Syntax.highlight(edit scratch[100..scratch.size],src)?;
+        }
+        at:=skip;
+        each i<b.height/h {
+            y=b.y+i*h;
+            do Drawing.rect(edit frame,b.x,y,b.width,h,s.base)?;
+            r=Layout.Box(b.x+10,y,b.width-20,h);
+            m=RichText.measure(src[at..src.size],pt,RichText.code,r.width)?;
+            m.end==0 and at!=src.size=>fail System.invalid;
+            when m.end!=0 and language {
+                when at>0 {do Memory.move(edit scratch,100,100+at,m.end)?;}
+                do Syntax.label(edit tree,edit frame,base+i,parent,r,pt,s.text,src[at..at+m.end],scratch[0..100+m.end])?;
+            }
+            when m.end!=0 and !language {
+                do Widgets.label(edit tree,edit frame,base+i,parent,Accessibility.label,Accessibility.monospace,r,pt,s.text,src[at..at+m.end])?;
+            }
+            at -> at+m.end;
+            at==src.size=>Page(1,0,i+1,0,(i+1)*h);
+        }
+        Page(0,at,b.height/h,0,b.height/h*h);
+    }
+    // Applications supply decoded pixels. URLs are never fetched here.
+    image(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,s:Widgets.Style,src:[u8],pixels:[u32],columns)? noalloc = {
+        t=token(src,0)?;
+        src[0]!=33 or t.target==0=>fail System.invalid;
+        Shapes.image(edit tree,edit frame,id,parent,b,pixels,columns,false,src[t.first..t.end])?;
+    }
+    flowchart(edit tree:[u32],edit frame:[u8],edit nodes:[u32],edit links:[u32],edit work:[u32],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],selected)? noalloc = {
+        g=Mermaid.parse(edit nodes,edit links,src)?;
+        Mermaid.draw(edit tree,edit frame,edit work,base,parent,b,s,nodes,links,src,g,selected)?;
+    }
+    _row(edit tree:[u32],edit frame:[u8],edit scratch:[u8],edit actions:[u32],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],r:Block,skip,pt,night:bool)? noalloc = {
+        r.end>src.size=>fail System.invalid;
+        line=src[r.first..r.end];
+        k=r.kind;
+        k==separator or k==fence=>Page(1,0,0,0,0);
+        k==space=>Page(1,0,0,0,Layout.constrain(pt/2,0,b.height)?);
+        k==ruleLine=>{
+            do Drawing.rect(edit frame,b.x,b.y+pt/2,b.width,1,s.border)?;
+            Page(1,0,0,0,pt+2);
+        }
+        k==table=>tableRow(edit tree,edit frame,edit scratch,base,parent,b,s,line,r.level&65535,skip,pt,(r.level&65536)!=0)?;
+        k==code or k==jal=>codeBlock(edit tree,edit frame,edit scratch,base,parent,b,s,line,skip,pt,night,k==jal)?;
+        k==heading=>{
+            r.level>6 or skip>line.size=>fail System.invalid;
+            size=pt+(7-r.level)*2;
+            h=size+12;
+            h>b.height=>Page(0,skip,0,0,0);
+            len=RichText.wrapLine(line[skip..line.size],size,RichText.bold,b.width)?;
+            when len.end!=0 {
+                do Widgets.label(edit tree,edit frame,base,parent,Accessibility.heading,Accessibility.bold,Layout.Box(b.x,b.y,b.width,h),size,s.text,line[skip..skip+len.end])?;
+            }
+            skip+len.end<line.size=>Page(0,skip+len.end,1,0,h);
+            Page(1,0,1,0,h);
+        }
+        k==diagram=>{
+            do _target(edit actions,0,base,r.first,r.end)?;
+            do Widgets.button(edit tree,edit frame,base,parent,0,Layout.Box(b.x,b.y,b.width,pt+12),s,false,"Mermaid","")?;
+            Page(1,0,1,1,pt+12);
+        }
+        depth={k==bullet or k==quote=>16;k==footnote=>12;0;};
+        box=Layout.Box(b.x+depth,b.y,b.width-depth,b.height);
+        ink={k==quote or k==footnote=>s.secondary;s.text;};
+        part=inlineText(edit tree,edit frame,edit actions,base,parent,box,s,line,r.first,skip,pt,ink)?;
+        when k==quote and part.height>0 {do Drawing.rounded(edit frame,b.x,b.y,3,part.height,1,s.accent)?;}
+        when k==bullet and skip==0 {do Drawing.rounded(edit frame,b.x+2,b.y+(pt+12)/2-3,6,6,3,s.accent)?;}
+        when k==footnote {do Drawing.rect(edit frame,b.x,b.y,2,part.height,s.border)?;}
+        part;
+    }
+    // Pass the returned (row,offset) on to the next page. For a narrow
+    // table, offset denotes a cell. For text it is a UTF-8 byte position.
+    page(edit tree:[u32],edit frame:[u8],edit scratch:[u8],edit actions:[u32],base,parent,b:Layout.Box,s:Widgets.Style,src:[u8],blocks:[u32],first,skip,pt,night:bool)? noalloc = {
+        blocks.size%4!=0 or first>blocks.size/4 or pt<12 or pt>64 or !Layout.valid(b) or b.height<pt+24 or b.height>65535 or b.width<pt*2+20 or b.width>65535=>fail System.invalid;
+        at:=first;off:=skip;used:=0;links:=0;y:=0;
+        each j<blocks.size/4-first+b.height {
+            at==blocks.size/4 or b.height-y<pt+12=>Page(at,off,used,links,y);
+            r=block(blocks,at)?;
+            area=Layout.Box(b.x,b.y+y,b.width,b.height-y);
+            part=_row(edit tree,edit frame,edit scratch,edit actions[links*3..actions.size],base+used,parent,area,s,src,r,off,pt,night)?;
+            part.row==0 and part.height==0=>Page(at,off,used,links,y);
+            at -> at+part.row;
+            off -> part.offset;
+            used -> used+part.used;
+            links -> links+part.links;
+            y -> y+part.height;
+        }
+        Page(at,off,used,links,y);
+    }
+}

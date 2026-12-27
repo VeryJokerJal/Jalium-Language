@@ -2,7 +2,7 @@
 
 向 C 函数传递编码后的数据时，使用 `[u8]` 传入字节及长度。数据可以包含零字节，不能假定末尾有字符串终止符。见[视图与类型映射](interop.md#函数签名)。
 
-M12 的 [Std2 核心包](../stdlib/Std.jalpkg)有 16 个模块、528 个索引函数声明，共 148,965 字节。[模块索引](../stdlib/Std.index.json)列出依赖、能力和公开签名。可选 UI 包合入上述模块，另有 3 个 UI 模块。
+M12 发行时的 Std2 核心包有 16 个模块、528 个索引函数声明，共 148,965 字节。当时的可选 UI 包另有 3 个 UI 模块。当前[核心包](../stdlib/Std.jalpkg)的依赖、能力和公开签名见[模块索引](../stdlib/Std.index.json)。文件流、内存流和动态字节块见[字节流与动态内存](stdlib-streams.md)。
 
 ## 运行数据示例
 
@@ -43,6 +43,7 @@ node tools/pack-ui.mjs
 | 明确允许覆盖 | `File.replace` 打开时即截断，`File.saveReplacing` 截断后写入并关闭 | 适用于可以重建的文件。写入失败时原内容无法恢复 |
 | 先写后换 | `File.saveStaged(edit scratch,staging,path,src)` | 使用同目录、调用方选定的全新暂存名。独占新建、写完、刷新、关闭均成功后才重命名。保留失败时的暂存文件，调用方可检查恢复 |
 | 定位、短传输 | `File.seek(f,offset)` 从起点定位，`readInto` 和 `writeSome` 返回本次字节数，`writeAll` 循环，`flush` 请求同步 | 偏移为无符号 32 位。非空读取到末尾返回 `System.ended`，非空写入无进展返回 `System.ioError` |
+| [字节流与动态内存](stdlib-streams.md) | `Stream.memory`、`Stream.fromBytes`、`Stream.open`、`Stream.fromFile` | 统一的读写、复制、缓冲、定位和长度管理。文件层另提供 `File.info`、`position`、`length`、`seek64`、`setLength` 和 `setLength64` |
 | 需要保留进度 | `Stream.readFully`、`writeFully` 返回 `Progress(count,error)` | 成功时 error 为 0。部分读后遇到末尾为 `System.truncated`，可用 count 从剩余切片续读。重试前先判断错误类型 |
 | 精确读和分块复制 | `Stream.readExact` 与 `Stream.copy(source,target,edit chunk)` | 前者传播未读满错误，后者需要非空缓冲区和不同文件，调用方管理两端句柄 |
 | 列目录 | `Directory.open`、`readPage`、`entry`、`nameInto`、`dispose` | 页至少 4096 字节，返回 0 表示结束。每页从 0 开始，按 `item.after` 前进。传给解析器的切片限于本次有效长度。页可重用，文件名须先复制出来 |
@@ -71,9 +72,9 @@ main noalloc = {
 
 ## 宿主契约
 
-新增能力位 fileWrite 128、fileSeek 256、directory 512、fileFlush 1024、filePublish 2048。模式 0 至 4 分别为只读、独占新建、显式截断、目录、更新。宿主操作 26 至 30 分别为写入、定位、刷新、目录页、重命名。文件仍使用 M10 的带代次句柄。错误分类新增 exists、noSpace 和 truncated，原生错误保留在 `Diagnostics.raw`。
+新增能力位 fileWrite 128、fileSeek 256、directory 512、fileFlush 1024、filePublish 2048、fileInfo 4096、fileResize 8192。模式 0 至 4 分别为只读、独占新建、显式截断、目录、更新。宿主操作 26 至 30 分别为写入、定位、刷新、目录页、重命名。操作 31 使用 16 字节小端控制块。命令 0 返回当前位置和长度，命令 1 设置长度，命令 2 绝对定位。命令号为首个 u32，输入的 64 位字节数位于偏移 8。文件仍使用 M10 的带代次句柄。错误分类新增 exists、noSpace 和 truncated，原生错误保留在 `Diagnostics.raw`。
 
-浏览器默认没有文件能力。Wasm 的 `createSystem` 只使用显式传入的同步 files 适配器。除 open、read、close 外按需提供 write、seek、flush、entries、publish。entries 返回多条小端 u32 长度加 UTF-8 文件名，单次传输最多 65,536 字节。JS 传输拷贝字节，不保留客体内存视图。Node 的本地运行器使用进程权限，seek 后按显式位置读写。浏览器授权文件选择器与异步适配留给后续阶段。
+浏览器默认没有文件能力。Wasm 的 `createSystem` 只使用显式传入的同步 files 适配器。除 open、read、close 外按需提供 write、seek、flush、entries、publish、info、setLength。info 返回含 position 和 length 的对象。entries 返回多条小端 u32 长度加 UTF-8 文件名，单次传输最多 65,536 字节。JS 传输拷贝字节，不保留客体内存视图。Node 的本地运行器使用进程权限，seek 后按显式位置读写。浏览器授权文件选择器与异步适配留给后续阶段。
 
 ## 复验
 
@@ -82,6 +83,7 @@ python3 -IB tools/host/encode.py --check
 node tools/pack-stdlib.mjs --check
 node tools/pack-ui.mjs --check
 node tests/data.mjs
+node tests/stream.mjs
 node tests/stdlib-cli.mjs
 node tests/stdlib-hosts.mjs
 node tests/ui.mjs

@@ -1,0 +1,95 @@
+    // One context per compiled scene, allocated by the instance. Input
+    // handlers can read the prior tree until begin starts the next frame.
+    // Controls.layoutWords stores 512 control rows and their box models.
+    buffer _viewNodes[12289]:u32;
+    buffer _viewBytes[262144];
+    buffer _viewTheme[1]:Widgets.Style;
+    // @state
+
+    closed(e:Window.Event) noalloc = e.kind==0 or e.kind==Window.closing;
+    clicked(e:Window.Event,id) noalloc = e.kind==Window.action and e.x==id;
+    changed(e:Window.Event,id) noalloc = e.kind==Window.changed and e.x==id;
+    readText(e:Window.Event,edit dst:[u8])? noalloc = Window.readText(e,edit dst)?;
+    box(x,y,width,height) noalloc = Layout.Box(x,y,width,height);
+    row(b:Layout.Box,count,index)? noalloc = Layout.row(b,count,index,Theme.metrics().gap)?;
+    column(b:Layout.Box,count,index)? noalloc = Layout.column(b,count,index,Theme.metrics().gap)?;
+    style() noalloc = _viewTheme[0];
+    setStyle(s:Widgets.Style)? noalloc = {
+        _viewOpen[0]==0 => fail System.invalid;
+        prior=style();
+        _viewTheme[0] -> s;
+        prior;
+    }
+    _begin(s:Widgets.Style,state,background)? noalloc = {
+        do Memory._lineBegin();
+        do Controls.begin(edit _viewNodes)?;
+        do Drawing.beginFrame(edit _viewBytes,state,background)?;
+        _viewTheme[0] -> s;
+        _viewOpen[0] -> 1;
+        s;
+    }
+    canvas(e:Window.Event,state,background)? noalloc = _begin(Widgets.miniStyle(Theme.system,e.flags)?,state,background)?;
+    styled(s:Widgets.Style,state)? noalloc = _begin(s,state,s.base)?;
+    begin(e:Window.Event)? noalloc = styled(Widgets.miniStyle(Theme.system,e.flags)?,1)?;
+    // @normal
+    present()? noalloc = {
+        _viewOpen[0]==0 => fail System.invalid;
+        bytes=Window.present(_viewBytes)?;
+        _viewOpen[0] -> 0;
+        bytes;
+    }
+    // @end
+    _ready()? noalloc = {_viewOpen[0]==0 => fail System.invalid;0;}
+    frameBytes() noalloc = _viewBytes[0:le32];
+    // Keep packet space for UI which follows a variable-length ink stroke.
+    inkBefore(limit,b:Layout.Box,points:[u32],weight,color,budget)? noalloc = {
+        do _ready()?;
+        limit>_viewBytes.size or limit<frameBytes() => fail System.invalid;
+        Ink.draw(edit _viewBytes[0..limit],b,points,weight,color,budget)?;
+    }
+    // @controls
+    _lineBox(slot:Layout.Box,flags,size) noalloc = {
+        size==0=>slot;
+        w={slot.width<(size&65535)=>slot.width;size&65535;};
+        h={slot.height<(size>>16)=>slot.height;size>>16;};
+        dx={(flags&Accessibility.centered)!=0=>(slot.width-w)/2;0;};
+        Layout.Box(slot.x+dx,slot.y+(slot.height-h)/2,w,h);
+    }
+    // Fit a leaf to one shaped line. An allocated slot remains an upper
+    // bound, including when a narrower window forces ellipsis.
+    fitLabelIn(id,parent,role,flags,slot:Layout.Box,pt,ink,title:[u8])? noalloc = {
+        do _ready()?;
+        role!=Accessibility.label and role!=Accessibility.heading or !Layout.valid(slot)=>fail System.invalid;
+        size=Memory._lineRequest(id,role,flags,pt,frameBytes(),title);
+        labelIn(id,parent,role,flags,_lineBox(slot,flags,size),pt,ink,title)?;
+    }
+    // The host resolves new lines before displaying the first frame.
+    // Mirror those bounds before the next hit test or inspector request.
+    _syncLabels()? noalloc = {
+        (Memory._event(11)&0x40000)==0=>0;
+        each i<Memory._lineCount() {
+            size=Memory._lineInfo(i,3);
+            when size!=0 and Memory._lineInfo(i,2)!=0 {
+                id=Memory._lineInfo(i,0);
+                at=find(id)?;
+                when at!=0 {
+                    b=_lineBox(bounds(id)?,flagsOf(id)?,size);
+                    visible=Layout.intersect(b,visibleBox(id)?)?;
+                    do Controls._put(edit _viewNodes,at+4,b);
+                    do Controls._put(edit _viewNodes,at+8,visible);
+                }
+            }
+        }
+        0;
+    }
+    // @normal
+    receive()? noalloc = {
+        do _syncLabels()?;
+        Window.receive()?;
+    }
+    // @end
+    button(id,b:Layout.Box,title:[u8])? noalloc = buttonIn(id,0,0,b,false,title,"")?;
+    primary(id,b:Layout.Box,title:[u8])? noalloc = buttonIn(id,0,0,b,true,title,"")?;
+    caption(id,b:Layout.Box,title:[u8])? noalloc = labelIn(id,0,Accessibility.label,0,b,15,_viewTheme[0].text,title)?;
+    heading(id,b:Layout.Box,title:[u8])? noalloc = labelIn(id,0,Accessibility.heading,Accessibility.bold,b,18,_viewTheme[0].text,title)?;
+    status(id,b:Layout.Box,title:[u8])? noalloc = labelIn(id,0,Accessibility.status,Accessibility.centered,b,16,_viewTheme[0].text,title)?;

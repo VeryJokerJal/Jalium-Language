@@ -1,0 +1,83 @@
+// Exercise mixed access in a private temporary directory on real hosts.
+// Compare the file and memory cursors with an independent byte array
+// after every operation, including seeks, truncation and buffer changes.
+use Std.IO.Stream;
+use Std.Memory.Heap;
+use Std.System;
+buffer expected[32768];
+buffer source[2048];
+buffer a[32768];
+buffer b[32768];
+main={
+    disk=Stream.create("random.tmp")?;
+    mem=Stream.memory(8)?;
+    do Stream.setBufferSize(disk,4096)?;
+    seed:=0xe9aa4c71;
+    pos:=0; len:=0;
+    each step<4096 {
+        seed -> seed*%1664525+%1013904223;
+        kind=(seed>>5)%12;
+        n=(seed>>17)%2049;
+        dest=(seed>>1)%16385;
+        when kind==0 {
+            do Stream.seek(disk,dest)?;
+            do Stream.seek(mem,dest)?;
+            pos -> dest;
+        }
+        when kind==1 or kind==2 {
+            when dest>len {each j in len..dest {expected[j] -> 0;}}
+            do Stream.setLength(disk,dest)?;
+            do Stream.setLength(mem,dest)?;
+            len -> dest;
+            when pos>len {pos -> len;}
+        }
+        when kind==3 {
+            do Stream.setBufferSize(disk,(seed>>9)%13111)?;
+            do Stream.setCapacity(mem,len+n)?;
+        }
+        when kind==4 {
+            do Stream.seekFrom(disk,dest-%pos,Stream.current)?;
+            do Stream.seekFrom(mem,dest-%pos,Stream.current)?;
+            pos -> dest;
+        }
+        when kind==5 or kind==6 {
+            p=Stream.readProgress(disk,edit a[0..n],n);
+            q=Stream.readProgress(mem,edit b[0..n],n);
+            p.count!=q.count or p.error!=q.error => 11;
+            when p.count!=0 {
+                pos+p.count>len or a[0..p.count]!=expected[pos..pos+p.count] or a[0..p.count]!=b[0..p.count] => 12;
+                pos -> pos+p.count;
+            }
+            p.count==n and p.error!=0 => 19;
+            p.count<n and p.count==0 and p.error!=System.ended => 13;
+            p.count<n and p.count!=0 and p.error!=System.truncated => 20;
+            p.count<n and pos<len => 14;
+        }
+        when kind>=7 and pos+n<=expected.size {
+            each j < n { source[j] -> (step+j+kind)%256; }
+            do Stream.writeAll(disk,source[0..n])?;
+            do Stream.writeAll(mem,source[0..n])?;
+            when n!=0 {
+                when pos>len {each j in len..pos {expected[j] -> 0;}}
+                copy source[0..n] into expected[pos];
+                pos -> pos+n;
+                when len<pos {len -> pos;}
+            }
+        }
+        Stream.position(mem)?!=pos or Stream.position(disk)?!=pos => 15;
+        Stream.length(mem)?!=len or Stream.length(disk)?!=len => 16;
+        when step%67==0 or step==4095 {
+            do Stream.flush(disk)?;
+            do Heap.compact();
+            do Stream.seek(disk,0)?;
+            do Stream.readExactly(disk,edit a[0..len])?;
+            do Stream.toBytes(mem,edit b)?;
+            a[0..len]!=expected[0..len] => 17;
+            b[0..len]!=expected[0..len] => 18;
+            do Stream.seek(disk,pos)?;
+        }
+    }
+    do Stream.close(disk)?;
+    do Stream.close(mem)?;
+    Heap.count();
+}

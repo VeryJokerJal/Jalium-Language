@@ -1,5 +1,5 @@
 Std2
-4062136905
+1994713170
 module Binary 1512{
 
 	_check(size,at,n)? noalloc = {
@@ -2511,12 +2511,14 @@ n > 100663296=>fail 75;
 _many(edit roots,edit w,starts,n*2,offsets,c,powers,tolerance,merge,limit,true)?;
 }
 }
-module IO.File 2569{
+module IO.File 3507{
 	use System;
 	use Text;
 	use Encoding;
 
 	record Handle(key);
+	record Info(position,positionHigh,length,lengthHigh);
+	buffer _control[16];
 	_validate(path:[u8])? noalloc = {
 path.size==0 or path.size > 1023 or !Text.validateUtf8(path)=>fail System.invalid;
 each i < path.size{path[i]==0=>fail System.invalid;}
@@ -2532,8 +2534,20 @@ Handle(System.checked(host(16,mode,path))?);
 	update(path:[u8])? noalloc = _open(path,4)?;
 	readInto(file:Handle,edit dst:[u8])? noalloc = {
 n=System.checked(host(17,file.key,edit dst))?;
+n > dst.size=>fail System.ioError;
 n==0 and dst.size!=0=>fail System.ended;
 n;
+}
+
+
+	_request(file:Handle,command,low,high)? noalloc = {
+high>=0x80000000=>fail System.invalid;
+_control[0:le32]->command;
+_control[4:le32]->0;
+_control[8:le32]->low;
+_control[12:le32]->high;
+do System.checked(host(31,file.key,edit _control))?;
+0;
 }
 	close(file:Handle)? noalloc = System.checked(host(18,file.key))?;
 	dispose(file:Handle) noalloc = close(file) catch code => code;
@@ -2543,6 +2557,23 @@ n>src.size or n==0 and src.size!=0=>fail System.ioError;
 n;
 }
 	seek(file:Handle,offset)? noalloc = System.checked(host(27,file.key,offset))?;
+	info(file:Handle)? noalloc = {
+do _request(file,0,0,0)?;
+Info(_control[0:le32],_control[4:le32],_control[8:le32],_control[12:le32]);
+}
+	position(file:Handle)? noalloc = {
+state=info(file)?;
+state.positionHigh!=0=>fail System.exhausted;
+state.position;
+}
+	length(file:Handle)? noalloc = {
+state=info(file)?;
+state.lengthHigh!=0=>fail System.exhausted;
+state.length;
+}
+	setLength64(file:Handle,low,high)? noalloc = _request(file,1,low,high)?;
+	setLength(file:Handle,size)? noalloc = setLength64(file,size,0)?;
+	seek64(file:Handle,low,high)? noalloc = _request(file,2,low,high)?;
 	flush(file:Handle)? noalloc = System.checked(host(28,file.key))?;
 	writeAll(file:Handle,src:[u8])? noalloc [at=0] = {
 at==src.size=>at;
@@ -2584,6 +2615,112 @@ do Encoding.encode(edit scratch,size-unit,0,format)?;
 count=save(staging,src)?;
 do System.checked(host(30,split,scratch[0..size]))?;
 count;
+}
+}
+module Memory.Heap 2394{
+	use System;
+
+
+
+	buffer _request[32];
+	record Block(slot,generation);
+	record Usage(low,high,blocks);
+
+
+
+	limit() noalloc = 0x7fffffff;
+	_set(b:Block,offset,n,value) noalloc = {
+_request[0:le32]->b.slot;
+_request[4:le32]->b.generation;
+_request[8:le32]->offset;
+_request[12:le32]->n;
+_request[16:le32]->value;
+0;
+}
+	_call(command)? noalloc = System.checked(host(33,command,edit _request))?;
+	usage() noalloc = {
+status=host(33,0,edit _request);
+status!=0=>Usage(0,0,0);
+Usage(_request[0:le32],_request[4:le32],_request[8:le32]);
+}
+	used() noalloc = { u=usage(); u.high!=0 => 0xffffffff; u.low; }
+	count() noalloc = { u=usage(); u.blocks; }
+
+	available() noalloc = limit();
+	compact() noalloc = 0;
+	valid(block:Block) noalloc = {
+do _set(block,0,0,0);
+host(33,1,edit _request)==0;
+}
+	size(block:Block)? noalloc = {
+do _set(block,0,0,0);
+do _call(1)?;
+_request[28:le32];
+}
+	allocate(n)? = {
+n>limit()=>fail System.exhausted;
+do _set(Block(0,0),0,n,0);
+do System.checked(host(32,1,edit _request))?;
+Block(_request[0:le32],_request[4:le32]);
+}
+	resize(block:Block,n)? = {
+n>limit()=>fail System.exhausted;
+do _set(block,0,n,0);
+do System.checked(host(32,2,edit _request))?;
+n;
+}
+	reallocate(block:Block,n)? = {
+do resize(block,n)?;
+block;
+}
+	free(block:Block)? noalloc = {
+do _set(block,0,0,0);
+_call(2)?;
+}
+	dispose(block:Block) noalloc = free(block) catch e=>e;
+	get(block:Block,offset)? noalloc = {
+do _set(block,offset,1,0);
+do _call(4)?;
+_request[28:le32];
+}
+	put(block:Block,offset,value)? noalloc = {
+value>255=>fail System.invalid;
+do _set(block,offset,1,value);
+_call(5)?;
+}
+	get32(block:Block,offset)? noalloc = {
+do _set(block,offset,4,0);
+do _call(6)?;
+_request[28:le32];
+}
+	put32(block:Block,offset,value)? noalloc = {
+do _set(block,offset,4,value);
+_call(7)?;
+}
+	readInto(block:Block,offset,edit dst:[u8])? noalloc = {
+do _set(block,offset,dst.size,0);
+do _call(3)?;
+do System.checked(host(34,offset,edit dst))?;
+dst.size;
+}
+	writeAt(block:Block,offset,src:[u8])? noalloc = {
+do _set(block,offset,src.size,0);
+do _call(3)?;
+do System.checked(host(35,offset,src))?;
+src.size;
+}
+	fill(block:Block,offset,n,value)? noalloc = {
+value>255=>fail System.invalid;
+do _set(block,offset,n,value);
+do _call(8)?;
+n;
+}
+	copyTo(source:Block,from,target:Block,to,n)? noalloc = {
+do _set(source,from,n,target.slot);
+_request[20:le32]->target.generation;
+_request[24:le32]->to;
+do _call(9)?;
+n;
 }
 }
 module Net.Http 7709{
@@ -8217,9 +8354,17 @@ each i,value in points{_stack[base+i]->value;}
 _done(n,mode,depth,base,points.size/(2*n))?;
 }
 }
-module IO.Stream 916{
+module IO.Stream 13737{
 	use System;
 	use IO.File;
+	use Diagnostics;
+	use Memory.Heap;
+
+
+
+	buffer _table[16384]:u32;
+	buffer _page[8192];
+	buffer _single[1];
 
 
 	record Progress(count,error);
@@ -8246,8 +8391,483 @@ chunk.size==0 or source.key==target.key=>fail System.invalid;
 n=File.readInto(source,edit chunk) catch e=>e;
 n==System.ended=>total;
 n>=0x80000000=>fail n;
+n>0xffffffff-total=>fail System.exhausted;
 do File.writeAll(target,chunk[0..n])?;
 next total+n;
+}
+
+
+
+	record Handle(slot,generation);
+	record Transfer(low,high,error);
+	record _Offset(low,high);
+	begin = 0;
+	current = 1;
+	end = 2;
+	_readable = 1;
+	_writable = 2;
+	_seekable = 4;
+	_borrowed = 8;
+	_file = 16;
+	_memory = 32;
+	_sink = 64;
+
+	valid(s:Handle) noalloc = {
+i=s.slot;
+i>=16 and i<_table.size and i%16==0 and s.generation!=0 and _table[i]==s.generation;
+}
+	_slot(s:Handle)? noalloc = {
+!valid(s)=>fail System.closed;
+s.slot;
+}
+	_has(i,flag) noalloc = (_table[i+1]&flag)!=0;
+	canRead(s:Handle) noalloc = valid(s) and _has(s.slot,_readable);
+	canWrite(s:Handle) noalloc = valid(s) and _has(s.slot,_writable);
+	canSeek(s:Handle) noalloc = valid(s) and _has(s.slot,_seekable);
+	_newStream(flags,key)? noalloc [i=16] = {
+i==_table.size or _table[0]==0xffffffff=>fail System.exhausted;
+_table[i]!=0=>next i+16;
+each j < 16{_table[i+j]->0;}
+_table[0]->_table[0]+1;
+_table[i]->_table[0];
+_table[i+1]->flags;
+_table[i+2]->key;
+Handle(i,_table[i]);
+}
+	_fd(i) noalloc = File.Handle(_table[i+2]);
+	_block(i) noalloc = Heap.Block(_table[i+3],_table[i+4]);
+	_attach(i,b:Heap.Block,capacity) noalloc = {
+_table[i+3]->b.slot;
+_table[i+4]->b.generation;
+_table[i+5]->capacity;
+0;
+}
+	fromFile(file:File.Handle,readable:bool,writable:bool,leaveOpen:bool)? noalloc = {
+!readable and !writable=>fail System.invalid;
+r={readable=>_readable;0;};
+w={writable=>_writable;0;};
+seekFlag={System.supports(System.fileSeek)=>_seekable;0;};
+owner={leaveOpen=>_borrowed;0;};
+_newStream(_file|r|w|seekFlag|owner,file.key)?;
+}
+	_openKey(path:[u8],mode)? noalloc = {
+handle={
+mode==0=>File.open(path)?;
+mode==1=>File.create(path)?;
+mode==2=>File.replace(path)?;
+File.update(path)?;
+};
+handle.key;
+}
+	_open(path:[u8],mode)? noalloc = {
+seekFlag={System.supports(System.fileSeek)=>_seekable;0;};
+w={mode==0=>0;_writable;};
+s=_newStream(_file|_readable|seekFlag|w,0)?;
+key=_openKey(path,mode) catch e=>e;
+key>=0x80000000=>{_table[s.slot]->0;fail key;}
+_table[s.slot+2]->key;
+s;
+}
+	open(path:[u8])? noalloc = _open(path,0)?;
+	create(path:[u8])? noalloc = _open(path,1)?;
+	replace(path:[u8])? noalloc = _open(path,2)?;
+	update(path:[u8])? noalloc = _open(path,4)?;
+	nullStream()? noalloc = _newStream(_sink|_readable|_writable,0)?;
+	_newMemory(capacity,writable:bool)? = {
+w={writable=>_writable;0;};
+s=_newStream(_memory|_readable|_seekable|w,0)?;
+b=Heap.allocate(capacity) catch e=>Heap.Block(0,e);
+b.slot==0=>{_table[s.slot]->0;fail b.generation;}
+do _attach(s.slot,b,capacity);
+s;
+}
+	memory(capacity)? = _newMemory(capacity,true)?;
+	fromBytes(src:[u8],writable:bool)? = {
+s=_newMemory(src.size,writable)?;
+b=_block(s.slot);
+written=Heap.writeAt(b,0,src) catch e=>e;
+written!=src.size=>{
+do Heap.dispose(b);
+_table[s.slot]->0;
+fail written;
+}
+_table[s.slot+6]->src.size;
+s;
+}
+	_add(low,high,n)? noalloc = {
+lo=low+%n;
+carry={lo<low=>1;0;};
+high>0x7fffffff-carry=>fail System.invalid;
+_Offset(lo,high+carry);
+}
+	_subtract(low,high,n)? noalloc = {
+borrow={low<n=>1;0;};
+high<borrow=>fail System.invalid;
+_Offset(low-%n,high-borrow);
+}
+	_beyond(a,b,x,y) noalloc = b>y or b==y and a>x;
+	_info(i)? noalloc = {
+_has(i,_memory)=>File.Info(_table[i+7],0,_table[i+6],0);
+_has(i,_sink)=>File.Info(0,0,0,0);
+m=File.info(_fd(i))?;
+pending=_table[i+10]-_table[i+9];
+pending==0=>m;
+_table[i+8]==1=>{
+p=_subtract(m.position,m.positionHigh,pending)?;
+File.Info(p.low,p.high,m.length,m.lengthHigh);
+}
+p=_add(m.position,m.positionHigh,pending)?;
+_beyond(p.low,p.high,m.length,m.lengthHigh)=>File.Info(p.low,p.high,p.low,p.high);
+File.Info(p.low,p.high,m.length,m.lengthHigh);
+}
+	info(s:Handle)? noalloc = _info(_slot(s)?)?;
+	position(s:Handle)? noalloc = {
+m=info(s)?;
+m.positionHigh!=0=>fail System.exhausted;
+m.position;
+}
+	length(s:Handle)? noalloc = {
+m=info(s)?;
+m.lengthHigh!=0=>fail System.exhausted;
+m.length;
+}
+	capacity(s:Handle)? noalloc = {
+i=_slot(s)?;
+!_has(i,_memory)=>fail System.unsupported;
+_table[i+5];
+}
+	_clear(i) noalloc = {
+_table[i+8]->0;
+_table[i+9]->0;
+_table[i+10]->0;
+0;
+}
+	_smaller(a,b) noalloc = { a<b => a; b; }
+
+
+	_drain(i)? noalloc = {
+_table[i+8]!=2=>0;
+start=_table[i+9];
+left=_table[i+10]-start;
+left==0=>_clear(i);
+n=_smaller(left,_page.size);
+do Heap.readInto(_block(i),start,edit _page[0..n])?;
+sent=File.writeSome(_fd(i),_page[0..n])?;
+_table[i+9]->start+sent;
+next i;
+}
+	_sync(i)? noalloc = {
+_table[i+8]!=1=>_drain(i)?;
+when _table[i+10]!=_table[i+9]{
+m=_info(i)?;
+do File.seek64(_fd(i),m.position,m.positionHigh)?;
+}
+_clear(i);
+}
+	flush(s:Handle)? noalloc = {
+i=_slot(s)?;
+do _sync(i)?;
+_has(i,_file) and _has(i,_writable)=>File.flush(_fd(i))?;
+0;
+}
+	_release(i) noalloc = {
+_table[i]->0;
+when _table[i+3]!=0{do Heap.dispose(_block(i));}
+_has(i,_file) and !_has(i,_borrowed)=>File.dispose(_fd(i));
+0;
+}
+
+
+	close(s:Handle)? noalloc = {
+i=_slot(s)?;
+do _sync(i)?;
+System.checked(_release(i))?;
+}
+	dispose(s:Handle) noalloc = {
+!valid(s)=>System.closed;
+err=_sync(s.slot) catch e=>e;
+closed=_release(s.slot);
+err!=0=>err;
+closed;
+}
+	setBufferSize(s:Handle,n)? = {
+i=_slot(s)?;
+!_has(i,_file)=>fail System.unsupported;
+n!=0 and (!_has(i,_seekable) or !System.supports(System.fileInfo))=>fail System.unsupported;
+_table[i+5]==n=>n;
+do _sync(i)?;
+
+
+n==0=>{
+do Heap.free(_block(i))?;
+_attach(i,Heap.Block(0,0),0);
+}
+_table[i+3]!=0=>{
+do Heap.resize(_block(i),n)?;
+_table[i+5]->n;
+n;
+}
+b=Heap.allocate(n)?;
+do _attach(i,b,n);
+n;
+}
+	seek64(s:Handle,low,high)? noalloc = {
+i=_slot(s)?;
+!_has(i,_seekable)=>fail System.unsupported;
+high>0x7fffffff=>fail System.invalid;
+_has(i,_memory)=>{
+high!=0 or low>Heap.limit()=>fail System.exhausted;
+_table[i+7]->low;
+0;
+}
+do _drain(i)?;
+do File.seek64(_fd(i),low,high)?;
+_clear(i);
+}
+	seek(s:Handle,offset)? noalloc = seek64(s,offset,0)?;
+
+	seekFrom(s:Handle,delta,origin)? noalloc = {
+origin>end=>fail System.invalid;
+origin==begin=>{
+delta>=0x80000000=>fail System.invalid;
+seek(s,delta)?;
+}
+m=info(s)?;
+p={origin==current=>_Offset(m.position,m.positionHigh);_Offset(m.length,m.lengthHigh);};
+dest={
+delta<0x80000000=>_add(p.low,p.high,delta)?;
+_subtract(p.low,p.high,0-%delta)?;
+};
+seek64(s,dest.low,dest.high)?;
+}
+
+
+	_appendFile(path:[u8])? noalloc = {
+existing=update(path) catch e=>Handle(0,e);
+existing.slot!=0=>existing;
+Diagnostics.kind(existing.generation)!=System.missing=>fail existing.generation;
+created=create(path) catch e=>Handle(0,e);
+created.slot!=0=>created;
+Diagnostics.kind(created.generation)!=System.exists=>fail created.generation;
+update(path)?;
+}
+	append(path:[u8])? noalloc = {
+!System.supports(System.fileSeek|System.fileInfo)=>fail System.unsupported;
+s=_appendFile(path)?;
+err=seekFrom(s,0,end) catch e=>e;
+err!=0=>{do dispose(s);fail err;}
+s;
+}
+	_reserve(i,required)? = {
+old=_table[i+5];
+required<=old=>old;
+room=Heap.limit();
+required>room=>fail System.exhausted;
+
+step={old<16777216=>old;old/2;};
+growth={old<128=>256;step>room-old=>required;old+step;};
+want={growth<required=>required;growth;};
+grew=Heap.resize(_block(i),want) catch e=>e;
+when grew!=want{
+grew!=System.exhausted or want==required=>fail grew;
+do Heap.resize(_block(i),required)?;
+_table[i+5]->required;
+}
+when grew==want{_table[i+5]->want;}
+_table[i+5];
+}
+	setCapacity(s:Handle,n)? = {
+i=_slot(s)?;
+!_has(i,_memory)=>fail System.unsupported;
+!_has(i,_writable)=>fail System.denied;
+n<_table[i+6]=>fail System.invalid;
+do Heap.resize(_block(i),n)?;
+_table[i+5]->n;
+_table[i+11]->_smaller(_table[i+11],n);
+n;
+}
+
+
+
+	_zeroGap(i,first,end)? noalloc = {
+stop=_smaller(end,_table[i+11]);
+when stop>first{do Heap.fill(_block(i),first,stop-first,0)?;}
+when end>=_table[i+11]{_table[i+11]->0;}
+0;
+}
+	setLength64(s:Handle,low,high)? = {
+i=_slot(s)?;
+!_has(i,_writable)=>fail System.denied;
+!_has(i,_seekable)=>fail System.unsupported;
+high>0x7fffffff=>fail System.invalid;
+_has(i,_memory)=>{
+high!=0=>fail System.exhausted;
+old=_table[i+6];
+do _reserve(i,low)?;
+when low<old and old>_table[i+11]{_table[i+11]->old;}
+when low>old{do _zeroGap(i,old,low)?;}
+_table[i+6]->low;
+when _table[i+7]>low{_table[i+7]->low;}
+0;
+}
+do _sync(i)?;
+f=_fd(i);
+m=File.info(f)?;
+do File.setLength64(f,low,high)?;
+when _beyond(m.position,m.positionHigh,low,high){do File.seek64(f,low,high)?;}
+0;
+}
+	setLength(s:Handle,n)? = setLength64(s,n,0)?;
+	toBytes(s:Handle,edit dst:[u8])? noalloc = {
+i=_slot(s)?;
+!_has(i,_memory)=>fail System.unsupported;
+n=_table[i+6];
+n>dst.size=>fail System.exhausted;
+Heap.readInto(_block(i),0,edit dst[0..n])?;
+}
+	_rawRead(i,edit dst:[u8])? noalloc = {
+n=File.readInto(_fd(i),edit dst) catch e=>e;
+n==System.ended=>0;
+System.checked(n)?;
+}
+	_readFile(i,edit dst:[u8])? noalloc = {
+do _drain(i)?;
+when _table[i+9]==_table[i+10]{
+do _clear(i);
+cap=_smaller(_table[i+5],_page.size);
+dst.size>=cap=>_rawRead(i,edit dst)?;
+loaded=_rawRead(i,edit _page[0..cap])?;
+loaded==0=>0;
+do Heap.writeAt(_block(i),0,_page[0..loaded])?;
+_table[i+8]->1;
+_table[i+10]->loaded;
+}
+start=_table[i+9];
+n=_smaller(dst.size,_table[i+10]-start);
+do Heap.readInto(_block(i),start,edit dst[0..n])?;
+_table[i+9]->start+n;
+n;
+}
+
+
+	readInto(s:Handle,edit dst:[u8])? noalloc = {
+i=_slot(s)?;
+!_has(i,_readable)=>fail System.denied;
+dst.size==0 or _has(i,_sink)=>0;
+_has(i,_file)=>_readFile(i,edit dst)?;
+at=_table[i+7];
+at>=_table[i+6]=>0;
+n=_smaller(dst.size,_table[i+6]-at);
+do Heap.readInto(_block(i),at,edit dst[0..n])?;
+_table[i+7]->at+n;
+n;
+}
+	readByte(s:Handle)? noalloc = {
+n=readInto(s,edit _single)?;
+n==0=>fail System.ended;
+_single[0];
+}
+	readProgress(s:Handle,edit dst:[u8],minimum) noalloc [at=0] = {
+!valid(s)=>Progress(at,System.closed);
+!canRead(s)=>Progress(at,System.denied);
+minimum>dst.size=>Progress(0,System.invalid);
+at>=minimum=>Progress(at,0);
+n=readInto(s,edit dst[at..dst.size]) catch e=>e;
+n>=0x80000000=>Progress(at,n);
+n==0 and at==0=>Progress(0,System.ended);
+n==0=>Progress(at,System.truncated);
+next at+n;
+}
+	readAtLeast(s:Handle,edit dst:[u8],minimum)? noalloc = {
+r=readProgress(s,edit dst,minimum);
+r.error!=0=>fail r.error;
+r.count;
+}
+	readExactly(s:Handle,edit dst:[u8])? noalloc = {
+n=dst.size;
+readAtLeast(s,edit dst,n)?;
+}
+	_writeFile(i,src:[u8])? noalloc = {
+when _table[i+8]==1{do _sync(i)?;}
+cap=_table[i+5];
+when _table[i+10]==cap or _table[i+9]!=0{do _drain(i)?;}
+start=_table[i+10];
+start==0 and src.size>=cap=>File.writeSome(_fd(i),src)?;
+n=_smaller(cap-start,src.size);
+do Heap.writeAt(_block(i),start,src[0..n])?;
+_table[i+8]->2;
+_table[i+10]->start+n;
+n;
+}
+	writeSome(s:Handle,src:[u8])? = {
+i=_slot(s)?;
+!_has(i,_writable)=>fail System.denied;
+src.size==0 or _has(i,_sink)=>src.size;
+_has(i,_file)=>_writeFile(i,src)?;
+at=_table[i+7];
+src.size>Heap.limit()-at=>fail System.exhausted;
+last=at+src.size;
+do _reserve(i,last)?;
+lengthBefore=_table[i+6];
+when at>lengthBefore{do _zeroGap(i,lengthBefore,at)?;}
+do Heap.writeAt(_block(i),at,src)?;
+_table[i+7]->last;
+when last>lengthBefore{_table[i+6]->last;}
+src.size;
+}
+	writeProgress(s:Handle,src:[u8]) [at=0] = {
+!valid(s)=>Progress(at,System.closed);
+!canWrite(s)=>Progress(at,System.denied);
+at==src.size=>Progress(at,0);
+n=writeSome(s,src[at..src.size]) catch e=>e;
+n>=0x80000000=>Progress(at,n);
+n==0=>Progress(at,System.ioError);
+next at+n;
+}
+	writeAll(s:Handle,src:[u8])? = {
+r=writeProgress(s,src);
+r.error!=0=>fail r.error;
+r.count;
+}
+	writeByte(s:Handle,value)? = {
+value>255=>fail System.invalid;
+_single[0]->value;
+writeSome(s,_single)?;
+}
+	_sameFile(a,b) noalloc = a==b or _has(a,_file) and _has(b,_file) and _table[a+2]==_table[b+2];
+	_transfer(source:Handle,target:Handle,edit chunk:[u8],limited:bool,limit) [lo=0,hi=0] = {
+!valid(source) or !valid(target)=>Transfer(lo,hi,System.closed);
+chunk.size==0 or _sameFile(source.slot,target.slot)=>Transfer(lo,hi,System.invalid);
+!canRead(source) or !canWrite(target)=>Transfer(lo,hi,System.denied);
+limited and lo==limit=>Transfer(lo,hi,0);
+want={limited=>_smaller(chunk.size,limit-lo);chunk.size;};
+n=readInto(source,edit chunk[0..want]) catch e=>e;
+n>=0x80000000=>Transfer(lo,hi,n);
+n==0 and limited and lo==0=>Transfer(lo,hi,System.ended);
+n==0 and limited=>Transfer(lo,hi,System.truncated);
+n==0=>Transfer(lo,hi,0);
+w=writeProgress(target,chunk[0..n]);
+low=lo+%w.count;
+high={low<lo=>hi+1;hi;};
+w.error!=0=>{
+when canSeek(source) and w.count<n{
+do seekFrom(source,w.count-%n,current) catch e=>e;
+}
+Transfer(low,high,w.error);
+}
+next low,high;
+}
+	copyProgress(source:Handle,target:Handle,edit chunk:[u8]) = _transfer(source,target,edit chunk,false,0);
+	copyTo(source:Handle,target:Handle,edit chunk:[u8])? = {
+result=copyProgress(source,target,edit chunk);
+result.error!=0=>fail result.error;
+result.high!=0=>fail System.exhausted;
+result.low;
+}
+	copyExactly(source:Handle,target:Handle,edit chunk:[u8],n)? = {
+result=_transfer(source,target,edit chunk,true,n);
+result.error!=0=>fail result.error;
+result.low;
 }
 }
 module Sync 1325{
@@ -8314,7 +8934,7 @@ queue[2]->1;
 n;
 }
 }
-module System 1242{
+module System 1280{
 	fileRead = 1;
 	monotonic = 2;
 	wallClock = 4;
@@ -8327,6 +8947,8 @@ module System 1242{
 	directory = 512;
 	fileFlush = 1024;
 	filePublish = 2048;
+	fileInfo = 4096;
+	fileResize = 8192;
 	macOS = 1;
 	linux = 2;
 	windows = 3;
@@ -8967,7 +9589,7 @@ status!=0=>{do Memory._cut(parts.key);fail status;}
 parts;
 }
 }
-module Threading 539{
+module Threading 629{
 	use System;
 	use Tasks;
 	use Time;
@@ -8975,10 +9597,17 @@ module Threading 539{
 
 	submit(edit pool:[u32],value)? noalloc = Tasks.schedule(edit pool,Time.milliseconds()?,0,value)?;
 	dispatch(edit pool:[u32],ms)? noalloc = {
-now=Time.milliseconds()?;
-delay=Tasks.delayUntilNext(pool,now,ms)?;
-when delay!=0{do System.wait(delay)?;}
-Tasks.poll(edit pool,Time.milliseconds()?)?;
+deadline=Tasks.timeout(ms)?;
+result [now=deadline.start]={
+left=Tasks.remaining(deadline,now)?;
+delay=Tasks.delayUntilNext(pool,now,left)?;
+delay==0=>Tasks.poll(edit pool,now)?;
+
+
+do System.wait(delay)?;
+next Time.milliseconds()?;
+};
+result;
 }
 	yieldWorker(edit pool:[u32],key,delay)? noalloc = Tasks.reschedule(edit pool,key,Time.milliseconds()?,delay)?;
 	signal(edit pool:[u32],key)? noalloc = Tasks.wake(edit pool,key,Time.milliseconds()?)?;

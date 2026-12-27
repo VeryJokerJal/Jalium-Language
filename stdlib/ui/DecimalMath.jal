@@ -1,0 +1,106 @@
+module UI.DecimalMath {
+    use UI.NumberBox;
+    use System;
+
+    // Exact signed base-ten coefficients. Reserving four decimal digits
+    // of i128 headroom also bounds the long division remainder at 20*d.
+    overflow=2101;
+    underflow=2102;
+    divisionByZero=2103;
+    invalidExponent=2104;
+    invalidPrecision=2105;
+    limit() noalloc = i128(9999999999999999999999999999999999);
+    valid(v:i128) noalloc = v<=limit() and v>=i128(0)-limit();
+    check(v:i128)? noalloc = {!valid(v)=>fail overflow;v;}
+    _abs(v:i128) noalloc = {v<0=>i128(0)-v;v;}
+    unit(precision)? noalloc = {
+        precision>34=>fail invalidPrecision;
+        n:=i128(1);
+        each i<precision {n->n*10;}
+        n;
+    }
+    digits(x:i128) noalloc [n=x,k=1] = {n<10 and n> -10=>k;next n/10,k+1;}
+    increment(rem:i128,d:i128,negative:bool,mode) noalloc = rem!=0 and
+        (mode==NumberBox.nearest and rem*2>=d or mode==NumberBox.floor and negative or mode==NumberBox.ceiling and !negative);
+    _signed(value:i128,neg:bool) noalloc = {neg=>i128(0)-value;value;}
+    // Compute a*b/d even when the product does not fit in i128. Whole
+    // units are separated first. The remaining fraction is accumulated
+    // one decimal digit at a time, discarding no low bits before rounding.
+    ratio(a:i128,b:i128,d:i128,mode)? noalloc = {
+        mode>NumberBox.truncate=>fail invalidPrecision;
+        d==0=>fail divisionByZero;
+        max=limit()+1;
+        a>max or b>max or d>max or a<i128(0)-max or b<i128(0)-max or d<i128(0)-max=>fail overflow;
+        a==0 or b==0=>i128(0);
+        x=_abs(a);y=_abs(b);z=_abs(d);
+        whole=x/z;frac=x%z;
+        bound=limit()/y;
+        whole>bound=>fail overflow;
+        q:=whole*y;rem:=i128(0);
+        when frac!=0 and frac<=bound {
+            q->q+frac*y/z;rem->frac*y%z;
+        }
+        when frac>bound {
+            shift=digits(y)-1;
+            power:=unit(shift)?;
+            part:=i128(0);
+            each j<shift+1 {
+                digit=y/power%10;
+                step=rem*10+digit*frac;
+                rem->step%z;
+                part->part*10+step/z;
+                power->power/10;
+            }
+            q->q+part;
+        }
+        negative=((a<0)!=(b<0))!=(d<0);
+        when increment(rem,z,negative,mode) {q->q+1;}
+        check(_signed(q,negative))?;
+    }
+    round(value:i128,quantum:i128,mode)? noalloc = {
+        !valid(value) or quantum<=0 or quantum>limit()+1 or mode>NumberBox.truncate=>fail invalidPrecision;
+        rem=value%quantum;
+        base=value-rem;
+        !increment(_abs(rem),quantum,value<0,mode)=>base;
+        check(base+_signed(quantum,value<0))?;
+    }
+    align(value:i128,origin:i128,step:i128,mode)? noalloc = {
+        !valid(value) or !valid(origin) or !valid(step) or step<=0 or mode>NumberBox.truncate=>fail invalidPrecision;
+        delta=value-origin;rem=delta%step;
+        !increment(_abs(rem),step,delta<0,mode)=>check(value-rem)?;
+        check(value-rem+_signed(step,delta<0))?;
+    }
+    power(x:i128,y:i128,scale:i128,mode)? noalloc = {
+        scale<=0 or scale>limit() or !valid(x) or !valid(y)=>fail invalidPrecision;
+        y%scale!=0 or _abs(y)/scale>1024=>fail invalidExponent;
+        y==0=>scale;
+        base={y<0=>ratio(scale,scale,x,mode)?;x;};
+        result [v=scale,b=base,n=u32.cast(_abs(y)/scale)] = {
+            n==0=>v;
+            m={n%2!=0=>ratio(v,b,scale,mode)?;v;};
+            n==1=>m;
+            r=ratio(b,b,scale,mode)?;
+            next m,r,n/2;
+        };
+        result;
+    }
+    calculate(a:i128,b:i128,op,scale:i128,mode)? noalloc = {
+        !valid(a) or !valid(b) or scale<1 or scale>limit()=>fail overflow;
+        op==43=>check(a+b)?;
+        op==45=>check(a-b)?;
+        op==42=>ratio(a,b,scale,mode)?;
+        op==47=>ratio(a,scale,b,mode)?;
+        op==37 and b==0=>fail divisionByZero;
+        op==37=>a%b;
+        op==94=>power(a,b,scale,mode)?;
+        fail System.invalid;
+    }
+    // Precision is fractional scale. Significant digits controls only
+    // the final rounding and does not affect the committed scale.
+    significant(v:i128,count,mode)? noalloc = {
+        count<1 or count>34 or !valid(v)=>fail invalidPrecision;
+        n=digits(v);
+        n<=count=>v;
+        round(v,unit(n-count)?,mode)?;
+    }
+}

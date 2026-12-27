@@ -1,0 +1,69 @@
+use Std.System;
+use Std.UI.Layout as L;
+use Std.UI.Controls as C;
+use Std.UI.View as UI;
+use Std.UI.Accessibility as A;
+use Std.UI.Window;
+buffer raw[12289]:u32;
+buffer compact[25]:u32;
+
+invalidInsets()? noalloc = {
+    do C.setBoxModel(edit raw,2,L.uniform(0),L.Thickness(0xffffffff,0,2,0),L.uniform(0))?;
+    0;
+}
+invalidSlot()? noalloc = {
+    do C.arrangeBox(edit raw,3,1,A.group,0,L.Box(0,0,4,5),L.uniform(1),L.uniform(1),L.uniform(1))?;
+    0;
+}
+compactRead()? noalloc = {
+    do C.marginOf(compact,2)?;
+    0;
+}
+main noalloc = {
+    zero=L.uniform(0);
+    margin=L.Thickness(2,3,5,7);
+    border=L.Thickness(1,2,3,4);
+    padding=L.Thickness(8,6,4,2);
+    slot=L.Box(20,30,100,80);
+    C.begin(edit raw)?!=512=>1;
+    do C.add(edit raw,1,0,A.group,0,L.Box(0,0,60,70))?;
+    inner=C.arrangeBox(edit raw,2,1,A.button,0,slot,margin,border,padding)?;
+    outside=C.bounds(raw,2)?;
+    outside.x!=22 or outside.y!=33 or outside.width!=93 or outside.height!=70=>2;
+    inner.x!=31 or inner.y!=41 or inner.width!=77 or inner.height!=56=>3;
+    clip=C.visibleBox(raw,2)?;
+    clip.width!=38 or clip.height!=37 or C.hit(raw,21,34)?!=0 or C.hit(raw,22,34)?!=2=>4;
+    (invalidInsets() catch error=>error)!=System.invalid=>5;
+    (invalidSlot() catch error=>error)!=System.invalid or C.count(raw)?!=2=>6;
+    m=C.marginOf(raw,2)?;b=C.borderOf(raw,2)?;p=C.paddingOf(raw,2)?;
+    m.left!=2 or m.top!=3 or m.right!=5 or m.bottom!=7=>7;
+    b.left!=1 or b.top!=2 or b.right!=3 or b.bottom!=4=>8;
+    p.left!=8 or p.top!=6 or p.right!=4 or p.bottom!=2=>9;
+    still=C.contentBox(raw,2)?;
+    still.width!=77 or still.height!=56=>10;
+    empty=C.setBoxModel(edit raw,2,margin,zero,L.Thickness(93,0,0,70))?;
+    empty.width!=0 or empty.height!=0=>11;
+    // The last node must have the same capacity as the first one.
+    each i<510 {do C.arrangeBox(edit raw,i+3,1,A.label,0,slot,margin,border,padding)?;}
+    finalBox=C.contentBox(raw,512)?;
+    finalBox.width!=77 or finalBox.height!=56=>12;
+    C.begin(edit compact)?!=2=>13;
+    do C.add(edit compact,1,0,A.group,0,slot)?;
+    small=C.arrangeBox(edit compact,2,1,A.label,0,slot,margin,border,padding)?;
+    small.width!=77 or (compactRead() catch error=>error)!=System.exhausted=>14;
+    // Frame rewind and reuse must clear old edges on the next add.
+    s=UI.begin(Window.Event(1,640,480,0,0,1000,0,0))?;
+    mark=UI.mark()?;
+    do UI.arrangeBoxIn(1,0,A.group,0,slot,margin,border,padding)?;
+    do UI.rewind(mark)?;
+    do UI.labelIn(1,0,A.label,0,slot,14,s.text,"标题")?;
+    reset=UI.contentBox(1)?;
+    reset.width!=slot.width or reset.height!=slot.height=>15;
+    do UI.textBoxIn(2,0,0,slot,"输入","")?;
+    input=UI.contentBox(2)?;
+    input.x!=32 or input.width!=76 or input.height!=78=>16;
+    do UI.present()?;
+    saved=UI.borderOf(2)?;
+    saved.left!=1 or saved.bottom!=1=>17;
+    0;
+}

@@ -1,0 +1,52 @@
+use Std.UI.GridState as G;
+use Std.UI.GridEvents as E;
+use Std.UI.DataGrid;
+use Std.System;
+use Std.UI.GridSource as S;
+buffer state[1400]:u32;
+buffer cells[288];
+buffer data[256];
+buffer scratch[16]:u32;
+buffer keys[8]:u32;
+main noalloc = {
+    do G.init(edit state,DataGrid.Table(8,2,16,5),4)?;
+    do G.put(edit state,edit cells,2,1,"测试")?;
+    r=S.insert(edit state,edit cells,1,81,2)?;
+    r!=4 or G.item(state,1)!=4 or cells[G.at(state,4,1)]!=6=>1;
+    dup=S.insert(edit state,edit cells,1,81,2) catch e=>e;
+    dup!=System.exists or state[G.rowCount]!=5=>2;
+    keys[0]->2;keys[1]->4;
+    !S.move(edit state,keys[0..2],5)?=>3;
+    G.item(state,0)!=0 or G.item(state,1)!=1 or G.item(state,2)!=3 or G.item(state,3)!=4 or G.item(state,4)!=2=>4;
+    do S.move(edit state,keys[0..2],1)?;
+    G.item(state,1)!=4 or G.item(state,2)!=2 or G.item(state,3)!=1=>5;
+    state[G.current]->2;state[G.column]->1;state[G.anchor]->2;state[G.editRow]->2;
+    state[G.editMode]->1;state[G.editColumn]->1;state[G.editKey]->3;state[G.scrollY]->11;
+    p=G.row(state,2);
+    state[p+G.rSelected0]->2;state[G.selectionCount]->1;
+    keys[0]->3;keys[1]->80;keys[2]->3;
+    bad=S.replace(edit state,edit cells,edit scratch,keys[0..3],data[0..96],false) catch e=>e;
+    bad!=System.exists or state[G.rowCount]!=5 or G.find(state,3)!=2=>6;
+    keys[2]->1;data[16]->1;data[17]->255;
+    badData=S.replace(edit state,edit cells,edit scratch,keys[0..3],data[0..96],false) catch e=>e;
+    badData!=System.invalid or cells[G.at(state,2,1)]!=6=>7;
+    data[17]->65;
+    S.replace(edit state,edit cells,edit scratch,keys[0..3],data[0..96],false)?!=3=>8;
+    G.item(state,0)!=2 or G.keyOf(state,G.item(state,1))!=80 or G.item(state,2)!=0 or G.find(state,81)!=G.none=>9;
+    state[G.current]!=2 or state[G.editRow]!=2 or state[G.selectionCount]!=1 or state[G.scrollY]!=11 or cells[G.at(state,2,1)+1]!=65=>10;
+    dupe=S.replace(edit state,edit cells,edit scratch,keys[0..1],data[0..32],true) catch e=>e;
+    dupe!=System.exists or state[G.rowCount]!=3=>11;
+    keys[0]->55;
+    S.replace(edit state,edit cells,edit scratch,keys[0..1],data[0..32],true)?!=4 or G.keyOf(state,G.item(state,3))!=55=>12;
+    do S.erase(edit state,edit cells,2)?;
+    state[G.selectionCount]!=0 or state[G.current]!=G.item(state,0) or state[G.editMode]!=0 or state[G.anchor]!=state[G.current]=>13;
+    state[G.editRow]!=G.none or G.find(state,3)!=G.none or cells[G.at(state,2,1)]!=0=>14;
+    each i<30 {
+        nr=S.insert(edit state,edit cells,0,0,G.none)?;
+        G.find(state,G.keyOf(state,nr))!=nr=>15;
+        do S.erase(edit state,edit cells,nr)?;
+    }
+    do S.replace(edit state,edit cells,edit scratch,keys[0..0],data[0..0],false)?;
+    state[G.current]!=G.none or state[G.visible]!=0 or G.find(state,1)!=G.none=>16;
+    0;
+}

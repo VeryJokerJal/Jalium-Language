@@ -4,9 +4,11 @@
 
 第二阶段的配套工具链、迁移步骤和实测范围见 [M17 集成与发布验收](stdlib-m17.md)。
 
-标准库以一个独立的 [Std.jalpkg](../stdlib/Std.jalpkg) 随工具链离线分发。参阅[安装、兼容与验收](stdlib-m13.md)和[模块索引](../stdlib/Std.index.json)。本版提供 27 个公共模块和 2 个供编译器使用的内部模块，包含固定缓冲区、可拥有的字存储、不可变共享快照、任意精度数值和[多项式求根与素数统计](numerics.md)。
+标准库以一个独立的 [Std.jalpkg](../stdlib/Std.jalpkg) 随工具链离线分发。参阅[安装、兼容与验收](stdlib-m13.md)和[模块索引](../stdlib/Std.index.json)。本版有 30 个模块，包含固定缓冲区、[可扩展的字节流和显式分配的字节块](stdlib-streams.md)、可拥有的字存储、不可变共享快照、任意精度数值和[多项式求根与素数统计](numerics.md)。
 
-窗口程序可单独安装 [Std.UI M16](stdlib-m16.md)，用 `./jal ui` 构建。界面扩展沿用这 29 个核心模块。另有 25 个界面模块只随 [UI 包](../stdlib/Std.UI.index.json)分发。
+窗口程序可单独安装 [Std.UI M16](stdlib-m16.md)，用 `./jal ui` 构建。界面扩展沿用这些核心模块，界面模块只随 UI 包分发。按控件查找函数、组合示例和平台要求见 [Std.UI 接口表](ui-library.md)。
+
+使用窗口控件时导入 `Std.UI.View as UI`。每个实例使用 `Std.Memory` 的一份存储和四个窗口私有缓冲区，应用仍可声明 27 个缓冲区。只使用 `Std.UI.Window` 及显式传参的接口时，应用仍可声明 31 个。标准库模块可以声明以下划线开头的私有缓冲区。这些名称只在模块内有效，不占用应用的同名标识符。
 
 ## 运行示例
 
@@ -86,10 +88,11 @@ python3 -IB benchmarks/imports.py --target all --edits 51 --require-limits
 | [Std.System](../stdlib/src/System.jal) | [平台与能力](stdlib-m10.md#平台能力) | 查询目标、参数和环境，等待输入或定时器。 |
 | [Std.Time](../stdlib/src/Time.jal) | [时钟与超时](stdlib-m10.md#时钟与超时) | 区分单调毫秒、UTC 日历和持续时间，支持跨日转换。 |
 | [Std.Diagnostics](../stdlib/src/Diagnostics.jal) | [区分错误](stdlib-m10.md#失败与清理) | 保留系统原始错误码，按平台分类。 |
-| [Std.IO.File](../stdlib/src/File.jal) | [读写、定位与保存](stdlib-m12.md) | 独占新建、显式覆盖或分阶段替换。 |
+| [Std.IO.File](../stdlib/src/File.jal) | [读写、定位与保存](stdlib-m12.md) | 独占新建、显式覆盖、分阶段替换、查询长度、64 位定位和截断。 |
 | [Std.IO.Path](../stdlib/src/Path.jal) | [路径处理](stdlib-m12.md) | 区分斜杠路径和 Windows 盘符、共享路径。 |
 | [Std.IO.Directory](../stdlib/src/Directory.jal) | 分页枚举 | 按条目读取 UTF-8 文件名。 |
-| [Std.IO.Stream](../stdlib/src/Stream.jal) | 分块传输 | 保留短读、短写的进度和错误。 |
+| [Std.Memory.Heap](../stdlib/src/Heap.jal) | [显式分配与释放](stdlib-streams.md#显式管理堆块) | 独立分配与回收、调整大小、代次检查、重叠拷贝及 64 位用量统计。 |
+| [Std.IO.Stream](../stdlib/src/Stream.jal) | [文件流、内存流和空流](stdlib-streams.md) | 支持缓冲、64 位定位、截断、精确读写、复制和短传输进度。 |
 | [Std.Binary](../stdlib/src/Binary.jal) | 大小端读写 | 固定缓冲区，16、32、64 位整数。 |
 | [Std.Encoding](../stdlib/src/Encoding.jal) | 编解码和转码 | UTF-8、UTF-16LE、UTF-16BE。 |
 | [Std.Serialization.Json](../stdlib/src/Json.jal) | [分块校验、写入与精确数字](stdlib-m12.md) | 字符串、词法单元和数值处理。 |
@@ -327,7 +330,8 @@ main = {
 ## 工具链与验证
 
 - POSIX 和 PowerShell 从工具链根目录下的 `stdlib/Std.jalpkg` 读取包。Web 宿主向 `compile(source, target, {stdlib})` 或 `openSession(machine, target, {stdlib})` 传入包的 `Uint8Array`。Worker 和原生会话也接受相同选项。会话创建时复制包，升级时创建新会话。
-- 原始编译器接受可选前缀 `S`、十进制包长度、LF、包内容，后接原目标与源码。增量协议把前缀放在每个全量或编辑请求之前。无包的旧协议继续可用。自举编译器在独立的 1 MiB 区域扫描库包，按导入编译模块，保留 32 MiB 源码窗口和原有的合并行号。J0 种子编译器将包和 8 字节前瞻区放在其 3 MiB 源码窗口前部。发布程序无需库包。
+- 原始编译器接受可选前缀 `S`、十进制包长度、LF、包内容，后接原目标与源码。增量协议把前缀放在每个全量或编辑请求之前。无包的旧协议继续可用。自举编译器把不超过 1 MiB 的包放入独立存储区。更大的包与源码共用可移动的输入区，编译器将库包放在源码前面并保留扫描所需的预读空间。声明区只保留导入计划和解析结果。包长度不计入编辑偏移、诊断列或合并行号，发布程序无需库包。
+- 总容量取决于编译器工作区。自举编译器可接受最长 32 MiB 减 8 字节的应用源码。使用大包时，库包、应用、对齐、预读字节和活动代码必须一起放得下。J0 种子编译器始终将包和应用放在约 3 MiB 的输入区，编辑器补全另有临时工作区。`tools/pack-ui.mjs` 复用 SDK 的紧凑编码，保留声明、源码行号和字符串。极大工程仍可用 `--select` 仅分发所需依赖。运行 `node tests/stdlib-capacity.mjs --wide` 可验证旧边界、大包、补全、增量替换和损坏包。
 - `Std2` 在版本行和十进制校验值之后按完整路径与字节长度组织模块，编译器仍能读取 `Std1`。校验用于检测传输损坏。只使用可信工具链提供的包。[数值内核](../stdlib/numbers.jal)、[集合内核](../stdlib/collections.jal)、[文本存储](../stdlib/text.jal)、[定宽函数生成器](../tools/standard-numbers.mjs)和[集合接口生成器](../tools/standard-collections.mjs) 在打包时与 `stdlib/src` 合并。修改后运行 `node tools/pack-stdlib.mjs` 更新包和索引，用 `node tools/pack-stdlib.mjs --check` 检查分发内容。
 - 使用 `node tests/stdlib-cli.mjs` 验证独立安装、缺包诊断与脱离库包运行。使用 `node tests/stdlib.mjs` 比较种子和自托管编译器、增量恢复、Unicode 边界和失败路径。已安装旧编译器时先执行 `./bootstrap/self --replace` 和 `./bootstrap/cross --replace`。
 - 字素簇遵循 [Unicode 17.0 UAX #29](https://www.unicode.org/reports/tr29/tr29-47.html)。数据来自 [UCD 17.0](https://www.unicode.org/Public/17.0.0/ucd/)。用 `node tools/graphemes.mjs UCD目录` 更新表后重新打包。运行 `node tests/graphemes.mjs` 检查开发版和发布版的 766 组边界用例。附带[数据许可](../stdlib/unicode/LICENSE.txt)与[官方边界测试](../stdlib/unicode/GraphemeBreakTest.txt)。

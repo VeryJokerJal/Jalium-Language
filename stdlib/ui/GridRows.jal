@@ -1,0 +1,199 @@
+module UI.GridRows {
+    use UI.GridState;
+    use UI.GridEvents;
+    use UI.RichText;
+    use Text;
+    use System;
+
+    configure(edit s:[u32],height,minimum,maximum,automatic:bool)? noalloc = {
+        !GridState.ready(s) or minimum<8 or minimum>height or maximum<height or maximum>1024=>fail System.invalid;
+        auto={automatic=>1;0;};
+        when !automatic and s[GridState.autoHeight]!=0 {
+            each i<s[GridState.rowCount] {s[GridState.row(s,s[GridState.source(s)+i])+GridState.rStoredHeight]->0;}
+        }
+        s[GridState.minHeight]->minimum;s[GridState.maxHeight]->maximum;s[GridState.rowHeight]->height;s[GridState.autoHeight]->auto;
+        s[GridState.layoutDirty]->1;s[GridState.reflowFrom]->0;
+        height;
+    }
+    height(s:[u32],r) noalloc = {
+        p=GridState.row(s,r);
+        h={s[p+GridState.rHeight]!=0=>s[p+GridState.rHeight];s[p+GridState.rStoredHeight]!=0=>s[p+GridState.rStoredHeight];s[GridState.rowHeight];};
+        GridState._clamp(h,s[GridState.minHeight],s[GridState.maxHeight]);
+    }
+    header(s:[u32],r) noalloc = {
+        level=s[GridState.row(s,r)+GridState.rGroupLevel]&255;
+        GridState._min(512,s[GridState.groupHeaderHeight]*level);
+    }
+    footer(s:[u32],r) noalloc = {
+        level=(s[GridState.row(s,r)+GridState.rGroupLevel]>>8)&255;
+        GridState._min(512,s[GridState.groupFooterHeight]*level);
+    }
+    scale(s:[u32],r) noalloc = {
+        p=GridState.row(s,r);v=s[p+GridState.rGroupLevel]>>16;
+        fade={v==0=>1000;GridState._min(1000,v-1);};
+        s[p+GridState.rKey]==s[GridState.rowAnimationKey]=>GridState._min(s[GridState.rowAnimation],1000)*fade/1000;
+        fade;
+    }
+    total(s:[u32],r) noalloc = {
+        p=GridState.row(s,r);
+        (s[p+GridState.rFlags]&GridState.hidden)!=0=>0;
+        h=height(s,r)+GridState._min(2048,s[p+GridState.rDetailHeight])+footer(s,r);
+        header(s,r)+h*scale(s,r)/1000;
+    }
+    // A zero-based Fenwick tree shares the former prefix buffer. An
+    // animated height changes only its ancestors, including during a drag.
+    offset(s:[u32],end) noalloc [i=GridState._min(end,s[GridState.visible]),sum=0] = {
+        i==0=>sum;
+        next i&(i-1),sum+s[GridState.edges(s)+i-1];
+    }
+    index(s:[u32],px) noalloc [n=s[GridState.visible],a=GridState.edges(s),bit=524288,pos=0,left=px] = {
+        bit==0=>pos;
+        k=pos+bit;
+        k<=n and s[a+k-1]<=left=>next n,a,bit>>1,k,left-s[a+k-1];
+        next n,a,bit>>1,pos,left;
+    }
+    _adjust(edit s:[u32],r,pos) noalloc = {
+        p=GridState.row(s,r)+GridState.rExtent;
+        old=s[p];h=total(s,r);
+        old==h=>false;
+        s[p]->h;s[GridState.heightUpdates]->GridState._bump(s[GridState.heightUpdates]);
+        s[GridState.contentHeight]->s[GridState.contentHeight]-old+h;
+        a=GridState.edges(s);n=s[GridState.visible];
+        done [i=pos] = {
+            i>=n=>true;
+            s[a+i]->s[a+i]-old+h;
+            next i|(i+1);
+        };
+        done;
+    }
+    dirty(edit s:[u32],r) noalloc = {
+        pos=GridState.position(s,r);
+        when pos!=GridState.none and s[GridState.geometryEpoch]==s[GridState.viewEpoch] and s[GridState.reflowFrom]==s[GridState.visible] {
+            do _adjust(edit s,r,pos);
+        }
+        when s[GridState.layoutDirty]==0 {s[GridState.layoutDirty]->2;}
+        pos;
+    }
+    resize(edit s:[u32],r,pixels)? noalloc = {
+        !GridState.ready(s) or !GridState.live(s,r)=>fail System.invalid;
+        p=GridState.row(s,r);
+        h={pixels==0=>0;GridState._clamp(pixels,s[GridState.minHeight],s[GridState.maxHeight]);};
+        h==s[p+GridState.rHeight]=>h;
+        s[p+GridState.rHeight]->h;s[p+GridState.rStamp]->0;
+        do dirty(edit s,r);
+        do GridState.post(edit s,GridEvents.rowHeightChanged,r,GridState.none,h);
+        h;
+    }
+    textHeight(text:[u8],pt,width,wrap:bool)? noalloc = {
+        width==0 or pt<6 or pt>128=>0;
+        lines [offset=0,count=1] = {
+            offset>=text.size=>count;
+            part={wrap=>RichText.wrapLine(text[offset..text.size],pt,0,width)?;
+                RichText.measure(text[offset..text.size],pt,0,65535)?;};
+            at=offset+part.end;
+            at==text.size=>count;
+            text[at]==13 and at+1<text.size and text[at+1]==10=>next at+2,count+1;
+            text[at]==13 or text[at]==10=>next at+1,count+1;
+            part.end==0=>next Text.nextBoundary(text,at)?,count+1;
+            next at,count+1;
+        };
+        lines*(pt+5);
+    }
+    // One source for column, row and conditional cell typography. Heights
+    // use the same style overrides and available text width as painting.
+    record Metrics(font,padding,alignment,flags,icon);
+    metrics(s:[u32],skin:[u32],r,c) noalloc = {
+        x=GridState.col(c);y=GridState.row(s,r);id=(s[GridState.mask(s,r,c)]>>8)&255;p=id*16;
+        pt={s[y+GridState.rFont]!=0=>s[y+GridState.rFont];s[x+GridState.cFont];};
+        wrap={(s[x+GridState.cFlags]&GridState.wrapped)!=0=>256;0;};
+        id==0 or skin.size<p+16 or id>skin[4]=>Metrics(pt,s[x+GridState.cPadding],s[x+GridState.cAlignment],wrap,0);
+        size={skin[p+3]!=0=>GridState._clamp(skin[p+3],6,128);pt;};
+        Metrics(size,GridState._min(128,skin[p+4]),skin[p+5]&15,skin[p+6]|wrap,skin[p+8]);
+    }
+    measure(s:[u32],cells:[u8],skin:[u32],r)? noalloc = {
+        !GridState.dataFits(s,cells) or !GridState.live(s,r)=>fail System.invalid;
+        height:=s[GridState.minHeight];
+        each i<s[GridState.shown] {
+            c=GridState.nextColumn(s,i);q=GridState.col(c);a=GridState.at(s,r,c);
+            when (GridState.access(s,r,c)&GridState.hidden)==0 {
+                n=cells[a];n>=s[GridState.stride]=>fail System.invalid;
+                f=metrics(s,skin,r,c);k=GridState.kindOf(s,c);
+                total=s[q+GridState.cActual];inset=f.padding*2;
+                extra={f.icon!=0 and k!=GridState.icon and total>=36=>20;0;};
+                tail={total>=40 and (k==GridState.choice or k==GridState.date or k==GridState.dateTime or k==GridState.time)=>21;0;};
+                w=total-GridState._min(inset+extra+tail,total);
+                wrap=(f.flags&256)!=0;
+                raw=textHeight(cells[a+1..a+1+n],f.font,GridState._max(w,1),wrap)?;
+                candidate=GridState._max(height,raw+GridState._min(inset,16));
+                height->candidate;
+            }
+        }
+        GridState._min(height,s[GridState.maxHeight]);
+    }
+    _measured(edit s:[u32],r,h,force:bool) noalloc = {
+        p=GridState.row(s,r);
+        when force {s[p+GridState.rHeight]->0;s[p+GridState.rStamp]->0;}
+        when force or s[p+GridState.rStoredHeight]!=h {
+            s[p+GridState.rStoredHeight]->h;
+            do dirty(edit s,r);
+            when force {do GridState.post(edit s,GridEvents.rowHeightChanged,r,GridState.none,h);}
+        }
+        h;
+    }
+    // A data, style, or column edit invalidates a measurement. A row
+    // with externally defined metrics consults its current skin on every
+    // pass, because the caller may supply a different skin without edits.
+    _mark(s:[u32],r) noalloc = {
+        first=GridState.mask(s,r,0);
+        each i<s[GridState.columns] {when (s[first+i]&0xff00)!=0 {true=>0;}}
+        s[GridState.measureEpoch];
+    }
+    _remember(edit s:[u32],r) noalloc = {
+        mark=_mark(s,r);
+        s[GridState.row(s,r)+GridState.rStamp]->mark;s[GridState.measuredRows]->GridState._bump(s[GridState.measuredRows]);
+        true;
+    }
+    measureNext(edit s:[u32],cells:[u8],skin:[u32],r)? noalloc = {
+        !GridState.dataFits(s,cells) or !GridState.live(s,r)=>fail System.invalid;
+        p=GridState.row(s,r);
+        s[p+GridState.rHeight]!=0 or s[p+GridState.rStamp]==s[GridState.measureEpoch]=>false;
+        h=measure(s,cells,skin,r)?;
+        do _measured(edit s,r,h,false);
+        _remember(edit s,r);
+    }
+    invalidateMetrics(edit s:[u32]) noalloc = {
+        when s[GridState.measureEpoch]==GridState.none {
+            a=GridState.source(s);
+            each i<s[GridState.rowCount] {s[GridState.row(s,s[a+i])+GridState.rStamp]->0;}
+            s[GridState.measureEpoch]->1;
+        }
+        s[GridState.measureEpoch]->s[GridState.measureEpoch]+1;
+        0;
+    }
+    fit(edit s:[u32],cells:[u8],r,force:bool)? noalloc = {
+        !GridState.dataFits(s,cells) or !GridState.live(s,r)=>fail System.invalid;
+        p=GridState.row(s,r);
+        !force and s[p+GridState.rHeight]!=0=>s[p+GridState.rHeight];
+        h=measure(s,cells,s[0..0],r)?;
+        _measured(edit s,r,h,force);
+    }
+    reflow(edit s:[u32]) noalloc = {
+        n=s[GridState.visible];
+        s[GridState.geometryEpoch]==s[GridState.viewEpoch] and s[GridState.reflowFrom]==n=>s[GridState.contentHeight];
+        a=GridState.edges(s);v=GridState.view(s);
+        y:=0;
+        each i<n {
+            r=s[v+i];p=GridState.row(s,r);
+            h=total(s,r);
+            s[p+GridState.rExtent]->h;
+            y->y+h;s[a+i]->h;
+        }
+        each i<n {
+            j=i|(i+1);
+            when j<n {s[a+j]->s[a+j]+s[a+i];}
+        }
+        s[GridState.contentHeight]->y;s[GridState.reflowFrom]->n;
+        s[GridState.geometryEpoch]->s[GridState.viewEpoch];
+        y;
+    }
+}

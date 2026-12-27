@@ -99,7 +99,7 @@ systemImports(base,rva) = {
     do image32(160,1536);
     do image32(440,1536);
     do image32(448,1536);
-    do image32(364,792);
+    do image32(364,800);
     slotAt = 20 + socketUsed() * 20;
     do image32(276,slotAt + 40);
     do image32(base + slotAt,rva + 1024);
@@ -108,9 +108,9 @@ systemImports(base,rva) = {
     do image32(base + 800,rva + 1464);
     do image32(base + 1024,rva + 1464);
     copy "MultiByteToWideChar" into mem[Layout.image + base + 1466];
-    do image32(base + 808,rva + 1140);
-    do image32(base + 1032,rva + 1140);
-    copy "CreateFileW" into mem[Layout.image + base + 1142];
+    do image32(base + 808,rva + 1150);
+    do image32(base + 1032,rva + 1150);
+    copy "CreateFileW" into mem[Layout.image + base + 1152];
     do image32(base + 816,rva + 1176);
     do image32(base + 1040,rva + 1176);
     copy "CloseHandle" into mem[Layout.image + base + 1178];
@@ -135,6 +135,9 @@ systemImports(base,rva) = {
     do image32(base + 1096,rva + 1428);
     copy "MoveFileExW" into mem[Layout.image + base + 1430];
     copy "GetFileInformationByHandleEx" into mem[Layout.image + base + 1394];
+    do image32(base + 880,rva + 1120);
+    do image32(base + 1104,rva + 1120);
+    copy "SetFileInformationByHandle" into mem[Layout.image + base + 1122];
     // Grow the Winsock IAT in place. Relocate the two overlapping names.
     when (mem[23140:le32] & 4) != 0 {
         do image32(base + 248,0);
@@ -162,15 +165,32 @@ systemImports(base,rva) = {
         do image32(base + 968,rva + 576);
         do image32(base + 976,rva + 600);
         do image32(base + 984,rva + 624);
-        do image32(base + 992,rva + 1104);
-        do image32(base + 240,rva + 1104);
-        copy "connect" into mem[Layout.image + base + 1106];
-        do image32(base + 1000,rva + 1114);
-        do image32(base + 248,rva + 1114);
-        copy "getsockopt" into mem[Layout.image + base + 1116];
-        do image32(base + 1008,rva + 1128);
-        do image32(base + 256,rva + 1128);
-        copy "shutdown" into mem[Layout.image + base + 1130];
+        do image32(base + 992,rva + 1444);
+        do image32(base + 240,rva + 1444);
+        copy "connect" into mem[Layout.image + base + 1446];
+        do image32(base + 1000,rva + 1192);
+        do image32(base + 248,rva + 1192);
+        copy "getsockopt" into mem[Layout.image + base + 1194];
+        do image32(base + 1008,rva + 1232);
+        do image32(base + 256,rva + 1232);
+        copy "shutdown" into mem[Layout.image + base + 1234];
+    }
+    when heapUsed() != 0 {
+        // Two extra KERNEL32 imports. Relocate the two adjacent
+        // lookup tables, leaving every existing thunk at its old RVA.
+        do image32(160,2048);do image32(440,2048);do image32(448,2048);
+        do image32(364,816);
+        when (mem[23140:le32] & 4) != 0 {
+            do image32(base + 20,rva + 1664);
+            each i < 15 { do image32(base + 1664 + i*8,read32(base + 896 + i*8)); }
+            each i < 4 { do image32(base + 896 + i*4,0); }
+        }
+        do image32(base + slotAt,rva + 1536);
+        do image32(base + 888,rva + 1800);
+        do image32(base + 896,rva + 1816);
+        each i < 13 { do image32(base + 1536 + i*8,read32(base + 800 + i*8)); }
+        copy "VirtualAlloc" into mem[Layout.image + base + 1802];
+        copy "VirtualFree" into mem[Layout.image + base + 1818];
     }
     0;
 }
@@ -227,15 +247,15 @@ peImage() = {
         do image32(472, 0x7373622e); do image32(480, capacity());
         do image32(484, dataOffset()); do image32(508, 0xc0000080);
     }
-    raw + 1536 + systemUsed() * 512 > Layout.imageBytes => failTooLarge();
+    raw + 1536 + (systemUsed() + heapUsed()) * 512 > Layout.imageBytes => failTooLarge();
     // Section alignment and unused import slots must not expose any
     // old data from the analysis window.
-    do clearLabels(Layout.image + position(), raw + 1536 + systemUsed() * 512 - position());
+    do clearLabels(Layout.image + position(), raw + 1536 + (systemUsed() + heapUsed()) * 512 - position());
     do peImports(raw + 512, rva);
     tcpUsed() != 0 => {
         when socketUsed() != 0 { do winsockImports(raw + 512, rva); }
         when systemUsed() != 0 { do systemImports(raw + 512, rva); }
-        seek(raw + 1536 + systemUsed() * 512);
+        seek(raw + 1536 + (systemUsed() + heapUsed()) * 512);
     }
     seek(raw + 1024);
 }

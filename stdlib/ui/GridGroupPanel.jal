@@ -1,0 +1,133 @@
+module UI.GridGroupPanel {
+    use UI.GridState;
+    use UI.GridSort;
+    use UI.Widgets;
+    use UI.Accessibility;
+    use UI.Drawing;
+    use UI.Layout;
+    use UI.Controls;
+    use UI.Animation;
+    use Convert;
+    use Memory;
+    use System;
+
+    // The caller supplies a stable accessible ID and reserves the next
+    // 27 IDs. The optional drop zone can temporarily replace a toolbar.
+    _left(width) noalloc={width>=416=>86;6;};
+    _room(width) noalloc=GridState._max(1,GridState._min(6,(width-_left(width)-80)/180));
+    _step(width) noalloc=GridState._min(196,(width-_left(width)-80)/_room(width));
+    _first(s:[u32]) noalloc = {
+        n=s[GridState.groupDepth];width=s[GridState.groupZoneWidth];
+        width<244 or n<=_room(width)=>0;
+        GridState._min(n-_room(width),s[GridState.groupStart]);
+    }
+    zone(s:[u32]) noalloc=Layout.Box(s[GridState.groupZoneX],s[GridState.groupZoneY],s[GridState.groupZoneWidth],s[GridState.groupZoneHeight]);
+    arrange(edit s:[u32],b:Layout.Box)? noalloc = {
+        !GridState.ready(s) or b.width!=0 and (b.width<244 or b.height<32)=>fail System.invalid;
+        s[GridState.groupZoneX]->b.x;s[GridState.groupZoneY]->b.y;
+        s[GridState.groupZoneWidth]->b.width;s[GridState.groupZoneHeight]->b.height;
+        offset=_first(s);s[GridState.groupStart]->offset;
+        offset;
+    }
+    // Use the same column widths for hit testing and the insertion mark.
+    target(s:[u32],x,y,c) noalloc = {
+        b=zone(s);n=s[GridState.groupDepth];
+        c>=s[GridState.columns] or b.width<244 or !Layout.contains(b,x,y)=>0;
+        item=s[GridState.col(c)+GridState.cGroupLevel]&255;
+        count={item==0=>n+1;n;};
+        count>16 or (s[GridState.col(c)+GridState.cFlags]&GridState.groupable)==0=>0;
+        step=_step(b.width);start=b.x+_left(b.width);
+        j={x<=start=>0;GridState._min(_room(b.width),(x-start+step/2)/step);};
+        before=_first(s)+j+1;
+        adjusted={item!=0 and item<before=>before-1;before;};
+        GridState._min(count,adjusted);
+    }
+    // true asks the owner to rerun the local sort or remote query.
+    change(edit s:[u32],c,level)? noalloc = {
+        !GridState.ready(s) or c>=s[GridState.columns]=>fail System.invalid;
+        prev=s[GridState.col(c)+GridState.cGroupLevel];
+        (prev&255)==level=>false;
+        do GridSort.group(edit s,c,level,prev>>8)?;
+        w=s[GridState.groupZoneWidth];
+        when w>=244 and level!=0 {
+            n=_room(w);first=_first(s);
+            when level<=first {s[GridState.groupStart]->level-1;}
+            when level>first+n {s[GridState.groupStart]->level-n;}
+        }
+        origin=_first(s);s[GridState.groupStart]->origin;
+        true;
+    }
+    action(edit s:[u32],id,control)? noalloc = {
+        !GridState.ready(s)=>fail System.invalid;
+        w=s[GridState.groupZoneWidth];
+        w<244 or control<id or control-id>=28=>false;
+        i=control-id;first=_first(s);n=s[GridState.groupDepth];amount=_room(w);
+        when i==1 and first!=0 {s[GridState.groupStart]->first-1;true=>false;}
+        when i==2 and first+amount<n {s[GridState.groupStart]->first+1;true=>false;}
+        i<4 or (i-4)/4>=amount=>false;
+        level=first+1+(i-4)/4;move=i%4;
+        level>n or move==0 or move==1 and level==1 or move==2 and level==n=>false;
+        index={move==1=>level-1;move==2=>level+1;0;};
+        c=GridSort.groupColumn(s,level);
+        change(edit s,c,index)?;
+    }
+    _title(edit buf:[u8],level,name:[u8])? noalloc = {
+        k=Convert.formatInto(edit buf,level)?;
+        buf[k]->32;buf[k+1]->32;
+        n=Memory.copy(edit buf[k+2..buf.size],name)?;
+        k+2+n;
+    }
+    _action(edit nodes:[u32],edit dst:[u8],edit buf:[u8],root,id,x,y,w:Widgets.Style,disabled:bool,glyph,title:[u8],name:[u8])? noalloc = {
+        flags={disabled=>Accessibility.disabled;0;};
+        k=Memory.copy(edit buf,title)?;
+        v=Memory.copy(edit buf[k..buf.size],name)?;
+        Widgets.iconButton(edit nodes,edit dst,id,root,flags,Layout.Box(x,y,32,32),w,glyph,buf[0..k+v])?;
+    }
+    _item(edit nodes:[u32],edit dst:[u8],edit buf:[u8],s:[u32],cells:[u8],root,j,level,b:Layout.Box,w:Widgets.Style)? noalloc = {
+        c=GridSort.groupColumn(s,level);c>=s[GridState.columns]=>fail System.invalid;
+        a=c*s[GridState.stride];len=cells[a];len>=s[GridState.stride]=>fail System.invalid;
+        id=root+4+4*j;
+        count=_title(edit buf,level,cells[a+1..a+1+len])?;
+        edge=b.x+b.width;
+        do Widgets.label(edit nodes,edit dst,id,root,Accessibility.label,16,Layout.Box(b.x+4,b.y,b.width-104,32),14,w.text,buf[0..count])?;
+        do _action(edit nodes,edit dst,edit buf,root,id+1,edge-100,b.y,w,level==1,Widgets.left,"提前分组 ",cells[a+1..a+1+len])?;
+        do _action(edit nodes,edit dst,edit buf,root,id+2,edge-66,b.y,w,level==s[GridState.groupDepth],Widgets.right,"推后分组 ",cells[a+1..a+1+len])?;
+        _action(edit nodes,edit dst,edit buf,root,id+3,edge-32,b.y,w,false,Widgets.close,"取消分组 ",cells[a+1..a+1+len])?;
+    }
+    gridGroupPanel(edit tree:[u32],edit frame:[u8],edit buf:[u8],s:[u32],cells:[u8],id,parent,flags,w:Widgets.Style)? noalloc = {
+        !GridState.dataFits(s,cells) or id==0 or id>65508 or buf.size<s[GridState.stride]+16=>fail System.invalid;
+        b=zone(s);b.width<244 or b.height<32=>0;
+        hover=s[GridState.groupHover];n=s[GridState.groupDepth];active=hover!=0;
+        tint={active=>124;38;};
+        bg=Animation.color(w.base,w.accent,tint)?;
+        edge={active=>w.accent;w.border;};
+        do Widgets.panel(edit frame,b,8,edge,bg)?;
+        do Controls.add(edit tree,id,parent,Accessibility.group,flags,b)?;
+        do Controls.emit(tree,edit frame,id,14,w.text,"分组顺序","")?;
+        y=b.y+(b.height-32)/2;
+        when n==0 {
+            when active {true=>Widgets.label(edit tree,edit frame,id+3,id,Accessibility.status,Accessibility.centered,Layout.Box(b.x+8,y,b.width-16,32),14,w.accent,"松开表头，按此列分组")?;}
+            true=>Widgets.label(edit tree,edit frame,id+3,id,Accessibility.status,Accessibility.centered,Layout.Box(b.x+8,y,b.width-16,32),14,w.secondary,"将列标题拖到此处进行分组")?;
+        }
+        lead=b.x+_left(b.width);step=_step(b.width);first=_first(s);amount=_room(b.width);
+        when b.width>=416 {do Widgets.label(edit tree,edit frame,id+3,id,Accessibility.label,0,Layout.Box(b.x+12,y,70,32),13,w.secondary,"分组顺序")?;}
+        count=GridState._min(n-first,amount);
+        each j<count {
+            cell=Layout.Box(lead+j*step+3,y,step-8,32);
+            do _item(edit tree,edit frame,edit buf,s,cells,id,j,first+j+1,cell,w)?;
+            when j+1<count {do Drawing.rect(edit frame,lead+(j+1)*step-1,y+7,1,18,w.border)?;}
+        }
+        when n>amount {
+            p={first==0=>Accessibility.disabled;0;};q={first+amount>=n=>Accessibility.disabled;0;};
+            do Widgets.iconButton(edit tree,edit frame,id+1,id,p,Layout.Box(b.x+b.width-72,y,32,32),w,Widgets.left,"上一分组")?;
+            do Widgets.iconButton(edit tree,edit frame,id+2,id,q,Layout.Box(b.x+b.width-38,y,32,32),w,Widgets.right,"下一分组")?;
+        }
+        when active and hover>first {
+            index={s[GridState.dragColumn]<s[GridState.columns]=>s[GridState.col(s[GridState.dragColumn])+GridState.cGroupLevel]&255;0;};
+            mark={index!=0 and hover>index=>hover;hover-1;};
+            x=lead+GridState._min(count,mark-first)*step-2;
+            do Drawing.rounded(edit frame,x,y+2,3,28,1,w.accent)?;
+        }
+        id;
+    }
+}

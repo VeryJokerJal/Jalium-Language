@@ -1,0 +1,113 @@
+use Std.UI.View as UI;
+// Offline release checklist. The model holds the current session only.
+use Std.UI.Window;
+use Std.UI.Layout as L;
+use Std.UI.Widgets as W;
+use Std.UI.Accessibility as A;
+use Std.UI.Theme;
+use Std.UI.Input as I;
+use Std.UI.Containers as Split;
+use Std.UI.TreeView as T;
+use Std.UI.DataGrid as Grid;
+use Std.UI.Choices as Q;
+use Std.UI.Commands as Cmd;
+use Std.UI.Overlays as O;
+use Std.UI.Markdown as MD;
+use Std.UI.Fields;
+use Std.Memory;
+use Std.Convert;
+use Std.Text;
+buffer focus[6]:u32;
+buffer state[36]:u32;
+buffer capture[3]:u32;
+buffer scratch[4096];
+buffer commit[4096];
+buffer cells[4096];
+buffer rows[16]:u32;
+buffer temp[16]:u32;
+buffer weights[3]:u32;
+buffer kinds[3]:u32;
+buffer draft[4096];
+buffer groupIndex[16]:u32;
+buffer groups[5]:u32;
+buffer expanded[5]:u32;
+buffer visible[5]:u32;
+buffer levels[5]:u32;
+buffer tabs[10]:u32;
+buffer modes[3]:u32;
+buffer menu[10]:u32;
+buffer commands[3]:u32;
+buffer blocks[96]:u32;
+buffer links[24]:u32;
+buffer text[4096];
+buffer history[100]:u32;
+
+names="全部任务\n交互设计\n组件开发\n质量验证\n文档发布";
+titles="任务清单\n发布说明\n分组";
+items="清除筛选\n切换主题\n重置示例";
+tasks="任务\t工时\t完成\n键盘导航\t6\t1\n深色主题\t4\t1\n空状态插图\t3\t0\n弹窗布局\t5\t1\n日历控件\t8\t1\n表格编辑\t6\t0\n图表图例\t4\t1\n多列筛选\t8\t0\n触屏测试\t3\t0\n窗口缩放\t6\t1\n离线启动\t2\t1\n读屏复核\t5\t0\n示例校对\t3\t0\n发布说明\t2\t1\n功能索引\t4\t0\n打包复核\t2\t0";
+notes="# 发布前检查\n> 修改仅保留在当前窗口。\n\n## 任务清单\n- 点击 **任务** 或 **工时** 编辑，回车保存。\n- 点击列名排序，按方向键移动。\n- 在分组中查看进展。\n\n## 在 JAL 中复用\n```jal\nuse Std.UI.DataGrid as Grid;\nbuffer cells[4096];\nmain noalloc = {\n    Grid.load(edit cells,80,3,\n        \"任务\\t工时\\t完成\")?;\n}\n```\n\n[返回任务清单](#tasks)";
+
+mode=0;page=1;divider=2;group=3;treeSize=4;count=5;
+first=6;selected=7;column=8;order=9;editing=10;edited=11;
+query=12;pending=13;menuOpen=14;confirm=15;target=16;
+message=17;capacity=18;done=19;hours=20;blocksCount=21;
+sheet=22;hasNext=23;linkCount=24;treeFirst=25;
+pick(on:bool,a,b) noalloc = {on=>a;b;}
+min(a,b) noalloc = {a<b=>a;b;}
+max(a,b) noalloc = {a>b=>a;b;}
+table() noalloc = Grid.Table(16,3,80,state[capacity]);
+view() noalloc = Grid.View(state[first],state[selected],state[column],state[target],0);
+matches(i) noalloc = {
+    state[group]!=0 and i/4+1!=state[group]=>false;
+    state[pending]!=0 and cells[(i+1)*240+161]==49=>false;
+    at=(i+1)*240;
+    Q.matches(cells[at+1..at+1+cells[at]],text[0..state[query]]);
+}
+sortRows()? noalloc = {
+    key=state[order]&0x7fffffff;
+    key==0=>0;
+    Grid.sort(edit rows[0..state[count]],edit temp,cells,table(),key-1,key!=1,(state[order]&Grid.descending)!=0)?;
+}
+filter(reset:bool)? noalloc = {
+    n:=0;complete:=0;total:=0;
+    each i<16 {
+        when matches(i) {
+            rows[n] -> i;
+            n -> n+1;
+            at=(i+1)*240+80;
+            h=Convert.parseU32(cells[at+1..at+1+cells[at]])?;
+            total -> total+h;
+            when cells[at+81]==49 {complete -> complete+1;}
+        }
+    }
+    state[done] -> complete;state[hours] -> total;
+    state[count] -> n;
+    do sortRows()?;
+    when reset {state[first] -> 0;state[selected] -> Grid.none;state[column] -> 0;}
+    limit=max(n,state[capacity])-state[capacity];
+    state[first] -> min(state[first],limit);
+    state[editing] -> 0;
+    when Grid.location(rows[0..n],state[selected])==Grid.none {state[selected] -> Grid.none;}
+    n;
+}
+initialize()? noalloc = {
+    each i<state.size {state[i] -> 0;}
+    each i<capture.size {capture[i] -> 0;}
+    do I.init(edit focus)?;
+    state[divider] -> 222;state[capacity] -> 5;
+    do Grid.load(edit cells,80,3,tasks)?;
+    do Q.filter(edit groupIndex,names,"")?;
+    do Q.filter(edit tabs,titles,"")?;
+    do Q.filter(edit menu,items,"")?;
+    commands[2] -> Cmd.destructive;
+    kinds[0] -> Grid.text;kinds[1] -> Grid.number;kinds[2] -> Grid.check;
+    weights[0] -> 54;weights[1] -> 23;weights[2] -> 23;
+    each i<5 {groups[i] -> pick(i==0,0,1);expanded[i] -> 1;}
+    size=T.flatten(edit visible,edit levels,groups,expanded)?;
+    state[treeSize] -> size;
+    doc=MD.index(edit blocks,notes)?;
+    state[blocksCount] -> doc;
+    history[0] -> 0;history[1] -> 0;
+    filter(true)?;
+}

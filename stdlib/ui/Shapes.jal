@@ -33,14 +33,18 @@ module UI.Shapes {
         n>=4194304=>4194303;
         n;
     }
-    _lerp(a,b,i,n) noalloc = (a*(n-i)+b*i+n/2)/n;
     _curve(first,u,v,last,cubic:bool,i,n) noalloc = {
-        a=_lerp(first*64,u*64,i,n);
-        b=_lerp(u*64,v*64,i,n);
-        ab=_lerp(a,b,i,n);
+        // The last sample is the supplied endpoint. Share the weights
+        // across the de Casteljau levels and round at each original step.
+        i==n=>{cubic=>last*64;v*64;};
+        t=n-i;half=n/2;
+        a=((first*t+u*i)*64+half)/n;
+        b=((u*t+v*i)*64+half)/n;
+        ab=(a*t+b*i+half)/n;
         !cubic=>ab;
-        c=_lerp(v*64,last*64,i,n);
-        _lerp(ab,_lerp(b,c,i,n),i,n);
+        c=((v*t+last*i)*64+half)/n;
+        bc=(b*t+c*i+half)/n;
+        (ab*t+bc*i+half)/n;
     }
     _axis(xy:[u32],j,i,n) noalloc =
         _curve(xy[j],xy[j+2],xy[j+4],xy[xy.size-2+j],xy.size==8,i,n);
@@ -167,15 +171,16 @@ module UI.Shapes {
                 next i+1,value+d*scale,scale/10,digits+1;
             }
             digits==0 or value>size*1000=>fail System.invalid;
-            v=(value*1024+size*500)/(size*1000);
-            neg and v>origin or !neg and v+origin>1024=>fail System.invalid;
-            pos={neg=>origin-v;origin+v;};
+            // Resolve relative commands in thousandths of a source unit. A
+            // rounded vertex is for painting only, never the next origin.
+            neg and value>origin or !neg and value+origin>size*1000=>fail System.invalid;
+            pos={neg=>origin-value;origin+value;};
             Layout.Range(pos,i);
         };
         number;
     }
     _contour(edit xy:[u32],src:[u8],width,height)? noalloc = {
-        loop [at=0,n=0,repeat=0] = {
+        loop [at=0,n=0,repeat=0,ox=0,oy=0] = {
             p=_skip(src,at);
             p==src.size and n>=6=>n;
             p==src.size=>fail System.invalid;
@@ -190,13 +195,18 @@ module UI.Shapes {
             steps={count>2=>10;1;};
             n+steps*2>xy.size or n+steps*2>256=>fail System.exhausted;
             cursor:={letter=>p+1;p;};
+            ex:=ox;ey:=oy;
             when count==1 {xy[n]->xy[n-2];xy[n+1]->xy[n-1];}
             each i<count {
                 j={kind==86=>1;i;};
-                origin={cmd>=97 and n!=0=>xy[n-2+j%2];0;};
-                size={j%2==0=>width;height;};
+                horizontal=j%2==0;
+                origin={cmd<97=>0;horizontal=>ox;oy;};
+                size={horizontal=>width;height;};
                 pos=_coordinate(src,cursor,origin,size)?;
-                xy[n+j]->pos.first;cursor->pos.end;
+                when horizontal {ex->pos.first;}
+                when !horizontal {ey->pos.first;}
+                xy[n+j]->(pos.first*1024+size*500)/(size*1000);
+                cursor->pos.end;
             }
             when steps>1 {
                 each j<2 {
@@ -208,21 +218,67 @@ module UI.Shapes {
                 }
             }
             again={kind==77=>cmd-1;cmd;};
-            next cursor,n+steps*2,again;
+            next cursor,n+steps*2,again,ex,ey;
         };
         loop;
     }
-    svgPath(edit frame:[u8],edit xy:[u32],b:Layout.Box,width,height,data:[u8],ink)? noalloc = {
-        !_box(b) or b.width<4 or b.height<4 or b.x>32767 or b.y>32767
-            or width==0 or height==0 or width>4096 or height>4096 or data.size>8192=>fail System.invalid;
-        n=_contour(edit xy,data,width,height)?;
-        frame.size<16 or frame[0:le32]>frame.size or frame.size-frame[0:le32]<160+2*n=>fail System.exhausted;
-        do Drawing.pushTransform(edit frame,f32.cast(b.x),f32.cast(b.y),f32.cast(b.width)/1024.0,f32.cast(b.height)/1024.0)?;
-        do Drawing.clipPolygon(edit frame,0,0,1024,1024,xy[0..n],false)?;
+    // Prepare once per source path. Keep xy[0..n] with its viewBox and
+    // reuse it across frames, transforms, button shapes and ink changes.
+    prepareSvg(edit xy:[u32],width,height,data:[u8])? noalloc = {
+        width==0 or height==0 or width>4096 or height>4096 or data.size>8192=>fail System.invalid;
+        _contour(edit xy,data,width,height)?;
+    }
+    // At the minimum transform scale a 1024-unit contour spans 4 DIP.
+    // Adjust only the packed 16-bit coordinates of the narrow axis in
+    // the emitted mask. Prepared source points are always read-only.
+    _narrowSvg(edit frame:[u8],at,count,span) noalloc = {
+        each i<count {
+            j=at+4*i;
+            p=frame[j]|(frame[j+1]<<8);
+            v=(p*span+512*(256-span)+128)/256;
+            frame[j]->v&255;frame[j+1]->v>>8;
+        }
+        0;
+    }
+    drawSvg(edit frame:[u8],xy:[u32],b:Layout.Box,width,height,ink,stretch:bool)? noalloc = {
+        n=xy.size;
+        !_box(b) or b.width<4 or b.height<4 or b.x>32767 or b.y>32767 or n<6 or n>256 or n%2!=0
+            or width==0 or height==0 or width>4096 or height>4096=>fail System.invalid;
+        // Map the viewBox, including its intentional whitespace. The
+        // encoded scale is in 16.16 units, so its span is in 1/64 DIP.
+        fullX=b.width*64;fullY=b.height*64;
+        w={stretch or fullX*height<=fullY*width=>fullX;(fullY*width+height/2)/height;};
+        h={stretch or fullY*width<=fullX*height=>fullY;(fullX*height+width/2)/width;};
+        sx={w<256=>256;w;};sy={h<256=>256;h;};
+        dx=fullX-sx;dy=fullY-sy;
+        split=b.x*128+dx>32767*128 or b.y*128+dy>32767*128;
+        bytes={split=>224;160;};
+        frame.size<16 or frame[0:le32]>frame.size or frame.size-frame[0:le32]<bytes+2*n=>fail System.exhausted;
+        start=frame[0:le32];
+        // Only the far edge of the signed offset range needs two steps.
+        when split {do Drawing.pushTransform(edit frame,f32.cast(b.x),f32.cast(b.y),1.0,1.0)?;}
+        x={split=>dx;b.x*128+dx;};y={split=>dy;b.y*128+dy;};
+        do Drawing.pushTransform(edit frame,f32.cast(x)/128.0,f32.cast(y)/128.0,
+            f32.cast(sx)/65536.0,f32.cast(sy)/65536.0)?;
+        // clipPolygon validates caller-owned points. A rejected contour
+        // must leave the frame at its original transform depth.
+        end=Drawing.clipPolygon(edit frame,0,0,1024,1024,xy,false) catch error=>0;
+        end==0=>{frame[0:le32]->start;fail System.invalid;}
+        when w<sx {do _narrowSvg(edit frame,end-2*n,n/2,w);}
+        when h<sy {do _narrowSvg(edit frame,end-2*n+2,n/2,h);}
         do Drawing.rect(edit frame,0,0,1024,1024,ink)?;
         do Drawing.restore(edit frame)?;
+        when split {do Drawing.restore(edit frame)?;}
         Drawing.restore(edit frame)?;
     }
+    svgPathFit(edit frame:[u8],edit xy:[u32],b:Layout.Box,width,height,data:[u8],ink,stretch:bool)? noalloc = {
+        !_box(b) or b.width<4 or b.height<4 or b.x>32767 or b.y>32767=>fail System.invalid;
+        n=prepareSvg(edit xy,width,height,data)?;
+        drawSvg(edit frame,xy[0..n],b,width,height,ink,stretch)?;
+    }
+    // Default SVG preserveAspectRatio="xMidYMid meet".
+    svgPath(edit frame:[u8],edit xy:[u32],b:Layout.Box,width,height,data:[u8],ink)? noalloc =
+        svgPathFit(edit frame,edit xy,b,width,height,data,ink,false)?;
     pathIcon(edit tree:[u32],edit frame:[u8],edit scratch:[u32],edit edges:[u32],id,parent,b:Layout.Box,xy:[u32],size,ink,filled:bool,title:[u8])? noalloc = {
         xy.size>scratch.size or filled and xy.size/2>edges.size=>fail System.exhausted;
         n=scale(edit scratch[0..xy.size],b,xy,size,size,false)?;

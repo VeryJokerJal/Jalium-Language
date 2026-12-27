@@ -11,7 +11,7 @@ struct Watcher {
     bool active=false,posted=false,structure=false,overflow=false,failed=false;
     ULONGLONG first=0;
     unsigned retry=0;
-    std::wstring previous;
+    std::wstring previous,pendingRemoval;
     DWORD expected=0;
     struct Less {
         bool operator()(const std::wstring& a,const std::wstring& b) const {
@@ -72,6 +72,7 @@ struct Watcher {
         overflow=structure=true;
         names.clear();
         previous.clear();
+        pendingRemoval.clear();
     }
     static bool visible(const std::wstring& path){
         if(path.empty()||path.size()>4096||path.find(L'\0')!=path.npos)return false;
@@ -109,7 +110,13 @@ struct Watcher {
         if(temporary(path))return;
         if(names.size()>=4096||moves.size()>=1024){rescan();return;}
         if(action!=FILE_ACTION_MODIFIED){
-            if(action!=FILE_ACTION_RENAMED_NEW_NAME||!temporary(from))structure=true;
+            // NTFS can report REMOVED(target) before renaming our private
+            // sibling over it. Coalesce only that exact replacement in the
+            // same notification batch. The version still needs checking.
+            if(action==FILE_ACTION_REMOVED&&pendingRemoval.empty())pendingRemoval=path;
+            else if(action==FILE_ACTION_RENAMED_NEW_NAME&&temporary(from)){
+                if(path==pendingRemoval)pendingRemoval.clear();
+            }else structure=true;
             if(!from.empty()&&visible(from)&&!temporary(from))
                 moves.emplace_back(std::move(from),path);
         }
@@ -195,6 +202,7 @@ struct Watcher {
     void changes(Grant& g,std::string& data){
         KillTimer(hwnd,watchTimer);
         first=0;posted=false;
+        if(!pendingRemoval.empty()){structure=true;pendingRemoval.clear();}
         data="JLC1";Folder::number(data,0);Folder::number(data,0);
         U count=0;
         decltype(names) again;
@@ -245,7 +253,7 @@ static void watchNotify(HWND hwnd){
     KillTimer(hwnd,watchTimer);
     if(!watcher||watcher->posted)return;
     if(IsIconic(hwnd))return;
-    if(selecting||selected.op||!queue.empty()){
+    if(selecting||indexing||selected.op||!queue.empty()){
         SetTimer(hwnd,watchTimer,80,nullptr);
         return;
     }

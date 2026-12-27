@@ -75,6 +75,10 @@ static void verifyHandles(){
         assert(!item.range());
     }
     std::puts("ok  decimal slider, scroll owner, malformed handle descriptions");
+    item.role=10;item.name="49";item.value="JAL:hex00000040";
+    assert(item.monoText()&&item.accessibleName()=="0x00000040 · 49");
+    item.value="JAL:hex0000004G";
+    assert(!item.monoText()&&item.accessibleName()=="49");
 }
 static void verifyTextBox(){
     ui::Frame f;

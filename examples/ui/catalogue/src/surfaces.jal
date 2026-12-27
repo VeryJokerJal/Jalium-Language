@@ -64,7 +64,8 @@ mapView(b:L.Box,s:W.Style)? noalloc = {
     do catalogueIconButton(202,1,pick(c.zoom==8,A.disabled,0),
         L.row(bar,3,2,5)?,W.plus,"放大地图")?;
     do UI.mapInputIn(280,catalogueParent(),0,area,"地图，拖动平移，方向键移动，加减键缩放")?;
-    scale=>scaleLegend(area,center(area,210,54),s)?;
+    // A fixed scale has no visible response to panning on its own.
+    when Motion.pointer(area) or model[80]!=0 {do Window.cursor(Window.move);}
     do UI.clipRounded(area.x,area.y,area.width,area.height,8)?;
     do rect(area.x,area.y,area.width,area.height,s.base)?;
     when heat {
@@ -85,9 +86,9 @@ mapView(b:L.Box,s:W.Style)? noalloc = {
     do UI.restore()?;
     i=model[18];
     p=Maps.project(area,c,model[96+i*2],model[97+i*2])?;
-    when isType("MapView") or isType("GeographicHeatmap") {
-        width=min(106,(area.width-94)/2);
-        avoid=!heat and p.visible!=0 and p.x<area.x+area.width/2 and p.y<area.y+106;
+    when scale or isType("MapView") or isType("GeographicHeatmap") {
+        width=pick(scale,min(210,area.width*2/5),min(106,(area.width-94)/2));
+        avoid=!scale and !heat and p.visible!=0 and p.x<area.x+area.width/2 and p.y<area.y+106;
         lx=pick(avoid,area.x+area.width-width-6,area.x+6);
         overlay=L.Box(lx,area.y+6,width,52);
         do pill(overlay,7,s.control)?;

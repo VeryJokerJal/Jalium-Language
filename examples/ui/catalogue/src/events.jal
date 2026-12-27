@@ -1,3 +1,4 @@
+usesDiagramCanvas() noalloc = category()==familyDiagram and !mapType() or isType("MarkdownDiagram");
 reset(flags)? noalloc = {
     do resetScroll(3);
     each i<options.size {options[i] -> 0;}
@@ -12,6 +13,7 @@ reset(flags)? noalloc = {
     each i<model.size {model[i] -> 0;}
     do gridStart()?;
     do initSeries();
+    when usesDiagramCanvas() {do diagramHome();}
     do setValue("Jalium")?;
     when category()==familyService or mapType() {do surfaceStart()?;}
     when isType("FontDialogWindow") {do FD.begin(edit model[512..516],22,0)?;}
@@ -21,10 +23,7 @@ reset(flags)? noalloc = {
         do Items.filter(edit plotData,reviewTeams,"")?;
         model[421] -> Items.none;
     }
-    when isType("HexEditor") or isType("HexEditorTextView") {
-        each i<16 {recordsData[i] -> 65+i;}
-        do setValue("41")?;
-    }
+    when hexExample() {do hexStart()?;}
     when isType("Terminal") or isType("TerminalView") {
         do terminalStart()?;
     }
@@ -95,6 +94,9 @@ month(back:bool)? noalloc = {
 bump(v,back:bool) noalloc = {back and v<5=>0;back=>v-5;v>95=>100;v+5;}
 adjust(back:bool)? noalloc = {
     g=category();
+    freeGraph()=>{v=V.move(4,options[1],back,true);options[1] -> v;0;}
+    isType("Viewport3D")=>{model[72] -> (model[72]+pick(back,345,15))%360;0;}
+    miniView()=>{v=E.step(model[73],0,1000,50,back)?;model[73] -> v;0;}
     g==familyDate => month(back)?;
     g==familyDocument and !isType("Figure") and !isType("FloatingFigure") => {
         v=V.move(options[15],options[1],back,false);
@@ -114,9 +116,13 @@ adjust(back:bool)? noalloc = {
     when isType("RangeSlider") and nv>options[3] {options[2] -> options[3];}
     0;
 }
-action(id,flags)? noalloc = {
-    id>=240 and id<256 and (isType("MermaidDiagram") or isType("MarkdownDiagram"))=>{options[1] -> id-240;0;}
-    id==3 => {indexState[8] -> indexState[8]^1;0;}
+action(id,flags,modifiers)? noalloc = {
+    id==diagramHandle and usesDiagramCanvas()=>diagramHome();
+    id>=240 and id<256 and sourceDiagram()=>{options[1] -> id-240;0;}
+    id==3 => {
+        when usesDiagramCanvas() {do cancelDiagramDrag();}
+        indexState[8] -> indexState[8]^1;0;
+    }
     id==4 => {
         mode=pick(Theme.isDark(indexState[6],flags),Theme.light,Theme.dark);
         indexState[6] -> mode;0;
@@ -124,6 +130,7 @@ action(id,flags)? noalloc = {
     id==6 or id==22 => {indexState[5] -> 0;do filter();0;}
     id>=30 and id<50 => selectRow(indexState[directoryFirst]+id-30,flags)?;
     id==90 => reset(flags)?;
+    hexExample()=>hexAction(id,modifiers)?;
     isType("DataGrid")=>0;
     isType("NumberBox")=>{
         when id==91 {options[0]->(options[0]+1)%3;model[527]->0;}
@@ -278,6 +285,7 @@ pointer(e:Window.Event,b:L.Box)? noalloc = {
     isType("DataGrid")=>jobsInput(e,b)?;
     isType("ScrollDocument")=>UI.documentInput(edit model[512..531],130,e,indexState[7])?;
     mapType()=>mapTap(e,b)?;
+    usesDiagramCanvas()=>diagramInput(e)?;
     gridMove()=>gridDrag(e,b)?;
     splitGrip() or swipe() => paneDrag(e,b)?;
     isType("RepeatButton") => {
@@ -337,6 +345,6 @@ pointer(e:Window.Event,b:L.Box)? noalloc = {
         when model[578]==1 {options[8] -> x*1000/b.width;options[9] -> 1000-y*1000/(b.height-78);}
         when model[578]==2 {options[7] -> x*359/b.width;}
     }
-    when g==familyDock or g==familyLayout or g==familyDiagram {options[2] -> x*100/b.width;}
+    when g==familyDock or g==familyLayout {options[2] -> x*100/b.width;}
     0;
 }

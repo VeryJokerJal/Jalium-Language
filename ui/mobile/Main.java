@@ -22,6 +22,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
 
 public class Main extends Activity implements SurfaceHolder.Callback, Choreographer.FrameCallback {
+    private static final java.util.regex.Pattern HEX_BYTE=java.util.regex.Pattern.compile("JAL:hex(?:[0-9A-F]{8})?");
     static { System.loadLibrary("jalium"); }
     static native long create(String path,byte[] glyphs);
     static byte[] systemGlyphs(){
@@ -550,7 +551,8 @@ public class Main extends Activity implements SurfaceHolder.Callback, Choreograp
             }
             t.setTextSize(TypedValue.COMPLEX_UNIT_PX,(float)font*pw/w);
             t.setTextColor(cell&&value.charAt(8)>='I'?Color.TRANSPARENT:ink);
-            boolean mono=role==2&&(f&128)!=0||role==5&&(options&512)!=0;
+            boolean hex=role==10&&HEX_BYTE.matcher(value).matches();
+            boolean mono=hex||role==2&&(f&128)!=0||role==5&&(options&512)!=0;
             t.setTypeface(mono?Typeface.MONOSPACE:Typeface.DEFAULT, ((f&16)!=0?Typeface.BOLD:0)|(role==2&&(f&32)!=0?Typeface.ITALIC:0));
             int gravityY=(align>>2)==2?Gravity.BOTTOM:(align>>2)==0?Gravity.TOP:Gravity.CENTER_VERTICAL;
             t.setGravity(gravityY|((f&8)!=0?Gravity.CENTER_HORIZONTAL:(align&3)==2?Gravity.END:Gravity.START));
@@ -558,7 +560,8 @@ public class Main extends Activity implements SurfaceHolder.Callback, Choreograp
             if(port.blocked&&t.hasFocus())t.clearFocus();
             t.setVisibility((f&64)!=0?View.INVISIBLE:View.VISIBLE);
             boolean choiceMark=role==3&&(f&136)==128&&(value.equals("JAL:radio")||value.equals("JAL:check")||value.equals("JAL:mixed"));
-            String description=role==3&&!choiceMark&&!value.isEmpty()&&!"JAL:busy".equals(value)?value:name;
+            String description=hex&&value.length()==15?"0x"+value.substring(7)+" · "+name:
+                role==3&&!choiceMark&&!value.isEmpty()&&!"JAL:busy".equals(value)?value:name;
             if(t instanceof CaptionButton){
                 CaptionButton button=(CaptionButton)t;
                 button.describe(role==3&&(f&40)==32&&name.equals(" ")?value:null,choiceMark?value:null);

@@ -42,14 +42,61 @@ function example(group,name){
   if(group==="Effects")return effect(name)
   if(group==="Diagram"||name.startsWith("MapView"))return graphic(name)
   if(group==="Service")return service(name)
-  if(group==="Editors"&&name.startsWith("Hex"))return sample("设备状态字节","用十六进制和字符两种方式查看数据。","选择字节后切换最低位，其它字节保持不变。",
-    "buffer flags[8];\nbuffer active[1]:u32;\nbuffer scratch[24];",
-    `do UI.hexEditor(edit scratch,20,box,flags,0,Hex.Cursor(active[0],1))?;
-${button("切换运行标志")}`,`${init('do Memory.copy(edit flags,"READY-01")?;')}
-when e.kind==Window.action and e.x>=20 and e.x<28 {
-    active[0] -> e.x-20;
+  if(group==="Editors"&&name.startsWith("Hex"))return sample("PNG 字节片段","十六进制列与 ASCII 列共享选区，左侧显示书签。","点击地址或按 Ctrl+F2 切换书签，F2 跳到下一个。选择字节后可写入两位十六进制数。",
+    `buffer data[280];
+buffer marks[280];
+buffer scratch[32];
+buffer pair[4096];
+buffer grab[1]:u32;
+buffer press[1]:u32;
+buffer first[1]:u32;
+buffer cursor[4]:u32;`,
+    `do UI.hexEditorRange(edit scratch,20,box,data,first[0],
+    Hex.Cursor(cursor[0],0),cursor[1],cursor[3]!=0,marks)?;
+cursor[3] -> 0;
+text=pair[0..cursor[2]];
+do UI.textBox(10,${row(0)},"两位十六进制数",text)?;
+v=E.editByte(edit scratch,0,text) catch err=>256;
+disabled={v==256=>A.disabled;0;};
+do UI.buttonIn(11,0,disabled,${row(1)},true,"写入字节","")?;`,
+    String.raw`when e.state==0 {
+    do Memory.copy(edit data,"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDRIDAT\x78\x9C\xED\x9D")?;
+    each i<256 {data[24+i] -> i;}
+    do Memory.fill(edit marks[0..4],Hex.amber)?;
+    do Memory.fill(edit marks[20..22],Hex.blue)?;
+    do Hex.toggleBookmark(edit marks,16)?;
+    cursor[0] -> 16;
+    cursor[1] -> 19;
 }
-${action('flags[active[0]] -> flags[active[0]]^1;')}`)
+focus=Motion.focused();
+cols=Hex.columns(box)?;
+rows=Hex.visibleRows(box)?;
+page=cols*rows;
+at=UI.hexEditorInput(edit grab,20,box,data.size,first[0],e,focus)?;
+first[0] -> at;
+cell=focus>=20 and focus-20<page;
+saved=Hex.bookmarkInput(edit marks,edit press,box,at,cursor[0],e,cell or focus==0)?;
+jump=saved!=Hex.none;
+click=e.kind==Window.action and e.x>=20 and e.x-20<page and at+e.x-20<data.size;
+key=e.kind==Window.keyDown and e.x>=33 and e.x<=40 and cell;
+when click {cursor[0] -> at+e.x-20;}
+when key or jump {
+    pos={jump=>saved;Hex.move(cursor[0],data.size,cols,rows,e.x)?;};
+    cursor[0] -> pos;
+    when pos<at {first[0] -> pos/cols*cols;}
+    when pos>=at+page {first[0] -> (pos/cols+1-rows)*cols;}
+    cursor[3] -> 1;
+}
+when e.state==0 or click or key or jump {
+    when jump or e.state!=0 and (e.y&1)==0 {cursor[1] -> cursor[0];}
+    do E.hexByte(edit pair,data[cursor[0]])?;
+    cursor[2] -> 2;
+}
+when UI.changed(e,10) {cursor[2] -> UI.readText(e,edit pair)?;}
+when UI.clicked(e,11) and UI.accepts(11)? {
+    do E.editByte(edit data,cursor[0],pair[0..cursor[2]])?;
+    cursor[1] -> cursor[0];
+}`)
   if(group==="Editors")return sample("版本对照","对齐原文与草稿中的行，绘制增删或替换。","编辑草稿后重新比较。",
     "buffer draft[4096];\nbuffer size[1]:u32;\nbuffer beforeLines[2]:u32;\nbuffer afterLines[2]:u32;\nbuffer rows[12]:u32;\nbuffer work[8]:u32;",
     `original="周五发货";

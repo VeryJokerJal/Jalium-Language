@@ -1,8 +1,16 @@
+use Std.UI.Diagrams as Diag;
 flowPreview(b:L.Box,s:W.Style,src:[u8])? noalloc = {
     // Reuse the per-example buffers. initSeries restores chart values
     // when switching away from the diagram.
     g=Mermaid.parse(edit scratch,edit model[512..576],src)?;
-    UI.mermaidIn(edit plotData,240,catalogueParent(),b,scratch,model[512..576],src,g,
+    // Keep 24 DIP nodes and the gaps used by Diagrams.node. Each rank
+    // needs one node, so at most count-depth more can share a single lane.
+    depth=Diag.layers(edit plotData,g.count,model[512..512+g.links*2])?;
+    breadth=(g.count-depth+1)*30-6;
+    model[90] -> pick(g.vertical,breadth,depth*40-16);
+    model[91] -> pick(g.vertical,depth*36-12,breadth);
+    do diagramSurface(b)?;
+    UI.mermaidIn(edit plotData,240,catalogueParent(),diagramBox(b),scratch,model[512..576],src,g,
         options[1]%g.count)?;
 }
 diagram(b:L.Box,s:W.Style,src:[u8])? noalloc = {

@@ -6,6 +6,9 @@ use Std.UI.Drawing as D;
 use Std.UI.Controls as C;
 use Std.UI.Widgets as W;
 use Std.UI.Input as I;
+use Std.UI.Window as Win;
+use Std.UI.Bars as Bars;
+use Std.UI.Accessibility as A;
 use Std.System;
 buffer rows[200]:u32;
 buffer work[128]:u32;
@@ -15,6 +18,14 @@ buffer bytes[56];
 buffer scratch[128];
 buffer tree[1201]:u32;
 buffer frame[32768];
+buffer grab[1]:u32;
+buffer fullTree[6145]:u32;
+buffer sample[544];
+buffer allMarks[544];
+buffer tags[19];
+buffer pressMark[1]:u32;
+markInput(box:L.Box,kind,px,py,enabled:bool)? noalloc =
+    H.bookmarkInput(edit tags,edit pressMark,box,8,11,Win.Event(kind,500,320,px,py,1,0,1),enabled)?;
 left="导言\r\n1\n2\n3\n4\n5\n6\n尾声";
 right="导言\n1\n新\n2\n3\n四\n5\n尾声";
 diff(a:[u8],b:[u8],size)? noalloc = {
@@ -55,6 +66,116 @@ main noalloc = {
     H.move(9,56,8,4,I.upKey)?!=1 or H.move(42,56,8,4,I.pageDown)?!=55=>12;
     panel=L.Box(8,12,440,120);
     H.columns(panel)?!=8 or H.draw(edit tree,edit frame,edit scratch,90,0,panel,s,bytes,0,b)?!=32=>13;
-    !C.accepts(tree,91)? or C.hit(tree,124,16)?!=91=>14;
+    slot=C.bounds(tree,91)?;
+    !C.accepts(tree,91)? or C.hit(tree,slot.x+1,slot.y+1)?!=91 or C.hit(tree,slot.x+1,panel.y+4)?!=0=>14;
+    H.byteAt(panel,32,slot.x+1,slot.y+1)?!=1 or H.byteAt(panel,32,slot.x+1,panel.y+4)?!=H.none=>21;
+    H.visibleRows(panel)?!=4 or (C.flagsOf(tree,91)?&A.selected)==0=>15;
+    tags[11] -> H.amber;
+    tags[16] -> H.blue;
+    H.bookmarkCount(tags)!=0 or H.nextBookmark(tags,11,false)!=H.none=>36;
+    do markInput(panel,Win.pointerDown,12,40,true)?;
+    do markInput(panel,Win.pointerUp,12,40,true)?;
+    tags[11]!=(H.amber|H.bookmark) or H.bookmarkCount(tags)!=1=>37;
+    // A drag out, a cancelled click and an empty row leave the map alone.
+    do markInput(panel,Win.pointerDown,12,40,true)?;
+    do markInput(panel,Win.pointerUp,12,64,true)?;
+    do markInput(panel,Win.pointerDown,12,64,true)?;
+    do markInput(panel,Win.cancelled,0,0,true)?;
+    do markInput(panel,Win.pointerUp,12,64,true)?;
+    do markInput(panel,Win.pointerDown,12,64,true)?;
+    do markInput(panel,Win.resized,0,0,true)?;
+    do markInput(panel,Win.pointerUp,12,64,true)?;
+    do markInput(panel,Win.pointerDown,12,100,true)?;
+    do markInput(panel,Win.pointerUp,12,100,true)?;
+    H.bookmarkCount(tags)!=1 or !H.bookmarked(tags,11)=>38;
+    do markInput(panel,Win.pointerDown,12,64,true)?;
+    do markInput(panel,Win.pointerUp,12,64,true)?;
+    tags[16]!=(H.blue|H.bookmark) or H.bookmarkCount(tags)!=2=>39;
+    do H.toggleBookmark(edit tags,12)?;
+    H.nextBookmark(tags,11,false)!=12 or H.nextBookmark(tags,16,false)!=11 or H.nextBookmark(tags,11,true)!=16=>40;
+    markInput(panel,Win.keyDown,113,0,true)?!=12 or markInput(panel,Win.keyDown,113,I.shift,true)?!=16=>41;
+    do markInput(panel,Win.pointerDown,12,16,true)?;
+    markInput(panel,Win.pointerUp,12,16,true)?!=12 or H.bookmarkCount(tags)!=3=>46;
+    do markInput(panel,Win.keyDown,113,I.control,false)?;
+    !H.bookmarked(tags,11)=>42;
+    do markInput(panel,Win.keyDown,113,I.control,true)?;
+    tags[11]!=H.amber or H.bookmarkCount(tags)!=2=>43;
+    do H.toggleBookmark(edit tags,12)?;
+    H.nextBookmark(tags,16,true)!=16=>44;
+    do H.toggleBookmark(edit tags,16)?;
+    badIndex=H.toggleBookmark(edit tags,19) catch err=>err;
+    badIndex!=System.invalid or tags[16]!=H.blue or H.bookmarkCount(tags)!=0=>45;
+    bar=H.scrollId(90);
+    rail=C.bounds(tree,bar)?;
+    rx=rail.x+rail.width/2;
+    ry=rail.y+4;
+    C.hit(tree,rx,ry)?!=bar or H.byteAt(panel,32,rx,ry)?!=H.none=>24;
+    press=Win.Event(Win.pointerDown,500,320,rx,ry,1,0,1);
+    drag=Win.Event(Win.pointerMove,500,320,rx,rail.y+rail.height,1,0,1);
+    stop=Win.Event(Win.cancelled,500,320,0,0,1,0,1);
+    // 51 bytes at 8 columns include a partial seventh row.
+    H.update(tree,edit grab,90,panel,51,0,press,bar)?!=0 or grab[0]==0=>25;
+    H.update(tree,edit grab,90,panel,51,0,drag,bar)?!=24=>26;
+    do C.begin(edit tree)?;
+    H.draw(edit tree,edit frame,edit scratch,90,0,panel,s,bytes[0..51],24,b)?!=27=>27;
+    C.hit(tree,rx,ry)?!=bar or H.update(tree,edit grab,90,panel,51,24,stop,bar)?!=24 or grab[0]!=0=>28;
+    home=Win.Event(Win.keyDown,500,320,I.home,0,1,0,1);
+    H.update(tree,edit grab,90,panel,51,24,home,91)?!=24 or H.update(tree,edit grab,90,panel,51,24,home,bar)?!=0=>29;
+    do C.begin(edit tree)?;
+    do H.draw(edit tree,edit frame,edit scratch,90,0,panel,s,bytes[0..32],0,b)?;
+    C.accepts(tree,bar)? or H.update(tree,edit grab,90,panel,32,8,press,0)?!=0=>30;
+    do Bars.appearance(Bars.hidden,0)?;
+    do C.begin(edit tree)?;
+    do H.draw(edit tree,edit frame,edit scratch,90,0,panel,s,bytes,0,b)?;
+    wheel=Win.Event(Win.scroll,500,320,0,48,1,0,1);
+    C.accepts(tree,bar)? or H.update(tree,edit grab,90,panel,56,0,wheel,0)?!=16=>31;
+    do Bars.appearance(Bars.whenNeeded,0)?;
+    do C.begin(edit tree)?;
+    // Select backwards across a row boundary in a scrolled viewport.
+    got=H.drawRange(edit tree,edit frame,edit scratch,90,0,panel,s,bytes[0..19],8,H.Cursor(14,1),17,true,"")?;
+    got!=11 or !C.accepts(tree,100)? or C.accepts(tree,101)?=>16;
+    each k<got {
+        flags=C.flagsOf(tree,90+k)?;
+        ((flags&A.selected)!=0)!=(k>=6 and k<=9) or ((flags&A.focus)!=0)!=(k==6)=>17;
+    }
+    do C.begin(edit tree)?;
+    badMap=H.drawRange(edit tree,edit frame,edit scratch,1,0,panel,s,bytes,0,b,2,false,"x") catch err=>err;
+    badMap!=System.invalid or C.count(tree)?!=0=>18;
+    each i<6 {
+        w={i==0=>116;i==1=>164;i==2=>224;i==3=>392;i==4=>696;1124;};
+        box=L.Box(3,2,w,110);
+        cols=H.columns(box)?;
+        do C.begin(edit tree)?;
+        do D.beginFrame(edit frame,0,s.base)?;
+        taken=H.draw(edit tree,edit frame,edit scratch[0..8+cols],1,0,box,s,bytes,0,b)?;
+        taken!=H.visibleRows(box)?*cols=>19;
+        each j<C.count(tree)? {
+            cell=C.bounds(tree,tree[1+j*C.stride])?;
+            cell.x<box.x or cell.x+cell.width>box.x+w or cell.y<box.y or cell.y+cell.height>box.y+box.height=>20;
+            when j<cols {
+                key=C.bounds(tree,j+1)?;
+                H.byteAt(box,taken,key.x+key.width/2,key.y+key.height/2)?!=j=>22;
+                H.byteAt(box,j,key.x,key.y)?!=H.none=>23;
+            }
+        }
+    }
+    // The host shares the frame with the editor. Keep room for 52
+    // controls before it and 12 after it, even with a split ASCII run
+    // and a bookmark on every byte.
+    each i<allMarks.size {allMarks[i] -> H.bookmark|H.blue;}
+    each i<3 {
+        tall=L.Box(0,0,700,720+i*640);
+        do C.begin(edit fullTree)?;
+        do D.beginFrame(edit frame,0,s.base)?;
+        each j<52 {do C.add(edit fullTree,1+j,0,A.label,0,panel)?;}
+        shown=H.drawRange(edit fullTree,edit frame,edit scratch,130,0,tall,s,sample,0,H.Cursor(5,0),7,false,allMarks)?;
+        shown!=16*H.visibleRows(tall)? or shown>=sample.size=>32;
+        (C.flagsOf(fullTree,130+shown-1)?&A.bold)==0=>47;
+        each j<12 {do C.add(edit fullTree,800+j,0,A.button,0,panel)?;}
+        last=C.bounds(fullTree,130+shown-1)?;
+        last.y+last.height>tall.height or last.y+2*last.height<=tall.height=>33;
+        H.byteAt(tall,shown,last.x+1,last.y+1)?!=shown-1=>34;
+        !C.accepts(fullTree,H.scrollId(130))?=>35;
+    }
     0;
 }

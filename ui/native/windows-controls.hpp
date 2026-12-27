@@ -13,7 +13,7 @@ struct Widget {
     bool editor() const {return dragHandle&&(flags&176)==176;}
     U highSurrogate=0;
     U margins=0;
-    bool fieldReadOnly=false,fieldMono=false,fieldClipped=false;
+    bool fieldReadOnly=false,fieldMono=false,fieldClipped=false,tabStop=false;
     RECT fieldClip{};
     bool outsideClip(LPARAM point)const{
         if(!fieldClipped)return false;
@@ -44,7 +44,9 @@ static auto& widgets=primaryWidgets.active;
 static auto& parked=primaryWidgets.parked;
 static auto& syncing=primaryWidgets.syncing;
 static auto& pendingFocus=primaryWidgets.pendingFocus;
-static constexpr size_t maxParked=128;
+// A scene can expose 512 controls. Keep one full page available when a
+// dense view is temporarily replaced by a much smaller one.
+static constexpr size_t maxParked=512;
 static std::wstring wide(const std::string& s){
     int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,s.c_str(),-1,nullptr,0);
     if(!n)throw E_INVALIDARG;
@@ -333,33 +335,36 @@ static LRESULT CALLBACK inputProc(HWND h,UINT msg,WPARAM key,LPARAM l){
     return result;
 }
 struct WindowBatch {
-    std::vector<Widget*> moves;
-    std::vector<HWND> reveal;
+    struct Change {HWND window;U x,y,w,h;UINT flags;};
+    std::vector<Change> changes;
     bool reordered=false;
     void move(Widget& item,U x,U y,U w,U h){
         item.x=x;item.y=y;item.w=w;item.h=h;
-        moves.push_back(&item);
+        changes.push_back({item.window,x,y,w,h,0});
     }
-    void suspend(HWND h){
-        // These non-painting providers live behind the opaque D3D12 plane.
-        // DefWindowProc clears WS_VISIBLE on suspension. Announce the new
-        // accessible children together, after their IDs and bounds are valid.
-        DefWindowProcW(h,WM_SETREDRAW,FALSE,0);
+    void visibility(HWND h,bool show){
+        // A returning provider can also move in this pass. Submit both
+        // changes together so it never appears at its previous bounds.
+        const UINT flag=show?SWP_SHOWWINDOW:SWP_HIDEWINDOW;
+        if(!changes.empty()&&changes.back().window==h)changes.back().flags|=flag;
+        else changes.push_back({h,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|flag});
         reordered=true;
     }
     void apply(HWND parent){
-        // DeferWindowPos accepts a smaller flag set than SetWindowPos.
+        if(changes.empty())return;
+        // The D3D plane owns painting. Toggling WM_SETREDRAW individually
+        // recalculates visibility for every sibling on a page switch.
         constexpr UINT flags=SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOREDRAW;
-        HDWP batch=moves.size()>1?BeginDeferWindowPos(int(moves.size())):nullptr;
-        for(auto p:moves){
+        HDWP batch=changes.size()>1?BeginDeferWindowPos(int(changes.size())):nullptr;
+        for(const auto& p:changes){
             if(!batch)break;
-            batch=DeferWindowPos(batch,p->window,nullptr,p->x,p->y,p->w,p->h,flags);
+            batch=DeferWindowPos(batch,p.window,nullptr,p.x,p.y,p.w,p.h,flags|p.flags);
         }
-        if(!moves.empty()&&(!batch||!EndDeferWindowPos(batch))){
-            for(auto p:moves)if(!SetWindowPos(p->window,nullptr,p->x,p->y,p->w,p->h,flags))throw E_FAIL;
+        if(!batch||!EndDeferWindowPos(batch)){
+            for(const auto& p:changes)
+                if(!SetWindowPos(p.window,nullptr,p.x,p.y,p.w,p.h,flags|p.flags))throw E_FAIL;
         }
-        for(auto h:reveal)DefWindowProcW(h,WM_SETREDRAW,TRUE,0);
-        if(reordered||!reveal.empty())NotifyWinEvent(EVENT_OBJECT_REORDER,parent,OBJID_CLIENT,CHILDID_SELF);
+        if(reordered)NotifyWinEvent(EVENT_OBJECT_REORDER,parent,OBJID_CLIENT,CHILDID_SELF);
     }
 };
 // The window pump runs a small batch only after checking input and the
@@ -390,7 +395,7 @@ static void placePending(HWND parent,WPARAM reason,LPARAM value){
         list.pop_back();
         if(reason==idlePlacement)break;
     }
-    if(batch.moves.empty())return;
+    if(batch.changes.empty())return;
     syncing=true;
     batch.apply(parent);
     syncing=false;
@@ -531,7 +536,7 @@ static void syncWidgets(HWND parent,U dpi,bool preserveFocus=false,const ui::Sce
         // Never retain an editor, an in-flight click, or a captured control.
         if(item.role!=5&&h!=capture&&h!=focus&&!ActiveControl::contains(h)){
             if(hotControl==h)hotControl=nullptr;
-            if(!(item.flags&64))batch.suspend(h);
+            if(!(item.flags&64))batch.visibility(h,false);
             SetWindowLongPtrW(h,GWLP_ID,0);
             item.flags|=64;
             item.used=widgetFrame;
@@ -540,9 +545,11 @@ static void syncWidgets(HWND parent,U dpi,bool preserveFocus=false,const ui::Sce
         it=widgets.erase(it);
     }
     bool titled=false;
+    std::vector<U> hexGroups;
     for(auto p:native.nodes){
         const auto& n=*p;
         if(n.role==1||n.role==13||n.role==8){
+            if(n.role==1&&(n.flags&2)&&n.value=="JAL:hex")hexGroups.push_back(n.id);
             if(!n.parent&&!titled){
                 if(valueOf(parent)!=n.name)SetWindowTextW(parent,wide(n.name).c_str());
                 titled=true;
@@ -559,6 +566,8 @@ static void syncWidgets(HWND parent,U dpi,bool preserveFocus=false,const ui::Sce
         U x=scale(n.x),y=scale(n.y),width=scale(n.w),height=scale(n.h);
         const bool mark=n.choiceMark();
         const auto& text=edit?n.value:n.accessibleName();
+        const bool tab=n.interactive()&&((n.flags&128)||!n.hexByte()||
+            std::find(hexGroups.begin(),hexGroups.end(),n.parent)==hexGroups.end());
         if(!item.window){
             auto old=parked.find({n.id,n.role});
             if(old!=parked.end()){
@@ -570,7 +579,8 @@ static void syncWidgets(HWND parent,U dpi,bool preserveFocus=false,const ui::Sce
         if(!item.window){
             DWORD style=WS_CHILD|WS_CLIPSIBLINGS;
             if(hiddenParent&&!(n.flags&64))style|=WS_VISIBLE;
-            if(n.interactive())style|=WS_TABSTOP;
+            item.tabStop=tab;
+            if(tab)style|=WS_TABSTOP;
             if(edit)style|=ES_AUTOHSCROLL;
             else if(n.interactive())style|=BS_NOTIFY|(n.role==4?BS_AUTOCHECKBOX:BS_PUSHBUTTON);
             else style|=SS_LEFT;
@@ -587,6 +597,11 @@ static void syncWidgets(HWND parent,U dpi,bool preserveFocus=false,const ui::Sce
             if(edit)SendMessageW(item.window,EM_SETLIMITTEXT,4096,0);
         }
         HWND h=item.window;
+        if(item.tabStop!=tab){
+            auto style=GetWindowLongPtrW(h,GWL_STYLE);
+            SetWindowLongPtrW(h,GWL_STYLE,tab?style|WS_TABSTOP:style&~WS_TABSTOP);
+            item.tabStop=tab;
+        }
         item.gridEdit=n.role==5&&n.parent&&std::any_of(source.controls.begin(),source.controls.end(),
             [&](const auto& g){return g.id==n.parent&&g.role==1&&(g.flags&56)==16;});
         item.gridPicker=item.gridEdit&&(n.flags&32)&&std::any_of(source.controls.begin(),source.controls.end(),
@@ -638,8 +653,7 @@ static void syncWidgets(HWND parent,U dpi,bool preserveFocus=false,const ui::Sce
         }
         if(changed&64){
             if(edit||h==focus||h==capture)ShowWindow(h,n.flags&64?SW_HIDE:SW_SHOWNA);
-            else if(n.flags&64)batch.suspend(h);
-            else batch.reveal.push_back(h);
+            else batch.visibility(h,!(n.flags&64));
         }
         if((fresh?n.flags:changed)&1)EnableWindow(h,n.enabled());
         if(edit?!item.composing&&valueOf(h)!=text:item.accessibleText!=text){
@@ -689,11 +703,19 @@ static void syncWidgets(HWND parent,U dpi,bool preserveFocus=false,const ui::Sce
         if(!pendingFocus&&!hiddenParent&&!PostMessageW(parent,focusAfterLayout,0,0))throw E_FAIL;
         pendingFocus=requested;
     }else pendingFocus=nullptr;
-    while(parked.size()>maxParked){
-        auto oldest=std::min_element(parked.begin(),parked.end(),
-            [](auto& a,auto& b){return a.second.used<b.second.used;});
-        discard(oldest->second);
-        parked.erase(oldest);
+    if(parked.size()>maxParked){
+        // Partition once, after the batch has finished using the HWNDs.
+        // Evicting a whole page by repeatedly scanning the map is quadratic.
+        std::vector<decltype(parked.begin())> candidates;
+        candidates.reserve(parked.size());
+        for(auto it=parked.begin();it!=parked.end();++it)candidates.push_back(it);
+        auto first=candidates.begin()+maxParked;
+        std::nth_element(candidates.begin(),first,candidates.end(),
+            [](auto a,auto b){return a->second.used>b->second.used;});
+        for(auto it=first;it!=candidates.end();++it){
+            discard((*it)->second);
+            parked.erase(*it);
+        }
     }
     syncing=false;
 }

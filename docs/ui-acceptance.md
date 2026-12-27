@@ -100,7 +100,7 @@
 
 | 编号 | 验收目标 | 实现位置 | 复测依据 |
 | --- | --- | --- | --- |
-| 2.2-01 | 鼠标靠近时产生轻微磁吸效果 | [`Motion._magnet`][s-Motion] | [`choice-motion`][t-choice-motion] #3,20-21 |
+| 2.2-01 | 只有指针进入可见的选择标记时才触发跟随。磁吸与缩放以静止标记的中心为锚点，经过文字、空白或被裁剪的部分时标记保持静止 | [`Motion.sampleIndicator`][s-Motion] [`Motion._projectIndicator`][s-Motion] | [`choice-motion`][t-choice-motion] #3-4,22-39 · [`grid-motion`][t-grid-motion] #24-27<br>核对绘制后的中心和各方向的偏移，包括奇数尺寸的开关轨道 |
 | 2.2-02 | 鼠标悬停时，选择框轻微放大 | [`Motion.checkScale`][s-Motion] | [`choice-motion`][t-choice-motion] #4-7 · [`intervals.mjs`][t-intervals.mjs] |
 | 2.2-03 | 鼠标按下时产生适当的按压反馈 | [`Motion.checkScale`][s-Motion] | [`choice-motion`][t-choice-motion] #4-7 · [`intervals.mjs`][t-intervals.mjs] |
 | 2.2-04 | 鼠标释放时自然回弹 | [`Motion.checkScale`][s-Motion] | [`choice-motion`][t-choice-motion] #4-7 · [`intervals.mjs`][t-intervals.mjs] |

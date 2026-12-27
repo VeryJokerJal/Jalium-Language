@@ -61,6 +61,22 @@ for(const file of ["software","software-basic"]){
   const clip=pack(path)
   for(const bad of [clip.with(5,129),clip.with(5,2),clip.with(8,57),clip.with(7,2),clip.slice(0,-1)])
     assert.equal(draw(1,bad,fill,restore),null)
+  // Warm masks, then change ink, pixel phase, scissor or one vertex.
+  // The output should still match a cold, independent distance field.
+  for(let i=0;i<16;i++){
+    const shape=path.map(([x,y],j)=>[x+(j===6&&i%3===2?2:0),y])
+    const shift=(i%4)+(i>=8?.25:0),start=i%5===0?16:0
+    const value=i%2?119:255,ink=(0xff000000|value*0x10101)>>>0
+    const image=draw(1,[2,start,0,64-start,32,0,0,0],[16,shift*65536,0,65536,65536,0,0,0],
+      pack(shape),[1,0,0,64,32,ink,ink,0],restore,restore,restore)
+    assert(image)
+    for(let y=0;y<32;y++)for(let x=0;x<64;x++){
+      const d=distance(x+.5-shift-4,y+.5-4,shape)
+      const expected=x<start?0:Math.round(value*Math.max(0,Math.min(1,.5-d)))
+      assert(Math.abs(image[(64*y+x)*4]-expected)<=1,JSON.stringify({file,i,x,y,d,expected}))
+    }
+    frames++
+  }
   // Many large paths cannot overwrite the fixed-size mask arena.
   const large=pack(Array.from({length:128},(_,i)=>path[i%path.length]))
   assert.equal(draw(1,...Array.from({length:180},()=>[large,restore]).flat()),null)

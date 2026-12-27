@@ -151,6 +151,45 @@ static bool verifyTabs(HANDLE process){
     printf("Source provider reused across 12 round trips, USER objects %lu -> %lu\n",before,after);
     return !before||after<=before+2;
 }
+// Measure the synchronous part of tab switches, but check provider identity
+// instead of imposing a machine-dependent wall clock threshold.
+static bool verifyDenseTabs(HANDLE process){
+    UINT dpi=GetDpiForWindow(app);
+    RECT size{0,0,MulDiv(1080,dpi,96),MulDiv(1080,dpi,96)};
+    if(!AdjustWindowRectExForDpi(&size,WS_OVERLAPPEDWINDOW,FALSE,0,dpi)||
+       !SetWindowPos(app,nullptr,0,0,size.right-size.left,size.bottom-size.top,
+                     SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE)||!send(app,WM_PAINT))return false;
+    HWND search=GetDlgItem(app,5);
+    if(!send(search,WM_SETTEXT,0,LPARAM(L"HexEditor"))||!click(30)||!label(9,L"HexEditor"))return false;
+    RECT r{};
+    if(!GetWindowRect(GetDlgItem(app,130),&r)||
+       !send(app,WM_MOUSEWHEEL,MAKEWPARAM(0,-WHEEL_DELTA),MAKELPARAM(r.left+2,r.top+2)))return false;
+    wchar_t first[64]{};
+    if(!send(GetDlgItem(app,130),WM_GETTEXT,64,LPARAM(first))||!*first)return false;
+    constexpr int count=256;
+    HWND bytes[count]{};
+    for(int i=0;i<count;i++){
+        bytes[i]=GetDlgItem(app,130+i);
+        if(!IsWindowVisible(bytes[i]))return false;
+    }
+    DWORD before=GetGuiResources(process,GR_USEROBJECTS);
+    ULONGLONG total=0;
+    for(int pass=0;pass<8;pass++){
+        if(!click(911)||!IsWindowVisible(GetDlgItem(app,1050)))return false;
+        for(HWND h:bytes)if(!IsWindow(h)||IsWindowVisible(h)||GetDlgCtrlID(h))return false;
+        auto start=GetTickCount64();
+        if(!click(910))return false;
+        total+=GetTickCount64()-start;
+        for(int i=0;i<count;i++)
+            if(GetDlgItem(app,130+i)!=bytes[i]||!IsWindowVisible(bytes[i]))return false;
+        if(!label(130,first)||!label(120,L"49")||!label(123,L"书签 1"))return false;
+    }
+    DWORD after=GetGuiResources(process,GR_USEROBJECTS);
+    printf("HexEditor reused %d byte providers, 8 returns in %llu ms, USER objects %lu -> %lu\n",
+           count,total,before,after);
+    // The first visit also creates the code viewer and its toolbar.
+    return (!before||after<=before+16)&&send(search,WM_SETTEXT,0,LPARAM(L""))&&click(30)&&label(9,L"LineChart");
+}
 static int verify(HANDLE process){
     for(int i=0;i<200&&(!app||!IsWindowVisible(app));i++){
         if(WaitForSingleObject(process,40)!=WAIT_TIMEOUT)return 1;
@@ -173,6 +212,7 @@ static int verify(HANDLE process){
     if(!verifySearch())return 28;
     if(!verifyPointerClock())return 27;
     if(!verifyTabs(process))return 8;
+    if(!verifyDenseTabs(process))return 29;
     if(!click(902)||!click(934)||!label(935,L"Hello, Jalium!")||!click(900))return 9;
     // Drive the same physical sizes across hosts with different defaults.
     if(!SetWindowPos(app,nullptr,0,0,1200,780,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE)||

@@ -203,7 +203,7 @@ module UI.Bars {
         bottom=Motion._max(viewport.y+viewport.height,rail.y+rail.height);
         Motion.pointer(Layout.Box(x,y,right-x,bottom-y));
     }
-    _thumbView(edit dst:[u8],b:Layout.Box,t:Layout.Box,clip:Layout.Box,viewport:Layout.Box,s:Widgets.Style,ink,vertical:bool,enabled:bool,arrows:bool,fraction,id)? noalloc = {
+    _paintThumb(edit dst:[u8],b:Layout.Box,t:Layout.Box,clip:Layout.Box,viewport:Layout.Box,s:Widgets.Style,ink,vertical:bool,enabled:bool,arrows:bool,fraction,id,persistent:bool)? noalloc = {
         cross={vertical=>b.width;b.height;};
         length={vertical=>b.height;b.width;};
         cross<2 or cross>65535 or length<16=>fail System.invalid;
@@ -219,7 +219,9 @@ module UI.Bars {
         identity={id==0=>key;id;};
         delay={mode()==autoHide=>Motion._get(39);0;};
         inside=_inside(viewport,clip);
-        opacity={mode()==always=>1000;
+        // A dedicated gutter can keep the thumb visible without changing
+        // the application's explicit auto-hide or hidden preference.
+        opacity={mode()==always or persistent and mode()==whenNeeded=>1000;
             Motion._visibility(edit dst,identity,0,inside,delay,focus)?;};
         opacity==0 and !inside=>0;
         // Start the end animation on entry even before the first fade-in
@@ -269,6 +271,8 @@ module UI.Bars {
         when cropped {do Drawing.restore(edit dst)?;}
         0;
     }
+    _thumbView(edit dst:[u8],b:Layout.Box,t:Layout.Box,clip:Layout.Box,viewport:Layout.Box,s:Widgets.Style,ink,vertical:bool,enabled:bool,arrows:bool,fraction,id)? noalloc =
+        _paintThumb(edit dst,b,t,clip,viewport,s,ink,vertical,enabled,arrows,fraction,id,false)?;
     thumbView(edit dst:[u8],b:Layout.Box,t:Layout.Box,s:Widgets.Style,ink,vertical:bool,enabled:bool,arrows:bool)? noalloc =
         _thumbView(edit dst,b,t,b,b,s,ink,vertical,enabled,arrows,0,0)?;
     scrollBarArea(edit dst:[u8],b:Layout.Box,viewport:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool)? noalloc = {

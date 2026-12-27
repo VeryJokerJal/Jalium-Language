@@ -47,7 +47,10 @@ node tools/ui-package.mjs examples/ui/workbook --release --target windows-x64 -o
 - 自绘图标按钮先用 `UI.addIn` 或 `UI.arrangeBoxIn` 登记按钮，再调用 `face=UI.beginButtonFace(id,colors,corner,text,border)?`。仅在 `face.id!=0` 时用 `face.foreground` 和 `face.background` 绘制图标，最后调用 `UI.endButtonFace(face,size,title,description)`。背景、图标和文字共享悬停与按压动画，命中范围保持不变。文字色与边框色传 0 时由按钮自动选择。
 - 默认标题和使用 `face.foreground` 绘制的实色图标共用按压落点。波前逐像素扫过字形或路径，按住后统一为目标前景色。渐变会按局部底色调整对比度。其他颜色的装饰保留原色。
 - 单色 SVG 图标可以直接传入一段 `path` 的 `d` 数据。在按钮绘制期间调用 `UI.svgPath(edit points,box,24,24,"M2 3 L22 12 2 21 6 12 Z",face.foreground)?`。示例对应 `viewBox="0 0 24 24"`，`points` 是调用方提供的 `u32` 数组，256 个元素可容纳 128 个顶点。支持单个填充轮廓、相对和绝对的 M、L、H、V、Q、C、Z，以及三位小数。每段曲线展开为十条线段。数据和控制点须在视口内，画框宽高至少 4 DIP。此入口不解析完整 SVG 文件、外部资源或脚本。
+- `UI.svgPath` 默认按 `xMidYMid meet` 等比缩放并居中，保留视口里的留白。将 24 × 24 视口放入 100 × 40 的按钮时，图形占用中间的 40 × 40 区域。需要分别拉伸两个方向时，可用 `UI.svgPathFit(edit points,box,24,24,data,ink,true)?`。
+- 反复绘制同一图标时，使用 `Std.UI.Shapes` 的 `prepareSvg` 一次性解析路径并保留返回的坐标数量 `n`。每帧调用 `UI.drawSvg(points[0..n],box,24,24,ink,false)?`。准备和绘制时传入相同的视口宽高。路径或源视口改变后再解析。位置、目标尺寸、颜色和缩放变化可以直接复用坐标。每条要保留的路径各用一段独立存储。
 - `UI.triCheckBox` 用 0、1、2 表示未选中、选中和混合，`Widgets.nextCheck` 负责循环。`UI.radioMove` 按 ID 数组的导航顺序跳过不可操作项。变更选择值时同步当前焦点和辅助功能状态。
+- 复选框、单选按钮和开关只在指针进入可见标记时放大并跟随指针。磁吸和缩放共用标记静止时的中心，开关以整条轨道的中心为准。指针停在中心时只放大，向任一侧移动时标记同向偏移。点击文字或同一行的空白处仍可切换选择，按压和状态反馈显示在标记上。
 
 [亚像素绘制](ui-render.md)保留变换后的几何、线条、波纹、字形原点和缩放比例。布局输入可继续使用整数 DIP。像素缓冲区大小、资源分配、脏区包围盒和原生窗口边界仍按平台要求取整。应用显式配置的刻度吸附只影响数值选择。
 

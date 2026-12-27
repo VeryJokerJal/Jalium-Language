@@ -85,12 +85,18 @@ module UI.Widgets {
         _contrast(_base(fill,s.base)?,s.secondary)>=_textThreshold=>s.secondary;
         buttonInk(s,fill)?;
     }
-    _movingClip(tree:[u32],edit frame:[u8],id,b:Layout.Box,v:Motion.State)? noalloc = {
-        Motion.reduced() or (v.hover|v.press)==0 and v.dx==8000 and v.dy==8000=>0;
+    // A face flush with the edge of its row needs room on both sides
+    // of the pivot. Keep the ancestor's clip and the original hit box.
+    _useParentClip(tree:[u32],edit frame:[u8],id,v:Motion.State)? noalloc = {
+        Motion.reduced() or (v.hover|v.press)==0 and v.dx==8000 and v.dy==8000=>false;
         parent=Controls.parentOf(tree,id)?;
         clip={parent==0=>Layout.Box(0,0,65535,65535);Controls.visibleBox(tree,parent)?;};
         do Drawing.restore(edit frame)?;
         do Drawing.clip(edit frame,clip.x,clip.y,clip.width,clip.height)?;
+        true;
+    }
+    _movingClip(tree:[u32],edit frame:[u8],id,b:Layout.Box,v:Motion.State)? noalloc = {
+        !_useParentClip(tree,edit frame,id,v)?=>0;
         Motion.project(edit frame,b,v)?;
     }
     record ButtonFace(id,background,foreground,transform);
@@ -238,19 +244,20 @@ module UI.Widgets {
         f=_start(edit tree,edit frame,id,parent,Accessibility.button,(flags&253)|Accessibility.selectable|state,b)?;
         f==Accessibility.hidden => 0;
         off=(f&Accessibility.disabled)!=0;
-        v=Motion.sampleIn(edit frame,id,b,Controls.visibleBox(tree,id)?,off,state/Accessibility.selected)?;
+        x=b.x+b.width-42;
+        y=b.y+b.height/2;
+        track=Layout.Box(x,y-12,42,24);
+        v=Motion.sampleIndicator(edit frame,id,track,Controls.visibleBox(tree,id)?,off,state/Accessibility.selected)?;
         edge={off=>s.track;Animation.color(s.border,s.accent,v.check)?;};
         thumb={off=>s.border;Animation.color(s.control,s.onAccent,v.check)?;};
         ink={off=>s.secondary;s.text;};
-        x=b.x+b.width-42;
-        y=b.y+b.height/2;
         offset=3+18*v.check/1000;
         when tree.size>=Controls.layoutWords {
             do Controls.setBoxModel(edit tree,id,Layout.uniform(0),Layout.uniform(0),Layout.Thickness(0,0,42,0))?;
         }
-        scale=Motion.checkScale(v);
-        moved=Motion.transform(edit frame,f32.cast(x+42),f32.cast(y),Motion._min(8000,v.dx),v.dy,scale,scale)?;
-        do Drawing.rounded(edit frame,x,y-12,42,24,12,edge)?;
+        do _useParentClip(tree,edit frame,id,v)?;
+        moved=Motion._projectIndicator(edit frame,track,v)?;
+        do Drawing.rounded(edit frame,track.x,track.y,track.width,track.height,12,edge)?;
         token=Motion.transform(edit frame,0.0,0.0,8000+18*v.check%1000,8000,1000,1000)?;
         do Drawing.rounded(edit frame,x+offset,y-9,18,18,9,thumb)?;
         do Motion.finish(edit frame,token)?;
@@ -466,6 +473,12 @@ module UI.Widgets {
     }
     // Only the mark participates in the transform. Use the same path and
     // progress for standalone selectors and either grid implementation.
+    _markMotion(edit dst:[u8],key,visible:Layout.Box,x,y,amount,disabled:bool,state)? noalloc = {
+        // Round the scaled ten-DIP radius outward to cover edge pixels.
+        r=(amount+99)/100;
+        face=Layout.Box(x-r,y-r,2*r,2*r);
+        Motion.sampleIndicator(edit dst,key,face,visible,disabled,state)?;
+    }
     _markGlyph(edit dst:[u8],x,y,s:Style,disabled:bool,v:Motion.State,radio:bool,amount)? noalloc = {
         accent={disabled=>s.border;s.accent;};
         progress=Layout.constrain(v.check+v.mixed,0,1000)?;
@@ -517,8 +530,9 @@ module UI.Widgets {
         }
         disabled=(bits&Accessibility.disabled)!=0;
         ink={disabled=>s.secondary;s.text;};
-        v=Motion.sampleIn(edit frame,id,b,Controls.visibleBox(tree,id)?,disabled,state)?;
         x={lead=>b.x+14;b.x+b.width-14;};y=b.y+b.height/2;
+        v=_markMotion(edit frame,id,Controls.visibleBox(tree,id)?,x,y,1000,disabled,state)?;
+        do _useParentClip(tree,edit frame,id,v)?;
         do _markGlyph(edit frame,x,y,s,disabled,v,radio,1000)?;
         radio=>_end(tree,edit frame,id,Theme.metrics().buttonSize,ink,title,"JAL:radio")?;
         state==2=>_end(tree,edit frame,id,Theme.metrics().buttonSize,ink,title,"JAL:mixed")?;

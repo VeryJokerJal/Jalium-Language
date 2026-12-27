@@ -217,7 +217,7 @@ static void paintControls(Session& s,GtkSnapshot* snap){
             // caption. A zero-width Pango layout would ellipsize the space.
             text=gtk_widget_create_pango_layout(s.canvas,c.name==" "?"":c.name.c_str());
             auto font=pango_font_description_new();
-            pango_font_description_set_family(font,c.role==2&&(c.flags&128)?"Monospace":"Sans");
+            pango_font_description_set_family(font,c.monoText()?"Monospace":"Sans");
             pango_font_description_set_absolute_size(font,c.size*PANGO_SCALE);
             if(c.role==2&&(c.flags&32))pango_font_description_set_style(font,PANGO_STYLE_ITALIC);
             if(c.flags&16)pango_font_description_set_weight(font,PANGO_WEIGHT_SEMIBOLD);
@@ -648,7 +648,7 @@ void Session::update(U kind,U id,U y,const std::string& text,U column,U input){
         seen.insert(c.id);
         char rule[320];
         snprintf(rule,sizeof(rule),"#jal-controls #jal%u {background:transparent; border:0; box-shadow:none;"
-            "padding:0; color:#%06x; font-size:%upx; font-weight:%s;font-style:%s;%s}",c.id,c.ink&0xffffff,c.size,c.flags&16?"bold":"normal",c.role==2&&(c.flags&32)?"italic":"normal",c.role==2&&(c.flags&128)?"font-family:monospace;":"");
+            "padding:0; color:#%06x; font-size:%upx; font-weight:%s;font-style:%s;%s}",c.id,c.ink&0xffffff,c.size,c.flags&16?"bold":"normal",c.role==2&&(c.flags&32)?"italic":"normal",c.monoText()?"font-family:monospace;":"");
         css+=rule;
         if(c.role==5&&c.field.custom()){
             const auto& f=c.field;

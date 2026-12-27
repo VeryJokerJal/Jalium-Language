@@ -19,7 +19,7 @@ const aliases={
   "DevTools.name":"inspectName","DevTools.graph":"frameGraph",
   "Docking.indicator":"dockIndicator","Docking.strip":"dockStrip",
   "FontDialog.draw":"fontDialog","FontDialog.preview":"fontPreview",
-  "HexEditor.draw":"hexEditor","Ink.draw":"ink","Materials.draw":"material",
+  "HexEditor.draw":"hexEditor","HexEditor.drawRange":"hexEditorRange","Ink.draw":"ink","Materials.draw":"material",
   "Mermaid.draw":"mermaid","Markdown.image":"markdownImage","Markdown.page":"markdown",
   "Navigation.strip":"navigation","Plots.grid":"plotGrid",
   "QRCode.draw":"qrCode","Reader.view":"document","Shapes.image":"scaledImage",

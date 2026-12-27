@@ -542,7 +542,7 @@ static LRESULT CALLBACK windowProc(HWND hwnd,UINT msg,WPARAM key,LPARAM l){
                 break;
             case WM_SIZE:
                 if(key!=SIZE_MINIMIZED)localUi::resumeWatch(hwnd);
-                if(key!=SIZE_MINIMIZED&&(localUi::selected.op||!localUi::queue.empty()))PostMessageW(hwnd,localUi::dispatch,0,0);
+                if(key!=SIZE_MINIMIZED&&(localUi::selected.op||localUi::indexing||!localUi::queue.empty()))PostMessageW(hwnd,localUi::dispatch,0,0);
                 if(key==SIZE_MINIMIZED){
                     animationClock.stop(hwnd);
                     if(videoUi::active){
@@ -665,6 +665,8 @@ static LRESULT CALLBACK windowProc(HWND hwnd,UINT msg,WPARAM key,LPARAM l){
                 }
                 break;
             case WM_DESTROY:
+                localUi::indexing.reset();
+                localUi::pendingWatch.reset();
                 localUi::stopWatch(hwnd);
                 animationClock.stop(hwnd);
                 syncing=true;

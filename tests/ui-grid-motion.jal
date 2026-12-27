@@ -3,6 +3,8 @@ use Std.UI.GridEvents as E;
 use Std.UI.DataGrid;
 use Std.System;
 use Std.UI.GridMotion as M;
+use Std.UI.GridPaint as P;
+use Std.UI.Motion as Motion;
 use Std.UI.GridInput as I;
 use Std.UI.GridHeader as H;
 use Std.UI.Widgets as U;
@@ -26,9 +28,37 @@ arrow(dt,order)? noalloc = {
     style=U.miniStyle(0,0)?;
     H._arrow(edit frame,s,0,20,20,style,order)?;
 }
+indicator(x,toggle:bool)? noalloc = {
+    do W._observe(W.pointerMove,x,40,0,0);
+    do W._observe(W.tick,400,0,0,0);
+    do D.beginFrame(edit frame,0,0)?;
+    do P._indicator(edit frame,s,L.Box(20,20,160,40),U.miniStyle(0,0)?,0,0,0,toggle,false)?;
+    p=Motion._sampled(M.key(s,0,0,12));
+    p==0=>fail 65;
+    Motion._projection(p).sx;
+}
+// The track fills a narrow, odd-sized cell. Its centre is (34.5,28.5).
+oddTrack(x,y)? noalloc = {
+    do W._observe(W.pointerMove,x,y,0,0);
+    do W._observe(W.tick,400,0,0,0);
+    do D.beginFrame(edit frame,0,0)?;
+    do P._indicator(edit frame,s,L.Box(20,20,29,17),U.miniStyle(0,0)?,0,0,0,true,false)?;
+    p=Motion._sampled(M.key(s,0,0,12));
+    p==0 or frame[16:le32]!=16=>fail 65;
+    Motion._projection(p);
+}
 main noalloc = {
     do G.init(edit s,DataGrid.Table(25,4,16,10),20)?;
     do step(1,0)?;
+    indicator(89,false)?!=1000 or indicator(92,false)?<=1000=>24;
+    indicator(81,true)?!=1000 or indicator(82,true)?<=1000=>25;
+    lo=oddTrack(34,28)?;
+    hi=oddTrack(35,29)?;
+    lo.dx>=8000 or lo.dy>=8000 or lo.dx+hi.dx!=16000 or lo.dy+hi.dy!=16000=>26;
+    // Check the encoded scale and offset together, in half DIP units.
+    dx=i64.cast(i32.fromBits(frame[20:le32]))*2+69*(i64.cast(frame[28:le32])-65536);
+    dy=i64.cast(i32.fromBits(frame[24:le32]))*2+57*(i64.cast(frame[32:le32])-65536);
+    u32.cast((dx*1000+65536)/131072)+8000!=hi.dx or u32.cast((dy*1000+65536)/131072)+8000!=hi.dy=>27;
     h=s[G.contentHeight];
     do M.rowTransition(edit s,2,false)?;
     do step(16,0)?;

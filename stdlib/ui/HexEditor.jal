@@ -1,19 +1,24 @@
 module UI.HexEditor {
     use System;
+    use Memory;
     use UI.Layout;
     use UI.Input;
+    use UI.Motion;
     use UI.Editing;
     use UI.Drawing;
     use UI.Accessibility;
     use UI.Widgets;
     use UI.Controls;
+    use UI.Bars;
+    use UI.ScrollViewer;
+    use UI.Window;
 
     record Cursor(index,low);
     columns(b:Layout.Box)? noalloc = {
         b.width<116=>fail System.invalid;
         b.width>=696=>16;
         b.width>=392=>8;
-        b.width>=240=>4;
+        b.width>=224=>4;
         b.width>=164=>2;
         1;
     }
@@ -39,46 +44,336 @@ module UI.HexEditor {
         after={advance=>cursor.index+1;cursor.index;};
         Cursor(after,1-cursor.low);
     }
-    // One accessible action per visible byte. Selection uses both a filled
-    // cell and a caret under the active nibble for non-color feedback.
-    draw(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,bytes:[u8],first,cursor:Cursor)? noalloc = {
+    // All horizontal positions are relative to the viewport. Round column
+    // boundaries independently so the header, ink and hit boxes stay aligned.
+    record _Metrics(cols,pt,row,rows,head,left,rule,ascii,width);
+    _min(a,b) noalloc = {a<b=>a;b;}
+    _max(a,b) noalloc = {a>b=>a;b;}
+    // Consolas in the Windows presenter advances by 0.55 em. The web
+    // presenter normalizes monospace advances to 0.6 em.
+    _chars(pt,n) noalloc = {
+        System.platform()==System.windows=>(n*pt*11+19)/20;
+        (n*pt*3+4)/5;
+    }
+    _asciiPt(pt) noalloc = {pt>18 and System.platform()!=System.windows=>pt-1;pt;}
+    _line(pt) noalloc = _max(24,pt*3/2+1);
+    // Of the window's 512 controls, leave 64 for navigation, search,
+    // the directory and the controls drawn after the editor.
+    _pageNodes=512-64;
+    _metrics(b:Layout.Box)? noalloc = {
         cols=columns(b)?;
-        cursor.low>1 or bytes.size!=0 and cursor.index>=bytes.size or first>bytes.size or first%cols!=0 or !Layout.valid(b)=>fail System.invalid;
+        // Keep column positions stable as the final row enters the viewport.
+        width={Bars.mode()==Bars.hidden=>b.width;b.width-16;};
+        cap={cols==2=>_min(12,width/15);cols==1=>12;b.height<140=>14;cols==16=>26;cols==8=>20;16;};
+        pt=_max(10,_min(cap,(_min(width,2048)+4+cols)/(9+cols*24/10)));
+        head={b.height<48=>0;b.height<140=>24;pt*5/2;};
+        // Allow for column headers, the listbox, the rail and two extra
+        // ASCII runs at the selection boundaries. Each row adds an offset,
+        // one control per byte and an ASCII label.
+        limit=(_pageNodes-cols-6)/(cols+2);
+        height=b.height-head;
+        rows=_min(height/_line(pt),limit);
+        row=_max(_line(pt),height/limit);
+        left=7*pt+pt/8;
+        cols==1=>_Metrics(cols,pt,row,rows,head,left,width,width,width);
+        ascii=width-_max(pt*3,_chars(_asciiPt(pt),cols)+pt/4);
+        _Metrics(cols,pt,row,rows,head,left,ascii-pt,ascii,width);
+    }
+    _column(m:_Metrics,i) noalloc = {
+        width=m.rule-m.pt*3/4-m.left;
+        m.left+width/m.cols*i+width%m.cols*i/m.cols;
+    }
+    // Leave the last control slot for the rail. Keeping its ID independent
+    // of the visible byte count preserves keyboard focus across resizes.
+    _railSlot=511;
+    scrollId(base) noalloc = _min(base,65535-_railSlot)+_railSlot;
+    visibleRows(b:Layout.Box)? noalloc = _metrics(b)?.rows;
+    _lines(count,cols) noalloc = {count==0=>0;(count-1)/cols+1;};
+
+    // Dispatch against the previous frame. The rail measures whole rows,
+    // while the caller stores a byte offset. Keep the final partial row.
+    update(tree:[u32],edit grab:[u32],base,b:Layout.Box,count,first,e:Window.Event,focused)? noalloc = {
+        grab.size==0=>fail System.exhausted;
+        m=_metrics(b)?;
+        rows=m.rows;
+        lines=_lines(count,m.cols);
+        rows==0 or lines<=rows=>{grab[0] -> 0;0;}
+        limit=lines-rows;
+        at=_min(first/m.cols,limit);
+        when e.kind==Window.scroll and e.y!=0 {
+            back=e.y>=0x80000000;
+            delta={back=>0-%e.y;e.y;};
+            true=>ScrollViewer.shift(at,limit,_max(1,delta/24),back)*m.cols;
+        }
+        Bars.trackInput(tree,edit grab,scrollId(base),e,lines,rows,at,1,true,focused)?*m.cols;
+    }
+    // Relative byte index for either pane. Headers, the gutter and the
+    // space after a partial row do not select a byte.
+    none=0xffffffff;
+    byteAt(b:Layout.Box,count,x,y)? noalloc = {
+        m=_metrics(b)?;
+        !Layout.valid(b) or !Layout.contains(b,x,y) or y-b.y<m.head=>none;
+        row=(y-b.y-m.head)/m.row;
+        row>=m.rows=>none;
+        dx=x-b.x;
+        dx>=m.width=>none;
+        each i<m.cols {
+            at=row*m.cols+i;
+            at>=count=>none;
+            dx>=_column(m,i) and dx<_column(m,i+1)=>at;
+            dx>=m.ascii and dx-m.ascii<_chars(_asciiPt(m.pt),i+1)=>at;
+        }
+        none;
+    }
+
+    // Bookmarks live on byte offsets, independently of the column count
+    // and the colour annotation in the low bits of the same map.
+    amber=1;
+    blue=2;
+    bookmark=128;
+    bookmarked(marks:[u8],at) noalloc = at<marks.size and (marks[at]&bookmark)!=0;
+    toggleBookmark(edit marks:[u8],at)? noalloc = {
+        at>=marks.size=>fail System.invalid;
+        marks[at] -> marks[at]^bookmark;
+        marks[at]&bookmark;
+    }
+    bookmarkCount(marks:[u8]) noalloc = {
+        n:=0;
+        each tag in marks {when (tag&bookmark)!=0 {n -> n+1;}}
+        n;
+    }
+    nextBookmark(marks:[u8],at,back:bool) noalloc = {
+        at>=marks.size=>none;
+        pos:=at;
+        each i<marks.size {
+            step={back and pos==0=>marks.size-1;back=>pos-1;pos+1==marks.size=>0;pos+1;};
+            pos -> step;
+            bookmarked(marks,pos)=>pos;
+        }
+        none;
+    }
+    _rowBookmark(marks:[u8],start,len,cursor) noalloc = {
+        marks.size==0=>none;
+        cursor>=start and cursor-start<len and bookmarked(marks,cursor)=>cursor;
+        each i<len {bookmarked(marks,start+i)=>start+i;}
+        none;
+    }
+    // A press must finish on the same absolute row. Scrolling, resizing,
+    // cancelling or dragging out of the gutter never edits the selection.
+    bookmarkInput(edit marks:[u8],edit press:[u32],b:Layout.Box,first,cursor,e:Window.Event,keyboard:bool)? noalloc = {
+        press.size==0=>fail System.exhausted;
+        when e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or e.kind==Window.scroll {
+            press[0] -> 0;
+        }
+        marks.size==0=>none;
+        when keyboard and e.kind==Window.keyDown and e.x==113 {
+            when e.y==Input.control or e.y==Input.meta {do toggleBookmark(edit marks,cursor)?;}
+            e.y==0 or e.y==Input.shift=>nextBookmark(marks,cursor,e.y==Input.shift);
+        }
+        e.kind!=Window.pointerDown and e.kind!=Window.pointerUp=>none;
+        down=press[0];
+        press[0] -> 0;
+        Window.secondary(e) or !Layout.contains(b,e.x,e.y)=>none;
+        m=_metrics(b)?;
+        e.x-b.x>=m.left=>none;
+        when e.y-b.y<m.head {
+            when e.kind==Window.pointerDown {press[0] -> none;true=>none;}
+            down==none=>nextBookmark(marks,cursor,(Window.pointerModifiers(e)&Input.shift)!=0);
+            true=>none;
+        }
+        row=(e.y-b.y-m.head)/m.row;
+        row>=m.rows or first>=marks.size or row*m.cols>=marks.size-first=>none;
+        start=first+row*m.cols;
+        when e.kind==Window.pointerDown {press[0] -> start+1;true=>none;}
+        down!=start+1=>none;
+        len=_min(m.cols,marks.size-start);
+        saved=_rowBookmark(marks,start,len,cursor);
+        at={saved!=none=>saved;cursor>=start and cursor-start<len=>cursor;start;};
+        do toggleBookmark(edit marks,at)?;
+        none;
+    }
+    record _Palette(paper,ink,muted,offset,line,current,selection,selected,warm,cool);
+    _palette(s:Widgets.Style) noalloc = {
+        s.base==s.control and s.text==s.secondary=>
+            _Palette(s.base,s.text,s.text,s.text,s.text,s.base,s.text,s.base,s.text,s.text);
+        Motion.highContrast()=>_Palette(0xff000000,0xffffffff,0xffffffff,0xffffffff,0xffffffff,
+            0xff000000,0xffffffff,0xff000000,0xffffffff,0xffffffff);
+        _Palette(0xff15181c,0xfff3f4f6,0xff999ea6,0xffacbed5,0xff606975,
+            0xff1d302e,0xff61f4c8,0xff041d18,0xffffc078,0xff9eb9ff);
+    }
+    _label(edit tree:[u32],edit frame:[u8],id,parent,b:Layout.Box,pt,ink,text:[u8])? noalloc =
+        Widgets.label(edit tree,edit frame,id,parent,Accessibility.label,Accessibility.monospace,b,pt,ink,text)?;
+    _header(edit tree:[u32],edit frame:[u8],edit scratch:[u8],id,parent,b:Layout.Box,m:_Metrics,p:_Palette)? noalloc = {
+        m.head==0=>0;
+        pt=m.pt*5/6;
+        line=_line(m.pt);
+        inset=(m.head-line)*2/3;
+        y=b.y+inset;
+        offset=m.pt*7/6;
+        do _label(edit tree,edit frame,id,parent,Layout.Box(b.x+offset,y,m.left-offset,line),pt,p.ink,"Offset")?;
+        each k<m.cols {
+            do Editing.hexByte(edit scratch,k)?;
+            x=_column(m,k);
+            slot=Layout.Box(b.x+x,y,_column(m,k+1)-x,line);
+            do Widgets.label(edit tree,edit frame,id+1+k,parent,Accessibility.label,Accessibility.monospace|Accessibility.centered,slot,pt,p.ink,scratch[0..2])?;
+        }
+        when m.cols>1 {
+            do _label(edit tree,edit frame,id+m.cols+1,parent,Layout.Box(b.x+m.ascii,y,b.width-m.ascii,line),pt,p.ink,"ASCII")?;
+        }
+        Drawing.rect(edit frame,b.x+m.pt/2,b.y+m.head-4,b.width-m.pt,1,p.line)?;
+    }
+    _marker(edit frame:[u8],x,y,pt,ink)? noalloc = {
+        half=_max(3,pt/3);
+        notch=half*2/3;
+        do Drawing.rounded(edit frame,x-half,y-pt/2,half*2,pt-notch,1,ink)?;
+        each i<notch {
+            w=half*(notch-i)/notch;
+            do Drawing.rect(edit frame,x-half,y-pt/2+pt-notch+i-1,w,1,ink)?;
+            do Drawing.rect(edit frame,x+half-w,y-pt/2+pt-notch+i-1,w,1,ink)?;
+        }
+        0;
+    }
+    _ascii(edit tree:[u32],edit frame:[u8],edit scratch:[u8],id,parent,x,y,m:_Metrics,p:_Palette,data:[u8],a,z)? noalloc = {
+        pt=_asciiPt(m.pt);
+        // At most three runs. A middle dot occupies two UTF-8 bytes but
+        // exactly one display column. Small legacy buffers use a period.
+        nextId:=id;
+        each i<3 {
+            start={i==0=>0;i==1=>a;z;};
+            end={i==0=>a;i==1=>z;data.size;};
+            when start<end {
+                n:=0;
+                each k<end-start {
+                    ch=data[start+k];
+                    printable=ch>=32 and ch<=126;
+                    dot=!printable and scratch.size>=data.size*2;
+                    when dot {scratch[n] -> 194;n -> n+1;}
+                    code={printable=>ch;dot=>183;46;};
+                    scratch[n] -> code;
+                    n -> n+1;
+                }
+                ink={i==1=>p.selected;p.ink;};
+                box=Layout.Box(x+_chars(pt,start),y,_chars(pt,end-start)+1,m.row);
+                do _label(edit tree,edit frame,nextId,parent,box,pt,ink,scratch[0..n])?;
+                nextId -> nextId+1;
+            }
+        }
+        nextId;
+    }
+    // Keep byte actions at base + index - first. Headers and row labels
+    // follow the visible bytes, including on a partial last row.
+    _draw(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,bytes:[u8],first,cursor:Cursor,anchor,focus:bool,marks:[u8],range:bool)? noalloc = {
+        m=_metrics(b)?;
+        cols=m.cols;
+        cursor.low>1 or bytes.size!=0 and (cursor.index>=bytes.size or anchor>=bytes.size) or
+            first>bytes.size or first%cols!=0 or !Layout.valid(b) or marks.size!=0 and marks.size!=bytes.size=>fail System.invalid;
         scratch.size<8+cols=>fail System.exhausted;
-        available=Layout.constrain(b.height/30,0,512/(cols+2))?;
-        count=Layout.constrain(bytes.size-first,0,available*cols)?;
-        count==0=>0;
-        n=1+(count-1)/cols;
-        ascii=b.width>=88+38*cols;
+        b.height==0=>0;
+        rows=m.rows;
+        page=rows*cols;
+        count=_min(bytes.size-first,page);
+        n=_lines(count,cols);
+        rail=rows!=0 and bytes.size>page and m.width<b.width;
+        // The listbox owner keeps its ID on the partial last page.
+        slots={rail=>page;count;};
+        group=base+slots;
+        extra={rail=>1;0;};
+        do Controls.reserve(tree,base,parent,slots+cols+5+2*n+extra)?;
+        when rail {do Controls.reserve(tree,scrollId(base),parent,1)?;}
+        multiple={range=>Accessibility.multiple;0;};
+        body=Layout.Box(b.x,b.y,m.width,b.height);
+        do Controls.add(edit tree,group,parent,Accessibility.group,Accessibility.listBox|multiple,body)?;
+        (Controls.flagsOf(tree,group)?&Accessibility.hidden)!=0=>0;
+        p=_palette(s);
+        do Drawing.rect(edit frame,b.x,b.y,b.width,b.height,p.paper)?;
+        when rail {
+            track=Layout.Box(b.x+m.width,b.y+m.head,16,b.height-m.head-4);
+            style=Widgets.Style(p.ink,p.muted,p.current,p.paper,p.selection,p.selected,p.line,p.line);
+            do ScrollViewer._trackArea(edit tree,edit frame,scrollId(base),parent,0,track,b,style,
+                _lines(bytes.size,cols),rows,first/cols,true,"十六进制编辑器滚动条",group,true)?;
+        }
+        do Controls.emit(tree,edit frame,group,m.pt,p.ink,"HexEditor","JAL:hex")?;
+        do _header(edit tree,edit frame,edit scratch,group+1,group,body,m,p)?;
+        when marks.size!=0 and m.head!=0 and Motion.pointer(Layout.Box(b.x,b.y,m.left,m.head)) and bookmarkCount(marks)!=0 {
+            do Window.cursor(Window.link);
+            do Drawing.rect(edit frame,b.x+m.pt*7/6,b.y+m.head-5,_chars(m.pt*5/6,6),2,p.selection)?;
+        }
+        lo=_min(anchor,cursor.index);
+        hi=_max(anchor,cursor.index);
+        tab={cursor.index>=first and cursor.index<first+count=>cursor.index;first;};
+        label:=group+cols+3;
         each j<n {
-            y=b.y+j*30;
             start=first+j*cols;
-            len=Layout.constrain(bytes.size-start,0,cols)?;
+            len=_min(bytes.size-start,cols);
+            y=b.y+m.head+j*m.row;
+            active=cursor.index>=start and cursor.index<start+len;
+            when active {do Drawing.rect(edit frame,b.x,y,m.width,m.row,p.current)?;}
+            saved=_rowBookmark(marks,start,len,cursor.index)!=none;
+            hover=marks.size!=0 and Motion.pointer(Layout.Box(b.x,y,m.left,m.row));
+            when hover {do Window.cursor(Window.link);}
+            when saved {do _marker(edit frame,b.x+m.pt*2/3,y+m.row/2,m.pt*9/10,p.selection)?;}
+            when hover and !saved {
+                cx=b.x+m.pt*2/3;cy=y+m.row/2;r=_max(3,m.pt/3);
+                do Drawing.rect(edit frame,cx-r,cy-1,r*2,2,p.muted)?;
+                do Drawing.rect(edit frame,cx-1,cy-r,2,r*2,p.muted)?;
+            }
+            a=_min(_max(lo,start)-start,len);
+            z=_min(_max(hi+1,start)-start,len);
+            when a<z {
+                r=_max(2,m.pt/6);
+                do Drawing.rounded(edit frame,b.x+_column(m,a),y+1,_column(m,z)-_column(m,a),m.row-2,r,p.selection)?;
+                when cols>1 {
+                    pt=_asciiPt(m.pt);
+                    pad={a==0=>m.pt/6;1;};
+                    tail={z==len=>m.pt/8;1;};
+                    do Drawing.rounded(edit frame,b.x+m.ascii+_chars(pt,a)-pad,y+1,_chars(pt,z)-_chars(pt,a)+pad+tail,m.row-2,r,p.selection)?;
+                }
+                when lo==hi {
+                    x=b.x+(_column(m,a)+_column(m,a+1))/2;
+                    w=m.pt/2;
+                    do Drawing.rect(edit frame,x-w+w*cursor.low,y+(m.row+_line(m.pt))/2-4,w,2,p.selected)?;
+                }
+            }
             do address(edit scratch,start)?;
-            do Widgets.label(edit tree,edit frame,base+count+j*2,parent,Accessibility.label,Accessibility.monospace,Layout.Box(b.x,y,76,30),13,s.secondary,scratch[0..8])?;
+            offset={saved=>m.pt*3/2;m.pt*7/6;};
+            do _label(edit tree,edit frame,label,group,Layout.Box(b.x+offset,y,m.left-offset,m.row),m.pt,p.offset,scratch[0..8])?;
+            label -> label+1;
             each k<len {
                 index=start+k;
                 v=bytes[index];
-                ch={v>=32 and v<=126=>v;46;};
-                scratch[8+k] -> ch;
-                do Editing.hexByte(edit scratch,v)?;
-                x=b.x+80+k*28;
-                active=cursor.index==index;
-                when active {
-                    do Drawing.rounded(edit frame,x,y+1,27,28,6,s.track)?;
-                    do Drawing.rect(edit frame,x+5+9*cursor.low,y+24,8,2,s.accent)?;
-                }
-                flags={active=>Accessibility.selected|Accessibility.centered;Accessibility.centered;};
-                color={active=>s.accent;s.text;};
+                selected=k>=a and k<z;
+                tag={marks.size==0=>0;marks[index]&127;};
+                ink={selected=>p.selected;tag==amber=>p.warm;tag==blue=>p.cool;v<32 or v==127=>p.muted;p.ink;};
+                state={selected=>Accessibility.selected;0;};
+                request={focus and index==cursor.index=>Accessibility.focus;0;};
+                stop={range and index==tab=>Accessibility.activeOption;0;};
+                emphasis={bookmarked(marks,index)=>Accessibility.bold;0;};
+                flags=Accessibility.centered|state|request|stop|emphasis;
+                x=_column(m,k);
                 id=base+(index-first);
-                do Controls.add(edit tree,id,parent,Accessibility.item,flags,Layout.Box(x,y+1,27,28))?;
-                do Controls.emit(tree,edit frame,id,14,color,scratch[0..2],"")?;
+                do Controls.add(edit tree,id,group,Accessibility.item,flags,Layout.Box(b.x+x,y,_column(m,k+1)-x,m.row))?;
+                do Editing.hexByte(edit scratch,v)?;
+                when scratch.size>=17 {
+                    do Memory.copy(edit scratch[2..9],"JAL:hex")?;
+                    do address(edit scratch[9..17],index)?;
+                    do Controls.emit(tree,edit frame,id,m.pt,ink,scratch[0..2],scratch[2..17])?;
+                }
+                when scratch.size<17 {do Controls.emit(tree,edit frame,id,m.pt,ink,scratch[0..2],"JAL:hex")?;}
             }
-            when ascii {
-                panel=Layout.Box(b.x+88+28*cols,y,10*cols,30);
-                do Widgets.label(edit tree,edit frame,base+count+j*2+1,parent,Accessibility.label,Accessibility.monospace,panel,14,s.secondary,scratch[8..8+len])?;
+            when cols>1 {
+                after=_ascii(edit tree,edit frame,edit scratch,label,group,b.x+m.ascii,y,m,p,bytes[start..start+len],a,z)?;
+                label -> after;
             }
+        }
+        when cols>1 and b.height>m.head/2 {
+            do Drawing.rect(edit frame,b.x+m.rule,b.y+m.head/4,1,b.height-m.head/2,p.line)?;
         }
         count;
     }
+    // Range editors use one tab stop. The caller routes movement keys
+    // through move() and requests focus only when the cursor moves.
+    drawRange(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,bytes:[u8],first,cursor:Cursor,anchor,focus:bool,marks:[u8])? noalloc =
+        _draw(edit tree,edit frame,edit scratch,base,parent,b,s,bytes,first,cursor,anchor,focus,marks,true)?;
+    draw(edit tree:[u32],edit frame:[u8],edit scratch:[u8],base,parent,b:Layout.Box,s:Widgets.Style,bytes:[u8],first,cursor:Cursor)? noalloc =
+        _draw(edit tree,edit frame,edit scratch,base,parent,b,s,bytes,first,cursor,cursor.index,false,"",false)?;
 }

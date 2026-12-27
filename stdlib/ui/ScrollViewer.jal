@@ -309,7 +309,7 @@ module UI.ScrollViewer {
     }
     // An explicit viewport also supports virtualized content drawn after
     // its scrollbar. Keep the semantic owner separate from the hover area.
-    scrollTrackArea(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,viewport:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool,title:[u8],owner)? noalloc = {
+    _trackArea(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,viewport:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool,title:[u8],owner,persistent:bool)? noalloc = {
         owner>65535 or owner==id or !Layout.valid(viewport)=>fail System.invalid;
         cross={vertical=>b.width;b.height;};
         cross<6 or page==0 or title.size==0=>fail System.invalid;
@@ -327,9 +327,11 @@ module UI.ScrollViewer {
         area=Controls.visibleBox(tree,id)?;
         ink={(f&Accessibility.disabled)!=0=>s.border;(f&Accessibility.focus)!=0=>s.accent;s.secondary;};
         visible={parent==0=>viewport;Layout.intersect(viewport,Controls.visibleBox(tree,parent)?)?;};
-        do Bars._thumbView(edit frame,b,t,area,visible,s,ink,vertical,(f&Accessibility.disabled)==0,true,Bars._fraction(b,t,extent,page,offset,vertical),id)?;
+        do Bars._paintThumb(edit frame,b,t,area,visible,s,ink,vertical,(f&Accessibility.disabled)==0,true,Bars._fraction(b,t,extent,page,offset,vertical),id,persistent)?;
         Controls.emitScroll(tree,edit frame,id,s.text,title,extent-page,Motion._min(offset,extent-page),vertical,owner)?;
     }
+    scrollTrackArea(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,viewport:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool,title:[u8],owner)? noalloc =
+        _trackArea(edit tree,edit frame,id,parent,flags,b,viewport,s,extent,page,offset,vertical,title,owner,false)?;
     scrollTrackFor(edit tree:[u32],edit frame:[u8],id,parent,flags,b:Layout.Box,s:Widgets.Style,extent,page,offset,vertical:bool,title:[u8],owner)? noalloc = {
         viewport={owner!=0 and Controls.find(tree,owner)?!=0=>Controls.visibleBox(tree,owner)?;
             parent!=0=>Controls.visibleBox(tree,parent)?;b;};

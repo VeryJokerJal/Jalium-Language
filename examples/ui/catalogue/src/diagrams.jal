@@ -1,0 +1,226 @@
+// One canvas owns the gesture. Node and view positions use the same 0..1000
+// coordinates as View.graph and View.network, even across a window resize.
+// model[66..72] holds the two Workspace drags, [72..80] the positions,
+// [80..88] their press snapshot, [88] the target, [89] the old selection
+// and [90..92] the minimum layout size for a parsed diagram.
+diagramHandle=279;
+wholeDiagram=4;
+// Workspace.drag uses unsigned DIPs. A whole number of turns also keeps
+// this zero point neutral when rotating the wireframe.
+diagramOrigin=4320;
+freeGraph() noalloc = isType("FlowchartDiagram") or isType("NetworkGraph");
+miniView() noalloc = isType("MiniMap") or isType("MiniMapSurface");
+miniHeight=48;
+miniTop(b:L.Box,pos) noalloc = ((b.height-miniHeight)*pos+500)/1000;
+sourceDiagram() noalloc = isType("MermaidDiagram") or isType("MarkdownDiagram");
+diagramHome() noalloc = {
+    model[66] -> 0;model[69] -> 0;
+    model[72] -> 500;model[73] -> 500;
+    when freeGraph() {
+        model[72] -> 150;model[73] -> 500;model[74] -> 500;model[75] -> 160;
+        model[76] -> 500;model[77] -> 840;model[78] -> 850;model[79] -> 500;
+    }
+    when isType("Viewport3D") {model[72] -> 30;}
+    0;
+}
+// Use the renderer's centre range, not the full canvas, for both the
+// pointer delta and the hit test. A flow node is 52 x 28, a station 24 x 24.
+graphRange(b:L.Box) noalloc = {
+    flow=isType("FlowchartDiagram");
+    x=pick(flow,28,12);y=pick(flow,18,12);
+    L.Box(b.x+x,b.y+y,b.width-2*x,b.height-2*y);
+}
+graphNode(r:L.Box,i) noalloc = {
+    flow=isType("FlowchartDiagram");
+    x=pick(flow,26,12);y=pick(flow,14,12);
+    L.Box(r.x+r.width*model[72+2*i]/1000-x,r.y+r.height*model[73+2*i]/1000-y,2*x,2*y);
+}
+// The selected node is painted and picked above its neighbours.
+graphLayer(layer) noalloc = {layer==3=>options[1];layer>=options[1]=>layer+1;layer;}
+graphHit(b:L.Box,x,y) noalloc = {
+    r=graphRange(b);
+    each j<4 {
+        i=graphLayer(3-j);
+        cell=graphNode(r,i);
+        when L.contains(cell,x,y) {
+            isType("FlowchartDiagram")=>i;
+            dx=max(x,cell.x+12)-min(x,cell.x+12);
+            dy=max(y,cell.y+12)-min(y,cell.y+12);
+            dx*dx+dy*dy<=144=>i;
+        }
+    }
+    wholeDiagram;
+}
+// Captions are native overlays. Omit a covered caption instead of drawing
+// its text through the face of another node.
+graphLabelVisible(r:L.Box,cell:L.Box,layer)? noalloc = {
+    labelBox=L.Box(cell.x+10,cell.y+5,cell.width-20,cell.height-10);
+    each j<3-layer {
+        overlap=L.intersect(labelBox,graphNode(r,graphLayer(3-j)))?;
+        overlap.width!=0 and overlap.height!=0=>false;
+    }
+    true;
+}
+// Reserve room to move an automatic layout without clipping its buttons.
+// Longer text diagrams can use that margin to fit more ranks and lanes.
+diagramTravel(b:L.Box) noalloc = {
+    freeGraph()=>graphRange(b);
+    x=min(b.width/7,(b.width-min(b.width,model[90]))/2);
+    y=min(b.height/6,(b.height-min(b.height,model[91]))/2);
+    L.Box(0,0,2*x,2*y);
+}
+diagramBox(b:L.Box) noalloc = {
+    d=diagramTravel(b);
+    L.Box(b.x+d.width*model[72]/1000,b.y+d.height*model[73]/1000,
+        b.width-d.width,b.height-d.height);
+}
+diagramSnapshot(target) noalloc = {
+    each i<8 {model[80+i] -> model[72+i];}
+    model[88] -> target;model[89] -> options[1];
+    when target!=wholeDiagram {options[1] -> target;}
+    0;
+}
+// Both axes use a single clamped delta for all affected nodes. Clamping
+// each point separately would squash the graph at the edge of the canvas.
+diagramShift(axis,span,delta) noalloc = {
+    span==0=>0;
+    back=delta<diagramOrigin;
+    step:=max(delta,diagramOrigin)-min(delta,diagramOrigin);
+    all=model[88]==wholeDiagram;
+    first=80+axis+pick(all,0,model[88]*2);
+    count=pick(all and freeGraph(),4,1);
+    each i<count {
+        at=span*model[first+i*2]/1000;
+        room=pick(back,at,span-at);
+        when step>room {step -> room;}
+    }
+    each i<count {
+        p=first+i*2;
+        at=span*model[p]/1000;
+        to={back=>at-step;at+step;};
+        // The renderer floors normalized coordinates. Choose the first
+        // value that projects onto the desired DIP. Keep a tap lossless.
+        v={step==0=>model[p];(to*1000+span-1)/span;};
+        model[p-8] -> v;
+    }
+    0;
+}
+diagramMove(b:L.Box,dx,dy) noalloc = {
+    isType("Viewport3D")=>{model[72] -> (model[80]+dx)%360;0;}
+    miniView()=>{
+        // Apply the drag to the painted top in DIPs. Rounding a normalized
+        // delta before adding it to the position can skip or repeat a row.
+        span=b.height-miniHeight;
+        start=miniTop(b,model[81]);
+        top=min(span,max(diagramOrigin,start+dy)-diagramOrigin);
+        pos={top==start=>model[81];(top*1000+span/2)/span;};
+        model[73] -> pos;0;
+    }
+    travel=diagramTravel(b);
+    do diagramShift(0,travel.width,dx);
+    diagramShift(1,travel.height,dy);
+}
+cancelDiagramDrag() noalloc = {
+    when model[66]!=0 {
+        each i<8 {model[72+i] -> model[80+i];}
+        options[1] -> model[89];
+        model[66] -> 0;model[69] -> 0;
+    }
+    0;
+}
+diagramInput(e:Window.Event)? noalloc = {
+    e.kind==Window.cancelled or e.kind==Window.resized or e.kind==Window.suspended or
+        e.kind==Window.closing or e.kind==Window.keyDown and e.x==27 or
+        e.kind==Window.changed and e.x==120=>cancelDiagramDrag();
+    e.kind!=Window.keyDown and e.kind!=Window.pointerDown and e.kind!=Window.pointerMove and e.kind!=Window.pointerUp=>0;
+    !UI.accepts(diagramHandle)?=>cancelDiagramDrag();
+    b=UI.bounds(diagramHandle)?;
+    when e.kind==Window.keyDown and indexState[7]==diagramHandle and model[66]==0 {
+        e.x==36=>diagramHome();
+        e.x<37 or e.x>40 or (e.y&14)!=0=>0;
+        single=freeGraph() and (e.y&1)!=0;
+        do diagramSnapshot(pick(single,options[1],wholeDiagram));
+        true=>diagramMove(b,diagramOrigin+pick(e.x==39,12,0)-pick(e.x==37,12,0),
+            diagramOrigin+pick(e.x==40,12,0)-pick(e.x==38,12,0));
+    }
+    e.kind==Window.keyDown or e.kind!=Window.pointerDown and model[66]==0=>0;
+    when e.kind==Window.pointerDown {
+        UI.hit(e.x,e.y)?!=diagramHandle=>cancelDiagramDrag();
+        target={freeGraph()=>graphHit(b,e.x,e.y);wholeDiagram;};
+        do diagramSnapshot(target);
+    }
+    dx=X.drag(edit model[66..69],e,b,false,diagramOrigin,0,2*diagramOrigin)?;
+    dy=X.drag(edit model[69..72],e,b,true,diagramOrigin,0,2*diagramOrigin)?;
+    e.kind==Window.pointerDown=>0;
+    diagramMove(b,dx,dy);
+}
+diagramSurface(b:L.Box)? noalloc = {
+    when model[66]!=0 or Motion.pointer(b) {
+        shape={isType("Viewport3D")=>Window.resizeColumn;miniView()=>Window.resizeRow;
+            model[66]==0 and freeGraph() and graphHit(b,Motion.pointerX(),Motion.pointerY())!=wholeDiagram=>Window.link;
+            Window.move;};
+        do Window.cursor(shape);
+    }
+    freeGraph()=>UI.chartCursorIn(diagramHandle,catalogueParent(),0,b,
+        "拖动节点或空白处。方向键平移，按住 Shift 加方向键移动选中节点，Home 复位")?;
+    miniView()=>UI.chartCursorIn(diagramHandle,catalogueParent(),0,b,"上下拖动或用上下键移动视口，Home 居中")?;
+    isType("Viewport3D")=>UI.chartCursorIn(diagramHandle,catalogueParent(),0,b,"左右拖动或用左右键旋转，Home 复位")?;
+    UI.chartCursorIn(diagramHandle,catalogueParent(),0,b,"拖动或用方向键平移，Home 居中")?;
+}
+diagramPreview(b:L.Box,s:W.Style)? noalloc = {
+    do diagramSurface(b)?;
+    miniView() => {
+        do UI.plotGrid(b,5,8,s.track)?;
+        do pill(L.Box(b.x,b.y+miniTop(b,model[73]),b.width,miniHeight),5,s.track)?;
+        each j<17 {
+            do rect(b.x+4,b.y+4+j*(b.height-8)/17,20+(j*41)%min(b.width-30,128),3,s.border)?;
+        }
+        isType("MiniMapSurface")=>0;
+        do rect(b.x+b.width-80,b.y+b.height-7,70,2,s.text)?;
+        num(140,L.Box(b.x+b.width-80,b.y+b.height-34,70,22),14,s.text,model[73])?;
+    }
+    isType("Viewport3D") => {
+        each i<8 {
+            scratch[3*i] -> 300+(i&1)*1400;
+            scratch[3*i+1] -> 300+((i>>1)&1)*1400;
+            scratch[3*i+2] -> 300+((i>>2)&1)*1400;
+            a=i*2;
+            scratch[24+a] -> i;scratch[25+a] -> (i&4)+((i%4)^pick(i%4==0 or i%4==3,1,2));
+        }
+        each i<4 {scratch[40+i*2] -> i;scratch[41+i*2] -> i+4;}
+        size=min(388,min(b.width,b.height));
+        UI.viewport3D(center(b,size,size),scratch[0..24],scratch[24..48],
+            model[72],s.accent)?;
+    }
+    isType("SankeyDiagram") => {
+        scratch[0] -> 0;scratch[1] -> 0;scratch[2] -> 12+options[2];
+        scratch[3] -> 0;scratch[4] -> 1;scratch[5] -> 112-options[2];
+        scratch[6] -> 1;scratch[7] -> 1;scratch[8] -> 30+options[1]*10;
+        scratch[9] -> 1;scratch[10] -> 2;scratch[11] -> 76-options[1]*10;
+        scratch[12] -> s.accent;scratch[13] -> 0xff7288d5;scratch[14] -> s.accent;
+        scratch[15] -> 0xff7295de;scratch[16] -> 0xffd99b56;
+        area=diagramBox(b);
+        UI.sankey(edit model[512..576],area,2,3,scratch[0..12],
+            scratch[12..17],s.secondary)?;
+    }
+    scratch[0] -> 0;scratch[1] -> 1;scratch[2] -> 0;scratch[3] -> 2;
+    scratch[4] -> 1;scratch[5] -> 3;scratch[6] -> 2;scratch[7] -> 3;
+    r=graphRange(b);
+    active=graphNode(r,options[1]);
+    isType("NetworkGraph")=>{
+        do UI.network(b,model[72..80],scratch[0..8],12,options[1])?;
+        pill(active,12,s.accent)?;
+    }
+    do UI.graph(b,model[72..80],scratch[0..8],options[1],true,s.accent,s.border)?;
+    steps="下单复核备货出库";
+    each layer<4 {
+        i=graphLayer(layer);
+        cell=graphNode(r,i);
+        when i!=options[1] {do pill(L.inset(cell,2)?,5,s.control)?;}
+        when i==options[1] {do pill(active,7,s.accent)?;}
+        when graphLabelVisible(r,cell,layer)? {
+            do caption(240+i,cell,14,pick(i==options[1],s.onAccent,s.text),steps[6*i..6*i+6])?;
+        }
+    }
+    0;
+}

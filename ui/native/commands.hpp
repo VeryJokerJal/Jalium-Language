@@ -97,6 +97,11 @@ struct Control {
     float captionHeight()const{return captionScale&&!cropped()?float(captionScale>>16)*.001f:1.f;}
     bool enabled()const{return !(flags&1);}
     bool selected()const{return flags&2;}
+    bool hexByte()const{
+        return role==10&&(value.size()==7||value.size()==15)&&!value.compare(0,7,"JAL:hex")
+            &&value.find_first_not_of("0123456789ABCDEF",7)==std::string::npos;
+    }
+    bool monoText()const{return (role==2&&(flags&128))||hexByte();}
     bool choiceMark()const{
         return role==3&&(flags&136)==128&&(value=="JAL:radio"||value=="JAL:check"||value=="JAL:mixed");
     }
@@ -134,6 +139,7 @@ struct Control {
         return {a,b,c,d,scroll};
     }
     std::string accessibleName()const{
+        if(hexByte()&&value.size()==15)return "0x"+value.substr(7)+" · "+name;
         if(choiceMark())return name==" "?"切换选中状态":name;
         if(role!=3||value.empty()||((flags&1)&&value=="JAL:busy"))return name;
         if(auto r=range())

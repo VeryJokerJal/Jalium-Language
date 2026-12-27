@@ -108,13 +108,13 @@ struct Parents {
         }
     }
     U pin(const std::wstring& dir,Info* first,bool created=false){
-        HANDLE h=CreateFileW(dir.c_str(),FILE_READ_ATTRIBUTES|(created?DELETE:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,
-            OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr);
-        if(h==INVALID_HANDLE_VALUE)return lastFailure();
-        dirs.push_back({h,false});
+        File file{CreateFileW(dir.c_str(),FILE_READ_ATTRIBUTES|(created?DELETE:0),FILE_SHARE_READ|FILE_SHARE_WRITE,nullptr,
+            OPEN_EXISTING,FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        if(file.h==INVALID_HANDLE_VALUE)return lastFailure();
         Info info{};
-        if(!Folder::valid(h,dir,true,info))return denied;
-        dirs.back().created=created;
+        if(!Folder::valid(file.h,dir,true,info))return denied;
+        dirs.push_back({file.h,created});
+        file.h=INVALID_HANDLE_VALUE;
         if(first)*first=info;
         return 0;
     }
@@ -475,43 +475,78 @@ static U store(const Grant& g,Version& v,std::string& data){
 static std::string nameOf(const std::wstring& part){
     return Folder::utf8Name(part);
 }
-#include "windows-local-watch.hpp"
 
-static U index(const Grant& g,std::string& data){
-    if(!g.single.empty())return denied;
-    std::string title=g.root.size()==7?std::string(1,char(g.root[4])):nameOf(g.root.substr(g.root.rfind(L'\\')+1));
-    if(title.empty())return invalid;
-    data="JLD2";Folder::number(data,0);Folder::number(data,0);
-    Folder::number(data,U(title.size()));data+=title;
+
+// A traversal keeps only the live ancestor chain. Moving between siblings
+// releases the old suffix but never unpins or reopens their common parents.
+struct IndexCursor {
+    Parents guard;
+    std::vector<size_t> ends;
+    U enter(const Grant& g,const std::wstring& relative){
+        if(ends.empty()){
+            if(auto err=guard.resolve(g,L"",true))return err;
+            ends.push_back(0);
+        }
+        const size_t base=g.root.size()+(g.root.back()!=L'\\');
+        while(ends.size()>1){
+            size_t n=ends.back();
+            if(relative.size()>=n&&(relative.size()==n||relative[n]==L'\\')&&
+                !relative.compare(0,n,guard.parent,base,n))break;
+            CloseHandle(guard.dirs.back().h);
+            guard.dirs.pop_back();
+            ends.pop_back();
+        }
+        size_t n=ends.back();
+        guard.parent.resize(n?base+n:g.root.size());
+        while(n<relative.size()){
+            auto next=relative.find(L'\\',n+1);
+            n=next==relative.npos?relative.size():next;
+            auto dir=child(g.root,relative.substr(0,n));
+            if(auto err=guard.pin(dir,nullptr))return err;
+            guard.parent=std::move(dir);
+            ends.push_back(n);
+        }
+        return 0;
+    }
+};
+// Workers read disjoint groups of consecutive directories. Only the calling
+// thread advances the breadth-first queue and assigns JLD2 parent ordinals.
+struct IndexScan {
     struct Directory {std::wstring relative;std::string prefix;U ordinal;};
     struct Child {std::wstring name;bool dir;U bytes;};
+    struct Listing {std::vector<Child> children;U skipped=0;};
+    const Grant& g;
+    const std::atomic<bool>& cancelled;
     std::deque<Directory> todo;
-    todo.push_back({L"","",0});
-    U count=0,skipped=0;
-    while(!todo.empty()){
-        auto current=std::move(todo.front());todo.pop_front();
-        Parents guard;
-        if(auto err=guard.resolve(g,current.relative,true)){
+    std::vector<Listing> batch;
+    std::atomic<size_t> next{0};
+    std::atomic<U> error{0};
+    PTP_WORK work=nullptr;
+    IndexScan(const Grant& root,const std::atomic<bool>& stop):g(root),cancelled(stop){}
+    ~IndexScan(){if(work)CloseThreadpoolWork(work);}
+    U list(IndexCursor& cursor,const Directory& current,Listing& out) const {
+        if(auto err=cursor.enter(g,current.relative)){
             if(!current.ordinal)return err;
-            ++skipped;continue;
+            ++out.skipped;return 0;
         }
         WIN32_FIND_DATAW item{};
-        Folder::Search search{FindFirstFileExW(child(guard.parent,L"*").c_str(),FindExInfoBasic,&item,
+        Folder::Search search{FindFirstFileExW(child(cursor.guard.parent,L"*").c_str(),FindExInfoBasic,&item,
             FindExSearchNameMatch,nullptr,0)};
         if(search.h==INVALID_HANDLE_VALUE){
-            if(GetLastError()==ERROR_FILE_NOT_FOUND)continue;
+            if(GetLastError()==ERROR_FILE_NOT_FOUND)return 0;
             if(!current.ordinal)return denied;
-            ++skipped;continue;
+            ++out.skipped;return 0;
         }
-        std::vector<Child> children;
+        auto& children=out.children;
         do{
+            if(cancelled.load(std::memory_order_relaxed))return denied;
             std::wstring name=item.cFileName;
             if(name==L"."||name==L"..")continue;
             bool directory=(item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)!=0;
             if((item.dwFileAttributes&Folder::blocked)||!documentUi::sourcePart(name)||
                 (directory&&(!_wcsicmp(name.c_str(),L".git")||!_wcsicmp(name.c_str(),L".hg")||
                 !_wcsicmp(name.c_str(),L".svn")))){
-                ++skipped;continue;
+                ++out.skipped;continue;
             }
             children.push_back({std::move(name),directory,item.nFileSizeHigh?0xffffffffu:U(item.nFileSizeLow)});
         }while(FindNextFileW(search.h,&item));
@@ -521,19 +556,121 @@ static U index(const Grant& g,std::string& data){
             int order=_wcsicmp(a.name.c_str(),b.name.c_str());
             return order?order<0:a.name<b.name;
         });
-        for(auto& c:children){
-            auto part=nameOf(c.name);
-            std::string path=current.prefix+part;
-            if(part.empty()||path.size()>4096){++skipped;continue;}
-            if(data.size()+path.size()+16>INT_MAX)return exhausted;
-            Folder::number(data,current.ordinal);Folder::number(data,c.dir?1:0);
-            Folder::number(data,c.dir?0:c.bytes);Folder::number(data,U(path.size()));data+=path;
-            ++count;
-            if(c.dir)todo.push_back({current.relative.empty()?c.name:current.relative+L"\\"+c.name,path+"/",count});
+        return 0;
+    }
+    static constexpr size_t group=8;
+    void drain(IndexCursor& cursor){
+        try{
+            while(!error.load(std::memory_order_relaxed)){
+                size_t start=next.fetch_add(group,std::memory_order_relaxed);
+                if(start>=batch.size())return;
+                size_t end=std::min(start+group,batch.size());
+                for(size_t i=start;i<end;++i){
+                    if(cancelled.load(std::memory_order_relaxed)){error=denied;return;}
+                    if(auto err=list(cursor,todo[i],batch[i])){error=err;return;}
+                }
+            }
+        }catch(const std::bad_alloc&){error=exhausted;}
+        catch(...){error=denied;}
+    }
+    static void CALLBACK run(PTP_CALLBACK_INSTANCE,void* state,PTP_WORK){
+        IndexCursor cursor;
+        static_cast<IndexScan*>(state)->drain(cursor);
+    }
+    U read(IndexCursor& cursor){
+        // Bound both outstanding I/O and speculative metadata. Narrow or
+        // small trees run on the original background worker alone.
+        batch.clear();
+        batch.resize(std::min<size_t>(todo.size(),96));
+        next=0;
+        size_t helpers=std::min<size_t>(4,(batch.size()-1)/group);
+        if(helpers&&!work)work=CreateThreadpoolWork(run,this,nullptr);
+        if(work)for(size_t i=0;i<helpers;++i)SubmitThreadpoolWork(work);
+        drain(cursor);
+        // drain has claimed all remaining groups. Cancel any queued callbacks
+        // and join the running ones before mutating either container.
+        if(work&&helpers)WaitForThreadpoolWorkCallbacks(work,TRUE);
+        return error.load();
+    }
+};
+static U index(const Grant& g,std::string& data,const std::atomic<bool>& cancelled){
+    if(!g.single.empty())return denied;
+    std::string title=g.root.size()==7?std::string(1,char(g.root[4])):nameOf(g.root.substr(g.root.rfind(L'\\')+1));
+    if(title.empty())return invalid;
+    data="JLD2";Folder::number(data,0);Folder::number(data,0);
+    Folder::number(data,U(title.size()));data+=title;
+    IndexScan scan(g,cancelled);
+    auto& todo=scan.todo;
+    todo.push_back({L"","",0});
+    U count=0,skipped=0;
+    IndexCursor cursor;
+    while(!todo.empty()){
+        if(auto err=scan.read(cursor))return err;
+        for(auto& list:scan.batch){
+            auto current=std::move(todo.front());todo.pop_front();
+            skipped+=list.skipped;
+            for(auto& c:list.children){
+                if(cancelled.load(std::memory_order_relaxed))return denied;
+                auto part=nameOf(c.name);
+                std::string path=current.prefix+part;
+                if(part.empty()||path.size()>4096){++skipped;continue;}
+                if(data.size()+path.size()+16>INT_MAX)return exhausted;
+                Folder::number(data,current.ordinal);Folder::number(data,c.dir?1:0);
+                Folder::number(data,c.dir?0:c.bytes);Folder::number(data,U(path.size()));data+=path;
+                ++count;
+                if(c.dir)todo.push_back({current.relative.empty()?c.name:current.relative+L"\\"+c.name,path+"/",count});
+            }
         }
     }
     std::memcpy(data.data()+4,&count,4);
     std::memcpy(data.data()+8,&skipped,4);
+    return 0;
+}
+// Enumerate a private root/identity snapshot. All grants, editor versions,
+// transfers and calls into the JAL application stay on the window thread.
+struct IndexJob {
+    HWND hwnd;
+    Grant root;
+    U op,scope,tag,result=0;
+    std::string bytes;
+    PTP_WORK work=nullptr;
+    std::atomic<bool> cancelled{false},ready{false};
+    static void CALLBACK run(PTP_CALLBACK_INSTANCE,void* state,PTP_WORK){
+        auto& job=*static_cast<IndexJob*>(state);
+        try{job.result=index(job.root,job.bytes,job.cancelled);}
+        catch(const std::bad_alloc&){job.result=exhausted;}
+        catch(...){job.result=denied;}
+        job.ready.store(true,std::memory_order_release);
+        PostMessageW(job.hwnd,dispatch,0,0);
+    }
+    ~IndexJob(){
+        if(work){
+            cancelled.store(true,std::memory_order_relaxed);
+            WaitForThreadpoolWorkCallbacks(work,TRUE);
+            CloseThreadpoolWork(work);
+        }
+    }
+};
+static std::unique_ptr<IndexJob> indexing;
+#include "windows-local-watch.hpp"
+
+// A provisional watch spans the initial scan and any unsaved-work prompt.
+// The previous workspace retains its active watch until the switch commits.
+static std::unique_ptr<Watcher> pendingWatch;
+static U startIndex(HWND hwnd,const Grant& g,U op,U scope,U tag){
+    if(indexing||!g.single.empty())return denied;
+    auto job=std::make_unique<IndexJob>();
+    job->hwnd=hwnd;job->op=op;job->scope=scope;job->tag=tag;
+    job->root.root=g.root;job->root.identity=g.identity;
+    job->work=CreateThreadpoolWork(IndexJob::run,job.get(),nullptr);
+    if(!job->work)return exhausted;
+    if(op==openDirectory){
+        auto next=std::make_unique<Watcher>(hwnd,scope);
+        if(!next->start(g))next.reset();
+        pendingWatch=std::move(next);
+    }
+    indexing=std::move(job);
+    SubmitThreadpoolWork(indexing->work);
     return 0;
 }
 static U change(Grant& g,const Request& r,const std::wstring& src,U& version){
@@ -616,6 +753,7 @@ static U execute(HWND hwnd,const Request& r){
         }
         if(!grants.count(io.scope))io=Transfer{};
         if(watcher&&!grants.count(watcher->scope))stopWatch(hwnd);
+        if(pendingWatch&&!grants.count(pendingWatch->scope))pendingWatch.reset();
         return 0;
     }
     auto found=grants.find(r.scope);
@@ -625,16 +763,27 @@ static U execute(HWND hwnd,const Request& r){
         if(!g.single.empty()||!r.path.empty()||!r.data.empty()||r.version||r.offset||r.total)return invalid;
         if(r.op==watchStop){
             if(watcher&&watcher->scope==r.scope)stopWatch(hwnd);
+            if(pendingWatch&&pendingWatch->scope==r.scope)pendingWatch.reset();
             reply(hwnd,r.op,0,r.scope,0,r.tag);
             return 0;
         }
         if(r.op==watchStart){
-            auto next=std::make_unique<Watcher>(hwnd,r.scope);
-            if(!next->start(g))return denied;
-            stopWatch(hwnd);
-            watcher=std::move(next);
-            // The first scan closes the gap between selection and arming.
-            watcher->rescan();
+            if(pendingWatch&&pendingWatch->scope==r.scope){
+                Parents guard;
+                if(auto err=guard.resolve(g,L"",true)){pendingWatch.reset();return err;}
+                stopWatch(hwnd);
+                watcher=std::move(pendingWatch);
+                // The wait callback may have run before adoption. Consume
+                // that completion now. Only a change or overflow needs a list.
+                watcher->completed();
+                watcher->overflow=true; // initial version check
+            }else{
+                auto next=std::make_unique<Watcher>(hwnd,r.scope);
+                if(!next->start(g))return denied;
+                stopWatch(hwnd);
+                watcher=std::move(next);
+                watcher->rescan();
+            }
         }
         if(!watcher||watcher->scope!=r.scope)return denied;
         std::string data;
@@ -664,12 +813,7 @@ static U execute(HWND hwnd,const Request& r){
             io.offset!=r.offset||io.tag!=r.tag||io.total!=r.total)return invalid;
         piece(hwnd);return 0;
     }
-    if(r.op==refresh){
-        std::string listing;
-        if(auto err=index(g,listing))return err;
-        deliver(hwnd,r.op,r.scope,0,r.tag,std::move(listing));
-        return 0;
-    }
+    if(r.op==refresh)return startIndex(hwnd,g,r.op,r.scope,r.tag);
     if(r.op==readBatch){
         std::string docs;
         if(auto err=batch(g,r,docs))return err;
@@ -723,15 +867,27 @@ static void enqueue(HWND hwnd,U kind){
     if(local.op==keepVersions)local.version=serial;
     queue.push_back(std::move(local));
     local={};
-    if(!PostMessageW(hwnd,dispatch,0,0))throw E_FAIL;
+    if(queue.size()==1&&!PostMessageW(hwnd,dispatch,0,0))throw E_FAIL;
 }
 static void process(HWND hwnd){
     if(selecting||IsIconic(hwnd))return;
+    if(indexing){
+        if(!indexing->ready.load(std::memory_order_acquire))return;
+        auto job=std::move(indexing);
+        if(job->op==openDirectory){
+            if(!job->result){
+                try{grants.emplace(job->scope,std::move(job->root));}
+                catch(const std::bad_alloc&){job->result=exhausted;}
+            }
+            if(job->result)pendingWatch.reset();
+        }
+        selected={job->op,job->result,job->scope,0,job->tag,std::move(job->bytes)};
+    }
     // An owner dialog can restore focus after a button's BN_CLICKED.
     // Complete picker jobs on a fresh dispatch, like subsequent blocks.
     if(selected.op){
         auto s=std::move(selected);selected={};
-        if(s.status)reply(hwnd,s.op,s.status,0,0,s.tag);
+        if(s.status)reply(hwnd,s.op,s.status,s.op==refresh?s.scope:0,0,s.tag);
         else deliver(hwnd,s.op,s.scope,s.version,s.tag,std::move(s.data));
         if(!queue.empty())PostMessageW(hwnd,dispatch,0,0);
         return;
@@ -755,6 +911,9 @@ static void process(HWND hwnd){
         io=Transfer{};
         reply(hwnd,r.op,err,r.scope,r.version,r.tag);
     }
+    // A dispatch can be consumed while an index job is pending. Continue
+    // draining the queue after each completed request, including failures.
+    if(!indexing&&!queue.empty())PostMessageW(hwnd,dispatch,0,0);
 }
 // Synchronous commands (including accessibility and keyboard dispatch)
 // can precede an already posted read completion. Finish only queued
@@ -762,8 +921,11 @@ static void process(HWND hwnd){
 // still go through its own dispatch and user-activation checks.
 static void beforeInput(HWND hwnd){
     static bool servicing=false;
-    if(servicing||selecting||selected.op||queue.empty()||IsIconic(hwnd))return;
+    if(servicing||selecting||selected.op||IsIconic(hwnd))return;
+    if(indexing&&(indexing->op!=refresh||!indexing->ready.load(std::memory_order_acquire)))return;
+    if(!indexing&&queue.empty())return;
     struct Guard {Guard(){servicing=true;} ~Guard(){servicing=false;}} guard;
+    if(indexing)process(hwnd); // consume a ready refresh without waiting for I/O
     // Bound nested work even if a client requests another read forever.
     for(unsigned step=0;step<512&&!queue.empty()&&IsWindow(hwnd)&&!IsIconic(hwnd);++step){
         const auto& r=queue.front();
@@ -771,7 +933,7 @@ static void beforeInput(HWND hwnd){
         if(op!=watchStart&&op!=watchChanges&&op!=watchStop&&
            !(watcher&&r.scope==watcher->scope&&(op==readFile||op==refresh)))break;
         process(hwnd);
-        if(selecting||selected.op)break;
+        if(selecting||indexing||selected.op)break;
     }
 }
 static U pick(HWND hwnd,U op,U id,const std::wstring& suggestion,U preferred,U budget,bool reuse,U origin){
@@ -785,11 +947,10 @@ static U pick(HWND hwnd,U op,U id,const std::wstring& suggestion,U preferred,U b
     if(status||!IsWindow(hwnd))return status;
     Grant g;
     if(auto err=grant(g,j.path,folder))return err;
+    if(folder)return startIndex(hwnd,g,op,fresh(),id);
     std::string bytes;
     U key=0,scope=0;
-    if(folder){
-        if(auto err=index(g,bytes))return err;
-    }else{
+    {
         Grant* target=&g;
         Version v;v.relative=g.single;
         bytes=nameOf(g.single);
@@ -845,7 +1006,7 @@ static bool activate(HWND hwnd,const ui::Control& c){
     if(c.role==14&&c.value=="local-file")op=openSingle;
     if(c.role==15&&c.value.size()<=1035&&!c.value.compare(0,11,"local-save:"))op=pickSave;
     if(!op)return false;
-    if(documentUi::busy||selecting||selected.op||!scene.app.localAvailable())return true;
+    if(documentUi::busy||selecting||indexing||selected.op||!scene.app.localAvailable())return true;
     U id=c.id,status=0; // copying is essential: picker focus can rebuild controls
     selecting=true;
     try{status=pick(hwnd,op,id,op==pickSave?wide(c.value.substr(11)):std::wstring{});}

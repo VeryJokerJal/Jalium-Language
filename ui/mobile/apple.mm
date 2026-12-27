@@ -350,7 +350,7 @@ static NSSet<UIPress*>* systemPresses(NSSet<UIPress*>* presses,id<JalHardwareKey
         if(c.role==2)v.transform=CGAffineTransformIdentity;
         v.frame=CGRectMake(c.x*sx,c.y*sy,c.w*sx,c.h*sy);
         UIFont* font=[UIFont systemFontOfSize:c.size*sx weight:c.flags&16?UIFontWeightBold:UIFontWeightRegular];
-        if((c.role==2&&(c.flags&128))||(c.role==5&&c.field.monospace()))
+        if(c.monoText()||(c.role==5&&c.field.monospace()))
             font=[UIFont monospacedSystemFontOfSize:c.size*sx weight:c.flags&16?UIFontWeightBold:UIFontWeightRegular];
         if(c.role==2&&(c.flags&32)){
             auto traits=font.fontDescriptor.symbolicTraits|UIFontDescriptorTraitItalic;

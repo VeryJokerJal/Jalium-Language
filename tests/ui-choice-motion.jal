@@ -6,6 +6,7 @@ use Std.UI.Controls as C;
 use Std.UI.Window as E;
 use Std.UI.Inspector as I;
 use Std.UI.Accessibility as A;
+use Std.UI.DataGrid as Grid;
 buffer tree[12289]:u32;
 buffer frame[8192];
 buffer stats[14]:u32;
@@ -54,11 +55,21 @@ marks()? noalloc = {
     sample(E.redraw,0,0,0,0)?!=0 or result[0]!=168 or result[4]!=0 or C.paddingOf(tree,1)?.right!=32=>1;
     result[1]!=s.border or result[2]!=s.control or C.hit(tree,43,53)?!=1=>2;
     do sample(E.pointerMove,26,37,0,0)?;
-    tick(160,0)?!=0 or result[6]!=65536 or M._projection(M._sampled(1)).dx>=8000=>3;
+    tick(160,0)?!=0 or result[6]!=0 or M._projection(M._sampled(1)).dx!=8000=>3;
     do sample(E.pointerMove,43,53,0,0)?;
+    tick(160,0)?!=0 or result[6]!=0 or result[1]!=s.border=>22;
+    // The gap immediately beside the indicator is still part of the
+    // clickable row. It must not pull the mark toward the pointer.
+    do sample(E.pointerMove,167,50,0,0)?;
+    tick(160,0)?!=0 or result[6]!=0 or result[1]!=s.border or C.hit(tree,167,50)?!=1=>23;
+    do sample(E.pointerMove,171,53,0,0)?;
     tick(160,0)?!=0 or result[6]<=65536 or result[1]==s.border or result[2]!=s.control=>4;
+    M._projection(M._sampled(1)).dx>=8000=>24;
+    do sample(E.pointerMove,43,53,0,0)?;
+    tick(400,0)?!=0 or result[6]!=0 or result[1]!=s.border=>25;
     do sample(E.pointerDown,43,53,0,0)?;
     tick(80,0)?!=0 or result[6]>=65536=>5;
+    result[6]==0 or M._projection(M._sampled(1)).dx!=8000=>26;
     do sample(E.pointerUp,43,53,1,0)?;
     tick(38,1)?!=0 or result[4]!=1 or result[2]==s.control or result[2]==s.accent=>6;
     first=progress(1);
@@ -88,6 +99,67 @@ radios()? noalloc = {
     radio(128,3)?!=0 or progress(2)!=0 or progress(3)!=1000 or result[3]!=1=>19;
     0;
 }
+indicators(kind,x,y)? noalloc = {
+    do start(kind,x,y)?;
+    s=W.miniStyle(1,0)?;
+    do W.radioButton(edit tree,edit frame,11,0,A.leadingMark,box(),s,false,"标准")?;
+    do W.toggleSwitch(edit tree,edit frame,12,0,0,L.Box(32,82,160,40),s,false,"通知")?;
+    // The parent clips the right side of a trailing checkbox at x=174.
+    do C.add(edit tree,13,0,A.group,0,L.Box(32,134,142,40))?;
+    do W.checkBox(edit tree,edit frame,14,13,0,L.Box(32,134,160,40),s,false,"同步")?;
+    do Grid.cellView(edit tree,edit frame,15,0,0,L.Box(32,186,160,40),s,Grid.check,"0",false,0,false,"")?;
+    // A distant mark exposes rounding the scale after calculating the offset.
+    do W.triCheckBox(edit tree,edit frame,16,0,0,L.Box(2000,238,160,40),s,2,"全部")?;
+    0;
+}
+hoverAt(x,y,id)? noalloc = {
+    do indicators(E.pointerMove,x,y)?;
+    do indicators(E.tick,400,0)?;
+    p=M._sampled(id);
+    p==0=>fail 65;
+    M._projection(p);
+}
+zones()? noalloc = {
+    hoverAt(56,50,11)?.sx!=1000 or hoverAt(39,50,11)?.dx>=8000=>27;
+    hoverAt(149,102,12)?.dx!=8000 or hoverAt(151,102,12)?.sx<=1000=>28;
+    hoverAt(178,154,14)?.sx!=1000 or hoverAt(173,154,14)?.dx>=8000=>29;
+    hoverAt(101,206,15)?.dx!=8000 or hoverAt(107,206,15)?.dx>=8000=>30;
+    C.hit(tree,150,50)?!=11 or C.hit(tree,35,102)?!=12 or C.hit(tree,38,206)?!=15=>31;
+    0;
+}
+// Read the outer transform applied to the mark itself. Checking the
+// motion cache alone misses a different pivot or a clamped translation.
+displacement(at,center) noalloc = {
+    delta=i64.cast(i32.fromBits(frame[at:le32]))+i64.cast(center)*(i64.cast(frame[at+8:le32])-65536);
+    u32.cast(((delta+8*65536)*1000+32768)/65536);
+}
+anchored(id,cx,cy,x,y)? noalloc = {
+    v=hoverAt(x,y,id)?;
+    v.sx<=1000 or (x<cx)!=(v.dx<8000) or (x>cx)!=(v.dx>8000)
+        or (y<cy)!=(v.dy<8000) or (y>cy)!=(v.dy>8000)=>false;
+    n=I.profile(edit stats,frame)?;
+    at:=16;
+    each i<n {
+        when frame[at:le32]==1 and frame[at+8:le32]+frame[at+16:le32]/2==cy {
+            at<48 or frame[at-32:le32]!=16=>false;
+            true=>displacement(at-28,cx)==v.dx and displacement(at-24,cy)==v.dy;
+        }
+        end=I.nextCommand(frame,at)?;
+        at->end;
+    }
+    false;
+}
+anchors()? noalloc = {
+    !anchored(12,171,102,171,102)?=>32;
+    !anchored(12,171,102,155,102)? or !anchored(12,171,102,187,102)?=>33;
+    !anchored(12,171,102,171,94)? or !anchored(12,171,102,171,110)?=>34;
+    !anchored(11,46,50,40,56)? or !anchored(11,46,50,52,44)?=>35;
+    !anchored(14,178,154,173,154)?=>36;
+    !anchored(15,112,206,106,200)? or !anchored(15,112,206,118,212)?=>37;
+    C.hit(tree,192,102)?!=0 or C.hit(tree,191,102)?!=12=>38;
+    !anchored(16,2146,258,2146,258)? or !anchored(16,2146,258,2152,252)?=>39;
+    0;
+}
 nearby()? noalloc = {
     do start(E.pointerMove,188,58)?;
     do M.sample(edit frame,7,box(),false,0,false)?;
@@ -111,5 +183,7 @@ main noalloc = {
     do M.timing(160,72,210,160,240,300,220,400,55)?;
     a=marks()?;a!=0=>a;
     b=radios()?;b!=0=>b;
+    c=zones()?;c!=0=>c;
+    d=anchors()?;d!=0=>d;
     nearby()?;
 }

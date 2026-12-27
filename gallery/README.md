@@ -33,6 +33,12 @@ Windows 使用系统设置的滚轮行数和水平滚动字符数，每单位换
 
 列表滚动条获得焦点后，方向键每次移动 16 个逻辑像素。Page Up 和 Page Down 每次移动一个视口，Home 和 End 跳至首尾。焦点在目录条目上时，上下键会移动到相邻控件并将其完整显示。
 
+## 拖动关系图
+
+在 `FlowchartDiagram` 和 `NetworkGraph` 中，拖动节点会移动该节点和相连的线，拖动空白处会平移整张图。画布获得焦点后，方向键平移整图，Shift 加方向键移动选中的节点。拖动中按 Esc 取消，按 Home 恢复初始布局。「重置」还会恢复选中项和示例数据。
+
+拖动 `SankeyDiagram` 会平移图形，流量由下方按钮调整。`MermaidDiagram` 和 `MarkdownDiagram` 会根据输入的文本自动排版，点击节点可选中步骤，拖动空白处可平移。缩略图上下拖动，`Viewport3D` 左右拖动旋转。
+
 ## 调试工具
 
 Windows 与 Web 的 Debug 构建在首次收到窗口事件时调用 `Window.useDeveloperTools()`。F12 打开和关闭独立的开发者工具窗口，F3 在应用左上角显示或隐藏性能浮层。两者使用 [Std.UI.View 调试视图](../ui/scene/devtools.jal) 和各自的绘制表面。开关、移动或缩放检查器都不会改变应用的内容尺寸。Web 版需要浏览器允许打开弹出窗口。

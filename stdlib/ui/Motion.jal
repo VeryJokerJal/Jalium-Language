@@ -316,10 +316,15 @@ module UI.Motion {
         0;
     }
     near(b:Layout.Box,range) noalloc = _get(6)!=0 and _near(_get(7),b.x,b.width)<=range and _near(_get(8),b.y,b.height)<=range;
-    _magnet(p,center,power) noalloc = {
-        d=_min(_diff(p,center),24);
-        shift=power*d/24;
-        p<center=>8000-shift;
+    _magnet(p,start,length,power,indicator:bool) noalloc = {
+        power==0=>8000;
+        // An active indicator contains the pointer. Measure from its
+        // resting edge in half DIPs so odd tracks keep their true centre.
+        point={indicator=>(p-start)*2;p;};
+        center={indicator=>length;start+length/2;};
+        span={indicator=>48;24;};
+        shift=power*_min(_diff(point,center),span)/span;
+        point<center=>8000-shift;
         8000+shift;
     }
     // Low 16 bits store a biased position in thousandths of a DIP.
@@ -352,7 +357,7 @@ module UI.Motion {
     // clocks, local origin, two biased translations, trough, delay, latch.
     // Bit 0 of the last word is a visibility latch for bars. Buttons use
     // bits 1..10 for selection at contact and bit 11 for the destination.
-    _sample(edit dst:[u8],key,b:Layout.Box,zone:Layout.Box,face:Layout.Box,disabled:bool,selection,bar:bool)? noalloc = {
+    _sample(edit dst:[u8],key,b:Layout.Box,zone:Layout.Box,face:Layout.Box,disabled:bool,selection,bar:bool,indicator:bool)? noalloc = {
         stamp=_get(0);
         check={selection==1=>1000;0;};
         dash={selection==2=>1000;0;};
@@ -372,20 +377,23 @@ module UI.Motion {
         }
         do _set(a+1,stamp);
         disabled=>empty;
-        over=pointer(b);
+        // The visible row owns clicks. Only the visible part of an
+        // indicator's resting face can trigger hover and attraction.
+        inside=pointer(b);
+        over=inside and (!indicator or pointer(face));
         quiet=reduced();
         dt={same=>0;_min(elapsed(),10000);};
         move={quiet=>1000;dt==0=>0;_max(1,_min(1000,dt*1000/hoverTime()));};
         colour={quiet=>1000;dt==0=>0;_max(1,_min(1000,dt*1000/colourTime()));};
-        when over and !bar {do _set(24,key);}
+        when inside and !bar {do _set(24,key);}
         hot={over=>1000;0;};
         h=_set(a+2,_toward(_get(a+2),hot,move));
         c=_set(a+4,_toward(_get(a+4),check,colour));
         m=_set(a+5,_toward(_get(a+5),dash,colour));
         phase=_get(10);
         when phase==1 and !same {
-            captured={over=>1;0;};do _set(a+6,captured);
-            when over {
+            captured={inside=>1;0;};do _set(a+6,captured);
+            when inside {
                 do _set(a+7,1);do _set(a+8,0);
                 do _set(a+9,_local(_get(7),face.x,face.width));
                 do _set(a+10,_local(_get(8),face.y,face.height));
@@ -416,9 +424,9 @@ module UI.Motion {
         pulse=_get(a+8)!=0 and _get(a+7)!=0 and _get(a+7)<96 and !bar;
         // A single delayed frame can span both the minimum click pulse
         // and the release. Spend the remaining time returning to rest.
-        heldMs={down and (over or bar)=>dt;pulse=>_min(dt,96-_get(a+7));0;};
+        heldMs={down and (inside or bar)=>dt;pulse=>_min(dt,96-_get(a+7));0;};
         upMs=dt-heldMs;
-        target={down and (over or bar) or pulse and upMs==0=>1000;0;};
+        target={down and (inside or bar) or pulse and upMs==0=>1000;0;};
         rise={heldMs==0=>0;_max(1,heldMs*1000/pressTime());};
         fall={upMs==0=>0;_max(1,upMs*1000/releaseTime());};
         pressure={quiet=>target;_toward(_toward(_get(a+3),1000,rise),0,fall);};
@@ -426,12 +434,13 @@ module UI.Motion {
         px=_get(7);py=_get(8);
         radius=reach();
         distance=_max(_near(px,b.x,b.width),_near(py,b.y,b.height));
-        near=_get(6)!=0 and radius>distance;
+        near=_get(6)!=0 and radius>distance and (!indicator or over);
         maxShift=offset();
         adjacent=_get(23)!=0 and _get(23)!=key or _get(24)!=0 and _get(24)!=key;
         power={quiet or !near or down=>0;over=>maxShift*700;adjacent=>0;maxShift*_progress((radius-distance)*1000/radius)/2;};
-        tx=_magnet(px,b.x+b.width/2,power);
-        ty=_magnet(py,b.y+b.height/2,power);
+        anchor={indicator=>face;b;};
+        tx=_magnet(px,anchor.x,anchor.width,power,indicator);
+        ty=_magnet(py,anchor.y,anchor.height,power,indicator);
         dx=_set(a+11,_spring(_get(a+11),tx,dt,maxShift*1000))&65535;
         dy=_set(a+12,_spring(_get(a+12),ty,dt,maxShift*1000))&65535;
         age=_get(a+7);
@@ -459,9 +468,11 @@ module UI.Motion {
         State(_progress(h),_progress(p),_progress(c),_progress(m),dx,dy,_get(a+7),fade,_get(a+9),_get(a+10),_progress(t),wall);
     }
     sampleArea(edit dst:[u8],key,b:Layout.Box,zone:Layout.Box,disabled:bool,selection,bar:bool)? noalloc =
-        _sample(edit dst,key,b,zone,b,disabled,selection,bar)?;
+        _sample(edit dst,key,b,zone,b,disabled,selection,bar,false)?;
     sampleIn(edit dst:[u8],key,face:Layout.Box,visible:Layout.Box,disabled:bool,selected)? noalloc =
-        _sample(edit dst,key,visible,visible,face,disabled,selected,false)?;
+        _sample(edit dst,key,visible,visible,face,disabled,selected,false,false)?;
+    sampleIndicator(edit dst:[u8],key,face:Layout.Box,visible:Layout.Box,disabled:bool,selected)? noalloc =
+        _sample(edit dst,key,visible,visible,face,disabled,selected,false,true)?;
     sample(edit dst:[u8],key,b:Layout.Box,disabled:bool,selection,bar:bool)? noalloc = {
         sampleArea(edit dst,key,b,b,disabled,selection,bar)?;
     }
@@ -480,11 +491,14 @@ module UI.Motion {
         y=translate(b.y+insetY,v.dy);
         Layout.Box(x-_min(x,growX),y-_min(y,growY),b.width+2*growX-2*insetX,b.height+2*growY-2*insetY);
     }
+    // Use the scale actually encoded by Drawing.pushTransform for the
+    // offset too. Otherwise rounding moves the pivot with screen position.
+    _wireScale(n) noalloc = f32.cast(n/1000)+f32.cast((n%1000*65536+500)/1000)/65536.0;
     // Anchor movement around a visual centre. The input tree keeps the
     // original coordinates and pointer capture throughout the transition.
     transform(edit dst:[u8],cx:f32,cy:f32,dx,dy,sx,sy)? noalloc = {
         dx==8000 and dy==8000 and sx==1000 and sy==1000=>0;
-        scaleX=f32.cast(sx)/1000.0;scaleY=f32.cast(sy)/1000.0;
+        scaleX=_wireScale(sx);scaleY=_wireScale(sy);
         x=(f32.cast(1.0)-scaleX)*cx+(f32.cast(dx)-8000.0)/1000.0;
         y=(f32.cast(1.0)-scaleY)*cy+(f32.cast(dy)-8000.0)/1000.0;
         Drawing.pushTransform(edit dst,x,y,scaleX,scaleY)?;
@@ -497,10 +511,9 @@ module UI.Motion {
         height=1000+grow-79*v.press/1000;
         Projection(v.dx,v.dy+v.press*3/2,width,height);
     }
-    project(edit dst:[u8],b:Layout.Box,v:State)? noalloc = {
-        p=_project(v);
+    _projectBox(edit dst:[u8],b:Layout.Box,p:Projection)? noalloc =
         transform(edit dst,f32.cast(b.x)+f32.cast(b.width)*0.5,f32.cast(b.y)+f32.cast(b.height)*0.5,p.dx,p.dy,p.sx,p.sy)?;
-    }
+    project(edit dst:[u8],b:Layout.Box,v:State)? noalloc = _projectBox(edit dst,b,_project(v))?;
     // Never advance the clock twice for a custom-painted control whose
     // caption is emitted after the surrounding transform has been popped.
     _sampled(id) noalloc = {
@@ -527,6 +540,10 @@ module UI.Motion {
     }
     finish(edit dst:[u8],token)? noalloc = {token==0=>0;Drawing.restore(edit dst)?;}
     checkScale(v:State) noalloc = {reduced()=>1000;1000+(checkFactor()-1000)*v.hover/1000-145*v.press/1000;}
+    _projectIndicator(edit dst:[u8],face:Layout.Box,v:State)? noalloc = {
+        scale=checkScale(v);
+        _projectBox(edit dst,face,Projection(v.dx,v.dy,scale,scale))?;
+    }
     thumbScale(v:State) noalloc = {
         reduced()=>1000;
         a=1000+(thumbFactor()-1000)*v.hover/1000;

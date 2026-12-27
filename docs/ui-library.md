@@ -421,8 +421,18 @@ Windows 原生回归见 `tests/ui-local-files-win32.py`。文件选择、传输�
 | 控件或部件 | Std.UI 接口 | 示例用法 |
 | --- | --- | --- |
 | `DiffViewer`、`DiffContentView` | `View.diffViewer`、`View.textBox` | 对齐原文与草稿中的行，绘制增删或替换。 |
-| `HexEditor`、`HexEditorTextView` | `View.hexEditor`、`View.primary` | 用十六进制和字符两种方式查看数据。 |
+| `HexEditor`、`HexEditorTextView` | `View.hexEditor`、`View.hexEditorRange`、`View.hexEditorInput` | 对照偏移量、十六进制字节与 ASCII 字符，滚动查看、选中范围并修改当前字节。 |
 | `PropertyGrid`、`PropertyGridEditor`、`PropertyGridRow` | `View.propertyGrid`、`View.fieldError`、`View.labelIn` | 用数字、开关、枚举和十六进制颜色修改标题预览。 |
+
+`View.hexEditor` 显示单字节光标，`View.hexEditorRange` 用光标与锚点表示选区，包含两端。两者均返回可见字节数。用 `HexEditor.columns(box)` 和 `HexEditor.visibleRows(box)` 计算每页容量，首字节偏移 `first` 应对齐行首。字节操作编号为 `base + 偏移量 - first`。两栏共用 `HexEditor.byteAt(box,count,x,y)` 命中测试，未命中时返回 `HexEditor.none`。
+
+内容超过一屏时，右侧显示垂直滚动条。为每个编辑器保留一个初值为零的 `u32` 存放拖动状态，并留出 `HexEditor.scrollId(base)` 对应的控件编号。在 `View.begin` 之前将属于编辑区的事件传给 `View.hexEditorInput(edit grab,base,box,bytes.size,first,e,focused)`，用返回的字节偏移更新 `first`，保留原有光标和选区。滚动条获得焦点后支持方向键、Page Up、Page Down、Home 和 End。
+
+建议提供 32 字节的临时缓冲区，以便显示不可打印字符的中点和辅助技术可读的偏移量。标记表可为空，也可和原数据等长，用 `HexEditor.amber`、`HexEditor.blue` 标注字节，其余填零。范围模式下将方向键和翻页键交给 `HexEditor.move`，用 Shift 保持锚点，移动后将 `focus` 设为真一帧。控件库示例只把输入的两位十六进制数写入光标所在字节。
+
+点击左侧地址可以添加或移除书签。添加时，当前行记录光标所在字节，其他行记录行首。按 Ctrl+F2 可单独切换光标所在字节的书签。点击 Offset 或按 F2 跳到下一处，按住 Shift 反向跳转。到达末尾后循环查找。窗口变宽时同一行只显示一枚书签图标，仍可逐个跳转到该行的书签。控件库示例将书签保存在当前示例中，重置时恢复初始书签。
+
+在 `View.begin` 之前调用 `HexEditor.bookmarkInput(edit marks,edit press,box,first,cursor.index,e,keyboard)`。传入与数据等长的标记表、独立的单元素 `u32` 缓冲区和是否处理快捷键的布尔值。返回值为跳转的绝对字节偏移，没有跳转时为 `HexEditor.none`。书签占用标记表的最高位，`HexEditor.toggleBookmark` 保留原有颜色和字节内容。`HexEditor.bookmarked`、`HexEditor.bookmarkCount` 和 `HexEditor.nextBookmark` 可用于显示当前状态、统计书签和查找跳转目标。
 
 ## 二维码
 

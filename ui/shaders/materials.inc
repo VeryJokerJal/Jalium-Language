@@ -219,13 +219,24 @@ float clipDistance(uint p,float x,float y,float a,float b){
 }
 // Signed distance and the vector from the fragment to the closest edge.
 // Even-odd membership is independent of winding and repeated points.
-float4 polygonEdge(uint p,float x,float y){
+float4 polygonEdge(uint p,float x,float y,bool coverageOnly){
     uint count=MASK_WORD(p+2u);
     float best=1.e30f,hx=0.f,hy=0.f;
     bool inside=false;
     float ax=MASK_FLOAT(p+1u+2u*count),ay=MASK_FLOAT(p+2u+2u*count);
     for(uint i=0u;i<count&&i<128u;++i){
         float bx=MASK_FLOAT(p+3u+i*2u),by=MASK_FLOAT(p+4u+i*2u);
+        // Outside the AA band only ray crossings matter. Bloom still
+        // needs the full edge vector, even deep inside the contour.
+        if(coverageOnly){
+            if(min(ay,by)>y+.5f||max(ay,by)<y-.5f||max(ax,bx)<x-.5f){
+                ax=bx;ay=by;continue;
+            }
+            if(min(ax,bx)>x+.5f){
+                if((ay>y)!=(by>y))inside=!inside;
+                ax=bx;ay=by;continue;
+            }
+        }
         // Use the same arithmetic in either winding direction.
         bool swapEnds=ay>by||(ay==by&&ax>bx);
         float ox=swapEnds?bx:ax,oy=swapEnds?by:ay;
@@ -247,7 +258,7 @@ float clipCoverage(uint p,uint px,uint py){
     float coverage=1.f;
     for(uint depth=0;p!=0u&&depth<17u;++depth){
         if(MASK_WORD(p+1)>=3u){
-            float d=polygonEdge(p,float(px)+.5f,float(py)+.5f).x;
+            float d=polygonEdge(p,float(px)+.5f,float(py)+.5f,true).x;
             float k=clip01(.5f-d);
             coverage=min(coverage,MASK_WORD(p+1)==4u?1.f-k:k);
             if(coverage<=0.f)break;
@@ -300,7 +311,7 @@ float4 bloomPaint(float4 paint,float4 data,float px,float py,
     float a=(right-l)*.5f*inv,b=(bottom-t)*.5f*inv,r=corner*inv;
     bool polygon=contour!=0u&&MASK_WORD(contour+1u)==3u;
     float4 nearest=V4(0.f,0.f,0.f,0.f);
-    if(polygon)nearest=polygonEdge(contour,px,py);
+    if(polygon)nearest=polygonEdge(contour,px,py,false);
     float sd=polygon?nearest.x*inv:roundedDistance(x,y,a,b,r);
     // At a half-covered edge, fused arithmetic can put sd on either
     // side of zero. Let the continuous mask own the entire AA fringe.

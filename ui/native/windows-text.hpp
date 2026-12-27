@@ -138,7 +138,7 @@ struct WindowText : TextRenderer {
     std::map<U,ComPtr<TextInk>> colors;
 
     IDWriteTextFormat* textFormat(const ui::Control& c,U style,float size,const std::wstring& text){
-        U family=c.field.custom()?(c.field.monospace()?1:3):textFamily(c.role,c.flags,text);
+        U family=c.field.custom()?(c.field.monospace()?1:3):c.hexByte()?1:textFamily(c.role,c.flags,text);
         FontKey key{family,size,style};
         if(formats.size()>=64&&!formats.count(key))formats.clear();
         auto& font=formats[key];
@@ -167,6 +167,7 @@ struct WindowText : TextRenderer {
             U wrap=(U(c.value[8]-'A')&4)?16:0;
             style|=(32|wrap|align)<<16;
         }
+        if(c.hexByte())style|=4;
         const bool mono=c.role==2&&(c.flags&128);
         const bool code=mono&&!c.value.compare(0,4,"JAL1");
         auto& row=code?codeLines[utf8]:lines[c.id];

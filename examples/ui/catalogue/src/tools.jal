@@ -49,21 +49,218 @@ terminal(b:L.Box,s:W.Style)? noalloc = {
     do button(121,L.Box(bar.x+bar.width-118,bar.y,56,38),s,true,"写入")?;
     button(122,L.Box(bar.x+bar.width-56,bar.y,56,38),s,false,"清空")?;
 }
-hexView(b:L.Box,s:W.Style)? noalloc = {
-    box=L.Box(b.x,b.y,b.width,b.height-46);
-    each i<16 {
-        do E.hexByte(edit digits,recordsData[i])?;
-        do item(130+i,L.grid(box,4,4,i,4)?,s,i==options[22],digits[0..2])?;
+hexSize=544;
+hexPress=21;
+hexAt=22;
+hexAnchor=23;
+hexTop=24;
+hexPage=25;
+hexFocus=26;
+hexCols=27;
+hexDrag=28;
+hexGrab=31;
+hexExample() noalloc = isType("HexEditor") or isType("HexEditorTextView");
+hexSelect(at,extend:bool)? noalloc = {
+    options[hexAt] -> at;
+    when !extend {options[hexAnchor] -> at;}
+    do E.hexByte(edit digits,recordsData[at])?;
+    setValue(digits[0..2])?;
+}
+hexJump(at)? noalloc = {
+    at==Hex.none=>0;
+    options[hexFocus] -> 1;
+    hexSelect(at,false)?;
+}
+hexMark(offset,length,tag)? noalloc =
+    Memory.fill(edit recordsData[hexSize+offset..hexSize+offset+length],tag)?;
+hexStart()? noalloc = {
+    // PNG sample excerpt. Its annotations are separate from the editable bytes.
+    do Memory.copy(edit recordsData[0..16],"\x89\x50\x4E\x47\x0D\x0A\x1A\x0A\x00\x00\x00\x0D\x49\x48\x44\x52")?;
+    do Memory.copy(edit recordsData[16..32],"\x00\x00\x10\x00\x00\x00\x06\x40\x08\x06\x00\x00\x00\x8F\x3B\x8D")?;
+    do Memory.copy(edit recordsData[32..48],"\x00\x00\x00\x09\x70\x48\x59\x73\x00\x00\x0E\xC4\x00\x00\x0E\xC4")?;
+    do Memory.copy(edit recordsData[48..64],"\x01\x95\x2B\x0E\x00\x00\x00\x07\x74\x49\x4D\x45\x07\xE7\x01\x1A")?;
+    do Memory.copy(edit recordsData[64..80],"\x49\x44\x41\x54\x78\x9C\xED\x9D\x7B\x6C\x54\x55\x1C\xC7\x1F\xF7")?;
+    do Memory.copy(edit recordsData[80..96],"\x3E\x73\xF7\x5D\x8F\x4C\x92\x24\x09\x52\x2A\x5B\x90\x21\x08\xC2")?;
+    do Memory.copy(edit recordsData[96..112],"\x7E\xD3\x6B\x9A\x58\x2C\x19\x66\x0F\xA4\x88\x3C\x4D\x55\xE1\x2A")?;
+    do Memory.copy(edit recordsData[112..128],"\x10\x8E\x73\x0D\x0B\x4A\x7D\x62\x8C\x12\x9A\x4F\x6B\x39\x95\xE0")?;
+    do Memory.copy(edit recordsData[128..144],"\x33\x6C\xA7\xF0\x0E\x5D\x1E\x4B\x28\x9D\x0B\x77\x2E\xD6\x5C\x8A")?;
+    do Memory.copy(edit recordsData[144..160],"\xB4\x0C\x22\x6A\x9F\x41\x05\x2D\x78\x0A\xE3\x91\x48\x76\xC5\x77")?;
+    do Memory.copy(edit recordsData[160..176],"\x19\x7B\x2D\xD1\x8F\x6C\x3A\x70\x04\x97\x31\xA9\x2C\x0E\x5B\x3E")?;
+    do Memory.copy(edit recordsData[176..192],"\xE6\x44\x9C\x72\x05\x8B\x60\xF2\x3A\x16\x6D\x09\xD8\x9F\x0C\x71")?;
+    do Memory.copy(edit recordsData[192..208],"\xC0\x3E\x17\x6F\x2F\xAA\x55\x8E\x3B\x60\x4E\x1D\x7C\x90\xB1\x2C")?;
+    do Memory.copy(edit recordsData[208..224],"\x6B\x94\x1F\x3C\x7A\x2E\x84\x51\xD3\x08\xB6\x6D\x20\x4F\x75\x2D")?;
+    do Memory.copy(edit recordsData[224..240],"\x4C\x11\x07\xD0\x9A\x5E\xA4\x3F\x2B\x65\x8C\x72\x0A\x93\x1E\x76")?;
+    do Memory.copy(edit recordsData[240..256],"\xF8\x32\x40\x6D\x87\x0F\x4E\xB2\x58\x64\x0D\x71\x3C\x25\xE9\x0B")?;
+    do Memory.copy(edit recordsData[256..272],"\x9C\xE1\x7A\x61\x5B\x1C\x0D\x04\x86\x27\x4B\x9D\xE4\x60\x32\x1A")?;
+    do Memory.copy(edit recordsData[272..288],"\x08\x2B\x56\xD9\x6E\x05\xA0\x78\x11\x3C\x8F\x5D\x90\x73\x7E\xC3")?;
+    // Append a full byte ramp so a large viewport can still scroll.
+    each i<256 {recordsData[288+i] -> i;}
+    do Memory.fill(edit recordsData[hexSize..2*hexSize],0)?;
+    do hexMark(0x00,4,Hex.amber)?; // PNG
+    do hexMark(0x16,2,Hex.blue)?;
+    do hexMark(0x24,4,Hex.amber)?; // pHYs
+    do hexMark(0x38,4,Hex.amber)?; // tIME
+    do hexMark(0x40,4,Hex.amber)?; // IDAT
+    do hexMark(0x44,2,Hex.blue)?;
+    do hexMark(0x4D,3,Hex.blue)?;
+    do hexMark(0x5A,1,Hex.amber)?;
+    do hexMark(0x60,2,Hex.blue)?;
+    do hexMark(0x98,1,Hex.amber)?;
+    do hexMark(0xB0,2,Hex.blue)?;
+    do hexMark(0xC5,2,Hex.amber)?;
+    do hexMark(0x100,2,Hex.blue)?;
+    do Hex.toggleBookmark(edit recordsData[hexSize..2*hexSize],0x40)?;
+    options[hexAnchor] -> 0x43;
+    hexSelect(0x40,true)?;
+}
+hexView(b:L.Box)? noalloc = {
+    cols=Hex.columns(b)?;
+    rows=Hex.visibleRows(b)?;
+    page=cols*rows;
+    at=options[hexAt];
+    oldTop=options[hexTop];
+    oldPage=options[hexPage];
+    last=lastStart(hexSize,page);
+    first=min(oldTop/cols*cols,last);
+    // A redraw can arrive at the new size before the resize notification.
+    // Transfer focus while the previous viewport still identifies the byte.
+    reflow=cols!=options[hexCols] or page!=oldPage;
+    when reflow {options[hexGrab] -> 0;options[hexPress] -> 0;}
+    focused=indexState[7]>=130 and indexState[7]-130<oldPage;
+    request=options[hexFocus]!=0 or reflow and focused;
+    visible=at>=oldTop and at-oldTop<oldPage;
+    follow=reflow and visible and indexState[7]!=Hex.scrollId(130);
+    top={oldPage==0 and at>=page and rows>0=>(at/cols-rows/2)*cols;
+        page!=0 and (follow or request)=>Keys.reveal(first/cols,at/cols,hexSize/cols,rows)?*cols;
+        reflow and oldTop!=0 and oldTop+oldPage==hexSize=>last;first;};
+    options[hexTop] -> top;
+    options[hexCols] -> cols;
+    options[hexPage] -> page;
+    options[hexFocus] -> 0;
+    when request and page!=0 {indexState[7] -> 130+at-top;}
+    UI.hexEditorRangeIn(edit digits,130,catalogueParent(),b,recordsData[0..hexSize],top,
+        Hex.Cursor(at,0),options[hexAnchor],request,recordsData[hexSize..2*hexSize])?;
+}
+hexFooter(b:L.Box,s:W.Style)? noalloc = {
+    small=b.width<340;
+    gap=pick(small,4,8);
+    resetW=pick(small,48,66);
+    nav=pick(small,30,38);
+    writeW=pick(small,48,82);
+    right=b.x+b.width-resetW;
+    x=right-3*gap-2*nav;
+    top=options[hexTop];
+    // On compact viewports the address gutter and Offset heading keep
+    // the same add/remove and jump actions without crowding the editor.
+    bookmarks=b.width>=520;
+    bx={bookmarks=>x-gap-176;x;};
+    area=L.Box(b.x,b.y,bx-b.x-gap,b.height);
+    when isType("HexEditorTextView") {do caption(120,area,16,s.text,value[0..indexState[10]])?;}
+    when isType("HexEditor") {
+        width=min(120,area.width-gap-writeW);
+        do field(120,L.Box(b.x,b.y,width,b.height),s,"两位十六进制数")?;
+        parsed=E.editByte(edit digits[0..1],0,value[0..indexState[10]]) catch err=>256;
+        title="写入字节";
+        do UI.buttonIn(121,catalogueParent(),pick(parsed==256,A.disabled,0),
+            L.Box(b.x+width+gap,b.y,writeW,b.height),parsed!=256,title[0..pick(small,6,title.size)],title)?;
+        when area.width>=width+writeW+2*gap+128 {
+            info=L.Box(b.x+width+writeW+gap*2,b.y,128,b.height);
+            when parsed==256 {do label(122,info,14,s.secondary,"请输入 00 到 FF")?;}
+            when parsed!=256 {
+                do Hex.address(edit digits,options[hexAt])?;
+                do node(122,A.label,A.monospace,info,14,s.secondary,digits[0..8],"")?;
+            }
+        }
     }
-    isType("HexEditorTextView")=> {
-        do E.hexByte(edit digits[0..2],recordsData[options[22]])?;
-        caption(244,L.Box(b.x,b.y+b.height-38,b.width,36),15,s.text,digits[0..2])?;
+    when bookmarks {
+        marks=recordsData[hexSize..2*hexSize];
+        count=Hex.bookmarkCount(marks);
+        do Memory.copy(edit digits,"书签 ")?;
+        n=Convert.formatInto(edit digits[7..64],count)?;
+        on=Hex.bookmarked(marks,options[hexAt]);
+        do UI.toggleButtonIn(123,catalogueParent(),0,L.Box(bx,b.y,88,b.height),on,digits[0..7+n])?;
+        flags=pick(count==0,A.disabled,0);
+        do UI.buttonIn(124,catalogueParent(),flags,L.Box(bx+96,b.y,36,b.height),false,"↑","上一个书签 (Shift+F2)")?;
+        do UI.buttonIn(125,catalogueParent(),flags,L.Box(bx+140,b.y,36,b.height),false,"↓","下一个书签 (F2)")?;
     }
-    line=L.Box(b.x,b.y+b.height-38,b.width-88,38);
-    do field(120,line,s,"两位十六进制数")?;
-    ok=indexState[10]==2;
-    UI.buttonIn(121,catalogueParent(),pick(ok,0,A.disabled),
-        L.Box(b.x+b.width-82,line.y,82,38),ok,"写入字节","")?;
+    do UI.buttonIn(91,catalogueParent(),pick(top==0,A.disabled,0),L.Box(x,b.y,nav,b.height),false,"‹","上一页")?;
+    do UI.buttonIn(92,catalogueParent(),pick(top+options[hexPage]>=hexSize,A.disabled,0),
+        L.Box(x+nav+gap,b.y,nav,b.height),false,"›","下一页")?;
+    button(90,L.Box(right,b.y,resetW,b.height),s,false,"重置")?;
+}
+hexAction(id,modifiers)? noalloc = {
+    top=options[hexTop];
+    page=options[hexPage];
+    id==123=>Hex.toggleBookmark(edit recordsData[hexSize..2*hexSize],options[hexAt])?;
+    id==124 or id==125=>hexJump(Hex.nextBookmark(recordsData[hexSize..2*hexSize],options[hexAt],id==124))?;
+    when id==91 or id==92 {
+        first=SV.shift(top,lastStart(hexSize,page),page,id==91);
+        options[hexTop] -> first;
+        do hexSelect(first,false)?;
+    }
+    when id>=130 and id-130<page and top+id-130<hexSize {do hexSelect(top+id-130,(modifiers&Keys.shift)!=0)?;}
+    when id==121 and isType("HexEditor") {
+        at=options[hexAt];
+        do E.editByte(edit recordsData[0..hexSize],at,value[0..indexState[10]])?;
+        do hexSelect(at,false)?;
+        when at<top or at>=top+page {options[hexFocus] -> 1;}
+    }
+    0;
+}
+// Byte buttons send a normal action on click. The ASCII pane and drags
+// across buttons share the same coordinate map and selection anchor.
+hexPointer(e:Window.Event,b:L.Box)? noalloc = {
+    phase=Motion.contact();
+    when phase==1 or phase==3 {options[hexDrag] -> 0;}
+    when phase==3 or !Motion.pointer(b) {
+        when phase==2 {options[hexDrag] -> 0;}
+        true=>0;
+    }
+    phase!=1 and options[hexDrag]==0=>0;
+    top=options[hexTop];
+    k=Hex.byteAt(b,hexSize-top,Motion.pointerX(),Motion.pointerY())?;
+    when phase==1 and k!=Hex.none {
+        start=pick((Window.pointerModifiers(e)&Keys.shift)!=0,options[hexAnchor],top+k);
+        options[hexDrag] -> start+1;
+    }
+    when k!=Hex.none and options[hexDrag]!=0 and (Motion.held(b) or phase==2) {
+        anchor=options[hexDrag]-1;
+        when top+k!=anchor or e.kind==Window.pointerUp {
+            options[hexAnchor] -> anchor;
+            do hexSelect(top+k,true)?;
+            when phase==2 {options[hexFocus] -> 1;}
+        }
+    }
+    when phase==2 {options[hexDrag] -> 0;}
+    0;
+}
+hexInput(e:Window.Event,b:L.Box,wide:bool)? noalloc = {
+    page=options[hexPage];cols=options[hexCols];
+    page==0 or indexState[8]!=0 or !UI.accepts(130)?=>0;
+    cols!=Hex.columns(b)? or page!=cols*Hex.visibleRows(b)?=>0;
+    focus=indexState[7];
+    top=options[hexTop];
+    onByte=focus>=130 and focus-130<page and top+focus-130<hexSize;
+    keyboard=onByte or focus==0 or focus==Hex.scrollId(130) or focus>=123 and focus<=125;
+    current=options[hexAt];
+    target=Hex.bookmarkInput(edit recordsData[hexSize..2*hexSize],edit options[hexPress..hexPress+1],
+        b,top,current,e,keyboard)?;
+    target!=Hex.none=>hexJump(target)?;
+    when options[hexGrab]==0 {do hexPointer(e,b)?;}
+    when e.kind==Window.keyDown and focus==120 and e.x==Keys.enter and UI.accepts(121)? {do hexAction(121,0)?;}
+    when e.kind==Window.keyDown and onByte and (Keys.forward(e.x) or Keys.backward(e.x)) {
+        at=Hex.move(options[hexAt],hexSize,cols,page/cols,e.x)?;
+        do hexSelect(at,(e.y&Keys.shift)!=0)?;
+        options[hexFocus] -> 1;
+    }
+    col=Window.scrollColumn(e);
+    e.kind==Window.scroll and wide and col!=0 and col<=b.x=>0;
+    first=UI.hexEditorInput(edit options[hexGrab..hexGrab+1],130,b,hexSize,top,e,focus)?;
+    // Scrolling changes the viewport, never the bytes marked for editing.
+    options[hexTop] -> first;
+    at=options[hexAt];
+    when first!=top and onByte and at>=first and at-first<page {options[hexFocus] -> 1;}
+    0;
 }
 toolEvent(id)? noalloc = {
     when isType("PasswordBox") or isType("PasswordBoxView") {
@@ -77,13 +274,6 @@ toolEvent(id)? noalloc = {
         when id==121 and isType("Terminal") {
             do terminalAppend(value[0..indexState[10]])?;
             do setValue("")?;
-        }
-    }
-    when isType("HexEditor") or isType("HexEditorTextView") {
-        when id>=130 and id<146 {options[22] -> id-130;do E.hexByte(edit digits[0..2],recordsData[id-130])?;do setValue(digits[0..2])?;}
-        when id==121 {
-            result=E.editByte(edit recordsData[0..16],options[22],value[0..indexState[10]]) catch err=>256;
-            when result==256 {do setValue("")?;}
         }
     }
     0;

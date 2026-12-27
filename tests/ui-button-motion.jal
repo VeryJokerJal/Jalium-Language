@@ -219,11 +219,42 @@ foreground()? noalloc = {
     points[0]!=128 or points[2]!=640 or points[5]!=384 or points[6]!=544 or points[26]!=288 or points[27]!=768=>46;
     0;
 }
+svgPlacement()? noalloc = {
+    do start(E.redraw,0,0)?;
+    // Repeated deltas must be summed in source space before conversion.
+    n=S.prepareSvg(edit points,24,24,"M0 0h1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1V24H0Z")?;
+    n!=54 or points[48]!=1024 or points[51]!=1024=>47;
+    do S.drawSvg(edit frame,points[0..n],b(),24,24,0xffffffff,false)?;
+    frame[20:le32]!=46*65536 or frame[24:le32]!=24*65536 or frame[28:le32]!=40*64 or frame[32:le32]!=40*64=>48;
+    p=frame[0:le32];
+    do S.drawSvg(edit frame,points[0..n],L.Box(7,11,23,40),24,24,0xff000000,false)?;
+    frame[p+4:le32]!=7*65536 or frame[p+8:le32]!=39*32768 or frame[p+16:le32]!=23*64=>49;
+    q=frame[0:le32];
+    do S.svgPathFit(edit frame,edit points,b(),24,24,"M0 0H24V24H0Z",0xff00ffff,true)?;
+    frame[q+4:le32]!=16*65536 or frame[q+12:le32]!=100*64 or frame[q+16:le32]!=40*64=>50;
+    // A thin viewBox can be smaller than the minimum scale. Never
+    // rewrite the prepared vertices or leave an unbalanced stack.
+    r=frame[0:le32];
+    do S.drawSvg(edit frame,points[0..8],L.Box(32767,3,24,24),1,24,0xff00ffff,false)?;
+    frame[0:le32]!=r+240 or points[0]!=0 or points[2]!=1024 or
+        (frame[r+96:le32]&65535)!=384 or (frame[r+100:le32]&65535)!=640=>51;
+    s=frame[0:le32];
+    bad=S.svgPath(edit frame,edit points,b(),24,24,"M0 0L24 24h.001Z",0xffffffff) catch err=>err;
+    points[0]->1025;
+    invalid=S.drawSvg(edit frame,points[0..8],b(),24,24,0xff00ffff,false) catch err=>err;
+    bad!=System.invalid or invalid!=System.invalid or frame[0:le32]!=s=>52;
+    do S.svgPath(edit frame,edit points,b(),24,12,"M0 0q6 3 12 6t12 6Z",0xffffffff) catch err=>0;
+    frame[0:le32]!=s=>53;
+    do S.svgPath(edit frame,edit points,b(),24,12,"M0 0q6 3 12 6l12 6Z",0xffffffff)?;
+    points[22]!=1024 or points[23]!=1024 or frame[s+4:le32]!=26*65536 or frame[s+12:le32]!=80*64=>54;
+    0;
+}
 main noalloc = {
     do M.configure(true,100,22,2,850)?;
     a=cases()?;a!=0=>a;
     c=colors()?;c!=0=>c;
     f=faces()?;f!=0=>f;
     w=waves()?;w!=0=>w;
-    foreground()?;
+    g=foreground()?;g!=0=>g;
+    svgPlacement()?;
 }

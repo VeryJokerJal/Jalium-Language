@@ -5,6 +5,7 @@ export function createControls(layer,dispatch,documentAction){
   const document=layer.ownerDocument
   const items=new Map(), encoder=new TextEncoder()
   const roles=["","group","","","switch","","","status","img","tab","option","treeitem","menuitem","dialog"]
+  const hexByte=c=>c.role===10&&/^JAL:hex(?:[0-9A-F]{8})?$/.test(c.value)
   const tag=role=>role===5?"input":role===6?"h1":role===3||role===4||role>=14&&role<=23||role>=9&&role<=12?"button":"div"
   const set=(el,k,v)=>{
     const value=v==null?null:String(v)
@@ -226,10 +227,18 @@ export function createControls(layer,dispatch,documentAction){
       entry.parentFlags=parent?.node.flags
       entry.node=c;entry.owner=container;entry.ox=parent?.x;entry.oy=parent?.y
       entry.x=c.x;entry.y=c.y
+      const hex=hexByte(c)
+      const hexText=hex||parent?.node.value==="JAL:hex"&&c.role===2
+      if(c.role===10&&(hex||old&&hexByte(old))){
+        el.tabIndex=hex&&active.has(c.parent)&&!(c.flags&128)?-1:0
+        set(el,"aria-description",hex&&(c.flags&16)?"已添加书签":null)
+      }
       const fg="#"+(c.ink&0xffffff).toString(16).padStart(6,"0")
       Object.assign(el.style,{left:(c.x-(parent?.x??0))+"px",top:(c.y-(parent?.y??0))+"px",
         width:c.w+"px",height:c.h+"px",paddingLeft:c.role===11&&(c.flags&128)?"22px":c.role===10&&(c.flags&32)?"12px":c.role===3&&(c.flags&32)&&((c.flags&8)||c.name!==" ")?(c.flags&8?"26px":"42px"):"",fontSize:c.size+"px",color:fg,
-        fontFamily:c.role===2&&(c.flags&128)?'"Cascadia Mono",Consolas,ui-monospace,monospace':"inherit",
+        fontFamily:hexText?'"Source Code Pro",Consolas,ui-monospace,monospace':
+          c.role===2&&(c.flags&128)?'"Cascadia Mono",Consolas,ui-monospace,monospace':"inherit",
+        letterSpacing:hexText?"calc(0.6em - 1ch)":"",
         textAlign:c.flags&8?"center":"start",fontWeight:c.flags&16?650:400,fontStyle:c.role===2&&(c.flags&32)?"italic":"normal"})
       if(old?.clipPath!==c.clipPath)el.style.clipPath=c.clipPath||""
       if(old?.blocked!==c.blocked)el.inert=!!c.blocked
@@ -357,7 +366,7 @@ export function createControls(layer,dispatch,documentAction){
       const mark=c.role===3&&(c.flags&136)===128&&["JAL:radio","JAL:check","JAL:mixed"].includes(c.value)
       // Monochrome labels and choice marks are painted as part of a
       // high-contrast canvas. The text must share the same foreground.
-      const paired=mark||([2,6,7].includes(c.role)&&((c.ink&0xffffff)===0||(c.ink&0xffffff)===0xffffff))
+      const paired=mark||hexText||([2,6,7].includes(c.role)&&((c.ink&0xffffff)===0||(c.ink&0xffffff)===0xffffff))
       if(paired)el.style.setProperty("--jal-ink",fg)
       else el.style.removeProperty("--jal-ink")
       el.toggleAttribute("data-canvas-ink",paired)
@@ -370,7 +379,8 @@ export function createControls(layer,dispatch,documentAction){
       const slider=range&&data.length===5&&/^[HV]$/.test(data[4])
       const scroll=range&&/^[XY]$/.test(data[4])&&(data.length===5||/^\d{1,5}$/.test(data[5]))
       const busy=c.role===3&&(c.flags&1)&&c.value==="JAL:busy"
-      const label=slider||scroll?data[0]:mark&&c.name===" "?"切换选中状态":c.role===3&&!mark&&!busy&&c.value?c.value:c.role===8&&c.value?c.name+"，"+c.value:c.name
+      const label=hex&&c.value.length===15?"0x"+c.value.slice(7)+" · "+c.name:
+        slider||scroll?data[0]:mark&&c.name===" "?"切换选中状态":c.role===3&&!mark&&!busy&&c.value?c.value:c.role===8&&c.value?c.name+"，"+c.value:c.name
       if(c.role!==2&&c.role!==6&&c.role!==7)set(el,"aria-label",label)
       if(c.role===13)set(el,"aria-modal",c.flags&128?"true":null)
       if(c.role===12){

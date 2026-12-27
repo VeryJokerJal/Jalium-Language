@@ -272,7 +272,7 @@ static unsigned windowKey(NSEvent* event){
             control.tag=c.id;
             control.enabled=enabled;
             auto weight=(c.flags&16)?NSFontWeightSemibold:NSFontWeightRegular;
-            control.font=((c.role==2&&(c.flags&128))||(c.role==5&&c.field.monospace()))?[NSFont monospacedSystemFontOfSize:c.size weight:weight]:[NSFont systemFontOfSize:c.size weight:weight];
+            control.font=(c.monoText()||(c.role==5&&c.field.monospace()))?[NSFont monospacedSystemFontOfSize:c.size weight:weight]:[NSFont systemFontOfSize:c.size weight:weight];
             if(c.role==2&&(c.flags&32))
                 control.font=[NSFontManager.sharedFontManager convertFont:control.font toHaveTrait:NSItalicFontMask];
             control.alignment=c.flags&8?NSTextAlignmentCenter:NSTextAlignmentNatural;
